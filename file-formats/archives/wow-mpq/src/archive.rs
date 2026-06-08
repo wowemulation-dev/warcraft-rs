@@ -2756,9 +2756,7 @@ impl Archive {
 
     /// Verify strong signature appended after the archive
     fn verify_strong_signature(&mut self) -> Result<SignatureStatus> {
-        use crate::crypto::{
-            STRONG_SIGNATURE_SIZE, parse_strong_signature, verify_strong_signature,
-        };
+        use crate::crypto::{STRONG_SIGNATURE_SIZE, parse_strong_signature, verify_strong_signature};
 
         // Get total file size
         let file_size = self.reader.get_ref().metadata()?.len();

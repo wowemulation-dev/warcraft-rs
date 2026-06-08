@@ -1,8 +1,6 @@
 //! Zlib compression tests
 
-use crate::common::test_helpers::{
-    compress_with_method, decompress_from_compress_api, test_round_trip,
-};
+use crate::common::test_helpers::{compress_with_method, decompress_from_compress_api, test_round_trip};
 use wow_mpq::compression::flags;
 
 #[test]
