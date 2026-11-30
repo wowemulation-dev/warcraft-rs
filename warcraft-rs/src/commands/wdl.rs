@@ -79,7 +79,7 @@ pub enum WdlCommands {
 fn parse_version(version_str: &str) -> Result<WdlVersion> {
     match version_str.to_lowercase().as_str() {
         "vanilla" | "classic" => Ok(WdlVersion::Vanilla),
-        "tbc" | "bc" | "burningcrusade" | "burning_crusade" => Ok(WdlVersion::Vanilla), // TBC uses same format as Vanilla
+        "tbc" | "bc" | "burningcrusade" | "burning_crusade" => Ok(WdlVersion::Tbc),
         "wotlk" | "wrath" | "lichking" | "lich_king" | "wlk" => Ok(WdlVersion::Wotlk),
         "cata" | "cataclysm" => Ok(WdlVersion::Cataclysm),
         "mop" | "pandaria" | "mists" | "mists_of_pandaria" => Ok(WdlVersion::Mop),
@@ -92,15 +92,16 @@ fn parse_version(version_str: &str) -> Result<WdlVersion> {
         _ => {
             // Try parsing as numeric version for compatibility
             match version_str.split('.').next().unwrap_or("").parse::<u32>() {
-                Ok(1) | Ok(2) => Ok(WdlVersion::Vanilla), // 1.x (Classic) and 2.x (TBC)
-                Ok(3) => Ok(WdlVersion::Wotlk),           // 3.x (WotLK)
-                Ok(4) => Ok(WdlVersion::Cataclysm),       // 4.x (Cataclysm)
-                Ok(5) => Ok(WdlVersion::Mop),             // 5.x (MoP)
-                Ok(6) => Ok(WdlVersion::Wod),             // 6.x (WoD)
-                Ok(7) => Ok(WdlVersion::Legion),          // 7.x (Legion)
-                Ok(8) => Ok(WdlVersion::Bfa),             // 8.x (BfA)
-                Ok(9) => Ok(WdlVersion::Shadowlands),     // 9.x (Shadowlands)
-                Ok(10) => Ok(WdlVersion::Dragonflight),   // 10.x (Dragonflight)
+                Ok(1) => Ok(WdlVersion::Vanilla),       // 1.x (Classic)
+                Ok(2) => Ok(WdlVersion::Tbc),           // 2.x (TBC)
+                Ok(3) => Ok(WdlVersion::Wotlk),         // 3.x (WotLK)
+                Ok(4) => Ok(WdlVersion::Cataclysm),     // 4.x (Cataclysm)
+                Ok(5) => Ok(WdlVersion::Mop),           // 5.x (MoP)
+                Ok(6) => Ok(WdlVersion::Wod),           // 6.x (WoD)
+                Ok(7) => Ok(WdlVersion::Legion),        // 7.x (Legion)
+                Ok(8) => Ok(WdlVersion::Bfa),           // 8.x (BfA)
+                Ok(9) => Ok(WdlVersion::Shadowlands),   // 9.x (Shadowlands)
+                Ok(10) => Ok(WdlVersion::Dragonflight), // 10.x (Dragonflight)
                 _ => anyhow::bail!("Unknown version: {}", version_str),
             }
         }
