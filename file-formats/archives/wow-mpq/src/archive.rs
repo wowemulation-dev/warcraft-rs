@@ -2415,10 +2415,9 @@ impl Archive {
                         match compression::decompress(sector_data, 0x08, expected_size) {
                             Ok(decompressed) => decompressed,
                             Err(e) => {
-                                log::warn!(
-                                    "Failed to decompress IMPLODE sector {i}: {e}. Using zeros."
-                                );
-                                vec![0u8; expected_size]
+                                return Err(Error::compression(format!(
+                                    "Failed to decompress IMPLODE sector {i}: {e}"
+                                )));
                             }
                         }
                     } else {
@@ -2432,14 +2431,16 @@ impl Archive {
                         ) {
                             Ok(decompressed) => decompressed,
                             Err(e) => {
-                                log::warn!("Failed to decompress sector {i}: {e}. Using zeros.");
-                                vec![0u8; expected_size]
+                                return Err(Error::compression(format!(
+                                    "Failed to decompress sector {i}: {e}"
+                                )));
                             }
                         }
                     }
                 } else {
-                    log::warn!("Empty compressed sector data for sector {i}. Using zeros.");
-                    vec![0u8; expected_size]
+                    return Err(Error::compression(format!(
+                        "Sector {i} is empty but expected {expected_size} bytes"
+                    )));
                 }
             } else {
                 // Sector is not compressed
