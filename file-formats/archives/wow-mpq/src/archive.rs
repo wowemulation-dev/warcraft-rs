@@ -2410,47 +2410,46 @@ impl Archive {
             }
 
             // Decompress sector
-            let decompressed_sector = if file_info.is_compressed()
-                && sector_size_compressed < expected_size
-            {
-                if !sector_data.is_empty() {
-                    // Check if this is IMPLODE compression (no compression type prefix)
-                    if file_info.is_implode() {
-                        // IMPLODE compression - no compression type byte prefix
-                        match compression::decompress(sector_data, 0x08, expected_size) {
-                            Ok(decompressed) => decompressed,
-                            Err(e) => {
-                                return Err(Error::compression(format!(
-                                    "Failed to decompress IMPLODE sector {i}: {e}"
-                                )));
+            let decompressed_sector =
+                if file_info.is_compressed() && sector_size_compressed < expected_size {
+                    if !sector_data.is_empty() {
+                        // Check if this is IMPLODE compression (no compression type prefix)
+                        if file_info.is_implode() {
+                            // IMPLODE compression - no compression type byte prefix
+                            match compression::decompress(sector_data, 0x08, expected_size) {
+                                Ok(decompressed) => decompressed,
+                                Err(e) => {
+                                    return Err(Error::compression(format!(
+                                        "Failed to decompress IMPLODE sector {i}: {e}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            // COMPRESS flag - has compression type byte prefix
+                            let compression_type = sector_data[0];
+                            let compressed_data = &sector_data[1..];
+                            match compression::decompress(
+                                compressed_data,
+                                compression_type,
+                                expected_size,
+                            ) {
+                                Ok(decompressed) => decompressed,
+                                Err(e) => {
+                                    return Err(Error::compression(format!(
+                                        "Failed to decompress sector {i}: {e}"
+                                    )));
+                                }
                             }
                         }
                     } else {
-                        // COMPRESS flag - has compression type byte prefix
-                        let compression_type = sector_data[0];
-                        let compressed_data = &sector_data[1..];
-                        match compression::decompress(
-                            compressed_data,
-                            compression_type,
-                            expected_size,
-                        ) {
-                            Ok(decompressed) => decompressed,
-                            Err(e) => {
-                                return Err(Error::compression(format!(
-                                    "Failed to decompress sector {i}: {e}"
-                                )));
-                            }
-                        }
+                        return Err(Error::compression(format!(
+                            "Sector {i} is empty but expected {expected_size} bytes"
+                        )));
                     }
                 } else {
-                    return Err(Error::compression(format!(
-                        "Sector {i} is empty but expected {expected_size} bytes"
-                    )));
-                }
-            } else {
-                // Sector is not compressed
-                sector_data[..expected_size.min(sector_data.len())].to_vec()
-            };
+                    // Sector is not compressed
+                    sector_data[..expected_size.min(sector_data.len())].to_vec()
+                };
 
             decompressed_data.extend_from_slice(&decompressed_sector);
         }
@@ -3212,8 +3211,16 @@ mod tests {
 
         decrypt_file_data(&mut data, 0x1234_5678);
 
-        assert_ne!(&data[..4], head.as_slice(), "whole word should be decrypted");
-        assert_eq!(&data[4..], tail.as_slice(), "trailing bytes must stay plain");
+        assert_ne!(
+            &data[..4],
+            head.as_slice(),
+            "whole word should be decrypted"
+        );
+        assert_eq!(
+            &data[4..],
+            tail.as_slice(),
+            "trailing bytes must stay plain"
+        );
     }
 
     #[test]
