@@ -1,0 +1,14 @@
+# Rustfmt configuration for warcraft-rs workspace
+# Ensures consistent formatting across all Rust versions
+
+# Disable import reordering to match CI rustfmt behavior
+reorder_imports = false
+
+# Maximum line length
+max_width = 100
+
+# Tab size
+tab_spaces = 4
+
+# Use soft breaks (prefer breaking before operators)
+hard_tabs = false

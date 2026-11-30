@@ -2,9 +2,7 @@ use super::error::Error;
 use super::mipmap::generate_mipmaps;
 use crate::types::jpeg::MAX_JPEG_HEADER;
 use crate::types::*;
-use ::image::{
-    DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage, RgbaImage, imageops::FilterType,
-};
+use ::image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage, RgbaImage, imageops::FilterType};
 use log::*;
 use std::io::Cursor;
 

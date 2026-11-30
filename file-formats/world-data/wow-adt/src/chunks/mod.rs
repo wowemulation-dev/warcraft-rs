@@ -45,6 +45,4 @@ pub use mh2o::{
 };
 
 // Re-export blend mesh chunk structures (MoP 5.x+)
-pub use blend_mesh::{
-    MbbbChunk, MbbbEntry, MbmhChunk, MbmhEntry, MbmiChunk, MbnvChunk, MbnvVertex,
-};
+pub use blend_mesh::{MbbbChunk, MbbbEntry, MbmhChunk, MbmhEntry, MbmiChunk, MbnvChunk, MbnvVertex};

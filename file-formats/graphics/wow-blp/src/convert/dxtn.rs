@@ -85,9 +85,7 @@ pub fn image_to_dxtn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{
-        AlphaType, BlpContentTag, BlpFlags, BlpVersion, Compression, MipmapLocator,
-    };
+    use crate::types::{AlphaType, BlpContentTag, BlpFlags, BlpVersion, Compression, MipmapLocator};
 
     fn create_test_header(width: u32, height: u32) -> BlpHeader {
         BlpHeader {

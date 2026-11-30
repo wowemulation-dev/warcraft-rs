@@ -46,3 +46,7 @@ perf.data
 
 # mdbook build output
 docs/book/
+
+# Project-specific files
+AGENTS.md
+data/

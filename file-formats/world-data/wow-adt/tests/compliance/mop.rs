@@ -15,9 +15,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
 use wow_adt::chunks::mcnk::{BlendBatch, McbbChunk};
-use wow_adt::chunks::{
-    MbbbChunk, MbbbEntry, MbmhChunk, MbmhEntry, MbmiChunk, MbnvChunk, MbnvVertex,
-};
+use wow_adt::chunks::{MbbbChunk, MbbbEntry, MbmhChunk, MbmhEntry, MbmiChunk, MbnvChunk, MbnvVertex};
 use wow_adt::{AdtVersion, ParsedAdt, parse_adt};
 
 /// Test MCBB chunk round-trip with realistic blend batch data.

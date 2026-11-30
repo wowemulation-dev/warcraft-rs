@@ -40,9 +40,7 @@ pub use m2_track::{
 };
 pub use m2_track_resolver::{M2TrackQuatExt, M2TrackResolver, M2TrackVec3Ext};
 pub use particle_emitter::{M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags};
-pub use physics::{
-    M2PhysicsData, M2PhysicsFlags, M2PhysicsJoint, M2PhysicsShape, M2PhysicsShapeType,
-};
+pub use physics::{M2PhysicsData, M2PhysicsFlags, M2PhysicsJoint, M2PhysicsShape, M2PhysicsShapeType};
 pub use rendering_enhancements::{
     AdvancedParticleSystem, AfraChunk, AlphaBlendMode, BlendMode, CollisionFace, CollisionMaterial,
     CollisionMeshData, DbocChunk, DpivChunk, EdgeFadeData, EnhancedEmitter, ExtendedAnimationMode,
