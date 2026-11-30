@@ -6,7 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- **wow-wdl**: Added `WdlVersion::Tbc` (The Burning Crusade) with MAHO hole-data support. The CLI
+  now maps `--to tbc` and 2.x inputs to it, so down-converting a WotLK WDL with holes to TBC
+  succeeds (#34)
+- **warcraft-rs**: Upgraded `turso` from 0.4 to 0.8, enabling the aegis pure-rust backend (needed
+  for the aarch64 cross build)
+
+### Changed
+
+- **Workspace**: MSRV raised from 1.92 to 1.98 (`rust-version`, `rust-toolchain.toml`)
+- **CI**: Quality gates (fmt, check, clippy, docs, tests) now run on both 1.98 and stable; the
+  aarch64-unknown-linux-gnu build uses the runner's newer cross toolchain
+- **wow-m2**: Renamed the `serde-support` feature to `serde` (BREAKING)
+- **wow-mpq**: `test_utils::{data_generator, mpq_builder}` are now test-only, so `rand` moved to
+  dev-dependencies (BREAKING for consumers of the `test-utils` feature)
+- **installer**: `install.sh` and `install.ps1` now ship warcraft-rs defaults, so the documented
+  one-liners work without setting environment variables (#48)
+- Removed unused dependencies: `cbindgen` (storm-ffi), `bytes` (wow-blp, wow-m2), `lru` (wow-mpq),
+  `binrw` (wow-cdbc), and `tracing-subscriber` (wow-wmo); `anyhow` (wow-wdt) and `rand` (wow-mpq)
+  moved to dev-dependencies
+- Manifest: member crates inherit `version`/`homepage` from the workspace and use empty `[lints]`
+  tables
 
 ### Fixed
 
@@ -15,8 +39,16 @@ and this project adheres to
   levels. Chunked (MD21) models with an LDV1 chunk, such as current Classic Era clients, previously
   failed with "LDV1 chunk size 16 is not a multiple of LOD level size 14"
   - Breaking: `LodData` now exposes `unknown_0`, `lod_count`, `unknown_2`, `particle_bone_lod` and
-    `unknown_4`; `LodLevel`, `LodData::levels`/`len`/`is_empty`/`select_lod` and `M2Model::select_lod`
-    are removed
+    `unknown_4`; `LodLevel`, `LodData::levels`/`len`/`is_empty`/`select_lod` and
+    `M2Model::select_lod` are removed
+- **wow-mpq**: The file encryption key is now derived from the bare file name instead of the full
+  path, so encrypted files in subdirectories decrypt correctly (#65)
+- **wow-mpq**: Uncompressed, encrypted sectored files are decrypted with `key + sector_index`
+  instead of a single key (#66)
+- **wow-mpq**: Decryption no longer alters the 1-3 trailing bytes that are stored unencrypted; the
+  builder's encryption now matches (#67)
+- **wow-mpq**: A sector that fails to decompress now returns an error instead of silently
+  substituting zero-filled data (#68)
 
 ## [0.7.0] - 2026-07-09
 
@@ -94,8 +126,6 @@ and this project adheres to
 - **Tooling**: Synced license files from org, removed outdated CoC
 - **Tooling**: Reorganized mise.toml with profiling tools, removed duplicate CONTRIBUTING.md and
   SECURITY.md
-
-## [Unreleased]
 
 ## [0.6.4] - 2026-02-16
 
@@ -1076,6 +1106,7 @@ when only 34 exist)
 
   (CRC32+MD5+timestamp) instead of CRC32-only
 
+[0.8.0]: https://github.com/wowemulation-dev/warcraft-rs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/wowemulation-dev/warcraft-rs/compare/v0.6.4...v0.7.0
 [0.6.4]: https://github.com/wowemulation-dev/warcraft-rs/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/wowemulation-dev/warcraft-rs/compare/v0.6.2...v0.6.3

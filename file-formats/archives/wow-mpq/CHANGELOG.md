@@ -5,6 +5,24 @@ All notable changes to wow-mpq will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-30
+
+### Changed
+
+- `test_utils::{data_generator, mpq_builder}` are now test-only; `rand` moved to dev-dependencies
+  (BREAKING for consumers of the `test-utils` feature)
+- Removed the unused `lru` dependency
+
+### Fixed
+
+- File encryption key is derived from the bare file name instead of the full path, so encrypted
+  files in subdirectories decrypt correctly (#65)
+- Uncompressed, encrypted sectored files are decrypted with `key + sector_index` instead of a
+  single key (#66)
+- Decryption no longer alters the trailing 1-3 bytes stored unencrypted, and the builder's
+  encryption now matches (#67)
+- A sector that fails to decompress now returns an error instead of silently zero-filling (#68)
+
 ## [Unreleased]
 
 ### Added

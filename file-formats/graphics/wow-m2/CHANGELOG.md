@@ -5,6 +5,19 @@ All notable changes to wow-m2 will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-30
+
+### Changed
+
+- Renamed the `serde-support` feature to `serde` (BREAKING)
+- Removed the unused `bytes` dependency
+
+### Fixed
+
+- LDV1 chunk is parsed as the single 16-byte record documented on wowdev.wiki instead of an array
+  of 14-byte levels (BREAKING: `LodData` fields changed; `LodLevel` and the LOD selection helpers
+  were removed)
+
 ## [Unreleased]
 
 ### Added

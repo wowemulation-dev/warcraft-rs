@@ -5,6 +5,13 @@ All notable changes to wow-wdl will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- `WdlVersion::Tbc` (The Burning Crusade) with MAHO hole-data support; the CLI maps `--to tbc` and
+  2.x inputs to it, so WotLK to TBC conversion with holes now works (#34)
+
 ## [0.3.0] - 2025-08-07
 
 ### Added
