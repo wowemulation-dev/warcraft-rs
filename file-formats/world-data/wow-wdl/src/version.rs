@@ -5,8 +5,11 @@ use std::fmt;
 /// Represents the different versions of WDL files
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum WdlVersion {
-    /// Vanilla version (Classic, TBC, pre-WotLK)
+    /// Vanilla version (Classic, 1.x)
     Vanilla,
+
+    /// The Burning Crusade version (2.x; MAHO introduced in 2.4.3)
+    Tbc,
 
     /// Wrath of the Lich King version (3.3.5.12340)
     Wotlk,
@@ -49,6 +52,7 @@ impl WdlVersion {
     pub fn version_number(&self) -> u32 {
         match self {
             WdlVersion::Vanilla => 18,
+            WdlVersion::Tbc => 18,
             WdlVersion::Wotlk => 18,
             WdlVersion::Cataclysm => 18,
             WdlVersion::Mop => 18,
@@ -73,6 +77,7 @@ impl WdlVersion {
     pub fn has_wmo_chunks(&self) -> bool {
         match self {
             WdlVersion::Vanilla => false,
+            WdlVersion::Tbc => false,
             WdlVersion::Wotlk => true,
             WdlVersion::Cataclysm => true,
             WdlVersion::Mop => true,
@@ -89,6 +94,7 @@ impl WdlVersion {
     pub fn has_ml_chunks(&self) -> bool {
         match self {
             WdlVersion::Vanilla => false,
+            WdlVersion::Tbc => false,
             WdlVersion::Wotlk => false,
             WdlVersion::Cataclysm => false,
             WdlVersion::Mop => false,
@@ -105,7 +111,8 @@ impl WdlVersion {
     pub fn has_maho_chunk(&self) -> bool {
         match self {
             WdlVersion::Vanilla => false,
-            WdlVersion::Wotlk => true, // WotLK added this chunk
+            WdlVersion::Tbc => true, // MAHO introduced in 2.4.3 (TBC)
+            WdlVersion::Wotlk => true,
             WdlVersion::Cataclysm => true,
             WdlVersion::Mop => true,
             WdlVersion::Wod => true,
@@ -128,6 +135,7 @@ impl fmt::Display for WdlVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WdlVersion::Vanilla => write!(f, "Vanilla"),
+            WdlVersion::Tbc => write!(f, "The Burning Crusade"),
             WdlVersion::Wotlk => write!(f, "Wrath of the Lich King"),
             WdlVersion::Cataclysm => write!(f, "Cataclysm"),
             WdlVersion::Mop => write!(f, "Mists of Pandaria"),

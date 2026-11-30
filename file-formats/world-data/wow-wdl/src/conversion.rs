@@ -364,6 +364,20 @@ mod tests {
     }
 
     #[test]
+    fn test_convert_wotlk_to_tbc_preserves_holes() {
+        // MAHO also exists in TBC, so a WotLK -> TBC downconvert with hole data
+        // must keep it instead of bailing out.
+        let mut wotlk_file = WdlFile::with_version(WdlVersion::Wotlk);
+        wotlk_file.holes_data.insert((0, 0), HolesData::new());
+
+        let tbc_file =
+            convert_wdl_file(&wotlk_file, WdlVersion::Tbc).expect("WotLK -> TBC conversion");
+
+        assert_eq!(tbc_file.version, WdlVersion::Tbc);
+        assert_eq!(tbc_file.holes_data.len(), 1);
+    }
+
+    #[test]
     fn test_convert_wotlk_to_legion() {
         // Create a WotLK-style file
         let mut wotlk_file = WdlFile::with_version(WdlVersion::Wotlk);
