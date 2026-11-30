@@ -12,7 +12,7 @@ use crate::{
     Error, Result,
     builder::ArchiveBuilder,
     compression,
-    crypto::{decrypt_block, decrypt_dword, hash_string, hash_type},
+    crypto::{decrypt_block, hash_string, hash_type},
     header::{self, MpqHeader, UserDataHeader},
     special_files,
     tables::{BetTable, BlockTable, HashTable, HetTable, HiBlockTable},
@@ -2933,23 +2933,9 @@ pub fn decrypt_file_data(data: &mut [u8], key: u32) {
         }
     }
 
-    // Handle remaining bytes if not aligned to 4
-    let remainder = data.len() % 4;
-    if remainder > 0 {
-        let offset = chunks * 4;
-
-        // Read remaining bytes into a u32 (padding with zeros)
-        let mut last_bytes = [0u8; 4];
-        last_bytes[..remainder].copy_from_slice(&data[offset..(remainder + offset)]);
-        let last_dword = u32::from_le_bytes(last_bytes);
-
-        // Decrypt with adjusted key
-        let decrypted = decrypt_dword(last_dword, key.wrapping_add(chunks as u32));
-
-        // Write back only the remainder bytes
-        let decrypted_bytes = decrypted.to_le_bytes();
-        data[offset..(remainder + offset)].copy_from_slice(&decrypted_bytes[..remainder]);
-    }
+    // The MPQ cipher only operates on whole 32-bit words (StormLib rounds the
+    // length down), so the trailing 1-3 bytes are stored unencrypted and must be
+    // left untouched here.
 }
 
 /// Information about a file in the archive
@@ -3198,6 +3184,20 @@ mod tests {
         // Decrypt
         decrypt_file_data(&mut data, 0xDEADBEEF);
         assert_eq!(data, original, "Data should be restored after decryption");
+    }
+
+    #[test]
+    fn decrypt_file_data_leaves_trailing_bytes_untouched() {
+        // 7 bytes: the first 4 are one encrypted word, the last 3 are stored
+        // plain because the MPQ cipher only touches whole 32-bit words.
+        let mut data = vec![0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC];
+        let head = data[..4].to_vec();
+        let tail = data[4..].to_vec();
+
+        decrypt_file_data(&mut data, 0x1234_5678);
+
+        assert_ne!(&data[..4], head.as_slice(), "whole word should be decrypted");
+        assert_eq!(&data[4..], tail.as_slice(), "trailing bytes must stay plain");
     }
 
     #[test]
