@@ -1722,12 +1722,12 @@ impl Archive {
                     key,
                     data.len()
                 );
-                if data.len() <= 64 {
-                    log::debug!("Before decrypt: {:02X?}", data);
-                }
-                decrypt_file_data(&mut data, key);
-                if data.len() <= 64 {
-                    log::debug!("After decrypt: {:02X?}", data);
+                if file_info.is_single_unit() {
+                    decrypt_file_data(&mut data, key);
+                } else {
+                    // Uncompressed, sectored file: no offset table; decrypt each
+                    // fixed-size sector with `key + sector_index`.
+                    decrypt_file_sectors(&mut data, key, self.header.sector_size());
                 }
             }
 
@@ -2196,7 +2196,11 @@ impl Archive {
                     key,
                     data.len()
                 );
-                decrypt_file_data(&mut data, key);
+                if file_info.is_single_unit() {
+                    decrypt_file_data(&mut data, key);
+                } else {
+                    decrypt_file_sectors(&mut data, key, self.header.sector_size());
+                }
             }
 
             // Handle compression for single unit files
@@ -2897,6 +2901,16 @@ impl Archive {
     }
 }
 
+/// Decrypt an uncompressed, sectored file in place.
+///
+/// Such files have no sector offset table (sectors are fixed-size), and each
+/// sector is encrypted with `key + sector_index`, matching StormLib.
+fn decrypt_file_sectors(data: &mut [u8], key: u32, sector_size: usize) {
+    for (i, sector) in data.chunks_mut(sector_size).enumerate() {
+        decrypt_file_data(sector, key.wrapping_add(i as u32));
+    }
+}
+
 /// Decrypt file data in-place
 pub fn decrypt_file_data(data: &mut [u8], key: u32) {
     if data.is_empty() || key == 0 {
@@ -3200,6 +3214,28 @@ mod tests {
 
         assert_ne!(&data[..4], head.as_slice(), "whole word should be decrypted");
         assert_eq!(&data[4..], tail.as_slice(), "trailing bytes must stay plain");
+    }
+
+    #[test]
+    fn decrypt_file_sectors_uses_one_key_per_sector() {
+        // Three fixed-size sectors, each encrypted with key + sector_index, as
+        // StormLib does for uncompressed sectored files.
+        let sector_size = 8;
+        let key = 0x1234_5678u32;
+        let mut data: Vec<u8> = (0..3 * sector_size).map(|i| i as u8).collect();
+        let original = data.clone();
+
+        for (i, sector) in data.chunks_mut(sector_size).enumerate() {
+            let words = sector.as_chunks_mut::<4>().0;
+            let mut values: Vec<u32> = words.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            encrypt_block(&mut values, key.wrapping_add(i as u32));
+            for (chunk, value) in words.iter_mut().zip(values) {
+                *chunk = value.to_le_bytes();
+            }
+        }
+
+        decrypt_file_sectors(&mut data, key, sector_size);
+        assert_eq!(data, original);
     }
 
     #[test]
