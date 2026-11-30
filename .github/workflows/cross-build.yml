@@ -27,7 +27,7 @@ jobs:
           {
             "include": [
               {"target": "aarch64-apple-darwin", "os": "macos-latest", "cross": false},
-              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-latest", "cross": true},
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-latest", "cross": false},
               {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "cross": true},
               {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "cross": false},
               {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "cross": false},
@@ -58,6 +58,12 @@ jobs:
       - name: Ensure target is installed
         run: rustup target add ${{ matrix.target }}
 
+      - name: Install aarch64 GNU cross toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
       - name: Cache cross-compilation dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -84,6 +90,12 @@ jobs:
         shell: bash
         env:
           BINARY_DEFAULT: ${{ vars.BINARY_DEFAULT }}
+          # Used only when matrix.target is aarch64-unknown-linux-gnu; the
+          # runner's newer cross GCC builds the C deps (e.g. simsimd) that the
+          # old cross image's GCC 5 cannot.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           cargo build --target "${{ matrix.target }}" --release --bin "${BINARY_DEFAULT}"
 
