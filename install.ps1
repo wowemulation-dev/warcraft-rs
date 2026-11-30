@@ -10,10 +10,10 @@ param(
 # ============================================================================
 # PROJECT CONFIGURATION - Customize these for each project
 # ============================================================================
-$BinaryNames = "${env:BINARY_NAMES}"     # Required: Space-separated list, e.g., "binary1 binary2"
-$BinaryDefault = "${env:BINARY_DEFAULT}"   # Required: Default binary, e.g., "binary1"
-$Repo = "${env:REPO}"                     # Required: e.g., "wowemulation-dev/warcraft-rs"
-$TagPrefix = "${env:TAG_PREFIX}"          # e.g., "warcraft-rs-v", "cascette-ribbit-v", "v"
+$BinaryNames = if ($env:BINARY_NAMES) { $env:BINARY_NAMES } else { "warcraft-rs" }       # Space-separated list
+$BinaryDefault = if ($env:BINARY_DEFAULT) { $env:BINARY_DEFAULT } else { "warcraft-rs" }   # Default binary
+$Repo = if ($env:REPO) { $env:REPO } else { "wowemulation-dev/warcraft-rs" }               # owner/repo
+$TagPrefix = if ($env:TAG_PREFIX) { $env:TAG_PREFIX } else { "v" }                         # warcraft-rs tags are "vX.Y.Z"
 # ============================================================================
 
 # Verify required configuration
