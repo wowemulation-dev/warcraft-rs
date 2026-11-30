@@ -31,6 +31,15 @@
 //! assert_eq!(data1, data2);
 //! ```
 
+/// Return the bare file name (no directory) used to derive the MPQ file key.
+///
+/// MPQ derives the encryption key from the file name only; StormLib and the
+/// format description both ignore the directory part. Both forward and
+/// backslash separators are handled.
+pub(crate) fn file_key_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
 /// Normalize a file path to MPQ archive format
 ///
 /// MPQ archives use backslashes (`\`) as path separators internally, regardless

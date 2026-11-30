@@ -131,3 +131,35 @@ fn test_encryption_key_diagnosis() {
         }
     }
 }
+
+/// An encrypted file inside a directory must round-trip: the key is derived
+/// from the bare file name, not the full path (matches StormLib).
+#[test]
+fn encrypted_file_in_subdirectory_round_trips() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("subdir.mpq");
+    let name = "Dir\\secret.txt";
+    let content = b"top secret payload".to_vec();
+
+    ArchiveBuilder::new()
+        .add_file_data(b"placeholder".to_vec(), "placeholder.txt")
+        .build(&path)
+        .unwrap();
+
+    {
+        let mut mutable = MutableArchive::open(&path).unwrap();
+        mutable
+            .add_file_data(
+                &content,
+                name,
+                AddFileOptions::new()
+                    .compression(CompressionMethod::None)
+                    .encrypt(),
+            )
+            .unwrap();
+        mutable.flush().unwrap();
+    }
+
+    let mut archive = Archive::open(&path).unwrap();
+    assert_eq!(archive.read_file(name).unwrap(), content);
+}
