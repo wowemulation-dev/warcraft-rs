@@ -83,7 +83,7 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            use_cross: true
+            use_cross: false
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
@@ -91,7 +91,7 @@ jobs:
             archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            use_cross: true
+            use_cross: false
             archive: tar.gz
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
@@ -120,6 +120,12 @@ jobs:
 
       - name: Ensure target is installed
         run: rustup target add ${{ matrix.target }}
+
+      - name: Install aarch64 GNU cross toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Install cross for cross-compilation
         if: matrix.use_cross
@@ -153,6 +159,11 @@ jobs:
         env:
           BINARY_DEFAULT: ${{ vars.BINARY_DEFAULT }}
           PACKAGE_NAME: ${{ vars.PACKAGE_NAME }}
+          # Used only for aarch64-unknown-linux-gnu; the runner's newer cross
+          # GCC builds the C deps (e.g. simsimd) the old cross image cannot.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
             cross build --release --package "$PACKAGE_NAME" --bin "$BINARY_DEFAULT" --target "${{ matrix.target }}"
