@@ -7,10 +7,10 @@ set -euo pipefail
 # ============================================================================
 # PROJECT CONFIGURATION - Customize these for each project
 # ============================================================================
-BINARY_NAMES="${BINARY_NAMES:-}"         # Required: Space-separated list, e.g., "ribbit-server cli bnet-agent"
-BINARY_DEFAULT="${BINARY_DEFAULT:-}"     # Required: Default binary to install, must be in BINARY_NAMES
-REPO="${REPO:-}"                         # Required: e.g., "wowemulation-dev/cascette-rs"
-TAG_PREFIX="${TAG_PREFIX:-${BINARY_DEFAULT}-}" # e.g., "cascette-ribbit-v", "warcraft-rs-v", "v"
+BINARY_NAMES="${BINARY_NAMES:-warcraft-rs}"         # Space-separated list, e.g., "warcraft-rs"
+BINARY_DEFAULT="${BINARY_DEFAULT:-warcraft-rs}"     # Default binary, must be in BINARY_NAMES
+REPO="${REPO:-wowemulation-dev/warcraft-rs}"        # e.g., "wowemulation-dev/warcraft-rs"
+TAG_PREFIX="${TAG_PREFIX:-v}"                       # e.g., "v" (warcraft-rs tags are "vX.Y.Z")
 # ============================================================================
 
 # Verify required configuration
