@@ -1,6 +1,6 @@
 [package]
 name = "wow-m2"
-version = "0.7.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,6 @@ categories = ["game-development", "parser-implementations"]
 [dependencies]
 thiserror = { workspace = true }
 log = { workspace = true }
-bytes = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 memchr = { workspace = true }
 bitflags = { workspace = true }
@@ -36,8 +35,10 @@ serde_json = { workspace = true }
 
 [features]
 default = []
-serde-support = ["serde", "glam/serde"]
+serde = ["dep:serde", "glam/serde"]
 
 [[bench]]
 name = "parse_bench"
 harness = false
+
+[lints]

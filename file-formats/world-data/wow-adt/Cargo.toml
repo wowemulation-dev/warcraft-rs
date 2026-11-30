@@ -1,6 +1,6 @@
 [package]
 name = "wow-adt"
-version = "0.7.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -41,3 +41,5 @@ harness = false
 [[bench]]
 name = "parsing"
 harness = false
+
+[lints]

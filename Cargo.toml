@@ -28,10 +28,10 @@ resolver = "2"
 version = "0.7.0"
 authors = ["Daniel S. Reichenbach <danielsreichenbach@tuta.com>"]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wowemulation-dev/warcraft-rs"
-homepage = "https://github.com/wowemulation-dev/warcraft-rs"
+homepage = "https://wowemulation.dev"
 
 [workspace.dependencies]
 # Error handling
@@ -46,7 +46,6 @@ env_logger = "0.11"
 rand = "0.9"
 tempfile = "3.24"
 bitflags = "2.10"
-bytes = "1.11"
 memchr = "2.7"
 glam = "0.31"
 memmap2 = "0.9"

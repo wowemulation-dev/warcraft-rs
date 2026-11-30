@@ -1,6 +1,6 @@
 [package]
 name = "warcraft-rs"
-version = "0.7.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -114,3 +114,5 @@ path = "src/main.rs"
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile = { workspace = true }
+
+[lints]

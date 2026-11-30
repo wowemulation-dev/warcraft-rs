@@ -1,6 +1,6 @@
 [package]
 name = "wow-wdt"
-version = "0.7.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,14 +16,13 @@ categories = ["game-development", "parser-implementations"]
 thiserror = { workspace = true }
 bitflags = { workspace = true }
 
-# For examples
-anyhow = { workspace = true }
-
 # Serialization support (optional)
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+# For examples
+anyhow = { workspace = true }
 tempfile = { workspace = true }
 pretty_assertions = "1.4"
 criterion = { workspace = true }
@@ -39,3 +38,5 @@ path = "src/lib.rs"
 [[bench]]
 name = "parser_benchmark"
 harness = false
+
+[lints]

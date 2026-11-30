@@ -1,6 +1,6 @@
 [package]
 name = "wow-blp"
-version = "0.7.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,6 @@ categories = ["game-development", "parser-implementations"]
 [dependencies]
 thiserror = { workspace = true }
 log = { workspace = true }
-bytes = { workspace = true }
 
 # Image processing
 image = "0.25"
@@ -38,3 +37,5 @@ default = []
 [[bench]]
 name = "parser_benchmark"
 harness = false
+
+[lints]

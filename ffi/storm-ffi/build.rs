@@ -2,15 +2,8 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:warning=Running build script for storm crate");
-
     let crate_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let output_file = PathBuf::from(&crate_dir).join("include").join("StormLib.h");
-
-    println!(
-        "cargo:warning=Output file will be: {}",
-        output_file.display()
-    );
 
     // Create include directory if it doesn't exist
     std::fs::create_dir_all(output_file.parent().unwrap()).unwrap();
@@ -78,10 +71,6 @@ bool SFileGetAttributes(HANDLE archive);
 "#;
 
     std::fs::write(&output_file, header_content).unwrap();
-    println!(
-        "cargo:warning=Header file written to: {}",
-        output_file.display()
-    );
 
     // Tell cargo to re-run if src files change
     println!("cargo:rerun-if-changed=src/lib.rs");
