@@ -188,3 +188,65 @@ fn test_blp1_palette_color_channels_issue_54() {
         "expected yellow (R>=B) pixels to dominate, got {yellow_pixels} yellow vs {cyan_pixels} cyan"
     );
 }
+
+// Regression test for issue #72: a mip whose offset + size overflows u32
+// must be rejected as OutOfBounds, not panic. Previously `check_bounds`
+// computed `offset + size` in u32, which panicked in debug builds
+// ("attempt to add with overflow") and in release builds the wrapped sum
+// passed the check and the slice panicked.
+/// A BLP2 file ("direct" content, palette block present but unused) with the given mip levels.
+/// `encoding`: 1 palettized, 2 DXT, 3 uncompressed BGRA. `preferred_format`: the byte after alpha depth.
+fn blp2(
+    encoding: u8,
+    alpha_depth: u8,
+    preferred_format: u8,
+    (w, h): (u32, u32),
+    levels: &[Vec<u8>],
+) -> Vec<u8> {
+    const DATA_OFFSET: usize = 148 + 256 * 4; // header, then a 256-entry palette
+    let mut out = b"BLP2".to_vec();
+    out.extend_from_slice(&1u32.to_le_bytes()); // content: direct
+    out.extend_from_slice(&[
+        encoding,
+        alpha_depth,
+        preferred_format,
+        u8::from(levels.len() > 1),
+    ]);
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    let (mut offsets, mut sizes, mut cursor) = ([0u32; 16], [0u32; 16], DATA_OFFSET);
+    for (i, level) in levels.iter().enumerate() {
+        (offsets[i], sizes[i]) = (cursor as u32, level.len() as u32);
+        cursor += level.len();
+    }
+    out.extend(offsets.iter().chain(&sizes).flat_map(|v| v.to_le_bytes()));
+    out.resize(DATA_OFFSET, 0);
+    for level in levels {
+        out.extend_from_slice(level);
+    }
+    out
+}
+
+/// True if `e` is an `Error::OutOfBounds`, unwrapping `Error::Context` layers.
+fn is_out_of_bounds(e: &wow_blp::parser::Error) -> bool {
+    match e {
+        wow_blp::parser::Error::OutOfBounds { .. } => true,
+        wow_blp::parser::Error::Context(_, inner) => is_out_of_bounds(inner),
+        _ => false,
+    }
+}
+
+#[test]
+fn test_oversized_mip_size_is_an_error_not_a_panic_issue_72() {
+    let pixel = vec![0x00, 0x00, 0xFF, 0xFF];
+    let mut bytes = blp2(3, 8, 8, (1, 1), &[pixel]);
+    bytes[84..88].copy_from_slice(&u32::MAX.to_le_bytes()); // mip 0 size; mip 0 offset is 1172
+    let result = std::panic::catch_unwind(|| wow_blp::parser::parse_blp(&bytes).map(|_| ()));
+
+    assert!(result.is_ok(), "parse_blp panicked");
+    let err = result.unwrap().expect_err("oversized mip accepted");
+    assert!(
+        is_out_of_bounds(&err),
+        "expected OutOfBounds, got {err:?}"
+    );
+}
