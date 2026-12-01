@@ -16,6 +16,7 @@ Unit tests for individual components (when added)
   - Round-trip conversion tests
   - Format compatibility tests
   - Error handling tests
+  - Real-world file decoding (e.g. `yellowaura.blp` for issue #54)
 
 ### `/scenarios`
 
@@ -40,8 +41,13 @@ cargo test -p wow-blp test_round_trip_blp1_raw1
 
 ## Test Data
 
-Note: The original parser tests that relied on proprietary Blizzard BLP files have been removed.
-The current tests use synthetic test data to verify functionality.
+Most tests use synthetic test data. A small number of real-world Blizzard BLP
+files are kept in `test-data/` for regression testing of real-file decoding:
+
+- `yellowaura.blp` - A BLP1 paletted (Raw1) yellow aura texture used to
+  verify correct RGB channel ordering (issue #54). The palette is stored as
+  BGRX on disk; decoding must yield 0x00RRGGBB so the aura renders yellow,
+  not cyan.
 
 ## Adding New Tests
 
