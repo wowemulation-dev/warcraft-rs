@@ -245,8 +245,5 @@ fn test_oversized_mip_size_is_an_error_not_a_panic_issue_72() {
 
     assert!(result.is_ok(), "parse_blp panicked");
     let err = result.unwrap().expect_err("oversized mip accepted");
-    assert!(
-        is_out_of_bounds(&err),
-        "expected OutOfBounds, got {err:?}"
-    );
+    assert!(is_out_of_bounds(&err), "expected OutOfBounds, got {err:?}");
 }

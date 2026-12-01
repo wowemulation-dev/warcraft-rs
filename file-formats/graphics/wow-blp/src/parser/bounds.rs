@@ -66,10 +66,12 @@ pub fn get_bounded_slice(
     check_bounds(input, offset, size, mipmap_index)?;
     // check_bounds guarantees the sum fits and lies within input, so the
     // overflow arm only matters on 32-bit targets.
-    let end = (offset as usize).checked_add(size as usize).ok_or(Error::OutOfBounds {
-        offset: offset as usize,
-        size: size as usize,
-    })?;
+    let end = (offset as usize)
+        .checked_add(size as usize)
+        .ok_or(Error::OutOfBounds {
+            offset: offset as usize,
+            size: size as usize,
+        })?;
     Ok(&input[offset as usize..end])
 }
 
