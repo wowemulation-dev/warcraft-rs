@@ -92,7 +92,7 @@ fn test_raw1_4bit_alpha_scaling() {
 
     // Create a test image with various alpha values
     let mut img = image::RgbaImage::new(64, 64);
-    for (x, y, pixel) in img.enumerate_pixels_mut() {
+    for (x, _, pixel) in img.enumerate_pixels_mut() {
         // Create a gradient of alpha values
         let alpha = ((x as u16 * 255) / 63) as u8;
         *pixel = image::Rgba([128, 128, 128, alpha]);
