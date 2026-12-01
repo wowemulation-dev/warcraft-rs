@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `yellowaura.blp` yellow aura texture. Decoding now asserts the aura renders yellow (R ≥ B)
   rather than cyan. Also wires up the missing `tests/lib.rs` entry point so the integration
   tests under `tests/integration/` are actually compiled and run
+
+### Fixed
+
+- `parse_blp` no longer panics on a BLP mip whose `offset + size` overflows `u32` (issue #72).
+  `check_bounds` and `get_bounded_slice` now compute the end offset with checked `usize`
+  arithmetic and return `Error::OutOfBounds` instead of panicking. This covers the RAW1,
+  RAW3 and JPEG content paths, which still go through `bounds.rs`
 ## [0.8.0] - 2026-11-30
 
 ### Changed
