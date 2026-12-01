@@ -5,6 +5,14 @@ All notable changes to wow-m2 will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Optional particle, light, and texture-animation chunks now degrade to an empty list (with a
+  warning) instead of aborting the whole model parse. Classic (v256) models with malformed cosmetic
+  chunks still load their geometry, skin, and textures (#57, closes #56)
+
 ## [0.8.0] - 2026-11-30
 
 ### Changed
