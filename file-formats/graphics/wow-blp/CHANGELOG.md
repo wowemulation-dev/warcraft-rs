@@ -5,6 +5,14 @@ All notable changes to wow-blp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Regression test for the BLP palette RGB/BGR channel order (issue #54), using the real-world
+  `yellowaura.blp` yellow aura texture. Decoding now asserts the aura renders yellow (R ≥ B)
+  rather than cyan. Also wires up the missing `tests/lib.rs` entry point so the integration
+  tests under `tests/integration/` are actually compiled and run
 ## [0.8.0] - 2026-11-30
 
 ### Changed

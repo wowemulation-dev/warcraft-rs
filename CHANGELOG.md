@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **wow-blp**: Regression test for the BLP palette RGB/BGR channel order (issue #54), using the
+  real-world `yellowaura.blp` yellow aura texture. Decoding now asserts the aura renders yellow
+  (R ≥ B) rather than cyan. Also wires up the missing `tests/lib.rs` entry point so the
+  integration tests under `tests/integration/` are actually compiled and run
+
 ### Fixed
 
 - **wow-m2**: Optional particle, light, and texture-animation chunks now degrade to an empty list
