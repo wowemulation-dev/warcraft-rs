@@ -3,7 +3,8 @@
 //!
 //! Usage:
 //!   cargo run -p warcraft-rs --example adt_render -- \
-//!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] <root.adt>...
+//!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
+//!     [--top-only] [--fixed-tile] [--stats] <root.adt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -14,12 +15,18 @@
 //! `--mesh-only` renders only neutral shaded terrain geometry, without
 //! textures, models, liquids, or per-chunk effects; `--no-models` disables
 //! placed doodads and WMO objects only.
+//!
+//! `--top-only` writes only the north-up top-down view. `--fixed-tile` maps
+//! each `<Map>_<x>_<y>.adt` tile to its fixed world-space 533x533 yard square
+//! without auto-fitting, so adjacent tiles align seamlessly when stitched.
+//! `--stats` prints one machine-readable timing line after the render line.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use wow_adt::adt_set::AdtSet;
 use wow_adt::api::RootAdt;
 use wow_adt::chunks::mcnk::mclq::LiquidType;
@@ -51,6 +58,9 @@ struct Options {
     untextured: bool,
     mesh_only: bool,
     no_models: bool,
+    top_only: bool,
+    fixed_tile: bool,
+    stats: bool,
     inputs: Vec<PathBuf>,
 }
 
@@ -68,6 +78,9 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         untextured: false,
         mesh_only: false,
         no_models: false,
+        top_only: false,
+        fixed_tile: false,
+        stats: false,
         inputs: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -104,6 +117,9 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--untextured" => opts.untextured = true,
             "--mesh-only" => opts.mesh_only = true,
             "--no-models" => opts.no_models = true,
+            "--top-only" => opts.top_only = true,
+            "--fixed-tile" => opts.fixed_tile = true,
+            "--stats" => opts.stats = true,
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}").into());
             }
@@ -118,6 +134,12 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
     }
     if opts.width == 0 || opts.height == 0 {
         return Err("width and height must be nonzero".into());
+    }
+    if opts.fixed_tile && opts.width != opts.height {
+        return Err("--fixed-tile requires square --width and --height".into());
+    }
+    if opts.fixed_tile && !opts.top_only {
+        return Err("--fixed-tile requires --top-only".into());
     }
     Ok(opts)
 }
@@ -1528,6 +1550,26 @@ impl ViewTransform {
         })
     }
 
+    fn fixed_top(tile_x: u32, tile_y: u32, width: u32, height: u32) -> Self {
+        let tx = tile_x as f32;
+        let ty = tile_y as f32;
+        // MCNK positions use (x, y) = ((32 - tile_y) * T, (32 - tile_x) * T)
+        // and extend one tile in the negative direction. The top camera maps
+        // h = -world_y and v = world_x.
+        let min_h = (tx - 32.0) * TERRAIN_TILE_SIZE;
+        let max_h = (tx - 31.0) * TERRAIN_TILE_SIZE;
+        let min_v = (31.0 - ty) * TERRAIN_TILE_SIZE;
+        let max_v = (32.0 - ty) * TERRAIN_TILE_SIZE;
+        Self {
+            camera: Camera::from_degrees(-90.0, 90.0),
+            scale: width as f32 / TERRAIN_TILE_SIZE,
+            center_h: (min_h + max_h) * 0.5,
+            center_v: (min_v + max_v) * 0.5,
+            width,
+            height,
+        }
+    }
+
     fn project(&self, point: [f32; 3]) -> [f32; 3] {
         let (h, v, d) = self.camera.project_raw(point);
         [
@@ -1851,6 +1893,7 @@ fn render_view(
     camera: Camera,
     width: u32,
     height: u32,
+    fixed_view: Option<ViewTransform>,
 ) -> image::RgbImage {
     let RenderScene {
         chunks,
@@ -1860,7 +1903,9 @@ fn render_view(
         mesh_only,
     } = *scene;
     let mut image = image::RgbImage::from_pixel(width, height, image::Rgb([16, 18, 24]));
-    let Some(view) = ViewTransform::new(camera, chunks, water, width, height) else {
+    let Some(view) =
+        fixed_view.or_else(|| ViewTransform::new(camera, chunks, water, width, height))
+    else {
         return image;
     };
     let mut z_buffer = vec![f32::NEG_INFINITY; (width * height) as usize];
@@ -2172,6 +2217,13 @@ fn load_terrain(path: &Path) -> Result<RootAdt, Box<dyn Error>> {
     set.merge_primary().map_err(Into::into)
 }
 
+fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
+    let stem = path.file_stem()?.to_str()?;
+    let (prefix, y) = stem.rsplit_once('_')?;
+    let (_, x) = prefix.rsplit_once('_')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args()?;
     fs::create_dir_all(&options.out_dir)?;
@@ -2182,6 +2234,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     for path in &options.inputs {
+        let tile_start = Instant::now();
         let root = load_terrain(path)?;
         let big_alpha = detect_big_alpha(path, &root);
         let mtxp = root
@@ -2277,15 +2330,47 @@ fn main() -> Result<(), Box<dyn Error>> {
             textures,
             mesh_only: options.mesh_only,
         };
-        let oblique = render_view(&scene, oblique_camera, options.width, options.height);
-        let top = render_view(&scene, top_camera, options.height, options.height);
-        let combined = combine_side_by_side(&oblique, &top);
+        let prepare_ms = tile_start.elapsed().as_secs_f64() * 1000.0;
+        let render_start = Instant::now();
+        let image = if options.top_only {
+            let fixed_view = if options.fixed_tile {
+                let (tile_x, tile_y) = parse_tile_coords(path).ok_or_else(|| {
+                    format!(
+                        "--fixed-tile needs a <Map>_<x>_<y>.adt filename: {}",
+                        path.display()
+                    )
+                })?;
+                Some(ViewTransform::fixed_top(
+                    tile_x,
+                    tile_y,
+                    options.width,
+                    options.height,
+                ))
+            } else {
+                None
+            };
+            render_view(
+                &scene,
+                top_camera,
+                options.width,
+                options.height,
+                fixed_view,
+            )
+        } else {
+            let oblique = render_view(&scene, oblique_camera, options.width, options.height, None);
+            let top = render_view(&scene, top_camera, options.height, options.height, None);
+            combine_side_by_side(&oblique, &top)
+        };
+        let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+        let save_start = Instant::now();
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_else(|| "terrain".to_string());
         let output = options.out_dir.join(format!("{stem}.png"));
-        combined.save(&output)?;
+        image.save(&output)?;
+        let save_ms = save_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = tile_start.elapsed().as_secs_f64() * 1000.0;
         let total_triangles: usize = chunks.iter().map(|mesh| mesh.triangles.len()).sum();
         let water_triangles: usize = water.iter().map(|surface| surface.triangles.len()).sum();
         let height_layers = texture_infos.iter().filter(|info| info.uses_height).count();
@@ -2299,6 +2384,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             height_layers,
             output.display()
         );
+        if options.stats {
+            println!(
+                "STATS {{\"prepare_ms\":{prepare_ms:.3},\"render_ms\":{render_ms:.3},\"save_ms\":{save_ms:.3},\"total_ms\":{total_ms:.3},\"width\":{},\"height\":{},\"chunks\":{},\"triangles\":{},\"water_triangles\":{},\"textures_loaded\":{},\"textures_total\":{}}}",
+                image.width(),
+                image.height(),
+                chunks.len(),
+                total_triangles,
+                water_triangles,
+                loaded,
+                root.textures.len()
+            );
+        }
     }
     Ok(())
 }
