@@ -26,7 +26,9 @@ fn detect_skin_format<R: Read + Seek>(reader: &mut R) -> Result<bool> {
     let second_field = reader.read_u32_le()?;
 
     let looks_new = if second_field <= 4 && file_size < 60 {
-        true
+        // A complete new-format header is at least 60 bytes; shorter files
+        // with small first fields are legacy 48/56-byte SKIN headers.
+        false
     } else if second_field <= 4 {
         // Validate the new-format header shape: name + vertex_count + 5 arrays.
         let new_header_size = 60u64;
@@ -558,6 +560,17 @@ impl SkinHeaderT for OldSkinHeader {
         .unwrap_or(0);
         let shadow_batches = if min_data_offset >= 56 {
             Some(M2Array::parse(reader)?)
+        } else if min_data_offset == 0 {
+            // Empty Cata/MoP skins have no data offsets to locate the header;
+            // detect the trailing 8-byte shadow-batch array by file size.
+            let current = reader.stream_position()?;
+            let end = reader.seek(SeekFrom::End(0))?;
+            reader.seek(SeekFrom::Start(current))?;
+            if end >= current + 8 {
+                Some(M2Array::parse(reader)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1480,10 +1493,11 @@ mod tests {
 
     #[test]
     fn test_format_detection() {
-        // Test new format detection (version = 1)
+        // Test new format detection (version = 1) with a full 60-byte header.
         let mut data = Vec::new();
         data.extend_from_slice(&SKIN_MAGIC);
         data.extend_from_slice(&1u32.to_le_bytes()); // version = 1
+        data.resize(60, 0);
 
         let mut cursor = Cursor::new(&data);
         let is_new = detect_skin_format(&mut cursor).unwrap();
@@ -1505,6 +1519,7 @@ mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(&SKIN_MAGIC);
         data.extend_from_slice(&4u32.to_le_bytes()); // version = 4
+        data.resize(60, 0);
 
         let mut cursor = Cursor::new(&data);
         let is_new = detect_skin_format(&mut cursor).unwrap();
@@ -1518,6 +1533,13 @@ mod tests {
         let mut cursor = Cursor::new(&data);
         let is_new = detect_skin_format(&mut cursor).unwrap();
         assert!(!is_new, "Indices count 5 should be detected as old format");
+
+        // Empty legacy 48-byte header (indices count = 0) stays old format.
+        let mut data = Vec::new();
+        data.extend_from_slice(&SKIN_MAGIC);
+        data.resize(48, 0);
+        let mut cursor = Cursor::new(&data);
+        assert!(!detect_skin_format(&mut cursor).unwrap());
     }
 
     #[test]

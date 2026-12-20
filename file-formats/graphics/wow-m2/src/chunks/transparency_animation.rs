@@ -7,8 +7,8 @@ use crate::version::M2Version;
 /// Transparency animation structure
 #[derive(Debug, Default, Clone)]
 pub struct M2TransparencyAnimation {
-    /// Alpha animation
-    pub alpha: M2AnimationBlock<f32>,
+    /// Alpha animation (u16 values normalized over 32767)
+    pub alpha: M2AnimationBlock<u16>,
 }
 
 impl M2TransparencyAnimation {

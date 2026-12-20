@@ -302,8 +302,11 @@ impl<W: Write + Seek> DbcWriter<W> {
             (Value::UInt32(v), FieldType::UInt32) => self.writer.write_all(&v.to_le_bytes())?,
             (Value::Float32(v), FieldType::Float32) => self.writer.write_all(&v.to_le_bytes())?,
             (Value::StringRef(v), FieldType::String) => {
-                let string = record_set.get_string(*v)?;
-                let offset = string_offsets.get(string).unwrap_or(&0);
+                let offset = match record_set.get_string(*v) {
+                    Ok(string) => *string_offsets.get(string).unwrap_or(&0),
+                    // Preserve sentinel or otherwise unresolved offsets verbatim.
+                    Err(_) => v.offset(),
+                };
                 self.writer.write_all(&offset.to_le_bytes())?;
             }
             (Value::Bool(v), FieldType::Bool) => self
@@ -339,7 +342,11 @@ fn collect_strings(
 ) -> Result<()> {
     match value {
         Value::StringRef(string_ref) => {
-            let string = record_set.get_string(*string_ref)?;
+            // Unresolved offsets (sentinel values or invalid references) are
+            // written back verbatim by `write_value` instead of failing.
+            let Ok(string) = record_set.get_string(*string_ref) else {
+                return Ok(());
+            };
             if !string_offsets.contains_key(string) {
                 let offset = string_block.len() as u32;
                 string_offsets.insert(string.to_string(), offset);

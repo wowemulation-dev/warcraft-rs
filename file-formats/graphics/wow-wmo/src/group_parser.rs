@@ -93,6 +93,12 @@ pub struct WmoGroup {
     pub tangent_arrays: Vec<MotaEntry>,
     /// Shadow batches (MOBS)
     pub shadow_batches: Vec<MobsEntry>,
+    /// Chunk identifiers present in the source file, including empty markers.
+    pub present_chunks: Vec<String>,
+    /// Additional duplicate nested chunk payloads in original encounter order.
+    pub raw_extra_chunks: Vec<(String, Vec<u8>)>,
+    /// Trailing bytes after complete 8-byte MOTA tangent entries.
+    pub mota_trailing_bytes: Vec<u8>,
 }
 
 /// MOGP chunk header structure (corrected based on wowdev.wiki)
@@ -166,6 +172,13 @@ pub fn parse_group_file<R: Read + Seek>(
         additional_render_batches: Vec::new(),
         tangent_arrays: Vec::new(),
         shadow_batches: Vec::new(),
+        present_chunks: discovery
+            .chunks
+            .iter()
+            .map(|chunk| chunk.id.as_str().to_string())
+            .collect(),
+        raw_extra_chunks: Vec::new(),
+        mota_trailing_bytes: Vec::new(),
     };
 
     // Process chunks in order
@@ -352,10 +365,16 @@ pub fn parse_group_file<R: Read + Seek>(
                 for _ in 0..count {
                     group.tangent_arrays.push(MotaEntry::read(reader)?);
                 }
+                let trailing = chunk_info.size - count * 8;
+                if trailing > 0 {
+                    let mut tail = vec![0u8; trailing as usize];
+                    reader.read_exact(&mut tail)?;
+                    group.mota_trailing_bytes = tail;
+                }
             }
             "MOBS" => {
                 // Read shadow batches
-                let count = chunk_info.size / 10; // Each batch is 10 bytes (same as MORB)
+                let count = chunk_info.size / 24;
                 for _ in 0..count {
                     group.shadow_batches.push(MobsEntry::read(reader)?);
                 }
@@ -418,6 +437,7 @@ fn parse_nested_chunks<R: Read + Seek>(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let end_pos = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
+    let mut seen_chunks = std::collections::BTreeSet::new();
 
     // Parse chunks within the MOGP data
     while reader.stream_position()? < end_pos {
@@ -435,6 +455,13 @@ fn parse_nested_chunks<R: Read + Seek>(
 
         let chunk_id = header.id.as_str();
         let chunk_size = header.size;
+        group.present_chunks.push(chunk_id.to_string());
+        if !seen_chunks.insert(chunk_id.to_string()) {
+            let data = read_chunk_data(reader, chunk_size)?;
+            group.raw_extra_chunks.push((chunk_id.to_string(), data));
+            reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
+            continue;
+        }
 
         // Check if we have enough remaining data for this chunk
         let remaining_data = end_pos - reader.stream_position()?;
@@ -586,10 +613,16 @@ fn parse_nested_chunks<R: Read + Seek>(
                 for _ in 0..count {
                     group.tangent_arrays.push(MotaEntry::read(reader)?);
                 }
+                let trailing = chunk_size - count * 8;
+                if trailing > 0 {
+                    let mut tail = vec![0u8; trailing as usize];
+                    reader.read_exact(&mut tail)?;
+                    group.mota_trailing_bytes = tail;
+                }
             }
             "MOBS" => {
                 // Read shadow batches
-                let count = chunk_size / 10; // Each batch is 10 bytes (same as MORB)
+                let count = chunk_size / 24;
                 for _ in 0..count {
                     group.shadow_batches.push(MobsEntry::read(reader)?);
                 }

@@ -64,6 +64,27 @@ fn build_string_chunk(names: &[String], offsets: &[u32]) -> Vec<u8> {
     }
 }
 
+fn write_names_chunk<W: Write>(
+    writer: &mut W,
+    id: &[u8; 4],
+    names: &[String],
+    offsets: &[u32],
+    raw: Option<&crate::root_parser::RawNamesChunk>,
+) -> Result<()> {
+    if let Some(raw) = raw
+        && raw.names == names
+        && raw.offsets == offsets
+    {
+        return write_chunk(writer, id, &raw.data);
+    }
+    let data = build_string_chunk(names, offsets);
+    write_chunk(writer, id, &data)
+}
+
+fn has_present(chunks: &[String], id: &str) -> bool {
+    chunks.iter().any(|chunk| chunk == id)
+}
+
 /// Serialize a parsed WMO root file.
 pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()> {
     write_chunk(writer, b"MVER", &root.version.to_le_bytes())?;
@@ -86,12 +107,21 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
     debug_assert_eq!(mohd.len(), 64);
     write_chunk(writer, b"MOHD", &mohd)?;
 
-    if !root.textures.is_empty() || !root.texture_offsets.is_empty() {
-        let motx = build_string_chunk(&root.textures, &root.texture_offsets);
-        write_chunk(writer, b"MOTX", &motx)?;
+    if root.raw_string_chunks.motx.is_some()
+        || !root.textures.is_empty()
+        || !root.texture_offsets.is_empty()
+        || has_present(&root.present_chunks, "MOTX")
+    {
+        write_names_chunk(
+            writer,
+            b"MOTX",
+            &root.textures,
+            &root.texture_offsets,
+            root.raw_string_chunks.motx.as_ref(),
+        )?;
     }
 
-    if !root.materials.is_empty() {
+    if !root.materials.is_empty() || has_present(&root.present_chunks, "MOMT") {
         let mut data = Vec::with_capacity(root.materials.len() * 64);
         for material in &root.materials {
             push_u32(&mut data, material.flags);
@@ -114,12 +144,21 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOMT", &data)?;
     }
 
-    if !root.group_names.is_empty() || !root.group_name_offsets.is_empty() {
-        let mogn = build_string_chunk(&root.group_names, &root.group_name_offsets);
-        write_chunk(writer, b"MOGN", &mogn)?;
+    if root.raw_string_chunks.mogn.is_some()
+        || !root.group_names.is_empty()
+        || !root.group_name_offsets.is_empty()
+        || has_present(&root.present_chunks, "MOGN")
+    {
+        write_names_chunk(
+            writer,
+            b"MOGN",
+            &root.group_names,
+            &root.group_name_offsets,
+            root.raw_string_chunks.mogn.as_ref(),
+        )?;
     }
 
-    if !root.group_info.is_empty() {
+    if !root.group_info.is_empty() || has_present(&root.present_chunks, "MOGI") {
         let mut data = Vec::with_capacity(root.group_info.len() * 32);
         for group in &root.group_info {
             push_u32(&mut data, group.flags);
@@ -130,13 +169,19 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOGI", &data)?;
     }
 
-    if let Some(skybox) = &root.skybox {
+    if let Some(raw) = &root.raw_string_chunks.mosb
+        && raw.value == root.skybox
+    {
+        write_chunk(writer, b"MOSB", &raw.data)?;
+    } else if let Some(skybox) = &root.skybox {
         let mut data = skybox.as_bytes().to_vec();
         data.push(0);
         write_chunk(writer, b"MOSB", &data)?;
+    } else if has_present(&root.present_chunks, "MOSB") {
+        write_chunk(writer, b"MOSB", &[])?;
     }
 
-    if !root.portal_vertices.is_empty() {
+    if !root.portal_vertices.is_empty() || has_present(&root.present_chunks, "MOPV") {
         let mut data = Vec::with_capacity(root.portal_vertices.len() * 12);
         for vertex in &root.portal_vertices {
             push_f32(&mut data, vertex.x);
@@ -146,7 +191,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOPV", &data)?;
     }
 
-    if !root.portals.is_empty() {
+    if !root.portals.is_empty() || has_present(&root.present_chunks, "MOPT") {
         let mut data = Vec::with_capacity(root.portals.len() * 20);
         for portal in &root.portals {
             push_u16(&mut data, portal.start_vertex);
@@ -159,7 +204,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOPT", &data)?;
     }
 
-    if !root.portal_refs.is_empty() {
+    if !root.portal_refs.is_empty() || has_present(&root.present_chunks, "MOPR") {
         let mut data = Vec::with_capacity(root.portal_refs.len() * 8);
         for reference in &root.portal_refs {
             push_u16(&mut data, reference.portal_index);
@@ -170,7 +215,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOPR", &data)?;
     }
 
-    if !root.visible_vertices.is_empty() {
+    if !root.visible_vertices.is_empty() || has_present(&root.present_chunks, "MOVV") {
         let mut data = Vec::with_capacity(root.visible_vertices.len() * 12);
         for vertex in &root.visible_vertices {
             push_f32(&mut data, vertex.x);
@@ -180,7 +225,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOVV", &data)?;
     }
 
-    if !root.visible_blocks.is_empty() {
+    if !root.visible_blocks.is_empty() || has_present(&root.present_chunks, "MOVB") {
         let mut data = Vec::with_capacity(root.visible_blocks.len() * 4);
         for block in &root.visible_blocks {
             push_u16(&mut data, block.start_vertex);
@@ -189,7 +234,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOVB", &data)?;
     }
 
-    if !root.lights.is_empty() {
+    if !root.lights.is_empty() || has_present(&root.present_chunks, "MOLT") {
         let mut data = Vec::with_capacity(root.lights.len() * 48);
         for light in &root.lights {
             data.push(light.light_type);
@@ -207,7 +252,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOLT", &data)?;
     }
 
-    if !root.doodad_sets.is_empty() {
+    if !root.doodad_sets.is_empty() || has_present(&root.present_chunks, "MODS") {
         let mut data = Vec::with_capacity(root.doodad_sets.len() * 32);
         for set in &root.doodad_sets {
             data.extend_from_slice(&set.name);
@@ -218,12 +263,21 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MODS", &data)?;
     }
 
-    if !root.doodad_names.is_empty() || !root.doodad_name_offsets.is_empty() {
-        let modn = build_string_chunk(&root.doodad_names, &root.doodad_name_offsets);
-        write_chunk(writer, b"MODN", &modn)?;
+    if root.raw_string_chunks.modn.is_some()
+        || !root.doodad_names.is_empty()
+        || !root.doodad_name_offsets.is_empty()
+        || has_present(&root.present_chunks, "MODN")
+    {
+        write_names_chunk(
+            writer,
+            b"MODN",
+            &root.doodad_names,
+            &root.doodad_name_offsets,
+            root.raw_string_chunks.modn.as_ref(),
+        )?;
     }
 
-    if !root.doodad_defs.is_empty() {
+    if !root.doodad_defs.is_empty() || has_present(&root.present_chunks, "MODD") {
         let mut data = Vec::with_capacity(root.doodad_defs.len() * 40);
         for def in &root.doodad_defs {
             push_u32(&mut data, def.name_index_and_flags);
@@ -237,7 +291,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MODD", &data)?;
     }
 
-    if !root.fogs.is_empty() {
+    if !root.fogs.is_empty() || has_present(&root.present_chunks, "MFOG") {
         let mut data = Vec::with_capacity(root.fogs.len() * 48);
         for fog in &root.fogs {
             push_u32(&mut data, fog.flags);
@@ -254,7 +308,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MFOG", &data)?;
     }
 
-    if !root.convex_volume_planes.is_empty() {
+    if !root.convex_volume_planes.is_empty() || has_present(&root.present_chunks, "MCVP") {
         let mut data = Vec::with_capacity(root.convex_volume_planes.len() * 16);
         for plane in &root.convex_volume_planes {
             for value in &plane.plane {
@@ -264,7 +318,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MCVP", &data)?;
     }
 
-    if !root.uv_transforms.is_empty() {
+    if !root.uv_transforms.is_empty() || has_present(&root.present_chunks, "MOUV") {
         let mut data = Vec::with_capacity(root.uv_transforms.len() * 16);
         for transform in &root.uv_transforms {
             for pair in &transform.translation_speed {
@@ -275,7 +329,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOUV", &data)?;
     }
 
-    if !root.portal_extras.is_empty() {
+    if !root.portal_extras.is_empty() || has_present(&root.present_chunks, "MOPE") {
         let mut data = Vec::with_capacity(root.portal_extras.len() * 16);
         for extra in &root.portal_extras {
             push_u32(&mut data, extra.portal_index);
@@ -286,7 +340,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOPE", &data)?;
     }
 
-    if !root.light_extensions.is_empty() {
+    if !root.light_extensions.is_empty() || has_present(&root.present_chunks, "MOLV") {
         let mut data = Vec::with_capacity(root.light_extensions.len() * 100);
         for extension in &root.light_extensions {
             for direction in &extension.directions {
@@ -300,7 +354,7 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
         write_chunk(writer, b"MOLV", &data)?;
     }
 
-    if !root.doodad_ids.is_empty() {
+    if !root.doodad_ids.is_empty() || has_present(&root.present_chunks, "MODI") {
         let mut data = Vec::with_capacity(root.doodad_ids.len() * 4);
         for id in &root.doodad_ids {
             push_u32(&mut data, *id);
@@ -311,8 +365,11 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
     for material in &root.new_materials {
         write_chunk(writer, b"MOM3", &material.data)?;
     }
+    if root.new_materials.is_empty() && has_present(&root.present_chunks, "MOM3") {
+        write_chunk(writer, b"MOM3", &[])?;
+    }
 
-    if !root.group_file_ids.is_empty() {
+    if !root.group_file_ids.is_empty() || has_present(&root.present_chunks, "GFID") {
         let mut data = Vec::with_capacity(root.group_file_ids.len() * 4);
         for id in &root.group_file_ids {
             push_u32(&mut data, *id);
@@ -336,50 +393,50 @@ fn push_mogn_name(data: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
 pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<()> {
     write_chunk(writer, b"MVER", &group.version.to_le_bytes())?;
 
-    let mut nested = Vec::new();
+    let mut nested_chunks: Vec<(String, Vec<u8>)> = Vec::new();
 
-    if !group.material_info.is_empty() {
+    if !group.material_info.is_empty() || has_present(&group.present_chunks, "MOPY") {
         let mut data = Vec::with_capacity(group.material_info.len() * 2);
         for entry in &group.material_info {
             data.push(entry.flags);
             data.push(entry.material_id);
         }
-        push_mogn_name(&mut nested, b"MOPY", &data);
+        nested_chunks.push(("MOPY".to_string(), data));
     }
-    if !group.vertex_indices.is_empty() {
+    if !group.vertex_indices.is_empty() || has_present(&group.present_chunks, "MOVI") {
         let mut data = Vec::with_capacity(group.vertex_indices.len() * 2);
         for index in &group.vertex_indices {
             push_u16(&mut data, *index);
         }
-        push_mogn_name(&mut nested, b"MOVI", &data);
+        nested_chunks.push(("MOVI".to_string(), data));
     }
-    if !group.vertex_positions.is_empty() {
+    if !group.vertex_positions.is_empty() || has_present(&group.present_chunks, "MOVT") {
         let mut data = Vec::with_capacity(group.vertex_positions.len() * 12);
         for vertex in &group.vertex_positions {
             push_f32(&mut data, vertex.x);
             push_f32(&mut data, vertex.y);
             push_f32(&mut data, vertex.z);
         }
-        push_mogn_name(&mut nested, b"MOVT", &data);
+        nested_chunks.push(("MOVT".to_string(), data));
     }
-    if !group.vertex_normals.is_empty() {
+    if !group.vertex_normals.is_empty() || has_present(&group.present_chunks, "MONR") {
         let mut data = Vec::with_capacity(group.vertex_normals.len() * 12);
         for normal in &group.vertex_normals {
             push_f32(&mut data, normal.x);
             push_f32(&mut data, normal.y);
             push_f32(&mut data, normal.z);
         }
-        push_mogn_name(&mut nested, b"MONR", &data);
+        nested_chunks.push(("MONR".to_string(), data));
     }
-    if !group.texture_coords.is_empty() {
+    if !group.texture_coords.is_empty() || has_present(&group.present_chunks, "MOTV") {
         let mut data = Vec::with_capacity(group.texture_coords.len() * 8);
         for coord in &group.texture_coords {
             push_f32(&mut data, coord.u);
             push_f32(&mut data, coord.v);
         }
-        push_mogn_name(&mut nested, b"MOTV", &data);
+        nested_chunks.push(("MOTV".to_string(), data));
     }
-    if !group.render_batches.is_empty() {
+    if !group.render_batches.is_empty() || has_present(&group.present_chunks, "MOBA") {
         let mut data = Vec::with_capacity(group.render_batches.len() * 24);
         for batch in &group.render_batches {
             for value in batch.bounding_box_min {
@@ -395,9 +452,9 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
             data.push(batch.flags);
             data.push(batch.material_id);
         }
-        push_mogn_name(&mut nested, b"MOBA", &data);
+        nested_chunks.push(("MOBA".to_string(), data));
     }
-    if !group.vertex_colors.is_empty() {
+    if !group.vertex_colors.is_empty() || has_present(&group.present_chunks, "MOCV") {
         let mut data = Vec::with_capacity(group.vertex_colors.len() * 4);
         for color in &group.vertex_colors {
             data.push(color.b);
@@ -405,23 +462,23 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
             data.push(color.r);
             data.push(color.a);
         }
-        push_mogn_name(&mut nested, b"MOCV", &data);
+        nested_chunks.push(("MOCV".to_string(), data));
     }
-    if !group.light_refs.is_empty() {
+    if !group.light_refs.is_empty() || has_present(&group.present_chunks, "MOLR") {
         let mut data = Vec::with_capacity(group.light_refs.len() * 2);
         for reference in &group.light_refs {
             push_u16(&mut data, *reference);
         }
-        push_mogn_name(&mut nested, b"MOLR", &data);
+        nested_chunks.push(("MOLR".to_string(), data));
     }
-    if !group.doodad_refs.is_empty() {
+    if !group.doodad_refs.is_empty() || has_present(&group.present_chunks, "MODR") {
         let mut data = Vec::with_capacity(group.doodad_refs.len() * 2);
         for reference in &group.doodad_refs {
             push_u16(&mut data, *reference);
         }
-        push_mogn_name(&mut nested, b"MODR", &data);
+        nested_chunks.push(("MODR".to_string(), data));
     }
-    if !group.bsp_nodes.is_empty() {
+    if !group.bsp_nodes.is_empty() || has_present(&group.present_chunks, "MOBN") {
         let mut data = Vec::with_capacity(group.bsp_nodes.len() * 16);
         for node in &group.bsp_nodes {
             push_u16(&mut data, node.flags);
@@ -431,17 +488,17 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
             push_u32(&mut data, node.face_start);
             push_f32(&mut data, node.plane_distance);
         }
-        push_mogn_name(&mut nested, b"MOBN", &data);
+        nested_chunks.push(("MOBN".to_string(), data));
     }
-    if !group.bsp_face_indices.is_empty() {
+    if !group.bsp_face_indices.is_empty() || has_present(&group.present_chunks, "MOBR") {
         let mut data = Vec::with_capacity(group.bsp_face_indices.len() * 2);
         for index in &group.bsp_face_indices {
             push_u16(&mut data, *index);
         }
-        push_mogn_name(&mut nested, b"MOBR", &data);
+        nested_chunks.push(("MOBR".to_string(), data));
     }
     if let Some(liquid) = &group.liquid_data {
-        push_mogn_name(&mut nested, b"MLIQ", liquid);
+        nested_chunks.push(("MLIQ".to_string(), liquid.clone()));
     } else if let Some(header) = &group.liquid_header {
         let mut data = Vec::with_capacity(32);
         push_u32(&mut data, header.x_tiles);
@@ -450,41 +507,45 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         push_f32(&mut data, header.y_corner);
         push_u32(&mut data, header.liquid_type);
         push_u32(&mut data, header.material_id);
-        push_mogn_name(&mut nested, b"MLIQ", &data);
+        nested_chunks.push(("MLIQ".to_string(), data));
+    } else if has_present(&group.present_chunks, "MLIQ") {
+        nested_chunks.push(("MLIQ".to_string(), Vec::new()));
     }
     if let Some(query_face_start) = group.query_face_start {
-        push_mogn_name(&mut nested, b"MOGX", &query_face_start.to_le_bytes());
+        nested_chunks.push(("MOGX".to_string(), query_face_start.to_le_bytes().to_vec()));
+    } else if has_present(&group.present_chunks, "MOGX") {
+        nested_chunks.push(("MOGX".to_string(), Vec::new()));
     }
-    if !group.extended_materials.is_empty() {
+    if !group.extended_materials.is_empty() || has_present(&group.present_chunks, "MPY2") {
         let mut data = Vec::with_capacity(group.extended_materials.len() * 4);
         for entry in &group.extended_materials {
             push_u16(&mut data, entry.flags);
             push_u16(&mut data, entry.material_id);
         }
-        push_mogn_name(&mut nested, b"MPY2", &data);
+        nested_chunks.push(("MPY2".to_string(), data));
     }
-    if !group.extended_vertex_indices.is_empty() {
+    if !group.extended_vertex_indices.is_empty() || has_present(&group.present_chunks, "MOVX") {
         let mut data = Vec::with_capacity(group.extended_vertex_indices.len() * 4);
         for index in &group.extended_vertex_indices {
             push_u32(&mut data, *index);
         }
-        push_mogn_name(&mut nested, b"MOVX", &data);
+        nested_chunks.push(("MOVX".to_string(), data));
     }
-    if !group.query_faces.is_empty() {
+    if !group.query_faces.is_empty() || has_present(&group.present_chunks, "MOQG") {
         let mut data = Vec::with_capacity(group.query_faces.len() * 4);
         for face in &group.query_faces {
             push_u32(&mut data, *face);
         }
-        push_mogn_name(&mut nested, b"MOQG", &data);
+        nested_chunks.push(("MOQG".to_string(), data));
     }
-    if !group.triangle_strip_indices.is_empty() {
+    if !group.triangle_strip_indices.is_empty() || has_present(&group.present_chunks, "MORI") {
         let mut data = Vec::with_capacity(group.triangle_strip_indices.len() * 2);
         for index in &group.triangle_strip_indices {
             push_u16(&mut data, *index);
         }
-        push_mogn_name(&mut nested, b"MORI", &data);
+        nested_chunks.push(("MORI".to_string(), data));
     }
-    if !group.additional_render_batches.is_empty() {
+    if !group.additional_render_batches.is_empty() || has_present(&group.present_chunks, "MORB") {
         let mut data = Vec::with_capacity(group.additional_render_batches.len() * 10);
         for batch in &group.additional_render_batches {
             push_u16(&mut data, batch.start_index);
@@ -494,28 +555,90 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
             data.push(batch.flags);
             data.push(batch.material_id);
         }
-        push_mogn_name(&mut nested, b"MORB", &data);
+        nested_chunks.push(("MORB".to_string(), data));
     }
-    if !group.tangent_arrays.is_empty() {
+    if !group.tangent_arrays.is_empty() || has_present(&group.present_chunks, "MOTA") {
         let mut data = Vec::with_capacity(group.tangent_arrays.len() * 8);
         for tangent in &group.tangent_arrays {
             for value in tangent.tangent {
                 push_i16(&mut data, value);
             }
         }
-        push_mogn_name(&mut nested, b"MOTA", &data);
+        data.extend_from_slice(&group.mota_trailing_bytes);
+        nested_chunks.push(("MOTA".to_string(), data));
     }
-    if !group.shadow_batches.is_empty() {
-        let mut data = Vec::with_capacity(group.shadow_batches.len() * 10);
+    if !group.shadow_batches.is_empty() || has_present(&group.present_chunks, "MOBS") {
+        let mut data = Vec::with_capacity(group.shadow_batches.len() * 24);
         for batch in &group.shadow_batches {
-            push_u16(&mut data, batch.start_index);
-            push_i16(&mut data, batch.index_count);
+            for value in batch.bounding_box_min {
+                push_i16(&mut data, value);
+            }
+            for value in batch.bounding_box_max {
+                push_i16(&mut data, value);
+            }
+            push_u32(&mut data, batch.start_index);
+            push_u16(&mut data, batch.count);
             push_u16(&mut data, batch.min_index);
             push_u16(&mut data, batch.max_index);
             data.push(batch.flags);
             data.push(batch.material_id);
         }
-        push_mogn_name(&mut nested, b"MOBS", &data);
+        nested_chunks.push(("MOBS".to_string(), data));
+    }
+
+    // Preserve original nested chunk order (including duplicate chunks) when
+    // known, appending new chunks in canonical order.
+    let mut nested = Vec::new();
+    let mut remaining = nested_chunks;
+    let mut extras = group.raw_extra_chunks.clone();
+    let mut emitted_first = std::collections::BTreeSet::new();
+    for id in &group.present_chunks {
+        if !matches!(
+            id.as_str(),
+            "MOPY"
+                | "MOVI"
+                | "MOVT"
+                | "MONR"
+                | "MOTV"
+                | "MOBA"
+                | "MOCV"
+                | "MOLR"
+                | "MODR"
+                | "MOBN"
+                | "MOBR"
+                | "MLIQ"
+                | "MOGX"
+                | "MPY2"
+                | "MOVX"
+                | "MOQG"
+                | "MORI"
+                | "MORB"
+                | "MOTA"
+                | "MOBS"
+        ) {
+            continue;
+        }
+        if emitted_first.insert(id.clone())
+            && let Some(pos) = remaining.iter().position(|(cid, _)| cid == id)
+        {
+            let (cid, payload) = remaining.remove(pos);
+            let bytes: [u8; 4] = cid.as_bytes().try_into().unwrap();
+            push_mogn_name(&mut nested, &bytes, &payload);
+            continue;
+        }
+        if let Some(pos) = extras.iter().position(|(cid, _)| cid == id) {
+            let (cid, payload) = extras.remove(pos);
+            let bytes: [u8; 4] = cid.as_bytes().try_into().unwrap();
+            push_mogn_name(&mut nested, &bytes, &payload);
+        }
+    }
+    for (cid, payload) in remaining {
+        let bytes: [u8; 4] = cid.as_bytes().try_into().unwrap();
+        push_mogn_name(&mut nested, &bytes, &payload);
+    }
+    for (cid, payload) in extras {
+        let bytes: [u8; 4] = cid.as_bytes().try_into().unwrap();
+        push_mogn_name(&mut nested, &bytes, &payload);
     }
 
     // MOGP header (68 bytes) followed by nested chunks.

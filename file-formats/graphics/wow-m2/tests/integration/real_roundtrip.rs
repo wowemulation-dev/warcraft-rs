@@ -41,6 +41,16 @@ fn assert_model_roundtrip(path: &Path) {
     let bytes = output.into_inner();
     let reparsed = M2Model::parse(&mut Cursor::new(&bytes))
         .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
+    let mut output2 = Cursor::new(Vec::new());
+    reparsed
+        .write(&mut output2)
+        .unwrap_or_else(|e| panic!("rewrite {}: {e}", path.display()));
+    assert_eq!(
+        bytes,
+        output2.into_inner(),
+        "M2 write is not idempotent for {}",
+        path.display()
+    );
 
     assert_eq!(model.header.version, reparsed.header.version);
     assert_eq!(
@@ -77,6 +87,38 @@ fn assert_model_roundtrip(path: &Path) {
     assert_eq!(model.attachments.len(), reparsed.attachments.len());
     assert_eq!(model.cameras.len(), reparsed.cameras.len());
     assert_eq!(model.lights.len(), reparsed.lights.len());
+    assert_eq!(
+        model.raw_data.playable_animation_lookup,
+        reparsed.raw_data.playable_animation_lookup
+    );
+    assert_eq!(
+        model.raw_data.color_replacements,
+        reparsed.raw_data.color_replacements
+    );
+    assert_eq!(
+        model.raw_data.texture_flipbooks,
+        reparsed.raw_data.texture_flipbooks
+    );
+    assert_eq!(
+        model.raw_data.blend_map_overrides,
+        reparsed.raw_data.blend_map_overrides
+    );
+    assert_eq!(
+        model.raw_data.texture_combiner_combos,
+        reparsed.raw_data.texture_combiner_combos
+    );
+    assert_eq!(
+        model.raw_data.bone_animation_data.len(),
+        reparsed.raw_data.bone_animation_data.len()
+    );
+    assert_eq!(
+        model.raw_data.event_data.len(),
+        reparsed.raw_data.event_data.len()
+    );
+    assert_eq!(
+        model.raw_data.embedded_skins.len(),
+        reparsed.raw_data.embedded_skins.len()
+    );
 
     // Resolved animation values must match at several sample times.
     let mut original_manager = AnimationManagerBuilder::from_model(&model, &data)
@@ -857,6 +899,23 @@ fn assert_model_conversion(path: &Path, target: wow_m2::M2Version) {
             bytes.len()
         )
     });
+    let mut output2 = Cursor::new(Vec::new());
+    reparsed
+        .write(&mut output2)
+        .unwrap_or_else(|e| panic!("rewrite converted {}: {e}", path.display()));
+    assert_eq!(
+        bytes,
+        output2.into_inner(),
+        "converted M2 write is not idempotent for {} -> {target:?}",
+        path.display()
+    );
+    if target.to_header_version() >= 264 {
+        assert!(
+            reparsed.raw_data.embedded_skins.is_empty(),
+            "WotLK+ model retains embedded skins for {} -> {target:?}",
+            path.display()
+        );
+    }
 
     assert_eq!(
         reparsed.header.version,
@@ -1026,4 +1085,46 @@ fn test_real_m2_model_conversions() {
     if tested == 0 {
         eprintln!("no real M2 fixtures present under {}", dir.display());
     }
+}
+
+#[test]
+fn test_empty_old_skin_file_is_parsed_as_legacy() {
+    // 48-byte legacy SKIN header with all-zero array references.
+    let mut data = Vec::new();
+    data.extend_from_slice(b"SKIN");
+    data.resize(48, 0);
+
+    let skin = SkinFile::parse(&mut Cursor::new(&data)).expect("parse empty legacy skin");
+    assert!(!skin.is_new_format());
+    assert!(skin.indices().is_empty());
+    assert!(skin.triangles().is_empty());
+
+    let mut output = Cursor::new(Vec::new());
+    skin.write(&mut output).expect("write empty legacy skin");
+    let reparsed =
+        SkinFile::parse(&mut Cursor::new(output.into_inner())).expect("reparse empty legacy skin");
+    assert!(!reparsed.is_new_format());
+}
+
+#[test]
+fn test_empty_old_skin_converts_to_cataclysm_shadow_header() {
+    let mut data = Vec::new();
+    data.extend_from_slice(b"SKIN");
+    data.resize(48, 0);
+
+    let skin = SkinFile::parse(&mut Cursor::new(&data)).expect("parse empty legacy skin");
+    let converted = skin
+        .convert(wow_m2::M2Version::Cataclysm)
+        .expect("convert empty skin to Cataclysm");
+    let mut output = Cursor::new(Vec::new());
+    converted.write(&mut output).expect("write converted skin");
+    let bytes = output.into_inner();
+    assert_eq!(bytes.len(), 56, "Cataclysm old skin adds shadow header");
+
+    let reparsed = SkinFile::parse(&mut Cursor::new(&bytes)).expect("parse Cataclysm skin");
+    let mut output2 = Cursor::new(Vec::new());
+    reparsed
+        .write(&mut output2)
+        .expect("rewrite Cataclysm skin");
+    assert_eq!(bytes, output2.into_inner());
 }

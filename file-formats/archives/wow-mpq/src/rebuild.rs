@@ -64,7 +64,6 @@ struct ArchiveMetadata {
     block_size: u16,
     #[allow(dead_code)] // Kept for future validation features
     sector_size: usize,
-    has_het_bet: bool,
     #[allow(dead_code)] // Kept for future rebuild strategy features
     has_classic_tables: bool,
     table_compression_enabled: bool,
@@ -199,7 +198,6 @@ fn analyze_archive(archive: &mut Archive) -> Result<ArchiveMetadata> {
         format_version: header.format_version,
         block_size: header.block_size,
         sector_size: crate::calculate_sector_size(header.block_size),
-        has_het_bet: info.het_table_info.is_some() && info.bet_table_info.is_some(),
         has_classic_tables: info.hash_table_info.size.is_some()
             && info.block_table_info.size.is_some(),
         table_compression_enabled: false, // TODO: Detect from archive
@@ -217,15 +215,13 @@ fn extract_files_with_metadata(
     options: &RebuildOptions,
     progress_callback: &Option<ProgressCallback>,
 ) -> Result<Vec<(Vec<u8>, FileMetadata)>> {
-    // Get file list, preferring the most complete method
-    let files = if metadata.has_het_bet {
-        archive
+    // Prefer names from (listfile); fall back to table enumeration when the
+    // archive has no usable listfile.
+    let files = match archive.list() {
+        Ok(entries) if !entries.is_empty() || metadata.file_count == 0 => entries,
+        _ => archive
             .list_all_with_hashes()
-            .unwrap_or_else(|_| archive.list().unwrap_or_default())
-    } else {
-        archive
-            .list()
-            .unwrap_or_else(|_| archive.list_all().unwrap_or_default())
+            .unwrap_or_else(|_| archive.list_all().unwrap_or_default()),
     };
 
     let mut extracted_files = Vec::new();
@@ -243,14 +239,32 @@ fn extract_files_with_metadata(
             continue;
         }
 
+        if file.is_patch_file() {
+            log::debug!(
+                "Skipping patch file (raw patch content is unsupported): {}",
+                file.name
+            );
+            continue;
+        }
+
         if options.skip_encrypted && file.flags & crate::tables::BlockEntry::FLAG_ENCRYPTED != 0 {
             log::debug!("Skipping encrypted file: {}", file.name);
             continue;
         }
 
-        // Extract file data
+        // Extract file data. Anonymous table entries use their table indices.
         let data = match archive.read_file(&file.name) {
             Ok(data) => data,
+            Err(crate::Error::FileNotFound(_)) if file.table_indices.is_some() => {
+                let (hi, bi) = file.table_indices.unwrap();
+                match archive.read_file_by_indices(hi, bi) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        log::warn!("Failed to read file {}: {}", file.name, e);
+                        continue;
+                    }
+                }
+            }
             Err(e) => {
                 log::warn!("Failed to read file {}: {}", file.name, e);
                 continue;
@@ -435,6 +449,9 @@ fn verify_rebuild(source_path: &Path, target_path: &Path, options: &RebuildOptio
     let mut expected_files = Vec::new();
     for file in &source_files {
         if options.skip_signatures && is_signature_file(&file.name) {
+            continue;
+        }
+        if file.is_patch_file() {
             continue;
         }
         if options.skip_encrypted && file.flags & crate::tables::BlockEntry::FLAG_ENCRYPTED != 0 {

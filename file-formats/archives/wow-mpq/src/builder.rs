@@ -1319,6 +1319,32 @@ impl ArchiveBuilder {
             // Set last offset
             sector_offsets[sector_count] = (data_start + sector_data.len()) as u32;
 
+            // Uncompressed multi-sector files are stored without a sector offset
+            // table; readers treat the payload as fixed-size raw sectors.
+            if flags & BlockEntry::FLAG_COMPRESS == 0 && !self.generate_crcs {
+                let final_data = if *encrypt {
+                    flags |= BlockEntry::FLAG_ENCRYPTED;
+                    if *use_fix_key {
+                        flags |= BlockEntry::FLAG_FIX_KEY;
+                    }
+                    let key = self.calculate_file_key(
+                        archive_name,
+                        *file_pos,
+                        file_data.len() as u32,
+                        flags,
+                    );
+                    let mut encrypted = file_data.to_vec();
+                    for (i, sector) in encrypted.chunks_mut(*sector_size).enumerate() {
+                        self.encrypt_data(sector, key.wrapping_add(i as u32));
+                    }
+                    encrypted
+                } else {
+                    file_data.to_vec()
+                };
+                writer.write_all(&final_data)?;
+                return Ok((final_data.len(), flags));
+            }
+
             // Log CRC generation if enabled
             if self.generate_crcs {
                 log::debug!(

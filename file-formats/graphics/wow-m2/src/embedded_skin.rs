@@ -1,6 +1,6 @@
 //! Support for parsing embedded skin data from pre-WotLK M2 models
 //!
-//! Pre-WotLK models (versions 256-260) have skin profile data embedded directly
+//! Pre-WotLK models (versions 256-263) have skin profile data embedded directly
 //! in the M2 file rather than in separate .skin files. This module provides
 //! functionality to extract and parse these embedded skin profiles.
 
@@ -12,7 +12,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 impl M2Model {
     /// Parse embedded skin profiles from pre-WotLK M2 models
     ///
-    /// For models with version <= 260, skin data is embedded in the M2 file itself.
+    /// For models with version <= 263, skin data is embedded in the M2 file itself.
     /// The views array contains ModelView structures with direct offsets to skin data.
     ///
     /// **Note**: Many character models only have the first skin profile (index 0)
@@ -43,7 +43,7 @@ impl M2Model {
     /// let m2_format = parse_m2(&mut Cursor::new(&m2_data))?;
     /// let model = m2_format.model();
     ///
-    /// if model.header.version <= 260 {
+    /// if model.header.version <= 263 {
     ///     // Parse the first embedded skin profile
     ///     let skin = model.parse_embedded_skin(&m2_data, 0)?;
     ///     println!("Embedded skin has {} submeshes", skin.submeshes().len());
@@ -57,7 +57,7 @@ impl M2Model {
         skin_index: usize,
     ) -> Result<SkinFile> {
         // Check if this is a pre-WotLK model
-        if self.header.version > 260 {
+        if self.header.version > 263 {
             return Err(M2Error::ParseError(format!(
                 "Model version {} does not have embedded skins. Use external .skin files instead.",
                 self.header.version
@@ -357,9 +357,9 @@ impl M2Model {
 
     /// Get the number of embedded skin profiles in a pre-WotLK model
     ///
-    /// Returns None if the model uses external skin files (version > 260)
+    /// Returns None if the model uses external skin files (version >= 264)
     pub fn embedded_skin_count(&self) -> Option<u32> {
-        if self.header.version <= 260 {
+        if self.header.version <= 263 {
             Some(self.header.views.count)
         } else {
             None
@@ -429,7 +429,7 @@ pub fn extract_embedded_skin_bytes(m2_data: &[u8], skin_index: usize) -> Result<
 
     let version = cursor.read_u32_le()?;
 
-    if version > 260 {
+    if version > 263 {
         return Err(M2Error::ParseError(format!(
             "Version {} does not have embedded skins",
             version
@@ -480,6 +480,16 @@ mod tests {
 
         assert!(model.has_embedded_skins());
         assert_eq!(model.embedded_skin_count(), Some(2));
+    }
+
+    #[test]
+    fn test_tbc_embedded_skin_detection() {
+        use crate::common::M2Array;
+        let mut model = M2Model::default();
+        model.header.version = 263;
+        model.header.views = M2Array::new(1, 0x1000);
+        assert!(model.has_embedded_skins());
+        assert_eq!(model.embedded_skin_count(), Some(1));
     }
 
     #[test]

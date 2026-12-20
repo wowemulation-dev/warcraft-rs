@@ -1319,17 +1319,14 @@ fn display_group_tree(
                     .insert("material".to_string(), batch.material_id.to_string());
                 batch_node.metadata.insert(
                     "indices".to_string(),
-                    if batch.index_count > 0 {
+                    if batch.count > 0 {
                         let end_index = batch
                             .start_index
-                            .saturating_add(batch.index_count as u16)
+                            .saturating_add(batch.count as u32)
                             .saturating_sub(1);
-                        format!(
-                            "{}-{} ({})",
-                            batch.start_index, end_index, batch.index_count
-                        )
+                        format!("{}-{} ({})", batch.start_index, end_index, batch.count)
                     } else {
-                        format!("empty/negative ({})", batch.index_count)
+                        format!("empty ({})", batch.count)
                     },
                 );
                 mobs_node.children.push(batch_node);

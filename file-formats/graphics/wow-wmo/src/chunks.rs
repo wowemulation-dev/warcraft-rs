@@ -59,7 +59,7 @@ impl Mogn {
         for i in 0..data.len() {
             if data[i] == 0 {
                 if i > start {
-                    let name = String::from_utf8(data[start..i].to_vec())?;
+                    let name = String::from_utf8_lossy(&data[start..i]).into_owned();
                     names.push(name);
                 }
                 start = i + 1;
@@ -291,7 +291,7 @@ impl Motx {
         for i in 0..data.len() {
             if data[i] == 0 {
                 if i > start {
-                    let texture = String::from_utf8(data[start..i].to_vec())?;
+                    let texture = String::from_utf8_lossy(&data[start..i]).into_owned();
                     textures.push(texture);
                     texture_offset_index_map.insert(start as u32, textures.len() as u32 - 1);
                 }
@@ -321,7 +321,7 @@ impl Mosb {
         // Find null terminator
         let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
         if end > 0 {
-            let skybox = String::from_utf8(data[..end].to_vec())?;
+            let skybox = String::from_utf8_lossy(&data[..end]).into_owned();
             Ok(Self {
                 skybox: Some(skybox),
             })
@@ -482,16 +482,25 @@ impl MotaEntry {
     }
 }
 
-/// MOBS - Shadow batches (shadow rendering)
-/// Note: Based on real-world data analysis, index_count appears to use signed values
+/// MOBS - Shadow batches (24-byte layout matching MOBA)
 #[derive(Debug, Clone, BinRead)]
 #[br(little)]
 pub struct MobsEntry {
-    pub start_index: u16,
-    pub index_count: i16, // Changed to signed based on data analysis
+    /// Bounding box for culling (bx, by, bz)
+    pub bounding_box_min: [i16; 3],
+    /// Bounding box for culling (tx, ty, tz)
+    pub bounding_box_max: [i16; 3],
+    /// Index of the first face index used in MOVI
+    pub start_index: u32,
+    /// Number of MOVI indices used
+    pub count: u16,
+    /// Index of the first vertex used in MOVT
     pub min_index: u16,
+    /// Index of the last vertex used (batch includes this one)
     pub max_index: u16,
+    /// Batch flags
     pub flags: u8,
+    /// Material index in MOMT
     pub material_id: u8,
 }
 

@@ -96,14 +96,18 @@ impl FileAttributes {
 
     /// Verify the stored MD5 hash against uncompressed file data.
     ///
-    /// Returns `None` when the attributes file does not contain an MD5 value.
+    /// Returns `None` when the attributes file does not contain an MD5 value
+    /// or stores the all-zero placeholder used for empty/removed entries.
     pub fn matches_md5(&self, data: &[u8]) -> Option<bool> {
         use md5::{Digest, Md5};
 
-        self.md5.map(|expected| {
+        self.md5.and_then(|expected| {
+            if expected == [0u8; 16] {
+                return None;
+            }
             let mut hasher = Md5::new();
             hasher.update(data);
-            hasher.finalize().as_slice() == expected
+            Some(hasher.finalize().as_slice() == expected)
         })
     }
 }
@@ -373,6 +377,15 @@ mod tests {
         assert!(!flags.has_filetime());
         assert!(flags.has_md5());
         assert!(!flags.has_patch_bit());
+    }
+
+    #[test]
+    fn test_zero_md5_placeholder_is_absent() {
+        let mut attrs = FileAttributes::new();
+        attrs.md5 = Some([0u8; 16]);
+        assert_eq!(attrs.matches_md5(b"data"), None);
+        attrs.md5 = Some([1u8; 16]);
+        assert_eq!(attrs.matches_md5(b"data"), Some(false));
     }
 
     #[test]

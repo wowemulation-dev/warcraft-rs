@@ -496,7 +496,7 @@ pub struct ColorAnimationRaw {
 /// Type of animation track within a transparency animation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransparencyTrackType {
-    /// Alpha animation (f32 = 4 bytes)
+    /// Alpha animation (u16 = 2 bytes, normalized over 32767)
     #[default]
     Alpha,
 }
@@ -504,7 +504,7 @@ pub enum TransparencyTrackType {
 impl TransparencyTrackType {
     /// Returns the size in bytes of each value for this track type
     pub fn value_size(&self) -> usize {
-        4 // f32
+        2 // u16
     }
 }
 
@@ -523,7 +523,7 @@ pub struct TransparencyAnimationRaw {
     pub interpolation_ranges: Vec<u8>,
     /// Raw timestamp bytes (4 bytes per timestamp)
     pub timestamps: Vec<u8>,
-    /// Raw keyframe value bytes (4 bytes for f32 alpha)
+    /// Raw keyframe value bytes (2 bytes per u16 alpha value)
     pub values: Vec<u8>,
     /// Original file offset for interpolation_ranges array
     pub original_ranges_offset: u32,
@@ -722,6 +722,8 @@ pub struct LightAnimationRaw {
 /// Raw data for sections that are not fully parsed
 #[derive(Debug, Clone, Default)]
 pub struct M2RawData {
+    /// Playable animation lookup values (Vanilla/TBC versions <= 263)
+    pub playable_animation_lookup: Vec<u16>,
     /// Raw animation keyframe data for all bone tracks
     /// Used to preserve animation data during roundtrip serialization
     pub bone_animation_data: Vec<BoneAnimationRaw>,
@@ -1446,6 +1448,40 @@ fn new_particle_array_raw(
     }
 }
 
+/// Canonical collection order for particle animation raw entries.
+fn particle_track_order(track_type: ParticleTrackType) -> u16 {
+    use ParticleTrackType as P;
+    match track_type {
+        P::EmissionSpeed => 0,
+        P::SpeedVariation => 1,
+        P::VerticalRange => 2,
+        P::HorizontalRange => 3,
+        P::Gravity => 4,
+        P::Lifespan => 5,
+        P::EmissionRate | P::EmissionRateLegacy => 6,
+        P::EmissionArea => 7,
+        P::ZScale => 8,
+        P::ZSource => 9,
+        P::EnabledIn => 10,
+        P::XYScale => 11,
+        P::Color => 12,
+        P::Transparency => 13,
+        P::Size => 14,
+        P::Intensity => 15,
+        P::SplinePoints => 16,
+        P::ColorRampTimestamps => 17,
+        P::ColorRampKeys => 18,
+        P::AlphaRampTimestamps => 19,
+        P::AlphaRampKeys => 20,
+        P::ScaleRampTimestamps => 21,
+        P::ScaleRampKeys => 22,
+        P::HeadUvRampTimestamps => 23,
+        P::HeadUvRampKeys => 24,
+        P::TailUvRampTimestamps => 25,
+        P::TailUvRampKeys => 26,
+    }
+}
+
 fn is_particle_ramp_array(track_type: ParticleTrackType) -> bool {
     use ParticleTrackType as P;
     matches!(
@@ -1641,7 +1677,10 @@ fn collect_animation_block_raw<R: Read + Seek, T: M2Parse>(
 ) -> Result<Option<CollectedBlockRaw>> {
     let track = &block.track;
 
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    if track.timestamps.is_empty()
+        && track.values.array.is_empty()
+        && track.interpolation_ranges.is_empty()
+    {
         return Ok(None);
     }
 
@@ -1709,8 +1748,11 @@ fn collect_track_data<R: Read + Seek, T>(
     bone_index: usize,
     track_type: TrackType,
 ) -> Result<Option<BoneAnimationRaw>> {
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.is_empty() {
+    // Skip empty tracks, but keep pre-WotLK range-only tracks.
+    if track.timestamps.is_empty()
+        && track.values.is_empty()
+        && track.ranges.as_ref().is_none_or(|ranges| ranges.is_empty())
+    {
         return Ok(None);
     }
 
@@ -2774,7 +2816,7 @@ fn collect_transparency_animation_data<R: Read + Seek>(
     let mut animation_data = Vec::new();
 
     for (anim_idx, anim) in animations.iter().enumerate() {
-        // Collect alpha track (f32 = 4 bytes)
+        // Collect alpha track (u16 = 2 bytes)
         if let Some(data) = collect_transparency_track_data(
             reader,
             &anim.alpha,
@@ -4248,6 +4290,10 @@ impl M2Model {
         // Parse animation lookups
         let animation_lookup =
             read_array(reader, &header.animation_lookup, |r| Ok(r.read_u16_le()?))?;
+        let playable_animation_lookup = match &header.playable_animation_lookup {
+            Some(array) => read_array(reader, array, |r| Ok(r.read_u16_le()?))?,
+            None => Vec::new(),
+        };
 
         // Parse bones
         // Special handling for BC item files with 203 bones
@@ -4413,7 +4459,8 @@ impl M2Model {
 
         // Parse raw data for other sections
         // These are sections we won't fully parse yet but want to preserve
-        let raw_data = M2RawData {
+        let mut raw_data = M2RawData {
+            playable_animation_lookup,
             bone_animation_data,
             embedded_skins,
             particle_animation_data,
@@ -4452,6 +4499,28 @@ impl M2Model {
                 Ok(r.read_u16_le()?)
             })?,
             ..Default::default()
+        };
+
+        // Preserve remaining raw sections that are not modeled as typed data.
+        raw_data.color_replacements = if header.color_replacements.count > 0 {
+            read_raw_bytes(reader, &header.color_replacements.convert(), 4)?
+        } else {
+            Vec::new()
+        };
+        raw_data.texture_flipbooks = match &header.texture_flipbooks {
+            Some(array) if array.count > 0 => Some(read_raw_bytes(reader, &array.convert(), 4)?),
+            Some(_) => Some(Vec::new()),
+            None => None,
+        };
+        raw_data.blend_map_overrides = match &header.blend_map_overrides {
+            Some(array) if array.count > 0 => Some(read_raw_bytes(reader, &array.convert(), 4)?),
+            Some(_) => Some(Vec::new()),
+            None => None,
+        };
+        raw_data.texture_combiner_combos = match &header.texture_combiner_combos {
+            Some(array) if array.count > 0 => Some(read_raw_bytes(reader, &array.convert(), 2)?),
+            Some(_) => Some(Vec::new()),
+            None => None,
         };
 
         Ok(Self {
@@ -4588,6 +4657,24 @@ impl M2Model {
             current_offset += (self.animation_lookup.len() * std::mem::size_of::<u16>()) as u32;
         } else {
             header.animation_lookup = M2Array::new(0, 0);
+        }
+
+        // Write playable animation lookup (Vanilla/TBC)
+        if header.version <= 263 {
+            if !self.raw_data.playable_animation_lookup.is_empty() {
+                header.playable_animation_lookup = Some(M2Array::new(
+                    self.raw_data.playable_animation_lookup.len() as u32,
+                    current_offset,
+                ));
+                for &lookup in &self.raw_data.playable_animation_lookup {
+                    data_section.extend_from_slice(&lookup.to_le_bytes());
+                }
+                current_offset += (self.raw_data.playable_animation_lookup.len() * 2) as u32;
+            } else {
+                header.playable_animation_lookup = Some(M2Array::new(0, 0));
+            }
+        } else {
+            header.playable_animation_lookup = None;
         }
 
         // Write bones with animation data preservation
@@ -5761,6 +5848,13 @@ impl M2Model {
                 use std::collections::hash_map::Entry;
 
                 for event_raw in &self.raw_data.event_data {
+                    // Map ranges offset (skip if already mapped - shared data)
+                    if !event_raw.ranges.is_empty()
+                        && let Entry::Vacant(e) = offset_map.entry(event_raw.original_ranges_offset)
+                    {
+                        e.insert(event_data_offset);
+                        event_data_offset += event_raw.ranges.len() as u32;
+                    }
                     // Map timestamps offset (skip if already mapped - shared data)
                     if !event_raw.timestamps.is_empty()
                         && let Entry::Vacant(e) =
@@ -6203,17 +6297,30 @@ impl M2Model {
             header.lights = M2Array::new(0, 0);
         }
 
-        // Zero out sections we don't write yet (so header references are valid)
-        // These sections have complex structures with embedded offsets that need proper serialization
-        header.color_replacements = M2Array::new(0, 0);
-        // Note: ribbon_emitters is now handled in the serialization section above
-        // Note: particle_emitters is now handled in the serialization section above
+        // Write preserved raw color replacement entries.
+        let raw_offset = self.calculate_header_size() + data_section.len();
+        if !self.raw_data.color_replacements.is_empty() {
+            header.color_replacements = M2Array::new(
+                (self.raw_data.color_replacements.len() / 4) as u32,
+                raw_offset as u32,
+            );
+            data_section.extend_from_slice(&self.raw_data.color_replacements);
+        } else {
+            header.color_replacements = M2Array::new(0, 0);
+        }
 
-        // Version-specific fields: set up correctly based on target version
-        // TBC and earlier (version <= 263) require texture_flipbooks
+        // Preserve texture flipbook data for pre-WotLK versions.
         if header.version <= 263 {
-            header.texture_flipbooks = Some(M2Array::new(0, 0));
-            // Only zero views if we didn't write embedded skin data
+            if let Some(flipbooks) = &self.raw_data.texture_flipbooks
+                && !flipbooks.is_empty()
+            {
+                let offset = self.calculate_header_size() + data_section.len();
+                header.texture_flipbooks =
+                    Some(M2Array::new((flipbooks.len() / 4) as u32, offset as u32));
+                data_section.extend_from_slice(flipbooks);
+            } else {
+                header.texture_flipbooks = Some(M2Array::new(0, 0));
+            }
             if self.raw_data.embedded_skins.is_empty() {
                 header.views = M2Array::new(0, 0);
             }
@@ -6221,17 +6328,29 @@ impl M2Model {
             header.texture_flipbooks = None;
         }
 
-        // Vanilla and TBC (256-263) have playable_animation_lookup
-        // This field was removed in WotLK (264+)
-        if (256..=263).contains(&header.version) {
-            header.playable_animation_lookup = Some(M2Array::new(0, 0));
+        // Preserve optional raw header arrays.
+        if let Some(overrides) = &self.raw_data.blend_map_overrides
+            && !overrides.is_empty()
+        {
+            let offset = self.calculate_header_size() + data_section.len();
+            header.blend_map_overrides =
+                Some(M2Array::new((overrides.len() / 4) as u32, offset as u32));
+            data_section.extend_from_slice(overrides);
         } else {
-            header.playable_animation_lookup = None;
+            header.blend_map_overrides = header.blend_map_overrides.map(|_| M2Array::new(0, 0));
+        }
+        if let Some(combos) = &self.raw_data.texture_combiner_combos
+            && !combos.is_empty()
+        {
+            let offset = self.calculate_header_size() + data_section.len();
+            header.texture_combiner_combos =
+                Some(M2Array::new((combos.len() / 2) as u32, offset as u32));
+            data_section.extend_from_slice(combos);
+        } else {
+            header.texture_combiner_combos =
+                header.texture_combiner_combos.map(|_| M2Array::new(0, 0));
         }
 
-        // Clear post-BC optional fields we don't serialize
-        header.blend_map_overrides = None;
-        header.texture_combiner_combos = None;
         header.texture_transforms = None;
 
         // Suppress unused variable warning
@@ -6476,6 +6595,20 @@ impl M2Model {
     ) -> Result<()> {
         let cross_wotlk = (source_version < 264) != (target_version < 264);
         let cross_rotation = (source_version < 260) != (target_version < 260);
+
+        // WotLK+ models reference external skins; embedded skin data is not
+        // part of those versions.
+        if target_version >= 264 {
+            self.raw_data.embedded_skins.clear();
+        }
+
+        // Drop the Cataclysm+ FOV track when downgrading; the track has no
+        // on-disk field in pre-Cataclysm camera records.
+        if target_version < 272 {
+            self.raw_data
+                .camera_animation_data
+                .retain(|raw| raw.track_type != CameraTrackType::Fov);
+        }
 
         if !cross_wotlk {
             if !cross_rotation {
@@ -6862,6 +6995,9 @@ impl M2Model {
                 }
             }
             raw_data.particle_animation_data.extend(new_entries);
+            raw_data
+                .particle_animation_data
+                .sort_by_key(|r| (r.emitter_index, particle_track_order(r.track_type)));
         }
 
         // Ribbons
@@ -6911,7 +7047,7 @@ impl M2Model {
             let Some(anim) = self.transparency_animations.get_mut(raw.animation_index) else {
                 continue;
             };
-            convert_block_raw!(raw, anim.alpha, 4);
+            convert_block_raw!(raw, anim.alpha, 2);
         }
 
         // Attachments
@@ -6923,6 +7059,13 @@ impl M2Model {
         }
 
         // Cameras
+        // Drop the Cataclysm+ FOV track when downgrading; the track has no
+        // on-disk field in pre-Cataclysm camera records.
+        if target_version < 272 {
+            raw_data
+                .camera_animation_data
+                .retain(|raw| raw.track_type != CameraTrackType::Fov);
+        }
         for raw in &mut raw_data.camera_animation_data {
             let Some(camera) = self.cameras.get_mut(raw.camera_index) else {
                 continue;
@@ -7002,9 +7145,7 @@ impl M2Model {
 
     /// Calculate the size of the header for this model version
     ///
-    /// This must match exactly what M2Header::write() produces. The write() method
-    /// clears optional fields (blend_map_overrides, texture_combiner_combos, texture_transforms)
-    /// so we don't include them in the size calculation.
+    /// This must match exactly what M2Header::write() produces.
     fn calculate_header_size(&self) -> usize {
         let version = self.header.version().unwrap_or(M2Version::Vanilla);
 
@@ -7079,8 +7220,25 @@ impl M2Model {
         size += 2 * 4; // ribbon_emitters
         size += 2 * 4; // particle_emitters
 
-        // Note: Optional fields (blend_map_overrides, texture_combiner_combos, texture_transforms)
-        // are NOT included because write() always clears them to None before writing the header.
+        // Optional header arrays are emitted when present.
+        if self.header.blend_map_overrides.is_some() || self.raw_data.blend_map_overrides.is_some()
+        {
+            size += 2 * 4;
+        }
+        if self.header.texture_combiner_combos.is_some()
+            || self.raw_data.texture_combiner_combos.is_some()
+        {
+            size += 2 * 4;
+        }
+        // texture_transforms is only present in Legion+; pre-Legion writes omit it.
+        if self.header.texture_transforms.is_some()
+            && self
+                .header
+                .version()
+                .is_some_and(|v| v >= M2Version::Legion)
+        {
+            size += 2 * 4;
+        }
 
         size
     }
@@ -8587,5 +8745,9 @@ mod tests {
             .particle_emitters
             .push(crate::chunks::particle_emitter::M2ParticleEmitter::default());
         assert!(model.validate().is_ok());
+    }
+    #[test]
+    fn test_transparency_track_uses_u16_values() {
+        assert_eq!(TransparencyTrackType::Alpha.value_size(), 2);
     }
 }

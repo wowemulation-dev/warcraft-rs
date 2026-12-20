@@ -368,6 +368,15 @@ impl DbcParser {
 
     /// Parse all records from the DBC file
     pub fn parse_records(&self) -> Result<RecordSet> {
+        if self.schema.is_none()
+            && self.header.record_count > 0
+            && self.header.record_size != self.header.field_count.saturating_mul(4)
+        {
+            return Err(Error::InvalidHeader(format!(
+                "Raw record parsing requires uniform 32-bit fields, but header has {} fields in {} bytes; provide a schema",
+                self.header.field_count, self.header.record_size
+            )));
+        }
         let mut cursor = Cursor::new(self.data.as_slice());
 
         // Skip to the record data (uses version-specific offset)

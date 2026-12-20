@@ -752,6 +752,25 @@ impl WmoValidator {
             }
         }
 
+        for (i, batch) in group.shadow_batches.iter().enumerate() {
+            let start = batch.start_index as usize;
+            let count = batch.count as usize;
+            if start + count > group.vertex_indices.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("shadow_batch[{i}].index_range"),
+                    value: batch.start_index,
+                    max: group.vertex_indices.len().saturating_sub(1) as u32,
+                });
+            }
+            if count > 0 && (batch.max_index as usize) >= vertex_count {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("shadow_batch[{i}].max_index"),
+                    value: batch.max_index as u32,
+                    max: vertex_count.saturating_sub(1) as u32,
+                });
+            }
+        }
+
         for (i, node) in group.bsp_nodes.iter().enumerate() {
             for (field, child) in [("neg_child", node.neg_child), ("pos_child", node.pos_child)] {
                 if child >= 0 && child as usize >= group.bsp_nodes.len() {

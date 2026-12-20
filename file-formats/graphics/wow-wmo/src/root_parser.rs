@@ -9,6 +9,54 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 /// WMO Root file structure with extended chunk support
+/// Raw text chunk data with the parsed snapshot used to detect edits.
+#[derive(Clone, Default)]
+pub struct RawNamesChunk {
+    /// Original chunk payload bytes.
+    pub data: Vec<u8>,
+    /// Parsed names at parse time.
+    pub names: Vec<String>,
+    /// Parsed name offsets at parse time.
+    pub offsets: Vec<u32>,
+}
+
+impl std::fmt::Debug for RawNamesChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawNamesChunk")
+            .field("bytes", &self.data.len())
+            .field("names", &self.names.len())
+            .field("offsets", &self.offsets.len())
+            .finish()
+    }
+}
+
+/// Raw single-string chunk data with its parsed snapshot.
+#[derive(Clone, Default)]
+pub struct RawValueChunk {
+    /// Original chunk payload bytes.
+    pub data: Vec<u8>,
+    /// Parsed value at parse time.
+    pub value: Option<String>,
+}
+
+impl std::fmt::Debug for RawValueChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawValueChunk")
+            .field("bytes", &self.data.len())
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+/// Original text chunk payloads preserved for byte-identical round trips.
+#[derive(Debug, Clone, Default)]
+pub struct RawStringChunks {
+    pub motx: Option<RawNamesChunk>,
+    pub mogn: Option<RawNamesChunk>,
+    pub modn: Option<RawNamesChunk>,
+    pub mosb: Option<RawValueChunk>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WmoRoot {
     /// Version (always 17 for supported versions)
@@ -92,6 +140,10 @@ pub struct WmoRoot {
     pub new_materials: Vec<Mom3Entry>,
     /// Group file IDs (GFID - modern WoW versions)
     pub group_file_ids: Vec<GfidEntry>,
+    /// Original string chunk payloads for lossless round-trip of legacy encodings.
+    pub raw_string_chunks: Box<RawStringChunks>,
+    /// Chunk identifiers present in the source file, including empty markers.
+    pub present_chunks: Vec<String>,
 }
 
 /// MOHD chunk structure (WMO Header)
@@ -138,7 +190,7 @@ fn parse_names_with_offsets(
     for (i, &byte) in data.iter().enumerate() {
         if byte == 0 {
             if i > start {
-                names.push(String::from_utf8(data[start..i].to_vec())?);
+                names.push(String::from_utf8_lossy(&data[start..i]).into_owned());
                 offsets.push(start as u32);
             }
             start = i + 1;
@@ -194,6 +246,12 @@ pub fn parse_root_file<R: Read + Seek>(
         doodad_ids: Vec::new(),
         new_materials: Vec::new(),
         group_file_ids: Vec::new(),
+        raw_string_chunks: Box::default(),
+        present_chunks: discovery
+            .chunks
+            .iter()
+            .map(|chunk| chunk.id.as_str().to_string())
+            .collect(),
     };
 
     // Process chunks in order
@@ -237,6 +295,11 @@ pub fn parse_root_file<R: Read + Seek>(
                     }
                 }
                 root.texture_offsets = offsets;
+                root.raw_string_chunks.motx = Some(RawNamesChunk {
+                    data,
+                    names: root.textures.clone(),
+                    offsets: root.texture_offsets.clone(),
+                });
             }
             "MOMT" => {
                 // Read materials
@@ -252,6 +315,11 @@ pub fn parse_root_file<R: Read + Seek>(
                 let (names, offsets) = parse_names_with_offsets(&data)?;
                 root.group_names = names;
                 root.group_name_offsets = offsets;
+                root.raw_string_chunks.mogn = Some(RawNamesChunk {
+                    data,
+                    names: root.group_names.clone(),
+                    offsets: root.group_name_offsets.clone(),
+                });
             }
             "MOGI" => {
                 // Read group information
@@ -266,6 +334,10 @@ pub fn parse_root_file<R: Read + Seek>(
                 reader.read_exact(&mut data)?;
                 let mosb = Mosb::parse(&data)?;
                 root.skybox = mosb.skybox;
+                root.raw_string_chunks.mosb = Some(RawValueChunk {
+                    data,
+                    value: root.skybox.clone(),
+                });
             }
             "MOPV" => {
                 // Read portal vertices
@@ -323,6 +395,11 @@ pub fn parse_root_file<R: Read + Seek>(
                 let (names, offsets) = parse_names_with_offsets(&data)?;
                 root.doodad_names = names;
                 root.doodad_name_offsets = offsets;
+                root.raw_string_chunks.modn = Some(RawNamesChunk {
+                    data,
+                    names: root.doodad_names.clone(),
+                    offsets: root.doodad_name_offsets.clone(),
+                });
             }
             "MODD" => {
                 // Read doodad definitions

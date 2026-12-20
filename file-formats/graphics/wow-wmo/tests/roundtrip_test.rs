@@ -65,6 +65,12 @@ fn assert_root_eq(a: &ParsedRoot, b: &ParsedRoot) {
     assert_eq!(a.doodad_ids, b.doodad_ids);
     debug_eq("new_materials", &a.new_materials, &b.new_materials);
     assert_eq!(a.group_file_ids, b.group_file_ids);
+    assert_eq!(a.present_chunks, b.present_chunks);
+    debug_eq(
+        "raw_string_chunks",
+        &a.raw_string_chunks,
+        &b.raw_string_chunks,
+    );
 }
 
 fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
@@ -117,6 +123,9 @@ fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
     );
     debug_eq("tangent_arrays", &a.tangent_arrays, &b.tangent_arrays);
     debug_eq("shadow_batches", &a.shadow_batches, &b.shadow_batches);
+    assert_eq!(a.present_chunks, b.present_chunks);
+    assert_eq!(a.raw_extra_chunks, b.raw_extra_chunks);
+    assert_eq!(a.mota_trailing_bytes, b.mota_trailing_bytes);
 }
 
 fn collect_wmo_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -158,6 +167,12 @@ fn test_real_wmo_roundtrip() {
                 let bytes = written.into_inner();
                 let reparsed = parse_wmo(&mut Cursor::new(&bytes))
                     .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
+                assert_eq!(
+                    data,
+                    bytes,
+                    "root write is not byte-identical for {}",
+                    path.display()
+                );
                 match reparsed {
                     ParsedWmo::Root(other) => assert_root_eq(&root, &other),
                     other => panic!("{} became {:?}", path.display(), other.file_type()),
@@ -170,6 +185,12 @@ fn test_real_wmo_roundtrip() {
                 let bytes = written.into_inner();
                 let reparsed = parse_wmo(&mut Cursor::new(&bytes))
                     .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
+                assert_eq!(
+                    data,
+                    bytes,
+                    "group write is not byte-identical for {}",
+                    path.display()
+                );
                 match reparsed {
                     ParsedWmo::Group(other) => assert_group_eq(&group, &other),
                     other => panic!("{} became {:?}", path.display(), other.file_type()),
@@ -455,13 +476,19 @@ fn test_synthetic_group_roundtrip() {
     push_chunk(&mut nested, b"MOTA", &mota);
 
     let mut mobs = Vec::new();
-    push_u16(&mut mobs, 0);
-    push_i16(&mut mobs, 3);
+    for v in [-1i16, 0, 2] {
+        push_i16(&mut mobs, v);
+    }
+    for v in [1i16, 3, 4] {
+        push_i16(&mut mobs, v);
+    }
+    push_u32(&mut mobs, 0);
+    push_u16(&mut mobs, 3);
     push_u16(&mut mobs, 0);
     push_u16(&mut mobs, 3);
     mobs.push(0);
     mobs.push(1);
-    assert_eq!(mobs.len(), 10);
+    assert_eq!(mobs.len(), 24);
     push_chunk(&mut nested, b"MOBS", &mobs);
 
     let mut mliq = Vec::new();
@@ -604,4 +631,117 @@ fn test_real_wmo_parsed_validation() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn test_root_preserves_legacy_encoding_and_empty_chunk_markers() {
+    let mut bytes = Vec::new();
+    push_chunk(&mut bytes, b"MVER", &17u32.to_le_bytes());
+    // MOHD with all-zero counts and default header fields.
+    let mut mohd = vec![0u8; 64];
+    mohd[28..32].copy_from_slice(&[10, 20, 30, 255]);
+    push_chunk(&mut bytes, b"MOHD", &mohd);
+    // Windows-1252 right single quote in a legacy group name.
+    push_chunk(&mut bytes, b"MOGN", b"\0Group\x92A\0");
+    push_chunk(&mut bytes, b"MOPV", &[]);
+    push_chunk(&mut bytes, b"MOPT", &[]);
+    push_chunk(&mut bytes, b"MOPR", &[]);
+    push_chunk(&mut bytes, b"MOVV", &[]);
+    push_chunk(&mut bytes, b"MOVB", &[]);
+    push_chunk(&mut bytes, b"MOLT", &[]);
+
+    let ParsedWmo::Root(root) = parse_wmo(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(root.group_names, vec!["Group\u{FFFD}A".to_string()]);
+    assert!(root.present_chunks.contains(&"MOVV".to_string()));
+
+    let mut written = Cursor::new(Vec::new());
+    write_parsed_root(&mut written, &root).unwrap();
+    assert_eq!(bytes, written.into_inner());
+}
+
+#[test]
+fn test_group_preserves_duplicate_chunks_and_mota_tail() {
+    let mut nested = Vec::new();
+    let mut mopy = Vec::new();
+    mopy.extend_from_slice(&[0, 0, 0, 0]);
+    push_chunk(&mut nested, b"MOPY", &mopy);
+    let mut movi = Vec::new();
+    for v in [0u16, 1, 2, 0, 2, 1] {
+        push_u16(&mut movi, v);
+    }
+    push_chunk(&mut nested, b"MOVI", &movi);
+    let mut movt = Vec::new();
+    for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        push_f32(&mut movt, v);
+    }
+    push_chunk(&mut nested, b"MOVT", &movt);
+    let mut motv1 = Vec::new();
+    for v in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+        push_f32(&mut motv1, v);
+    }
+    push_chunk(&mut nested, b"MOTV", &motv1);
+    push_chunk(&mut nested, b"MOBA", &[]);
+    let mut mobs = Vec::new();
+    for v in [-1i16, 0, 2] {
+        push_i16(&mut mobs, v);
+    }
+    for v in [1i16, 3, 4] {
+        push_i16(&mut mobs, v);
+    }
+    push_u32(&mut mobs, 0);
+    push_u16(&mut mobs, 6);
+    push_u16(&mut mobs, 0);
+    push_u16(&mut mobs, 2);
+    mobs.push(0);
+    mobs.push(1);
+    assert_eq!(mobs.len(), 24);
+    push_chunk(&mut nested, b"MOBS", &mobs);
+    let mut mota = Vec::new();
+    for v in [1i16, 2, 3, 4] {
+        push_i16(&mut mota, v);
+    }
+    mota.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    push_chunk(&mut nested, b"MOTA", &mota);
+    let mut mocv1 = Vec::new();
+    for _ in 0..3 {
+        mocv1.extend_from_slice(&[1, 2, 3, 255]);
+    }
+    push_chunk(&mut nested, b"MOCV", &mocv1);
+    let mut motv2 = Vec::new();
+    for _ in 0..3 {
+        motv2.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    push_chunk(&mut nested, b"MOTV", &motv2);
+    let mut mocv2 = Vec::new();
+    for _ in 0..3 {
+        mocv2.extend_from_slice(&[0, 0, 0, 255]);
+    }
+    push_chunk(&mut nested, b"MOCV", &mocv2);
+
+    let mut bytes = Vec::new();
+    push_chunk(&mut bytes, b"MVER", &17u32.to_le_bytes());
+    let mut mogp = vec![0u8; 68];
+    mogp.extend_from_slice(&nested);
+    push_chunk(&mut bytes, b"MOGP", &mogp);
+
+    let ParsedWmo::Group(group) = parse_wmo(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected group");
+    };
+    assert_eq!(group.texture_coords.len(), 3);
+    assert_eq!(group.vertex_colors.len(), 3);
+    assert_eq!(group.shadow_batches.len(), 1);
+    assert_eq!(group.shadow_batches[0].count, 6);
+    assert_eq!(group.mota_trailing_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(group.raw_extra_chunks.len(), 2);
+
+    let report = wow_wmo::WmoValidator::new()
+        .validate_parsed_group(&group)
+        .unwrap();
+    assert!(!report.has_errors(), "{:?}", report.errors);
+
+    let mut written = Cursor::new(Vec::new());
+    write_parsed_group(&mut written, &group).unwrap();
+    assert_eq!(bytes, written.into_inner());
 }

@@ -1251,6 +1251,24 @@ impl Archive {
         self.bet_table.as_ref()
     }
 
+    /// Resolve whether a lookup result came from extended HET/BET tables.
+    fn table_indices_for(&self, filename: &str, file_info: &FileInfo) -> (usize, Option<usize>) {
+        if let (Some(_), Some(bet)) = (&self.het_table, &self.bet_table) {
+            let file_index = file_info.block_index as u32;
+            if bet.verify_file_hash(file_index, filename)
+                && bet.get_file_info(file_index).is_some_and(|bet_info| {
+                    self.archive_offset + bet_info.file_pos == file_info.file_pos
+                        && bet_info.file_size == file_info.file_size
+                        && bet_info.compressed_size == file_info.compressed_size
+                        && bet_info.flags == file_info.flags
+                })
+            {
+                return (file_info.block_index, None);
+            }
+        }
+        (file_info.hash_index, Some(file_info.block_index))
+    }
+
     /// Find a file in the archive
     pub fn find_file(&self, filename: &str) -> Result<Option<FileInfo>> {
         // Check if this is a special file that should be searched in both table types
@@ -1383,16 +1401,15 @@ impl Archive {
                             // Look up each file
                             for filename in filenames {
                                 if let Some(file_info) = self.find_file(&filename)? {
+                                    let table_indices =
+                                        self.table_indices_for(&filename, &file_info);
                                     entries.push(FileEntry {
                                         name: filename,
                                         size: file_info.file_size,
                                         compressed_size: file_info.compressed_size,
                                         flags: file_info.flags,
                                         hashes: None,
-                                        table_indices: Some((
-                                            file_info.hash_index,
-                                            Some(file_info.block_index),
-                                        )),
+                                        table_indices: Some(table_indices),
                                     });
                                 } else {
                                     // File is in listfile but not found in archive
@@ -2204,6 +2221,12 @@ impl Archive {
             if file_info.is_compressed() {
                 if data.is_empty() {
                     return Err(Error::compression("File data is empty"));
+                }
+
+                // Some archives set COMPRESS with single-unit data stored raw
+                // when compressed and uncompressed sizes are equal.
+                if file_info.is_single_unit() && data.len() == actual_file_size as usize {
+                    return Ok(data);
                 }
 
                 // Check if this is IMPLODE compression (no compression type prefix)

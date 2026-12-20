@@ -541,3 +541,54 @@ fn test_real_dbc_version_conversions() {
         eprintln!("no real DBC fixtures present under {}", dir.display());
     }
 }
+
+#[test]
+fn test_writer_preserves_unresolved_string_offsets() {
+    let mut data = Vec::new();
+    data.extend_from_slice(b"WDBC");
+    data.extend_from_slice(&3u32.to_le_bytes()); // record_count
+    data.extend_from_slice(&2u32.to_le_bytes()); // field_count
+    data.extend_from_slice(&8u32.to_le_bytes()); // record_size
+    data.extend_from_slice(&7u32.to_le_bytes()); // string_block_size
+    for (id, name_offset) in [(1u32, 1u32), (2, 0xFFFF_FFFF), (3, 0xFFFF_FFE3)] {
+        data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(&name_offset.to_le_bytes());
+    }
+    data.extend_from_slice(b"\0Alpha\0");
+
+    let mut schema = Schema::new("Unresolved");
+    schema.add_field(SchemaField::new("ID", FieldType::UInt32));
+    schema.add_field(SchemaField::new("Name", FieldType::String));
+    schema.set_key_field("ID");
+
+    let parser = DbcParser::parse_bytes(&data)
+        .unwrap()
+        .with_schema(schema.clone())
+        .unwrap();
+    let records = parser.parse_records().unwrap();
+    let mut output = Cursor::new(Vec::new());
+    DbcWriter::new(&mut output)
+        .with_schema(schema)
+        .write_records(&records)
+        .unwrap();
+    assert_eq!(data, output.into_inner());
+}
+
+#[test]
+fn test_raw_parse_rejects_mixed_width_records() {
+    let mut data = Vec::new();
+    data.extend_from_slice(b"WDBC");
+    data.extend_from_slice(&1u32.to_le_bytes()); // record_count
+    data.extend_from_slice(&2u32.to_le_bytes()); // field_count
+    data.extend_from_slice(&6u32.to_le_bytes()); // record_size (not field_count * 4)
+    data.extend_from_slice(&1u32.to_le_bytes()); // string_block_size
+    data.extend_from_slice(&[0u8; 6]);
+    data.push(0);
+
+    let parser = DbcParser::parse_bytes(&data).unwrap();
+    let err = parser.parse_records().unwrap_err();
+    assert!(
+        matches!(err, wow_cdbc::Error::InvalidHeader(_)),
+        "expected InvalidHeader, got {err:?}"
+    );
+}
