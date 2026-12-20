@@ -15,6 +15,12 @@ and this project adheres to
   (R ≥ B) rather than cyan. Also wires up the missing `tests/lib.rs` entry point so the
   integration tests under `tests/integration/` are actually compiled and run
 
+### Changed
+
+- Replaced `jactionlint` with `arbitre` (upstream rename, v3): the
+  linter config moved to `.github/arbitre.yaml` and `.mise.toml`
+  now declares `arbitre`.
+
 ### Fixed
 
 - **wow-m2**: Optional particle, light, and texture-animation chunks now degrade to an empty list
