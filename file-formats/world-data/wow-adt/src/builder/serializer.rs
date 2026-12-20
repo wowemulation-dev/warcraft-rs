@@ -911,7 +911,10 @@ fn write_mh2o_chunk<W: Write + Seek>(writer: &mut W, mh2o: &Mh2oChunk) -> Result
                 // Write vertex data if present
                 if let Some(vertex_data) = entry.vertex_data.get(idx).and_then(|v| v.as_ref()) {
                     inst.offset_vertex_data = vertex_data_offset as u32;
-                    vertex_data_offset += vertex_data.byte_size() as u64;
+                    let (_, _, width, height) = inst.effective_dimensions();
+                    let vertex_count = (width as usize + 1) * (height as usize + 1);
+                    vertex_data_offset +=
+                        (vertex_count * vertex_data.format().bytes_per_vertex()) as u64;
                 } else {
                     inst.offset_vertex_data = 0;
                 }
@@ -940,41 +943,86 @@ fn write_mh2o_chunk<W: Write + Seek>(writer: &mut W, mh2o: &Mh2oChunk) -> Result
                 if let Some(vertex_data) = entry.vertex_data.get(idx).and_then(|v| v.as_ref()) {
                     use crate::chunks::mh2o::VertexDataArray;
 
+                    let instance = &entry.instances[idx];
+                    let (x_offset, y_offset, width, height) = instance.effective_dimensions();
+                    let mut indices =
+                        Vec::with_capacity((width as usize + 1) * (height as usize + 1));
+                    for gy in 0..=height as usize {
+                        for gx in 0..=width as usize {
+                            let x = x_offset as usize + gx;
+                            let y = y_offset as usize + gy;
+                            indices.push((x <= 8 && y <= 8).then_some(y * 9 + x));
+                        }
+                    }
+
+                    // MH2O vertex data is stored as planar arrays, not interleaved records:
+                    // case 0: heights[] + depths[]
+                    // case 1: heights[] + uvs[]
+                    // case 2: depths[]
+                    // case 3: heights[] + uvs[] + depths[]
                     match vertex_data {
                         VertexDataArray::HeightDepth(vertices) => {
-                            for vertex in vertices.as_ref().iter().filter_map(|v| v.as_ref()) {
-                                vertex.write_le(writer).map_err(|e| {
-                                    AdtError::BinrwError(format!(
-                                        "Failed to write HeightDepth vertex: {e}"
-                                    ))
-                                })?;
+                            for index in &indices {
+                                let height = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(0.0, |v| v.height);
+                                writer.write_all(&height.to_le_bytes())?;
+                            }
+                            for index in &indices {
+                                let depth = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(0, |v| v.depth);
+                                writer.write_all(&[depth])?;
                             }
                         }
                         VertexDataArray::HeightUv(vertices) => {
-                            for vertex in vertices.as_ref().iter().filter_map(|v| v.as_ref()) {
-                                vertex.write_le(writer).map_err(|e| {
+                            for index in &indices {
+                                let height = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(0.0, |v| v.height);
+                                writer.write_all(&height.to_le_bytes())?;
+                            }
+                            for index in &indices {
+                                let uv = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(crate::chunks::mh2o::UvMapEntry::default(), |v| v.uv);
+                                uv.write_le(writer).map_err(|e| {
                                     AdtError::BinrwError(format!(
-                                        "Failed to write HeightUv vertex: {e}"
+                                        "Failed to write HeightUv uv entry: {e}"
                                     ))
                                 })?;
                             }
                         }
                         VertexDataArray::DepthOnly(vertices) => {
-                            for vertex in vertices.as_ref().iter().filter_map(|v| v.as_ref()) {
-                                vertex.write_le(writer).map_err(|e| {
-                                    AdtError::BinrwError(format!(
-                                        "Failed to write DepthOnly vertex: {e}"
-                                    ))
-                                })?;
+                            for index in &indices {
+                                let depth = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(0, |v| v.depth);
+                                writer.write_all(&[depth])?;
                             }
                         }
                         VertexDataArray::HeightUvDepth(vertices) => {
-                            for vertex in vertices.as_ref().iter().filter_map(|v| v.as_ref()) {
-                                vertex.write_le(writer).map_err(|e| {
+                            for index in &indices {
+                                let height = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(0.0, |v| v.height);
+                                writer.write_all(&height.to_le_bytes())?;
+                            }
+                            for index in &indices {
+                                let uv = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(crate::chunks::mh2o::UvMapEntry::default(), |v| v.uv);
+                                uv.write_le(writer).map_err(|e| {
                                     AdtError::BinrwError(format!(
-                                        "Failed to write HeightUvDepth vertex: {e}"
+                                        "Failed to write HeightUvDepth uv entry: {e}"
                                     ))
                                 })?;
+                            }
+                            for index in &indices {
+                                let depth = index
+                                    .and_then(|i| vertices[i].as_ref())
+                                    .map_or(0, |v| v.depth);
+                                writer.write_all(&[depth])?;
                             }
                         }
                     }

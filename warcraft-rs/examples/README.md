@@ -19,6 +19,22 @@ files to front/side PNG views. Run with `--out <dir> <model.m2>...`.
 Renders WMO group geometry to front/side PNG views. Pass a root WMO (with
 sibling groups) or explicit group files. Run with `--out <dir> <root-or-group.wmo>...`.
 
+### adt_render.rs
+
+Renders ADT terrain with BLP textures, mipmaps, MCAL layer blending, MCNR
+normals, MCCV vertex colors, MCSH shadows, terrain holes, and MCLQ/MH2O liquid
+surfaces to oblique and north-up top-down PNG views. Loads split Cataclysm+
+companions automatically. Textures are read from one or more MPQ archives.
+
+```bash
+cargo run -p warcraft-rs --example adt_render --     --out OUT_DIR --mpq data/texture.MPQ --mpq data/common.MPQ world.adt
+```
+
+Use `--untextured` for fallback layer colors, `--width`/`--height` to choose
+render size, `--uv-repeat` (default 8, matching terrain shader tiling),
+`--z-scale` for vertical exaggeration, and `--time` to sample MCLY animated
+layer offsets.
+
 ## Running Examples
 
 To run an example:

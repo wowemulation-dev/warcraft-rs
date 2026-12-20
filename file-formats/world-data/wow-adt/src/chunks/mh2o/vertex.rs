@@ -140,9 +140,7 @@ impl UvMapEntry {
 #[derive(Debug, Clone, Copy, Default, BinRead, BinWrite)]
 #[brw(little)]
 pub struct HeightDepthVertex {
-    /// Height value (relative to instance min_height_level)
-    ///
-    /// Absolute height = `min_height_level + height`
+    /// Absolute world height (the MH2O heightmap stores world Z directly)
     pub height: f32,
 
     /// Depth/transparency value (0 = transparent, 255 = opaque)
@@ -155,17 +153,12 @@ impl HeightDepthVertex {
     /// Size in bytes.
     pub const SIZE: usize = 5;
 
-    /// Get absolute height given instance's min height level.
+    /// Get the absolute world height.
     ///
-    /// # Arguments
-    ///
-    /// * `min_height` - Instance's min_height_level value
-    ///
-    /// # Returns
-    ///
-    /// Absolute world height
-    pub fn absolute_height(self, min_height: f32) -> f32 {
-        min_height + self.height
+    /// MH2O heightmaps store world Z directly. `_min_height` is ignored and
+    /// retained only for API compatibility.
+    pub fn absolute_height(self, _min_height: f32) -> f32 {
+        self.height
     }
 
     /// Get normalized depth [0.0, 1.0].
@@ -200,7 +193,7 @@ impl HeightDepthVertex {
 #[derive(Debug, Clone, Copy, Default, BinRead, BinWrite)]
 #[brw(little)]
 pub struct HeightUvVertex {
-    /// Height value (relative to instance min_height_level)
+    /// Absolute world height (the MH2O heightmap stores world Z directly)
     pub height: f32,
 
     /// UV texture coordinates (u16 + u16)
@@ -213,17 +206,12 @@ impl HeightUvVertex {
     /// Size in bytes.
     pub const SIZE: usize = 8;
 
-    /// Get absolute height given instance's min height level.
+    /// Get the absolute world height.
     ///
-    /// # Arguments
-    ///
-    /// * `min_height` - Instance's min_height_level value
-    ///
-    /// # Returns
-    ///
-    /// Absolute world height
-    pub fn absolute_height(self, min_height: f32) -> f32 {
-        min_height + self.height
+    /// MH2O heightmaps store world Z directly. `_min_height` is ignored and
+    /// retained only for API compatibility.
+    pub fn absolute_height(self, _min_height: f32) -> f32 {
+        self.height
     }
 
     /// Get normalized UV coordinates.
@@ -301,7 +289,7 @@ impl DepthOnlyVertex {
 #[derive(Debug, Clone, Copy, Default, BinRead, BinWrite)]
 #[brw(little)]
 pub struct HeightUvDepthVertex {
-    /// Height value (relative to instance min_height_level)
+    /// Absolute world height (the MH2O heightmap stores world Z directly)
     pub height: f32,
 
     /// UV texture coordinates (u16 + u16)
@@ -317,17 +305,12 @@ impl HeightUvDepthVertex {
     /// Size in bytes.
     pub const SIZE: usize = 9;
 
-    /// Get absolute height given instance's min height level.
+    /// Get the absolute world height.
     ///
-    /// # Arguments
-    ///
-    /// * `min_height` - Instance's min_height_level value
-    ///
-    /// # Returns
-    ///
-    /// Absolute world height
-    pub fn absolute_height(self, min_height: f32) -> f32 {
-        min_height + self.height
+    /// MH2O heightmaps store world Z directly. `_min_height` is ignored and
+    /// retained only for API compatibility.
+    pub fn absolute_height(self, _min_height: f32) -> f32 {
+        self.height
     }
 
     /// Get normalized UV coordinates.
@@ -544,7 +527,7 @@ mod tests {
             depth: 255,
         };
         let absolute = vertex.absolute_height(100.0);
-        assert_eq!(absolute, 105.0);
+        assert_eq!(absolute, 5.0);
     }
 
     #[test]
@@ -603,7 +586,7 @@ mod tests {
             uv: UvMapEntry { u: 0, v: 0 },
         };
         let absolute = vertex.absolute_height(50.0);
-        assert_eq!(absolute, 60.0);
+        assert_eq!(absolute, 10.0);
     }
 
     #[test]
@@ -707,7 +690,7 @@ mod tests {
             depth: 0,
         };
         let absolute = vertex.absolute_height(85.0);
-        assert_eq!(absolute, 100.0);
+        assert_eq!(absolute, 15.0);
     }
 
     #[test]

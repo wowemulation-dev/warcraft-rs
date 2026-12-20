@@ -820,3 +820,68 @@ fn test_real_adt_root_conversions() {
         eprintln!("no real ADT fixtures present under {}", dir.display());
     }
 }
+
+#[test]
+fn test_real_mh2o_planar_vertex_data_is_sane() {
+    use wow_adt::chunks::mh2o::VertexDataArray;
+
+    let mut checked = 0usize;
+    for name in [
+        "cataclysm/Azeroth_29_30.adt",
+        "cataclysm/Azeroth_30_30.adt",
+        "mop/Azeroth_30_30.adt",
+    ] {
+        let path = test_data_dir().join(name);
+        if !path.exists() {
+            continue;
+        }
+        let data = fs::read(&path).expect("read split ADT fixture");
+        let root = parse(&data);
+        let water = root
+            .water_data
+            .unwrap_or_else(|| panic!("{name}: missing MH2O"));
+        for entry in &water.entries {
+            for vertex_data in entry.vertex_data.iter().flatten() {
+                match vertex_data {
+                    VertexDataArray::HeightDepth(grid) => {
+                        for vertex in grid.iter().flatten() {
+                            assert!(
+                                vertex.height.is_finite() && vertex.height.abs() < 10_000.0,
+                                "{name}: invalid HeightDepth height {}",
+                                vertex.height
+                            );
+                            checked += 1;
+                        }
+                    }
+                    VertexDataArray::HeightUv(grid) => {
+                        for vertex in grid.iter().flatten() {
+                            assert!(
+                                vertex.height.is_finite() && vertex.height.abs() < 10_000.0,
+                                "{name}: invalid HeightUv height {}",
+                                vertex.height
+                            );
+                            checked += 1;
+                        }
+                    }
+                    VertexDataArray::DepthOnly(grid) => {
+                        for vertex in grid.iter().flatten() {
+                            let _ = vertex.depth;
+                            checked += 1;
+                        }
+                    }
+                    VertexDataArray::HeightUvDepth(grid) => {
+                        for vertex in grid.iter().flatten() {
+                            assert!(
+                                vertex.height.is_finite() && vertex.height.abs() < 10_000.0,
+                                "{name}: invalid HeightUvDepth height {}",
+                                vertex.height
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no MH2O planar vertex entries found");
+}

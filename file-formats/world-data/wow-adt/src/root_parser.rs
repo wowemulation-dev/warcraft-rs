@@ -528,83 +528,133 @@ fn parse_mh2o_chunk<R: Read + Seek>(
             };
             exists_bitmaps.push(exists_bitmap);
 
-            let vdata =
-                if instance.offset_vertex_data != 0 && instance.offset_vertex_data < chunk_size {
-                    let vertex_offset = u64::from(instance.offset_vertex_data);
-                    reader.seek(SeekFrom::Start(data_start + vertex_offset))?;
+            let vdata = if instance.offset_vertex_data != 0
+                && instance.offset_vertex_data < chunk_size
+            {
+                let vertex_offset = u64::from(instance.offset_vertex_data);
+                reader.seek(SeekFrom::Start(data_start + vertex_offset))?;
 
-                    let vertex_count = instance.vertex_count();
-                    let next_offset = data_offsets
-                        .iter()
-                        .copied()
-                        .find(|&offset| offset > vertex_offset)
-                        .unwrap_or(u64::from(chunk_size));
-                    let available = next_offset.saturating_sub(vertex_offset) as usize;
-                    let bytes_per_vertex =
-                        if vertex_count > 0 && available.is_multiple_of(vertex_count) {
-                            Some(available / vertex_count)
-                        } else {
-                            None
-                        };
-                    let lvf = instance.resolve_lvf(bytes_per_vertex);
-                    let (x_offset, y_offset, width, height) = instance.effective_dimensions();
-                    let x_end = ((x_offset + width) as usize).min(8);
-                    let y_end = ((y_offset + height) as usize).min(8);
-
-                    match lvf {
-                        Some(crate::chunks::mh2o::LiquidVertexFormat::HeightDepth) => {
-                            let mut grid: [Option<HeightDepthVertex>; 81] = [None; 81];
-                            for z in y_offset as usize..=y_end {
-                                for x in x_offset as usize..=x_end {
-                                    match HeightDepthVertex::read_le(reader) {
-                                        Ok(v) => grid[z * 9 + x] = Some(v),
-                                        Err(_) => return Ok(None),
-                                    }
-                                }
-                            }
-                            Some(VertexDataArray::HeightDepth(Box::new(grid)))
-                        }
-                        Some(crate::chunks::mh2o::LiquidVertexFormat::HeightUv) => {
-                            let mut grid: [Option<HeightUvVertex>; 81] = [None; 81];
-                            for z in y_offset as usize..=y_end {
-                                for x in x_offset as usize..=x_end {
-                                    match HeightUvVertex::read_le(reader) {
-                                        Ok(v) => grid[z * 9 + x] = Some(v),
-                                        Err(_) => return Ok(None),
-                                    }
-                                }
-                            }
-                            Some(VertexDataArray::HeightUv(Box::new(grid)))
-                        }
-                        Some(crate::chunks::mh2o::LiquidVertexFormat::DepthOnly) => {
-                            let mut grid: [Option<DepthOnlyVertex>; 81] = [None; 81];
-                            for z in y_offset as usize..=y_end {
-                                for x in x_offset as usize..=x_end {
-                                    match DepthOnlyVertex::read_le(reader) {
-                                        Ok(v) => grid[z * 9 + x] = Some(v),
-                                        Err(_) => return Ok(None),
-                                    }
-                                }
-                            }
-                            Some(VertexDataArray::DepthOnly(Box::new(grid)))
-                        }
-                        Some(crate::chunks::mh2o::LiquidVertexFormat::HeightUvDepth) => {
-                            let mut grid: [Option<HeightUvDepthVertex>; 81] = [None; 81];
-                            for z in y_offset as usize..=y_end {
-                                for x in x_offset as usize..=x_end {
-                                    match HeightUvDepthVertex::read_le(reader) {
-                                        Ok(v) => grid[z * 9 + x] = Some(v),
-                                        Err(_) => return Ok(None),
-                                    }
-                                }
-                            }
-                            Some(VertexDataArray::HeightUvDepth(Box::new(grid)))
-                        }
-                        None => None,
-                    }
+                let vertex_count = instance.vertex_count();
+                let next_offset = data_offsets
+                    .iter()
+                    .copied()
+                    .find(|&offset| offset > vertex_offset)
+                    .unwrap_or(u64::from(chunk_size));
+                let available = next_offset.saturating_sub(vertex_offset) as usize;
+                let bytes_per_vertex = if vertex_count > 0 && available.is_multiple_of(vertex_count)
+                {
+                    Some(available / vertex_count)
                 } else {
                     None
                 };
+                let lvf = instance.resolve_lvf(bytes_per_vertex);
+                let required = lvf.map(|format| vertex_count * format.bytes_per_vertex());
+                let (x_offset, y_offset, width, height) = instance.effective_dimensions();
+
+                if required.is_some_and(|needed| available < needed) {
+                    None
+                } else {
+                    (|| -> Option<VertexDataArray> {
+                        let mut grid_indices = Vec::with_capacity(vertex_count);
+                        for gy in 0..=height as usize {
+                            for gx in 0..=width as usize {
+                                let x = x_offset as usize + gx;
+                                let y = y_offset as usize + gy;
+                                if x <= 8 && y <= 8 {
+                                    grid_indices.push(Some(y * 9 + x));
+                                } else {
+                                    grid_indices.push(None);
+                                }
+                            }
+                        }
+
+                        match lvf? {
+                            crate::chunks::mh2o::LiquidVertexFormat::HeightDepth => {
+                                // Case 0 is planar: float heightmap[] followed by u8 depthmap[].
+                                let mut heights = Vec::with_capacity(vertex_count);
+                                for _ in 0..vertex_count {
+                                    heights.push(f32::read_le(reader).ok()?);
+                                }
+                                let mut depths = vec![0u8; vertex_count];
+                                reader.read_exact(&mut depths).ok()?;
+                                let mut grid = [None; 81];
+                                for (i, slot) in grid_indices.iter().enumerate() {
+                                    if let Some(index) = *slot {
+                                        grid[index] = Some(HeightDepthVertex {
+                                            height: heights[i],
+                                            depth: depths[i],
+                                        });
+                                    }
+                                }
+                                Some(VertexDataArray::HeightDepth(Box::new(grid)))
+                            }
+                            crate::chunks::mh2o::LiquidVertexFormat::HeightUv => {
+                                // Case 1 is planar: float heightmap[] followed by uv_map_entry uvmap[].
+                                let mut heights = Vec::with_capacity(vertex_count);
+                                for _ in 0..vertex_count {
+                                    heights.push(f32::read_le(reader).ok()?);
+                                }
+                                let mut uvs = Vec::with_capacity(vertex_count);
+                                for _ in 0..vertex_count {
+                                    uvs.push(
+                                        crate::chunks::mh2o::UvMapEntry::read_le(reader).ok()?,
+                                    );
+                                }
+                                let mut grid = [None; 81];
+                                for (i, slot) in grid_indices.iter().enumerate() {
+                                    if let Some(index) = *slot {
+                                        grid[index] = Some(HeightUvVertex {
+                                            height: heights[i],
+                                            uv: uvs[i],
+                                        });
+                                    }
+                                }
+                                Some(VertexDataArray::HeightUv(Box::new(grid)))
+                            }
+                            crate::chunks::mh2o::LiquidVertexFormat::DepthOnly => {
+                                // Case 2 contains only the depthmap and always has height 0.0.
+                                let mut depths = vec![0u8; vertex_count];
+                                reader.read_exact(&mut depths).ok()?;
+                                let mut grid = [None; 81];
+                                for (i, slot) in grid_indices.iter().enumerate() {
+                                    if let Some(index) = *slot {
+                                        grid[index] = Some(DepthOnlyVertex { depth: depths[i] });
+                                    }
+                                }
+                                Some(VertexDataArray::DepthOnly(Box::new(grid)))
+                            }
+                            crate::chunks::mh2o::LiquidVertexFormat::HeightUvDepth => {
+                                // Case 3 is planar: heightmap[], uvmap[], then depthmap[].
+                                let mut heights = Vec::with_capacity(vertex_count);
+                                for _ in 0..vertex_count {
+                                    heights.push(f32::read_le(reader).ok()?);
+                                }
+                                let mut uvs = Vec::with_capacity(vertex_count);
+                                for _ in 0..vertex_count {
+                                    uvs.push(
+                                        crate::chunks::mh2o::UvMapEntry::read_le(reader).ok()?,
+                                    );
+                                }
+                                let mut depths = vec![0u8; vertex_count];
+                                reader.read_exact(&mut depths).ok()?;
+                                let mut grid = [None; 81];
+                                for (i, slot) in grid_indices.iter().enumerate() {
+                                    if let Some(index) = *slot {
+                                        grid[index] = Some(HeightUvDepthVertex {
+                                            height: heights[i],
+                                            uv: uvs[i],
+                                            depth: depths[i],
+                                        });
+                                    }
+                                }
+                                Some(VertexDataArray::HeightUvDepth(Box::new(grid)))
+                            }
+                        }
+                    })()
+                }
+            } else {
+                None
+            };
             vertex_data.push(vdata);
         }
 
