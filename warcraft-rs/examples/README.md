@@ -22,15 +22,18 @@ sibling groups) or explicit group files. Run with `--out <dir> <root-or-group.wm
 ### adt_render.rs
 
 Renders ADT terrain with BLP textures, mipmaps, MCAL layer blending, MCNR
-normals, MCCV vertex colors, MCSH shadows, terrain holes, and MCLQ/MH2O liquid
-surfaces to oblique and north-up top-down PNG views. Loads split Cataclysm+
-companions automatically. Textures are read from one or more MPQ archives.
+normals, MCCV vertex colors, MCLV baked vertex lighting, MCSH shadows, terrain
+holes, and typed MCLQ/MH2O liquid surfaces (water, ocean, magma, slime) to
+oblique and north-up top-down PNG views. Loads split Cataclysm+ companions automatically. Textures are read from
+one or more MPQ archives.
 
 ```bash
 cargo run -p warcraft-rs --example adt_render --     --out OUT_DIR --mpq data/texture.MPQ --mpq data/common.MPQ world.adt
 ```
 
-Use `--untextured` for fallback layer colors, `--width`/`--height` to choose
+Use `--untextured` for fallback layer colors, `--mesh-only` for neutral shaded
+terrain geometry without textures, models, or liquids, `--no-models` to skip
+placed M2/WMO models, `--width`/`--height` to choose
 render size, `--uv-repeat` (default 8, matching terrain shader tiling),
 `--z-scale` for vertical exaggeration, and `--time` to sample MCLY animated
 layer offsets.
