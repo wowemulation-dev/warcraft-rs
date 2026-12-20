@@ -57,6 +57,7 @@
 # Architecture
 
 - [CLI Structure](architecture/cli-structure.md)
+- [Round-Trip and Write Contracts](architecture/roundtrip-contracts.md)
 
 # Resources
 
