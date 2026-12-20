@@ -290,7 +290,7 @@ impl McnkChunk {
         // MCAL and MCSH use size from MCNK header, not from subchunk header
         // Some early Vanilla files have corrupted size values in subchunk headers
         let alpha = if header.has_alpha() {
-            let data = read_known_subchunk(
+            let (chunk_header, data) = read_known_subchunk_raw(
                 reader,
                 mcnk_start_offset,
                 mcnk_size,
@@ -298,7 +298,9 @@ impl McnkChunk {
                 &header,
                 "MCAL",
             )?;
-            Some(McalChunk::read_le(&mut std::io::Cursor::new(data))?)
+            let mut mcal = McalChunk::read_le(&mut std::io::Cursor::new(data))?;
+            mcal.declared_size = Some(chunk_header.size);
+            Some(mcal)
         } else {
             None
         };

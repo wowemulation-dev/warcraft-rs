@@ -34,20 +34,24 @@ fn debug_eq<T: std::fmt::Debug>(label: &str, a: &T, b: &T) {
     assert_eq!(a, b, "mismatch in {label}");
 }
 
+fn assert_alpha_eq(
+    label: &str,
+    a: &Option<wow_adt::chunks::McalChunk>,
+    b: &Option<wow_adt::chunks::McalChunk>,
+) {
+    match (a, b) {
+        (None, None) => {}
+        (Some(a), Some(b)) => assert_eq!(a.data, b.data, "{label}"),
+        _ => panic!("{label}: MCAL presence changed"),
+    }
+}
+
 fn assert_mcnk_eq(a: &McnkChunk, b: &McnkChunk) {
     let ah = &a.header;
     let bh = &b.header;
-    // Early Vanilla files can contain MCSH without setting the has_mcsh bit.
-    // The writer canonicalizes the presence bits for emitted MCSH/MCCV chunks;
-    // all other flag bits must round-trip unchanged.
-    let mut expected_flags = ah.flags.value & !(0x01 | 0x40);
-    if a.shadow.is_some() {
-        expected_flags |= 0x01;
-    }
-    if a.vertex_colors.is_some() {
-        expected_flags |= 0x40;
-    }
-    assert_eq!(expected_flags, bh.flags.value, "MCNK flags");
+    // MCNK flags must round-trip verbatim, including historical presence bits
+    // that do not map to a currently parsed chunk.
+    assert_eq!(ah.flags.value, bh.flags.value, "MCNK flags");
     assert_eq!(ah.index_x, bh.index_x, "MCNK index_x");
     assert_eq!(ah.index_y, bh.index_y, "MCNK index_y");
     assert_eq!(ah.n_layers, bh.n_layers, "MCNK n_layers");
@@ -72,7 +76,7 @@ fn assert_mcnk_eq(a: &McnkChunk, b: &McnkChunk) {
     debug_eq("MCNK refs", &a.refs, &b.refs);
     debug_eq("MCNK doodad_refs", &a.doodad_refs, &b.doodad_refs);
     debug_eq("MCNK wmo_refs", &a.wmo_refs, &b.wmo_refs);
-    debug_eq("MCNK alpha", &a.alpha, &b.alpha);
+    assert_alpha_eq("MCNK alpha", &a.alpha, &b.alpha);
     debug_eq("MCNK shadow", &a.shadow, &b.shadow);
     debug_eq("MCNK vertex_colors", &a.vertex_colors, &b.vertex_colors);
     debug_eq(
@@ -423,6 +427,56 @@ fn test_real_mop_split_roundtrip() {
 }
 
 #[test]
+fn test_real_root_byte_identical_roundtrip() {
+    let root_dir = test_data_dir();
+    let mut tested = 0usize;
+    for version_dir in ["vanilla", "tbc", "wotlk", "cataclysm", "mop"] {
+        let dir = root_dir.join(version_dir);
+        if !dir.exists() {
+            continue;
+        }
+        let mut roots: Vec<_> = fs::read_dir(&dir)
+            .expect("read ADT fixture dir")
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.ends_with(".adt")
+                    && !name.contains("_tex")
+                    && !name.contains("_obj")
+                    && !name.contains("_lod")
+            })
+            .collect();
+        roots.sort();
+        for path in roots {
+            let data = fs::read(&path).unwrap();
+            let Ok(discovery) = discover_chunks(&mut Cursor::new(&data)) else {
+                continue;
+            };
+            if !discovery.has_chunk(wow_adt::ChunkId::MHDR)
+                || !discovery.has_chunk(wow_adt::ChunkId::MCNK)
+            {
+                continue;
+            }
+            let original = parse(&data);
+            let built = AdtBuilder::from_parsed(original)
+                .build()
+                .unwrap_or_else(|e| panic!("build {}: {e}", path.display()));
+            let bytes = built
+                .to_bytes()
+                .unwrap_or_else(|e| panic!("serialize {}: {e}", path.display()));
+            assert_eq!(
+                data,
+                bytes,
+                "root write is not byte-identical for {}",
+                path.display()
+            );
+            tested += 1;
+        }
+    }
+    assert!(tested >= 20, "expected root ADT fixtures across clients");
+}
+
+#[test]
 fn test_real_split_sets_preserve_all_components() {
     let root_dir = test_data_dir();
     let mut tested = 0usize;
@@ -468,25 +522,57 @@ fn test_real_split_sets_preserve_all_components() {
             let reparsed_root = parse(&files.root);
             assert_adt_eq(&set.root, &reparsed_root);
 
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let original_root = fs::read(&path).unwrap();
+            assert_eq!(
+                files.root,
+                original_root,
+                "{} root write is not byte-identical",
+                path.display()
+            );
             if let (Some(original), Some(bytes)) = (&set.texture, &files.texture) {
+                assert_eq!(
+                    bytes,
+                    &fs::read(path.parent().unwrap().join(format!("{stem}_tex0.adt"))).unwrap(),
+                    "{} tex0 write is not byte-identical",
+                    path.display()
+                );
                 let ParsedAdt::Tex0(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
                     panic!("{} tex0 did not reparse", path.display());
                 };
                 assert_tex_eq(original, &reparsed);
             }
             if let (Some(original), Some(bytes)) = (&set.texture_lod1, &files.texture_lod1) {
+                assert_eq!(
+                    bytes,
+                    &fs::read(path.parent().unwrap().join(format!("{stem}_tex1.adt"))).unwrap(),
+                    "{} tex1 write is not byte-identical",
+                    path.display()
+                );
                 let ParsedAdt::Tex1(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
                     panic!("{} tex1 did not reparse", path.display());
                 };
                 assert_tex_eq(original, &reparsed);
             }
             if let (Some(original), Some(bytes)) = (&set.object, &files.object) {
+                assert_eq!(
+                    bytes,
+                    &fs::read(path.parent().unwrap().join(format!("{stem}_obj0.adt"))).unwrap(),
+                    "{} obj0 write is not byte-identical",
+                    path.display()
+                );
                 let ParsedAdt::Obj0(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
                     panic!("{} obj0 did not reparse", path.display());
                 };
                 assert_obj_eq(original, &reparsed);
             }
             if let (Some(original), Some(bytes)) = (&set.object_lod1, &files.object_lod1) {
+                assert_eq!(
+                    bytes,
+                    &fs::read(path.parent().unwrap().join(format!("{stem}_obj1.adt"))).unwrap(),
+                    "{} obj1 write is not byte-identical",
+                    path.display()
+                );
                 let ParsedAdt::Obj1(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
                     panic!("{} obj1 did not reparse", path.display());
                 };
@@ -635,7 +721,7 @@ fn assert_adt_conversion_eq(
             canonical_refs(b),
             "{label}: mcnk {i} refs"
         );
-        debug_eq(&format!("{label}: mcnk {i} alpha"), &a.alpha, &b.alpha);
+        assert_alpha_eq(&format!("{label}: mcnk {i} alpha"), &a.alpha, &b.alpha);
         debug_eq(&format!("{label}: mcnk {i} shadow"), &a.shadow, &b.shadow);
         debug_eq(
             &format!("{label}: mcnk {i} vertex_colors"),

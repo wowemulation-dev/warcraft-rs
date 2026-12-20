@@ -100,6 +100,12 @@ pub struct AdtBuilder {
 
     /// Serialize as a Cataclysm+ split root (no MCIN/MTEX/object chunks).
     split_root: bool,
+
+    /// Whether a WotLK+ root should emit an MTXF chunk.
+    emit_mtxf: bool,
+
+    /// Preserve parsed MCNK header layout/presence fields on same-version rewrites.
+    preserve_mcnk_layout: bool,
 }
 
 impl AdtBuilder {
@@ -132,6 +138,8 @@ impl AdtBuilder {
             blend_mesh_vertices: None,
             blend_mesh_indices: None,
             split_root: false,
+            emit_mtxf: true,
+            preserve_mcnk_layout: false,
         }
     }
 
@@ -625,6 +633,7 @@ impl AdtBuilder {
     pub fn from_parsed(root: crate::api::RootAdt) -> Self {
         // Cataclysm+ split root files have no MCIN or root-level MTEX.
         let split_root = root.mcin.entries.is_empty();
+        let emit_mtxf = root.texture_flags.is_some();
         Self {
             version: root.version,
             textures: root.textures,
@@ -643,6 +652,8 @@ impl AdtBuilder {
             blend_mesh_vertices: root.blend_mesh_vertices,
             blend_mesh_indices: root.blend_mesh_indices,
             split_root,
+            emit_mtxf,
+            preserve_mcnk_layout: true,
         }
     }
 
@@ -747,6 +758,8 @@ impl AdtBuilder {
             self.blend_mesh_vertices,
             self.blend_mesh_indices,
             self.split_root,
+            self.emit_mtxf,
+            self.preserve_mcnk_layout,
         ))
     }
 }

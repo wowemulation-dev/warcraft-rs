@@ -363,12 +363,22 @@ impl AlphaMap {
 pub struct McalChunk {
     /// Raw alpha map data (contains all layer alpha maps)
     pub data: Vec<u8>,
+
+    /// Original MCAL subchunk header size, when parsed.
+    ///
+    /// Some WotLK files store zero or stale values here while the MCNK
+    /// `size_alpha` field remains authoritative. Preserve the original header
+    /// value so no-edit round-trips stay byte-identical.
+    pub declared_size: Option<u32>,
 }
 
 impl McalChunk {
     /// Create from raw data.
     pub fn new(data: Vec<u8>) -> Self {
-        Self { data }
+        Self {
+            data,
+            declared_size: None,
+        }
     }
 
     /// Extract alpha map for a specific layer.
@@ -417,7 +427,10 @@ impl BinRead for McalChunk {
     ) -> binrw::BinResult<Self> {
         let mut data = Vec::new();
         reader.read_to_end(&mut data)?;
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            declared_size: None,
+        })
     }
 }
 

@@ -103,6 +103,10 @@ pub struct BuiltAdt {
 
     /// Whether an MTXF chunk should be emitted (including an empty default).
     emit_mtxf: bool,
+
+    /// Preserve historical parsed MCNK header layout/presence fields on
+    /// same-version rewrites instead of canonicalizing them.
+    preserve_mcnk_layout: bool,
 }
 
 impl BuiltAdt {
@@ -129,6 +133,8 @@ impl BuiltAdt {
         blend_mesh_vertices: Option<MbnvChunk>,
         blend_mesh_indices: Option<MbmiChunk>,
         split_root: bool,
+        emit_mtxf: bool,
+        preserve_mcnk_layout: bool,
     ) -> Self {
         Self {
             version,
@@ -148,7 +154,8 @@ impl BuiltAdt {
             blend_mesh_vertices,
             blend_mesh_indices,
             split_root,
-            emit_mtxf: true,
+            emit_mtxf,
+            preserve_mcnk_layout,
         }
     }
 
@@ -324,6 +331,7 @@ impl BuiltAdt {
             blend_mesh_indices,
             split_root,
             emit_mtxf,
+            preserve_mcnk_layout: source_version == version,
         }
     }
 
@@ -397,6 +405,10 @@ impl BuiltAdt {
     #[must_use]
     pub(crate) fn emit_mtxf(&self) -> bool {
         self.emit_mtxf
+    }
+
+    pub(crate) fn preserve_mcnk_layout(&self) -> bool {
+        self.preserve_mcnk_layout
     }
 
     /// Get texture amplifier (if present).
@@ -638,6 +650,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            true,
             false,
         )
     }

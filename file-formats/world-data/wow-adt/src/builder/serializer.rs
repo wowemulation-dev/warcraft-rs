@@ -14,7 +14,9 @@ use binrw::BinWrite;
 use crate::chunks::mcnk::{
     MccvChunk, MclyChunk, MclyLayer, McnkChunk, McnkFlags, McnkHeader, McnrChunk, McvtChunk,
 };
-use crate::chunks::mh2o::{Mh2oChunk, Mh2oHeader};
+use crate::chunks::mh2o::Mh2oChunk;
+#[cfg(test)]
+use crate::chunks::mh2o::Mh2oHeader;
 use crate::chunks::{
     McinChunk, McinEntry, MddfChunk, MhdrChunk, MmdxChunk, MmidChunk, ModfChunk, MtexChunk,
     MverChunk, MwidChunk, MwmoChunk,
@@ -119,13 +121,7 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
     let modf = create_modf_chunk(adt.wmo_placements());
     write_chunk(writer, ChunkId::MODF, &modf)?;
 
-    // 11. Write MFBO chunk (if present, TBC+)
-    if let Some(mfbo) = adt.flight_bounds() {
-        chunk_positions.mfbo = Some(writer.stream_position()?);
-        write_chunk(writer, ChunkId::MFBO, mfbo)?;
-    }
-
-    // 12. Write MH2O chunk (if present, WotLK+)
+    // 11. Write MH2O chunk (if present, WotLK+)
     if let Some(mh2o) = adt.water_data() {
         chunk_positions.mh2o = Some(writer.stream_position()?);
         write_mh2o_chunk(writer, mh2o)?;
@@ -203,7 +199,13 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
         // Write user-provided MCNK chunks
         for mcnk in adt.mcnk_chunks() {
             let mcnk_start = writer.stream_position()?;
-            write_mcnk_chunk(writer, mcnk, adt.version(), false)?;
+            write_mcnk_chunk(
+                writer,
+                mcnk,
+                adt.version(),
+                false,
+                adt.preserve_mcnk_layout(),
+            )?;
             let mcnk_end = writer.stream_position()?;
             let mcnk_size = (mcnk_end - mcnk_start - 8) as u32;
             chunk_positions.mcnk_entries.push((mcnk_start, mcnk_size));
@@ -213,6 +215,12 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
         while chunk_positions.mcnk_entries.len() < 256 {
             chunk_positions.mcnk_entries.push((0, 0));
         }
+    }
+
+    // MFBO follows the MCNK chunks in real TBC/WotLK files.
+    if let Some(mfbo) = adt.flight_bounds() {
+        chunk_positions.mfbo = Some(writer.stream_position()?);
+        write_chunk(writer, ChunkId::MFBO, mfbo)?;
     }
 
     // PASS 2: Update offset tables
@@ -269,7 +277,13 @@ fn serialize_split_root_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut 
         }
     } else {
         for mcnk in adt.mcnk_chunks() {
-            write_mcnk_chunk(writer, mcnk, adt.version(), true)?;
+            write_mcnk_chunk(
+                writer,
+                mcnk,
+                adt.version(),
+                true,
+                adt.preserve_mcnk_layout(),
+            )?;
         }
     }
 
@@ -485,8 +499,9 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
 fn write_mcnk_chunk<W: Write + Seek>(
     writer: &mut W,
     mcnk: &McnkChunk,
-    _version: crate::AdtVersion,
+    version: crate::AdtVersion,
     split_root: bool,
+    preserve_layout: bool,
 ) -> Result<()> {
     let mcnk_start = writer.stream_position()?;
 
@@ -498,24 +513,28 @@ fn write_mcnk_chunk<W: Write + Seek>(
     // Track offsets for header
     let mut header = mcnk.header.clone();
 
-    // Clear all optional chunk offsets - they'll be set if chunks are actually written
-    // This prevents stale offsets from the original header pointing to invalid locations
-    header.ofs_layer = 0;
-    header.n_layers = 0;
-    header.ofs_refs = 0;
-    header.ofs_alpha = 0;
-    header.size_alpha = 0;
-    header.ofs_shadow = 0;
-    header.size_shadow = 0;
-    header.ofs_liquid = 0;
-    header.size_liquid = 0;
-    header.ofs_mccv = 0;
-    header.ofs_mclv = 0;
-    header.ofs_snd_emitters = 0;
-    header.n_snd_emitters = 0;
+    if preserve_layout {
+        // Preserve original optional offsets/flags for fields whose chunk is
+        // absent: real client files often carry stale nonzero offsets or
+        // zero-sized markers that must round-trip verbatim.
+    } else {
+        // Canonicalize optional fields for new files and cross-version conversions.
+        header.ofs_layer = 0;
+        header.n_layers = 0;
+        header.ofs_refs = 0;
+        header.ofs_alpha = 0;
+        header.size_alpha = 0;
+        header.ofs_shadow = 0;
+        header.size_shadow = 0;
+        header.ofs_liquid = 0;
+        header.size_liquid = 0;
+        header.ofs_mccv = 0;
+        header.ofs_mclv = 0;
+        header.ofs_snd_emitters = 0;
+        header.n_snd_emitters = 0;
+        header.flags.value &= !(0x01 | 0x40);
+    }
     header.multipurpose_field = [0u8; 8]; // ofs_height and ofs_normal will be set when written
-    // Rebuild content-presence flags from the chunks actually emitted.
-    header.flags.value &= !(0x01 | 0x40);
     if split_root {
         // In Cataclysm+ split roots the texture and object subchunks live in
         // _tex0/_obj0; keep the root MCNK header focused on terrain.
@@ -541,16 +560,40 @@ fn write_mcnk_chunk<W: Write + Seek>(
         }
     }
 
-    // Write MCNR (normals) if present
+    // Write MCCV and MCLV before MCNR to match real client chunk order.
+    if let Some(mccv) = &mcnk.vertex_colors {
+        if !preserve_layout {
+            header.flags.value |= 0x40;
+        }
+        header.ofs_mccv = (writer.stream_position()? - mcnk_start) as u32;
+        // Write manually due to Vec serialization issues
+        writer.write_all(&ChunkId::MCCV.0)?;
+        let data_size = (mccv.colors.len() * 4) as u32; // 4 bytes per BGRA color
+        writer.write_all(&data_size.to_le_bytes())?;
+        for color in &mccv.colors {
+            writer.write_all(&[color.b, color.g, color.r, color.a])?;
+        }
+    }
+
+    if let Some(mclv) = &mcnk.vertex_lighting {
+        header.ofs_mclv = (writer.stream_position()? - mcnk_start) as u32;
+        write_chunk(writer, ChunkId::MCLV, mclv)?;
+    }
+
+    // Write MCNR (normals) if present. Cataclysm+ counts the 13 padding bytes
+    // inside the chunk size; earlier clients keep the chunk size at 435 and
+    // store the padding after the chunk.
     if let Some(mcnr) = &mcnk.normals {
         let offset = (writer.stream_position()? - mcnk_start) as u32;
         // Update last 4 bytes of multipurpose_field with ofs_normal
         header.multipurpose_field[4..8].copy_from_slice(&offset.to_le_bytes());
         // Write manually due to Vec serialization issues
         let mcnr_padding: &[u8] = &mcnr.padding;
+        let padding_in_size = version >= crate::AdtVersion::Cataclysm;
         writer.write_all(&ChunkId::MCNR.0)?;
-        let data_size = (mcnr.normals.len() * 3 + mcnr_padding.len()) as u32;
-        writer.write_all(&data_size.to_le_bytes())?;
+        let declared_size =
+            mcnr.normals.len() * 3 + usize::from(padding_in_size) * mcnr_padding.len();
+        writer.write_all(&(declared_size as u32).to_le_bytes())?;
         for normal in &mcnr.normals {
             writer.write_all(&[normal.x as u8, normal.z as u8, normal.y as u8])?;
         }
@@ -571,24 +614,36 @@ fn write_mcnk_chunk<W: Write + Seek>(
             write_chunk(writer, ChunkId::MCRF, mcrf)?;
         }
 
-        // Write MCAL (alpha maps) if present. size_alpha includes the 8-byte
-        // MCAL chunk header in real files.
-        if let Some(mcal) = &mcnk.alpha {
-            header.ofs_alpha = (writer.stream_position()? - mcnk_start) as u32;
-            let alpha_start = writer.stream_position()?;
-            write_chunk(writer, ChunkId::MCAL, mcal)?;
-            let alpha_end = writer.stream_position()?;
-            header.size_alpha = (alpha_end - alpha_start) as u32;
-        }
-
-        // Write MCSH (shadow map) if present
+        // Write MCSH (shadow map) before MCAL to match real client order.
         if let Some(mcsh) = &mcnk.shadow {
-            header.flags.value |= 0x01;
+            if !preserve_layout {
+                header.flags.value |= 0x01;
+            }
             header.ofs_shadow = (writer.stream_position()? - mcnk_start) as u32;
             let shadow_start = writer.stream_position()?;
             write_chunk(writer, ChunkId::MCSH, mcsh)?;
             let shadow_end = writer.stream_position()?;
             header.size_shadow = (shadow_end - shadow_start - 8) as u32;
+        }
+
+        // Write MCAL (alpha maps) if present. In WotLK client files the MCAL
+        // subchunk header size is commonly stored as zero while MCNK
+        // size_alpha remains authoritative (including the 8-byte header).
+        if let Some(mcal) = &mcnk.alpha {
+            header.ofs_alpha = (writer.stream_position()? - mcnk_start) as u32;
+            let alpha_start = writer.stream_position()?;
+            let declared_size = if let Some(declared) = mcal.declared_size {
+                declared
+            } else if version == crate::AdtVersion::WotLK {
+                0
+            } else {
+                mcal.data.len() as u32
+            };
+            writer.write_all(&ChunkId::MCAL.0)?;
+            writer.write_all(&declared_size.to_le_bytes())?;
+            writer.write_all(&mcal.data)?;
+            let alpha_end = writer.stream_position()?;
+            header.size_alpha = (alpha_end - alpha_start) as u32;
         }
     }
 
@@ -609,17 +664,21 @@ fn write_mcnk_chunk<W: Write + Seek>(
         header.size_liquid = (liquid_end - liquid_start) as u32;
     }
 
-    // Write MCCV (vertex colors) if present
-    if let Some(mccv) = &mcnk.vertex_colors {
-        header.flags.value |= 0x40;
-        header.ofs_mccv = (writer.stream_position()? - mcnk_start) as u32;
-        // Write manually due to Vec serialization issues
-        writer.write_all(&ChunkId::MCCV.0)?;
-        let data_size = (mccv.colors.len() * 4) as u32; // 4 bytes per BGRA color
-        writer.write_all(&data_size.to_le_bytes())?;
-        for color in &mccv.colors {
-            writer.write_all(&[color.b, color.g, color.r, color.a])?;
+    // Write preserved extra subchunks before MCSE to keep legacy empty
+    // MCLQ markers ahead of empty MCSE markers as in real Vanilla/TBC files.
+    for (id, data) in &mcnk.extra_subchunks {
+        if *id == ChunkId::MCLQ {
+            header.ofs_liquid = (writer.stream_position()? - mcnk_start) as u32;
+            header.size_liquid = (8 + data.len()) as u32;
+            // Legacy MCLQ chunk header size is historically zero.
+            writer.write_all(&id.0)?;
+            writer.write_all(&0u32.to_le_bytes())?;
+            writer.write_all(data)?;
+            continue;
         }
+        writer.write_all(&id.0)?;
+        writer.write_all(&(data.len() as u32).to_le_bytes())?;
+        writer.write_all(data)?;
     }
 
     // Write MCSE (sound emitters) if present
@@ -627,12 +686,6 @@ fn write_mcnk_chunk<W: Write + Seek>(
         header.ofs_snd_emitters = (writer.stream_position()? - mcnk_start) as u32;
         header.n_snd_emitters = mcse.emitters.len() as u32;
         write_chunk(writer, ChunkId::MCSE, mcse)?;
-    }
-
-    // Write MCLV (vertex lighting, Cataclysm+) if present
-    if let Some(mclv) = &mcnk.vertex_lighting {
-        header.ofs_mclv = (writer.stream_position()? - mcnk_start) as u32;
-        write_chunk(writer, ChunkId::MCLV, mclv)?;
     }
 
     if !split_root {
@@ -671,22 +724,6 @@ fn write_mcnk_chunk<W: Write + Seek>(
     if let Some(mcbb) = &mcnk.blend_batches {
         // MCBB has no dedicated header offset field (parsed via chunk discovery)
         write_chunk(writer, ChunkId::MCBB, mcbb)?;
-    }
-
-    // Write preserved unknown subchunks verbatim.
-    for (id, data) in &mcnk.extra_subchunks {
-        if *id == ChunkId::MCLQ {
-            header.ofs_liquid = (writer.stream_position()? - mcnk_start) as u32;
-            header.size_liquid = (8 + data.len()) as u32;
-            // Legacy MCLQ chunk header size is historically zero.
-            writer.write_all(&id.0)?;
-            writer.write_all(&0u32.to_le_bytes())?;
-            writer.write_all(data)?;
-            continue;
-        }
-        writer.write_all(&id.0)?;
-        writer.write_all(&(data.len() as u32).to_le_bytes())?;
-        writer.write_all(data)?;
     }
 
     // Calculate total MCNK size
@@ -854,229 +891,200 @@ where
 ///
 /// All offsets in headers are relative to the start of chunk data (after the 8-byte header).
 fn write_mh2o_chunk<W: Write + Seek>(writer: &mut W, mh2o: &Mh2oChunk) -> Result<()> {
+    use crate::chunks::mh2o::{Mh2oInstance, VertexDataArray};
     use binrw::BinWrite;
 
-    // Write chunk magic
     writer.write_all(&ChunkId::MH2O.0)?;
-
-    // Placeholder for chunk size
     let size_pos = writer.stream_position()?;
     writer.write_all(&[0u8; 4])?;
-
-    // Data start position (after 8-byte chunk header)
     let data_start = writer.stream_position()?;
 
-    // Reserve space for 256 headers (will be updated later)
-    let headers_start = writer.stream_position()?;
-    const HEADER_SIZE: usize = 12; // sizeof(Mh2oHeader)
+    const HEADER_SIZE: usize = 12;
     const HEADER_COUNT: usize = 256;
-    writer.write_all(&vec![0u8; HEADER_SIZE * HEADER_COUNT])?;
+    const ATTRIBUTES_SIZE: u64 = 16;
 
-    // Track current position for writing variable data
-    let mut current_pos = writer.stream_position()?;
-
-    // Prepare headers with calculated offsets
-    let mut final_headers = Vec::with_capacity(HEADER_COUNT);
-
+    // Real client MH2O layout:
+    //   256 headers
+    //   all Mh2oInstance records for all entries, in entry order
+    //   then per entry: attributes, exists bitmap(s), vertex data
+    let mut headers: Vec<crate::chunks::mh2o::Mh2oHeader> = Vec::with_capacity(HEADER_COUNT);
+    let mut cursor = (HEADER_SIZE * HEADER_COUNT) as u64;
     for entry in &mh2o.entries {
         let mut header = entry.header;
-
-        // Write instances if present (check instances array, not header offset)
-        if !entry.instances.is_empty() {
-            header.offset_instances = (current_pos - data_start) as u32;
-            writer.seek(SeekFrom::Start(current_pos))?;
-
-            // Clone instances so we can update offsets before writing
-            let mut instances_with_offsets = entry.instances.clone();
-
-            // Calculate vertex data and exists bitmap offsets
-            // Instances are written first, then vertex data + bitmaps for all instances
-            let instances_size = instances_with_offsets.len() * 24; // Mh2oInstance::SIZE = 24
-            let mut vertex_data_offset = current_pos - data_start + instances_size as u64;
-
-            for (idx, inst) in instances_with_offsets.iter_mut().enumerate() {
-                // Write exists bitmap if present
-                if entry
-                    .exists_bitmaps
-                    .get(idx)
-                    .and_then(|b| b.as_ref())
-                    .is_some()
-                {
-                    inst.offset_exists_bitmap = vertex_data_offset as u32;
-                    vertex_data_offset += inst.bitmap_size() as u64;
-                } else {
-                    inst.offset_exists_bitmap = 0;
-                }
-
-                // Write vertex data if present
-                if let Some(vertex_data) = entry.vertex_data.get(idx).and_then(|v| v.as_ref()) {
-                    inst.offset_vertex_data = vertex_data_offset as u32;
-                    let (_, _, width, height) = inst.effective_dimensions();
-                    let vertex_count = (width as usize + 1) * (height as usize + 1);
-                    vertex_data_offset +=
-                        (vertex_count * vertex_data.format().bytes_per_vertex()) as u64;
-                } else {
-                    inst.offset_vertex_data = 0;
-                }
-            }
-
-            // Write instances with updated offsets
-            for instance in &instances_with_offsets {
-                instance.write_le(writer).map_err(|e| {
-                    AdtError::BinrwError(format!("Failed to write MH2O instance: {e}"))
-                })?;
-            }
-
-            current_pos = writer.stream_position()?;
-
-            // Write vertex data and exists bitmaps
-            for idx in 0..entry.instances.len() {
-                // Write exists bitmap if present
-                if let Some(bitmap) = entry.exists_bitmaps.get(idx).and_then(|b| b.as_ref()) {
-                    let bytes = bitmap.to_le_bytes();
-                    let byte_count = entry.instances[idx].bitmap_size().min(bytes.len());
-                    writer.write_all(&bytes[..byte_count])?;
-                    current_pos = writer.stream_position()?;
-                }
-
-                // Write vertex data if present
-                if let Some(vertex_data) = entry.vertex_data.get(idx).and_then(|v| v.as_ref()) {
-                    use crate::chunks::mh2o::VertexDataArray;
-
-                    let instance = &entry.instances[idx];
-                    let (x_offset, y_offset, width, height) = instance.effective_dimensions();
-                    let mut indices =
-                        Vec::with_capacity((width as usize + 1) * (height as usize + 1));
-                    for gy in 0..=height as usize {
-                        for gx in 0..=width as usize {
-                            let x = x_offset as usize + gx;
-                            let y = y_offset as usize + gy;
-                            indices.push((x <= 8 && y <= 8).then_some(y * 9 + x));
-                        }
-                    }
-
-                    // MH2O vertex data is stored as planar arrays, not interleaved records:
-                    // case 0: heights[] + depths[]
-                    // case 1: heights[] + uvs[]
-                    // case 2: depths[]
-                    // case 3: heights[] + uvs[] + depths[]
-                    match vertex_data {
-                        VertexDataArray::HeightDepth(vertices) => {
-                            for index in &indices {
-                                let height = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(0.0, |v| v.height);
-                                writer.write_all(&height.to_le_bytes())?;
-                            }
-                            for index in &indices {
-                                let depth = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(0, |v| v.depth);
-                                writer.write_all(&[depth])?;
-                            }
-                        }
-                        VertexDataArray::HeightUv(vertices) => {
-                            for index in &indices {
-                                let height = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(0.0, |v| v.height);
-                                writer.write_all(&height.to_le_bytes())?;
-                            }
-                            for index in &indices {
-                                let uv = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(crate::chunks::mh2o::UvMapEntry::default(), |v| v.uv);
-                                uv.write_le(writer).map_err(|e| {
-                                    AdtError::BinrwError(format!(
-                                        "Failed to write HeightUv uv entry: {e}"
-                                    ))
-                                })?;
-                            }
-                        }
-                        VertexDataArray::DepthOnly(vertices) => {
-                            for index in &indices {
-                                let depth = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(0, |v| v.depth);
-                                writer.write_all(&[depth])?;
-                            }
-                        }
-                        VertexDataArray::HeightUvDepth(vertices) => {
-                            for index in &indices {
-                                let height = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(0.0, |v| v.height);
-                                writer.write_all(&height.to_le_bytes())?;
-                            }
-                            for index in &indices {
-                                let uv = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(crate::chunks::mh2o::UvMapEntry::default(), |v| v.uv);
-                                uv.write_le(writer).map_err(|e| {
-                                    AdtError::BinrwError(format!(
-                                        "Failed to write HeightUvDepth uv entry: {e}"
-                                    ))
-                                })?;
-                            }
-                            for index in &indices {
-                                let depth = index
-                                    .and_then(|i| vertices[i].as_ref())
-                                    .map_or(0, |v| v.depth);
-                                writer.write_all(&[depth])?;
-                            }
-                        }
-                    }
-                    current_pos = writer.stream_position()?;
-                }
-            }
-
-            header.layer_count = entry.instances.len() as u32;
-        } else {
+        header.offset_attributes = 0;
+        if entry.instances.is_empty() {
             header.offset_instances = 0;
             header.layer_count = 0;
-        }
-
-        // Write attributes if present
-        if let Some(attrs) = &entry.attributes {
-            header.offset_attributes = (current_pos - data_start) as u32;
-            writer.seek(SeekFrom::Start(current_pos))?;
-
-            attrs.write_le(writer).map_err(|e| {
-                AdtError::BinrwError(format!("Failed to write MH2O attributes: {e}"))
-            })?;
-
-            current_pos = writer.stream_position()?;
         } else {
-            header.offset_attributes = 0;
+            header.offset_instances = cursor as u32;
+            header.layer_count = entry.instances.len() as u32;
+            cursor += (entry.instances.len() * Mh2oInstance::SIZE) as u64;
+        }
+        headers.push(header);
+    }
+
+    let mut instance_records: Vec<Vec<Mh2oInstance>> = Vec::with_capacity(mh2o.entries.len());
+    for (index, entry) in mh2o.entries.iter().enumerate() {
+        if let Some(_attrs) = &entry.attributes {
+            if let Some(header) = headers.get_mut(index) {
+                header.offset_attributes = cursor as u32;
+            }
+            cursor += ATTRIBUTES_SIZE;
         }
 
-        final_headers.push(header);
+        let mut instances = entry.instances.clone();
+        for (instance_index, instance) in instances.iter_mut().enumerate() {
+            if entry
+                .exists_bitmaps
+                .get(instance_index)
+                .and_then(|bitmap| bitmap.as_ref())
+                .is_some()
+            {
+                instance.offset_exists_bitmap = cursor as u32;
+                cursor += instance.bitmap_size() as u64;
+            } else {
+                instance.offset_exists_bitmap = 0;
+            }
+
+            if let Some(vertex_data) = entry
+                .vertex_data
+                .get(instance_index)
+                .and_then(|data| data.as_ref())
+            {
+                instance.offset_vertex_data = cursor as u32;
+                let (_, _, width, height) = instance.effective_dimensions();
+                let vertex_count = (width as usize + 1) * (height as usize + 1);
+                cursor += (vertex_count * vertex_data.format().bytes_per_vertex()) as u64;
+            } else {
+                instance.offset_vertex_data = 0;
+            }
+        }
+        instance_records.push(instances);
     }
 
-    // Pad to 256 headers if needed
-    while final_headers.len() < HEADER_COUNT {
-        final_headers.push(Mh2oHeader::default());
+    while headers.len() < HEADER_COUNT {
+        headers.push(crate::chunks::mh2o::Mh2oHeader::default());
     }
 
-    // Seek back to write headers with correct offsets
-    writer.seek(SeekFrom::Start(headers_start))?;
-    for header in &final_headers {
+    for header in &headers {
         header
             .write_le(writer)
             .map_err(|e| AdtError::BinrwError(format!("Failed to write MH2O header: {e}")))?;
     }
+    for instances in &instance_records {
+        for instance in instances {
+            instance
+                .write_le(writer)
+                .map_err(|e| AdtError::BinrwError(format!("Failed to write MH2O instance: {e}")))?;
+        }
+    }
 
-    // Calculate total chunk size
-    let data_end = current_pos;
+    for entry in &mh2o.entries {
+        if let Some(attrs) = &entry.attributes {
+            attrs.write_le(writer).map_err(|e| {
+                AdtError::BinrwError(format!("Failed to write MH2O attributes: {e}"))
+            })?;
+        }
+        for (instance_index, instance) in entry.instances.iter().enumerate() {
+            if let Some(bitmap) = entry
+                .exists_bitmaps
+                .get(instance_index)
+                .and_then(|bitmap| bitmap.as_ref())
+            {
+                let bytes = bitmap.to_le_bytes();
+                let byte_count = instance.bitmap_size().min(bytes.len());
+                writer.write_all(&bytes[..byte_count])?;
+            }
+            if let Some(vertex_data) = entry
+                .vertex_data
+                .get(instance_index)
+                .and_then(|data| data.as_ref())
+            {
+                let (x_offset, y_offset, width, height) = instance.effective_dimensions();
+                let mut indices = Vec::with_capacity((width as usize + 1) * (height as usize + 1));
+                for gy in 0..=height as usize {
+                    for gx in 0..=width as usize {
+                        let x = x_offset as usize + gx;
+                        let y = y_offset as usize + gy;
+                        indices.push((x <= 8 && y <= 8).then_some(y * 9 + x));
+                    }
+                }
+                match vertex_data {
+                    VertexDataArray::HeightDepth(vertices) => {
+                        for index in &indices {
+                            let height = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(0.0, |v| v.height);
+                            writer.write_all(&height.to_le_bytes())?;
+                        }
+                        for index in &indices {
+                            let depth = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(0, |v| v.depth);
+                            writer.write_all(&[depth])?;
+                        }
+                    }
+                    VertexDataArray::HeightUv(vertices) => {
+                        for index in &indices {
+                            let height = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(0.0, |v| v.height);
+                            writer.write_all(&height.to_le_bytes())?;
+                        }
+                        for index in &indices {
+                            let uv = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(crate::chunks::mh2o::UvMapEntry::default(), |v| v.uv);
+                            uv.write_le(writer).map_err(|e| {
+                                AdtError::BinrwError(format!(
+                                    "Failed to write HeightUv uv entry: {e}"
+                                ))
+                            })?;
+                        }
+                    }
+                    VertexDataArray::DepthOnly(vertices) => {
+                        for index in &indices {
+                            let depth = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(0, |v| v.depth);
+                            writer.write_all(&[depth])?;
+                        }
+                    }
+                    VertexDataArray::HeightUvDepth(vertices) => {
+                        for index in &indices {
+                            let height = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(0.0, |v| v.height);
+                            writer.write_all(&height.to_le_bytes())?;
+                        }
+                        for index in &indices {
+                            let uv = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(crate::chunks::mh2o::UvMapEntry::default(), |v| v.uv);
+                            uv.write_le(writer).map_err(|e| {
+                                AdtError::BinrwError(format!(
+                                    "Failed to write HeightUvDepth uv entry: {e}"
+                                ))
+                            })?;
+                        }
+                        for index in &indices {
+                            let depth = index
+                                .and_then(|i| vertices[i].as_ref())
+                                .map_or(0, |v| v.depth);
+                            writer.write_all(&[depth])?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let data_end = writer.stream_position()?;
     let chunk_size = (data_end - data_start) as u32;
-
-    // Seek back and write size
+    let _ = cursor;
     writer.seek(SeekFrom::Start(size_pos))?;
     writer.write_all(&chunk_size.to_le_bytes())?;
-
-    // Seek to end of chunk
     writer.seek(SeekFrom::Start(data_end))?;
-
     Ok(())
 }
 
