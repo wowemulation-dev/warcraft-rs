@@ -808,9 +808,10 @@ fn build_water_surfaces(root: &RootAdt, z_scale: f32) -> Vec<WaterSurface> {
             for gy in 0..9 {
                 for gx in 0..9 {
                     let vertex = liquid.get_vertex(gx, gy).copied();
+                    // Unused MCLQ vertices store FLT_MAX; ignore implausible heights.
                     let height = vertex
                         .map(|v| v.height)
-                        .filter(|h| h.is_finite())
+                        .filter(|h| h.is_finite() && h.abs() <= 10000.0)
                         .unwrap_or(liquid.base_height());
                     let x = pos[0] - gy as f32 * (CHUNK_SIZE / 8.0);
                     let y = pos[1] - gx as f32 * (CHUNK_SIZE / 8.0);
@@ -2254,6 +2255,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("skipping {}: no renderable terrain heights", path.display());
             continue;
         }
+
         let water = if options.mesh_only {
             Vec::new()
         } else {
