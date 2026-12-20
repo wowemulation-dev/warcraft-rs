@@ -42,6 +42,49 @@ use crate::chunks::{
 use crate::error::Result;
 use crate::version::AdtVersion;
 
+fn is_known_tex_chunk(id: ChunkId) -> bool {
+    matches!(
+        id,
+        ChunkId::MVER | ChunkId::MAMP | ChunkId::MTEX | ChunkId::MTXP | ChunkId::MCNK
+    )
+}
+
+fn is_known_obj_chunk(id: ChunkId) -> bool {
+    matches!(
+        id,
+        ChunkId::MVER
+            | ChunkId::MMDX
+            | ChunkId::MMID
+            | ChunkId::MWMO
+            | ChunkId::MWID
+            | ChunkId::MDDF
+            | ChunkId::MODF
+            | ChunkId::MCNK
+    )
+}
+
+type ExtraChunkScan = (Vec<(ChunkId, Vec<u8>)>, Vec<ChunkId>);
+
+fn read_extra_chunks<R: Read + Seek>(
+    reader: &mut R,
+    discovery: &ChunkDiscovery,
+    is_known: fn(ChunkId) -> bool,
+) -> Result<ExtraChunkScan> {
+    let mut extra_chunks = Vec::new();
+    let mut chunk_order = Vec::with_capacity(discovery.ordered_chunks.len());
+    for (id, location) in &discovery.ordered_chunks {
+        chunk_order.push(*id);
+        if is_known(*id) {
+            continue;
+        }
+        reader.seek(SeekFrom::Start(location.offset + 8))?;
+        let mut data = vec![0u8; location.size as usize];
+        reader.read_exact(&mut data)?;
+        extra_chunks.push((*id, data));
+    }
+    Ok((extra_chunks, chunk_order))
+}
+
 /// Parse Cataclysm+ texture file (_tex0.adt or _tex1.adt).
 ///
 /// Texture files contain:
@@ -122,12 +165,16 @@ pub fn parse_tex_adt<R: Read + Seek>(
     // Parse MCNK chunks (texture layers and alpha maps)
     let mcnk_textures = parse_mcnk_texture_chunks(reader, discovery)?;
 
+    let (extra_chunks, chunk_order) = read_extra_chunks(reader, discovery, is_known_tex_chunk)?;
+
     let tex = Tex0Adt {
         version,
         textures,
         texture_amplifier,
         texture_params,
         mcnk_textures,
+        extra_chunks,
+        chunk_order,
     };
 
     Ok((tex, warnings))
@@ -264,6 +311,8 @@ pub fn parse_obj_adt<R: Read + Seek>(
     // Parse MCNK chunks (object references)
     let mcnk_objects = parse_mcnk_object_chunks(reader, discovery)?;
 
+    let (extra_chunks, chunk_order) = read_extra_chunks(reader, discovery, is_known_obj_chunk)?;
+
     let obj = Obj0Adt {
         version,
         models,
@@ -273,6 +322,8 @@ pub fn parse_obj_adt<R: Read + Seek>(
         doodad_placements,
         wmo_placements,
         mcnk_objects,
+        extra_chunks,
+        chunk_order,
     };
 
     Ok((obj, warnings))

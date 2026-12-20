@@ -35,6 +35,14 @@ pub fn convert_wdl_file(file: &WdlFile, target_version: WdlVersion) -> Result<Wd
     // Handle model data conversion
     convert_model_data(file, &mut new_file)?;
 
+    // Carry unrecognized chunks across the conversion.
+    new_file.chunks = file
+        .chunks
+        .iter()
+        .filter(|chunk| is_unknown_wdl_chunk(chunk.magic))
+        .cloned()
+        .collect();
+
     // Rebuild chunks list
     rebuild_chunks(&mut new_file)?;
 
@@ -177,6 +185,14 @@ fn calculate_radius(bounds: &BoundingBox) -> f32 {
 
 /// Rebuilds the chunks list for a WDL file
 fn rebuild_chunks(file: &mut WdlFile) -> Result<()> {
+    // Retain unrecognized chunks verbatim across conversions.
+    let unknown_chunks: Vec<Chunk> = file
+        .chunks
+        .iter()
+        .filter(|chunk| is_unknown_wdl_chunk(chunk.magic))
+        .cloned()
+        .collect();
+
     // Clear existing chunks
     file.chunks.clear();
 
@@ -304,7 +320,9 @@ fn rebuild_chunks(file: &mut WdlFile) -> Result<()> {
 
     // We don't include the MARE and MAHO chunks directly in the chunks list
     // as they are referenced via offsets in the MAOF chunk
-    // and will be written after the main chunk list
+    // and will be written after the main chunk list. Unknown chunks stay in
+    // the chunk list so the writer emits them verbatim.
+    file.chunks.extend(unknown_chunks);
 
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Real-file round-trip verification for BLP files.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use wow_blp::encode::encode_blp;
 use wow_blp::parser::parse_blp;
@@ -26,6 +26,12 @@ fn test_real_blp_files_round_trip() {
         let parsed = parse_blp(&data).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
         let encoded =
             encode_blp(&parsed).unwrap_or_else(|e| panic!("encode {}: {e}", path.display()));
+        assert_eq!(
+            encoded,
+            data,
+            "BLP write is not byte-identical for {}",
+            path.display()
+        );
         let reparsed =
             parse_blp(&encoded).unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
         assert_eq!(
@@ -48,6 +54,7 @@ fn test_real_blp2_fixture_round_trip() {
     let data = fs::read(&path).expect("read BLP2 fixture");
     let parsed = parse_blp(&data).unwrap();
     let encoded = encode_blp(&parsed).unwrap();
+    assert_eq!(encoded, data, "BLP2 fixture write is not byte-identical");
     let reparsed = parse_blp(&encoded).unwrap();
     assert_eq!(parsed, reparsed);
 }
@@ -276,4 +283,71 @@ fn test_blp2_raw3_argb8888_header_roundtrip() {
     assert_eq!(reparsed.header.alpha_type(), Some(AlphaType::Argb8888));
     assert_eq!(reparsed, blp);
     assert_eq!(AlphaType::try_from(2).unwrap(), AlphaType::Argb8888);
+}
+
+fn collect_blp_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_blp_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("blp"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires extracted BLP corpus (WOW_BLP_CORPUS or /tmp/opencode/blpsweep/extracted)"]
+fn test_real_blp_corpus_roundtrip() {
+    let dirs: Vec<PathBuf> = if let Some(value) = std::env::var_os("WOW_BLP_CORPUS") {
+        std::env::split_paths(&value)
+            .filter(|path| path.is_dir())
+            .collect()
+    } else {
+        let path = PathBuf::from("/tmp/opencode/blpsweep/extracted");
+        path.is_dir().then_some(path).into_iter().collect()
+    };
+    if dirs.is_empty() {
+        eprintln!("skipping BLP corpus test: no corpus directories found");
+        return;
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_blp_files(dir, &mut files);
+    }
+    files.sort();
+    assert!(!files.is_empty(), "no BLP files found in corpus");
+    for path in &files {
+        let data = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let parsed = parse_blp(&data).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        let encoded =
+            encode_blp(&parsed).unwrap_or_else(|e| panic!("encode {}: {e}", path.display()));
+        assert_eq!(
+            encoded,
+            data,
+            "BLP write not byte-identical for {}",
+            path.display()
+        );
+        let reparsed =
+            parse_blp(&encoded).unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
+        assert_eq!(
+            parsed,
+            reparsed,
+            "round-trip mismatch for {}",
+            path.display()
+        );
+    }
+    eprintln!(
+        "BLP corpus round-trip: {} files across {} director{} passed",
+        files.len(),
+        dirs.len(),
+        if dirs.len() == 1 { "y" } else { "ies" }
+    );
 }

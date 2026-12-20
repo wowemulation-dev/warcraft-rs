@@ -30,6 +30,28 @@ fn read_all(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+fn read_rebuildable(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = Archive::open(path).expect("open archive");
+    let entries = archive.list().expect("list archive");
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let lower = entry.name.to_ascii_lowercase();
+        if entry.is_patch_file()
+            || lower == "signaturefile"
+            || lower == "(signature)"
+            || lower == "(signaturefile)"
+        {
+            continue;
+        }
+        let data = archive
+            .read_file(&entry.name)
+            .unwrap_or_else(|e| panic!("read {}: {e}", entry.name));
+        assert_eq!(data.len() as u64, entry.size, "size for {}", entry.name);
+        files.insert(entry.name, data);
+    }
+    files
+}
+
 fn assert_same_contents(expected: &BTreeMap<String, Vec<u8>>, actual: &BTreeMap<String, Vec<u8>>) {
     assert_eq!(expected.len(), actual.len(), "file count");
     for (name, expected_data) in expected {
@@ -90,4 +112,76 @@ fn test_real_mpq_rebuild_and_v4_upgrade() {
     assert_eq!(upgraded.header().format_version, FormatVersion::V4);
     let upgraded_files = read_all(&upgraded_path);
     assert_same_contents(&source, &upgraded_files);
+}
+
+#[test]
+#[ignore = "requires real MPQ corpus list (WOW_MPQ_CORPUS or /tmp/opencode/mpqsweep_rebuild.txt)"]
+fn test_real_mpq_corpus_rebuild() {
+    let list_path = std::env::var_os("WOW_MPQ_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/opencode/mpqsweep_rebuild.txt"));
+    if !list_path.exists() {
+        eprintln!(
+            "skipping MPQ corpus test: missing list {}",
+            list_path.display()
+        );
+        return;
+    }
+    let listing = std::fs::read_to_string(&list_path).expect("read MPQ corpus list");
+    let mut checked = 0usize;
+    for line in listing.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, path) = line
+            .split_once('|')
+            .unwrap_or_else(|| panic!("invalid MPQ corpus line: {line}"));
+        let source_path = PathBuf::from(path);
+        if !source_path.exists() {
+            eprintln!(
+                "skipping missing MPQ archive {name}: {}",
+                source_path.display()
+            );
+            continue;
+        }
+        let expected = read_rebuildable(&source_path);
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let rebuilt_path = temp.path().join(format!("{name}-preserve.mpq"));
+        let summary = rebuild_archive(
+            &source_path,
+            &rebuilt_path,
+            RebuildOptions {
+                verify: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_or_else(|e| panic!("rebuild {name} preserve: {e}"));
+        assert!(summary.verified, "{name}: verify preserve");
+        assert_same_contents(&expected, &read_rebuildable(&rebuilt_path));
+
+        let upgraded_path = temp.path().join(format!("{name}-v4.mpq"));
+        let summary = rebuild_archive(
+            &source_path,
+            &upgraded_path,
+            RebuildOptions {
+                target_format: Some(FormatVersion::V4),
+                verify: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_or_else(|e| panic!("rebuild {name} v4: {e}"));
+        assert!(summary.verified, "{name}: verify v4");
+        assert_same_contents(&expected, &read_rebuildable(&upgraded_path));
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "no MPQ archives checked from {}",
+        list_path.display()
+    );
+    eprintln!("MPQ corpus rebuild: {checked} archives passed preserve and V4 upgrades");
 }

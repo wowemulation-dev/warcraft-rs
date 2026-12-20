@@ -61,6 +61,8 @@ fn test_split_root_serialization_roundtrip() {
         blend_mesh_bounds: None,
         blend_mesh_vertices: None,
         blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let bytes = AdtBuilder::from_parsed(root)
         .build()
@@ -125,6 +127,8 @@ fn test_tex0_serialization_roundtrip() {
                 shadow: None,
             },
         ],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let bytes = tex.to_bytes().unwrap();
     let ParsedAdt::Tex0(reparsed) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
@@ -192,6 +196,8 @@ fn test_obj0_serialization_roundtrip() {
                 wmo_refs: vec![],
             },
         ],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let bytes = obj.to_bytes().unwrap();
     let ParsedAdt::Obj0(reparsed) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
@@ -324,6 +330,7 @@ fn test_mcnk_edge_subchunks_and_unknown_preservation() {
         tile_flags: [1; 64],
         liquid_type: LiquidType::Water,
         extra: vec![0xEE; 84],
+        declared_size: None,
     };
     liquid.extra.extend_from_slice(&[0x11, 0x22]);
     detailed_chunk.liquid = Some(liquid);
@@ -356,6 +363,8 @@ fn test_mcnk_edge_subchunks_and_unknown_preservation() {
         blend_mesh_bounds: None,
         blend_mesh_vertices: None,
         blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
 
     let bytes = BuiltAdt::from_root_adt(root, Some(AdtVersion::TBC))
@@ -415,6 +424,8 @@ fn test_tex1_short_mcsh_roundtrip() {
                 shadow_map: vec![0x7F; 128],
             }),
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let bytes = tex.to_bytes().unwrap();
     let ParsedAdt::Tex0(reparsed) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
@@ -473,6 +484,8 @@ fn test_mh2o_partial_exists_bitmap_roundtrip() {
         blend_mesh_bounds: None,
         blend_mesh_vertices: None,
         blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let bytes = BuiltAdt::from_root_adt(root, Some(AdtVersion::WotLK))
         .to_bytes()
@@ -519,6 +532,8 @@ fn test_adt_set_to_files_preserves_secondary_split_files() {
         blend_mesh_bounds: None,
         blend_mesh_vertices: None,
         blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let root_bytes = wow_adt::BuiltAdt::from_root_adt(root, Some(AdtVersion::Cataclysm))
         .to_bytes()
@@ -556,6 +571,8 @@ fn test_adt_set_to_files_preserves_secondary_split_files() {
                 shadow_map: vec![shadow; 128],
             }),
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let tex0 = make_tex("primary.blp", 0x11, true);
     let tex1 = make_tex("secondary.blp", 0x22, true);
@@ -580,6 +597,8 @@ fn test_adt_set_to_files_preserves_secondary_split_files() {
             doodad_refs: refs,
             wmo_refs: vec![],
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let obj0 = make_obj("primary.m2", vec![0]);
     let obj1 = make_obj("secondary.m2", vec![0]);
@@ -691,6 +710,8 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
                 shadow_map: vec![0x55; 128],
             }),
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let make_obj = |model: &str, placement_z: f32| Obj0Adt {
         version: AdtVersion::Cataclysm,
@@ -712,6 +733,8 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
             doodad_refs: vec![0],
             wmo_refs: vec![],
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
 
     let root = RootAdt {
@@ -740,6 +763,8 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
         blend_mesh_bounds: None,
         blend_mesh_vertices: None,
         blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let mut set = AdtSet {
         root,
@@ -841,6 +866,153 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
 }
 
 #[test]
+fn test_root_preserves_unknown_top_level_chunks_in_order() {
+    use std::fs;
+    use std::path::PathBuf;
+    use wow_adt::ChunkId;
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/cataclysm/Azeroth_30_30.adt");
+    if !fixture.exists() {
+        eprintln!("skipping missing ADT fixture: {}", fixture.display());
+        return;
+    }
+    let mut bytes = fs::read(&fixture).unwrap();
+
+    let mid_id = ChunkId::from_str("XYZW").unwrap();
+    let mid_payload = [0xDE, 0xAD, 0xBE, 0xEF, 0x01];
+    let mut mid = Vec::new();
+    mid.extend_from_slice(&mid_id.0);
+    mid.extend_from_slice(&(mid_payload.len() as u32).to_le_bytes());
+    mid.extend_from_slice(&mid_payload);
+    // After MVER: MHDR-relative offsets and lack of MCIN on split roots keep
+    // the rest of the file valid without patching headers.
+    bytes.splice(12..12, mid);
+
+    let end_id = ChunkId::from_str("QRST").unwrap();
+    let end_payload = [0x42, 0x43];
+    bytes.extend_from_slice(&end_id.0);
+    bytes.extend_from_slice(&(end_payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&end_payload);
+
+    let ParsedAdt::Root(root) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(
+        root.extra_chunks,
+        vec![
+            (mid_id, mid_payload.to_vec()),
+            (end_id, end_payload.to_vec())
+        ]
+    );
+    assert_eq!(root.chunk_order[1], mid_id);
+    assert_eq!(*root.chunk_order.last().unwrap(), end_id);
+
+    let out = AdtBuilder::from_parsed(*root)
+        .build()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        out, bytes,
+        "unknown top-level chunks were not preserved byte-identically/order"
+    );
+}
+
+#[test]
+fn test_monolithic_root_preserves_trailing_unknown_chunk() {
+    use std::fs;
+    use std::path::PathBuf;
+    use wow_adt::ChunkId;
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/vanilla/Kalimdor_19_12.adt");
+    if !fixture.exists() {
+        eprintln!("skipping missing ADT fixture: {}", fixture.display());
+        return;
+    }
+    let mut bytes = fs::read(&fixture).unwrap();
+
+    let extra_id = ChunkId::from_str("ZZZZ").unwrap();
+    let extra_payload = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    bytes.extend_from_slice(&extra_id.0);
+    bytes.extend_from_slice(&(extra_payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&extra_payload);
+
+    let ParsedAdt::Root(root) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(root.extra_chunks, vec![(extra_id, extra_payload.to_vec())]);
+    assert_eq!(*root.chunk_order.last().unwrap(), extra_id);
+
+    let out = AdtBuilder::from_parsed(*root)
+        .build()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        out, bytes,
+        "trailing unknown chunk was not preserved byte-identically"
+    );
+}
+
+#[test]
+fn test_monolithic_root_preserves_interspersed_unknown_chunk() {
+    use std::fs;
+    use std::path::PathBuf;
+    use wow_adt::{ChunkId, discover_chunks};
+
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/vanilla/Kalimdor_19_12.adt");
+    if !fixture.exists() {
+        eprintln!("skipping missing ADT fixture: {}", fixture.display());
+        return;
+    }
+    let original = fs::read(&fixture).unwrap();
+    let mcin_pos = discover_chunks(&mut Cursor::new(&original))
+        .unwrap()
+        .get_chunks(ChunkId::MCIN)
+        .unwrap()[0]
+        .offset as usize;
+
+    let mid_id = ChunkId::from_str("XYZW").unwrap();
+    let mid_payload = [0xDE, 0xAD, 0xBE, 0xEF, 0x01];
+    let mut bytes = original.clone();
+    let mut mid = Vec::new();
+    mid.extend_from_slice(&mid_id.0);
+    mid.extend_from_slice(&(mid_payload.len() as u32).to_le_bytes());
+    mid.extend_from_slice(&mid_payload);
+    bytes.splice(12..12, mid.iter().copied());
+    let shift = mid.len() as u32;
+
+    // MCIN entries are absolute MCNK offsets; shift them with the inserted chunk.
+    let mcin_data = mcin_pos + mid.len() + 8;
+    for entry in 0..256 {
+        let at = mcin_data + entry * 16;
+        let value = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        if value != 0 {
+            bytes[at..at + 4].copy_from_slice(&(value + shift).to_le_bytes());
+        }
+    }
+
+    let ParsedAdt::Root(root) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(root.extra_chunks, vec![(mid_id, mid_payload.to_vec())]);
+    assert_eq!(root.chunk_order[1], mid_id);
+
+    let out = AdtBuilder::from_parsed(*root)
+        .build()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        out, bytes,
+        "interspersed unknown monolithic chunk was not preserved byte-identically"
+    );
+}
+
+#[test]
 fn test_adt_validation_rejects_invalid_references() {
     use wow_adt::chunks::mcnk::{MclyChunk, MclyFlags, MclyLayer};
     use wow_adt::chunks::{McnkChunk, MtxfChunk};
@@ -866,6 +1038,8 @@ fn test_adt_validation_rejects_invalid_references() {
         blend_mesh_bounds: None,
         blend_mesh_vertices: None,
         blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     assert!(root.validate().is_empty(), "{:?}", root.validate());
 
@@ -923,6 +1097,8 @@ fn test_adt_validation_rejects_invalid_references() {
             materials: None,
             shadow: None,
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     assert!(
         tex.validate()
@@ -950,6 +1126,8 @@ fn test_adt_validation_rejects_invalid_references() {
             doodad_refs: vec![5],
             wmo_refs: vec![],
         }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
     };
     let errors = obj.validate();
     assert!(

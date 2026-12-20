@@ -97,7 +97,12 @@ impl AdtVersion {
         let has_mcin = chunks.contains_key(&ChunkId::MCIN);
         let is_split_root = has_mcnk && !has_mcin;
 
-        if chunks.contains_key(&ChunkId::MTXP) {
+        if chunks.contains_key(&ChunkId::MTXP)
+            || chunks.contains_key(&ChunkId::MBMH)
+            || chunks.contains_key(&ChunkId::MBBB)
+            || chunks.contains_key(&ChunkId::MBNV)
+            || chunks.contains_key(&ChunkId::MBMI)
+        {
             Self::MoP
         } else if chunks.contains_key(&ChunkId::MAMP) || is_split_root {
             // Cataclysm: Either has MAMP or is split root file

@@ -73,6 +73,7 @@ fn create_mcnk_with_heights(base_height: f32) -> McnkChunk {
         doodad_disable: None,
         blend_batches: None,
         extra_subchunks: Vec::new(),
+        subchunk_order: Vec::new(),
     }
 }
 

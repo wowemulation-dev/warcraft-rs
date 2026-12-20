@@ -143,6 +143,50 @@ fn collect_wmo_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn check_wmo_path(path: &Path) {
+    let data = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let parsed = parse_wmo(&mut Cursor::new(&data))
+        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    match parsed {
+        ParsedWmo::Root(root) => {
+            let mut written = Cursor::new(Vec::new());
+            write_parsed_root(&mut written, &root)
+                .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+            let bytes = written.into_inner();
+            let reparsed = parse_wmo(&mut Cursor::new(&bytes))
+                .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
+            assert_eq!(
+                data,
+                bytes,
+                "root write is not byte-identical for {}",
+                path.display()
+            );
+            match reparsed {
+                ParsedWmo::Root(other) => assert_root_eq(&root, &other),
+                other => panic!("{} became {:?}", path.display(), other.file_type()),
+            }
+        }
+        ParsedWmo::Group(group) => {
+            let mut written = Cursor::new(Vec::new());
+            write_parsed_group(&mut written, &group)
+                .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+            let bytes = written.into_inner();
+            let reparsed = parse_wmo(&mut Cursor::new(&bytes))
+                .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
+            assert_eq!(
+                data,
+                bytes,
+                "group write is not byte-identical for {}",
+                path.display()
+            );
+            match reparsed {
+                ParsedWmo::Group(other) => assert_group_eq(&group, &other),
+                other => panic!("{} became {:?}", path.display(), other.file_type()),
+            }
+        }
+    }
+}
+
 #[test]
 fn test_real_wmo_roundtrip() {
     let dir = test_data_dir();
@@ -157,48 +201,40 @@ fn test_real_wmo_roundtrip() {
     assert!(!files.is_empty(), "no WMO fixtures found");
 
     for path in files {
-        let data = fs::read(&path).expect("read WMO fixture");
-        let parsed = parse_wmo(&mut Cursor::new(&data))
-            .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-        match parsed {
-            ParsedWmo::Root(root) => {
-                let mut written = Cursor::new(Vec::new());
-                write_parsed_root(&mut written, &root)
-                    .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-                let bytes = written.into_inner();
-                let reparsed = parse_wmo(&mut Cursor::new(&bytes))
-                    .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
-                assert_eq!(
-                    data,
-                    bytes,
-                    "root write is not byte-identical for {}",
-                    path.display()
-                );
-                match reparsed {
-                    ParsedWmo::Root(other) => assert_root_eq(&root, &other),
-                    other => panic!("{} became {:?}", path.display(), other.file_type()),
-                }
-            }
-            ParsedWmo::Group(group) => {
-                let mut written = Cursor::new(Vec::new());
-                write_parsed_group(&mut written, &group)
-                    .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-                let bytes = written.into_inner();
-                let reparsed = parse_wmo(&mut Cursor::new(&bytes))
-                    .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
-                assert_eq!(
-                    data,
-                    bytes,
-                    "group write is not byte-identical for {}",
-                    path.display()
-                );
-                match reparsed {
-                    ParsedWmo::Group(other) => assert_group_eq(&group, &other),
-                    other => panic!("{} became {:?}", path.display(), other.file_type()),
-                }
-            }
-        }
+        check_wmo_path(&path);
     }
+}
+
+#[test]
+#[ignore = "requires extracted WMO corpus (WOW_WMO_CORPUS or /tmp/opencode/wmosweep/extracted)"]
+fn test_real_wmo_corpus_roundtrip() {
+    let dirs: Vec<PathBuf> = if let Some(value) = std::env::var_os("WOW_WMO_CORPUS") {
+        std::env::split_paths(&value)
+            .filter(|path| path.is_dir())
+            .collect()
+    } else {
+        let path = PathBuf::from("/tmp/opencode/wmosweep/extracted");
+        path.is_dir().then_some(path).into_iter().collect()
+    };
+    if dirs.is_empty() {
+        eprintln!("skipping WMO corpus test: no corpus directories found");
+        return;
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_wmo_files(dir, &mut files);
+    }
+    files.sort();
+    assert!(!files.is_empty(), "no WMO files found in corpus");
+    for path in &files {
+        check_wmo_path(path);
+    }
+    eprintln!(
+        "WMO corpus round-trip: {} files across {} director{} passed",
+        files.len(),
+        dirs.len(),
+        if dirs.len() == 1 { "y" } else { "ies" }
+    );
 }
 
 fn push_chunk(buf: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {

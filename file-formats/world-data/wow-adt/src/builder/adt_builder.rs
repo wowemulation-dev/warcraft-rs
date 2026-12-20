@@ -106,6 +106,15 @@ pub struct AdtBuilder {
 
     /// Preserve parsed MCNK header layout/presence fields on same-version rewrites.
     preserve_mcnk_layout: bool,
+
+    /// Unknown top-level chunks preserved verbatim.
+    extra_chunks: Vec<(ChunkId, Vec<u8>)>,
+
+    /// Original top-level chunk order.
+    chunk_order: Vec<ChunkId>,
+
+    /// Original MHDR flags/reserved fields for same-version rewrites.
+    original_mhdr: Option<crate::chunks::MhdrChunk>,
 }
 
 impl AdtBuilder {
@@ -140,6 +149,9 @@ impl AdtBuilder {
             split_root: false,
             emit_mtxf: true,
             preserve_mcnk_layout: false,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
+            original_mhdr: None,
         }
     }
 
@@ -634,6 +646,7 @@ impl AdtBuilder {
         // Cataclysm+ split root files have no MCIN or root-level MTEX.
         let split_root = root.mcin.entries.is_empty();
         let emit_mtxf = root.texture_flags.is_some();
+        let original_mhdr = Some(root.mhdr);
         Self {
             version: root.version,
             textures: root.textures,
@@ -654,6 +667,9 @@ impl AdtBuilder {
             split_root,
             emit_mtxf,
             preserve_mcnk_layout: true,
+            extra_chunks: root.extra_chunks,
+            chunk_order: root.chunk_order,
+            original_mhdr,
         }
     }
 
@@ -760,6 +776,9 @@ impl AdtBuilder {
             self.split_root,
             self.emit_mtxf,
             self.preserve_mcnk_layout,
+            self.extra_chunks,
+            self.chunk_order,
+            self.original_mhdr,
         ))
     }
 }

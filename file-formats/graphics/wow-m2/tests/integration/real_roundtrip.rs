@@ -214,9 +214,15 @@ fn assert_model_roundtrip(path: &Path) {
             assert!((a.r - b.r).abs() < 1e-4);
             assert!((a.g - b.g).abs() < 1e-4);
             assert!((a.b - b.b).abs() < 1e-4);
+            let original_alpha = original_manager.get_ribbon_alpha(i);
+            let reparsed_alpha = reparsed_manager.get_ribbon_alpha(i);
             assert!(
-                (original_manager.get_ribbon_alpha(i) - reparsed_manager.get_ribbon_alpha(i)).abs()
-                    < 1e-4
+                (original_alpha.is_nan() && reparsed_alpha.is_nan())
+                    || (original_alpha - reparsed_alpha).abs() < 1e-4,
+                "{} ribbon {i} alpha mismatch: {} vs {}",
+                path.display(),
+                original_alpha,
+                reparsed_alpha
             );
             assert!(
                 (original_manager.get_ribbon_height_above(i)
@@ -1127,4 +1133,66 @@ fn test_empty_old_skin_converts_to_cataclysm_shadow_header() {
         .write(&mut output2)
         .expect("rewrite Cataclysm skin");
     assert_eq!(bytes, output2.into_inner());
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else {
+            let is_m2_or_skin = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| {
+                    value.eq_ignore_ascii_case("m2") || value.eq_ignore_ascii_case("skin")
+                });
+            if is_m2_or_skin {
+                out.push(path);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires extracted M2 corpus (WOW_M2_CORPUS or /tmp/opencode/m2sweep/extracted)"]
+fn test_real_m2_corpus_roundtrip() {
+    let dirs: Vec<PathBuf> = if let Some(value) = std::env::var_os("WOW_M2_CORPUS") {
+        std::env::split_paths(&value)
+            .filter(|path| path.is_dir())
+            .collect()
+    } else {
+        let path = PathBuf::from("/tmp/opencode/m2sweep/extracted");
+        path.is_dir().then_some(path).into_iter().collect()
+    };
+    if dirs.is_empty() {
+        eprintln!("skipping M2 corpus test: no corpus directories found");
+        return;
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_files(dir, &mut files);
+    }
+    files.sort();
+    assert!(!files.is_empty(), "no M2/SKIN files found in corpus");
+    for path in &files {
+        let is_skin = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("skin"));
+        if is_skin {
+            assert_skin_roundtrip(path);
+        } else {
+            assert_model_roundtrip(path);
+        }
+    }
+    eprintln!(
+        "M2 corpus round-trip: {} files across {} director{} passed",
+        files.len(),
+        dirs.len(),
+        if dirs.len() == 1 { "y" } else { "ies" }
+    );
 }

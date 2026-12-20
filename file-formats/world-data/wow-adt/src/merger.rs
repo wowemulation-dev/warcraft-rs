@@ -271,6 +271,8 @@ mod tests {
             blend_mesh_bounds: None,
             blend_mesh_vertices: None,
             blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 
@@ -296,6 +298,8 @@ mod tests {
                     shadow: None,
                 },
             ],
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 
@@ -320,6 +324,8 @@ mod tests {
                     wmo_refs: vec![0],
                 },
             ],
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 

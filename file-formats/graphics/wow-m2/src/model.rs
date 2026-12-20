@@ -809,6 +809,11 @@ pub struct M2RawData {
     pub texture_combiner_combos: Option<Vec<u8>>,
     /// Texture transforms (added in Legion)
     pub texture_transforms: Option<Vec<u8>>,
+    /// Unrecognized MD21 container chunks preserved as `(magic, payload)`.
+    ///
+    /// Legacy pre-Legion MD20 files have no top-level chunk stream; this is
+    /// only populated by the chunked parser.
+    pub unknown_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 /// Parse an M2 model, automatically detecting format
@@ -3458,6 +3463,7 @@ impl M2Model {
         let mut parent_event_data = None;
         let mut collision_mesh_data = None;
         let mut physics_file_data = None;
+        let mut unknown_chunks = Vec::new();
 
         // Read all chunks
         loop {
@@ -3903,8 +3909,11 @@ impl M2Model {
                     // Position is already correct after reading chunk_data
                 }
                 _ => {
-                    // Skip unknown chunks
-                    reader.seek(SeekFrom::Current(header.size as i64))?;
+                    // Preserve unknown chunk payloads verbatim instead of
+                    // silently discarding them.
+                    let mut data = vec![0u8; header.size as usize];
+                    reader.read_exact(&mut data)?;
+                    unknown_chunks.push((header.magic, data));
                 }
             }
         }
@@ -3938,6 +3947,7 @@ impl M2Model {
         model.parent_event_data = parent_event_data;
         model.collision_mesh_data = collision_mesh_data;
         model.physics_file_data = physics_file_data;
+        model.raw_data.unknown_chunks = unknown_chunks;
 
         Ok(model)
     }
@@ -7759,6 +7769,24 @@ mod tests {
             }
             Err(other) => panic!("Unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_m2_chunked_unknown_chunk_preserved() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&M2_MAGIC_CHUNKED);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(b"UNKN");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let mut cursor = Cursor::new(data);
+        let format = parse_m2(&mut cursor).expect("parse chunked M2");
+        let model = format.model();
+        assert_eq!(
+            model.raw_data.unknown_chunks,
+            vec![(*b"UNKN", vec![0xDE, 0xAD, 0xBE, 0xEF])]
+        );
     }
 
     #[test]

@@ -150,6 +150,9 @@ pub struct McnkChunk {
 
     /// Unknown/extra MCNK subchunks preserved verbatim in file order.
     pub extra_subchunks: Vec<(ChunkId, Vec<u8>)>,
+
+    /// Original MCNK subchunk order (including typed and extra chunks).
+    pub subchunk_order: Vec<ChunkId>,
 }
 
 impl McnkChunk {
@@ -216,7 +219,8 @@ impl McnkChunk {
         } else {
             // Offset is 0 - try scanning for MCVT within chunk bounds
             // This handles MoP 5.3+ high_res_holes and Cata+ split files
-            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCVT)?;
+            let data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCVT)?;
             if !data.is_empty() {
                 Some(McvtChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -236,7 +240,8 @@ impl McnkChunk {
         } else {
             // Offset is 0 - try scanning for MCNR within chunk bounds
             // This handles MoP 5.3+ high_res_holes and Cata+ split files
-            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCNR)?;
+            let data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCNR)?;
             if !data.is_empty() {
                 Some(McnrChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -263,7 +268,8 @@ impl McnkChunk {
 
         // MCMT has no dedicated offset in MCNK header; scan the chunk bounds.
         let materials = {
-            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCMT)?;
+            let data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCMT)?;
             if !data.is_empty() {
                 Some(McmtChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -409,7 +415,13 @@ impl McnkChunk {
                 "MCLQ",
             )?;
             if chunk_header.id == ChunkId::MCLQ && !data.is_empty() {
-                MclqChunk::read_le_args(&mut std::io::Cursor::new(data), header.flags.value).ok()
+                let mut liquid =
+                    MclqChunk::read_le_args(&mut std::io::Cursor::new(data), header.flags.value)
+                        .ok();
+                if let Some(ref mut liquid) = liquid {
+                    liquid.declared_size = Some(chunk_header.size);
+                }
+                liquid
             } else {
                 None
             }
@@ -419,7 +431,8 @@ impl McnkChunk {
 
         // MCDD and MCBB have no dedicated offsets in MCNK header; scan the chunk bounds.
         let doodad_disable = {
-            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCDD)?;
+            let data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCDD)?;
             if !data.is_empty() {
                 Some(McddChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -427,7 +440,8 @@ impl McnkChunk {
             }
         };
         let blend_batches = {
-            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCBB)?;
+            let data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCBB)?;
             if !data.is_empty() && data.len().is_multiple_of(20) {
                 Some(McbbChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -437,7 +451,7 @@ impl McnkChunk {
             }
         };
 
-        let extra_subchunks = collect_extra_subchunks(
+        let (extra_subchunks, subchunk_order) = collect_extra_subchunks(
             reader,
             mcnk_start_offset,
             mcnk_size,
@@ -463,6 +477,7 @@ impl McnkChunk {
             doodad_disable,
             blend_batches,
             extra_subchunks,
+            subchunk_order,
         })
     }
 
@@ -680,14 +695,17 @@ fn is_known_mcnk_subchunk(id: ChunkId) -> bool {
 
 /// Scan the MCNK subchunk stream and preserve unrecognized subchunks (for
 /// example Cataclysm Firelands MCBI/MCBV) verbatim for round-tripping.
+type ExtraSubchunkScan = (Vec<(ChunkId, Vec<u8>)>, Vec<ChunkId>);
+
 fn collect_extra_subchunks<R: Read + Seek>(
     reader: &mut R,
     mcnk_start_offset: u64,
     mcnk_size: u32,
     header: &McnkHeader,
     preserve_mclq: bool,
-) -> BinResult<Vec<(ChunkId, Vec<u8>)>> {
+) -> BinResult<ExtraSubchunkScan> {
     let mut extra = Vec::new();
+    let mut order = Vec::new();
     let start = mcnk_start_offset + 8 + 128;
     let end = mcnk_start_offset + 8 + u64::from(mcnk_size);
     let mut pos = start;
@@ -709,6 +727,7 @@ fn collect_extra_subchunks<R: Read + Seek>(
         if data_start + data_size as u64 > end {
             break;
         }
+        order.push(chunk_header.id);
         let offset_matches = match chunk_header.id {
             ChunkId::MCVT => header.ofs_height() == rel,
             ChunkId::MCNR => header.ofs_normal() == rel,
@@ -733,7 +752,7 @@ fn collect_extra_subchunks<R: Read + Seek>(
         }
         pos = data_start + data_size as u64;
     }
-    Ok(extra)
+    Ok((extra, order))
 }
 
 /// Compute the actual payload size for an MCNK subchunk from its header size
@@ -881,6 +900,7 @@ fn scan_for_subchunk<R: Read + Seek>(
     reader: &mut R,
     mcnk_start_offset: u64,
     mcnk_size: u32,
+    header: &McnkHeader,
     target_id: ChunkId,
 ) -> BinResult<Vec<u8>> {
     // Scan from after the 128-byte header to end of chunk
@@ -903,7 +923,10 @@ fn scan_for_subchunk<R: Read + Seek>(
         };
 
         if subchunk_header.id == target_id {
-            let data_end = pos + 8 + u64::from(subchunk_header.size);
+            let rel = (pos - mcnk_start_offset) as u32;
+            let data_size = subchunk_payload_size(header, &subchunk_header, rel, mcnk_size)
+                .unwrap_or(subchunk_header.size as usize);
+            let data_end = pos + 8 + data_size as u64;
             if data_end > scan_end {
                 return Err(binrw::Error::Custom {
                     pos,
@@ -914,7 +937,7 @@ fn scan_for_subchunk<R: Read + Seek>(
                     )),
                 });
             }
-            let mut data = vec![0u8; subchunk_header.size as usize];
+            let mut data = vec![0u8; data_size];
             reader.read_exact(&mut data)?;
             return Ok(data);
         }

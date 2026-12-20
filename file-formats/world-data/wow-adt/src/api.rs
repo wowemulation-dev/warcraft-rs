@@ -178,6 +178,12 @@ pub struct RootAdt {
     /// Triangle indices (u16) referencing MBNV vertex array.
     /// MCBB chunks in MCNK reference ranges within this array.
     pub blend_mesh_indices: Option<MbmiChunk>,
+
+    /// Unknown top-level chunks preserved verbatim in file order.
+    pub extra_chunks: Vec<(crate::chunk_id::ChunkId, Vec<u8>)>,
+
+    /// Original top-level chunk order (including MCNK repeats and unknown chunks).
+    pub chunk_order: Vec<crate::chunk_id::ChunkId>,
 }
 
 impl RootAdt {
@@ -600,6 +606,12 @@ pub struct Tex0Adt {
 
     /// Per-chunk texture data (256 chunks in 16x16 grid)
     pub mcnk_textures: Vec<McnkChunkTexture>,
+
+    /// Unknown/unmodeled top-level chunks preserved verbatim.
+    pub extra_chunks: Vec<(crate::chunk_id::ChunkId, Vec<u8>)>,
+
+    /// Original top-level chunk order.
+    pub chunk_order: Vec<crate::chunk_id::ChunkId>,
 }
 
 impl Tex0Adt {
@@ -705,6 +717,12 @@ pub struct Obj0Adt {
 
     /// Per-chunk object references (256 chunks in 16x16 grid)
     pub mcnk_objects: Vec<McnkChunkObject>,
+
+    /// Unknown/unmodeled top-level chunks preserved verbatim.
+    pub extra_chunks: Vec<(crate::chunk_id::ChunkId, Vec<u8>)>,
+
+    /// Original top-level chunk order.
+    pub chunk_order: Vec<crate::chunk_id::ChunkId>,
 }
 
 impl Obj0Adt {
@@ -1185,6 +1203,8 @@ mod tests {
             blend_mesh_bounds: None,
             blend_mesh_vertices: None,
             blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         };
 
         let parsed = ParsedAdt::Root(Box::new(root));
@@ -1201,6 +1221,8 @@ mod tests {
             texture_amplifier: None,
             texture_params: None,
             mcnk_textures: vec![],
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         };
 
         let parsed = ParsedAdt::Tex0(tex);
@@ -1234,6 +1256,8 @@ mod tests {
             blend_mesh_bounds: None,
             blend_mesh_vertices: None,
             blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         };
 
         assert_eq!(root.texture_count(), 2);

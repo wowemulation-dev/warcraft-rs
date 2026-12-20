@@ -169,6 +169,9 @@ pub struct MclqChunk {
 
     /// Trailing flow/extra data after the fixed tile flags, preserved verbatim.
     pub extra: Vec<u8>,
+
+    /// Declared MCLQ subchunk size from the file header, preserved for round-trips.
+    pub declared_size: Option<u32>,
 }
 
 impl MclqChunk {
@@ -283,6 +286,7 @@ impl BinRead for MclqChunk {
             tile_flags,
             liquid_type,
             extra,
+            declared_size: None,
         })
     }
 }
@@ -323,6 +327,7 @@ impl Default for MclqChunk {
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
+            declared_size: None,
         }
     }
 }
@@ -372,6 +377,7 @@ mod tests {
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
+            declared_size: None,
         };
 
         assert_eq!(chunk.base_height(), 20.0);
@@ -386,6 +392,7 @@ mod tests {
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
+            declared_size: None,
         };
         assert!(valid.has_valid_heights());
 
@@ -396,6 +403,7 @@ mod tests {
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
+            declared_size: None,
         };
         assert!(!invalid_nan.has_valid_heights());
 
@@ -406,6 +414,7 @@ mod tests {
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
+            declared_size: None,
         };
         assert!(!invalid_range.has_valid_heights());
     }

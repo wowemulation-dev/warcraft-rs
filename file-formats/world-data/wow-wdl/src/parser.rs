@@ -542,6 +542,15 @@ impl WdlParser {
             }
         }
 
+        // Preserve unrecognized top-level chunks verbatim.
+        for chunk in file
+            .chunks
+            .iter()
+            .filter(|chunk| crate::types::is_unknown_wdl_chunk(chunk.magic))
+        {
+            chunk.write(writer).map_err(WdlError::Io)?;
+        }
+
         Ok(())
     }
 

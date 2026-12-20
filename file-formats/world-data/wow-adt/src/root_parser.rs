@@ -24,6 +24,32 @@ use crate::chunks::{
 use crate::error::{AdtError, Result};
 use crate::version::AdtVersion;
 
+fn is_known_root_chunk(id: ChunkId) -> bool {
+    matches!(
+        id,
+        ChunkId::MVER
+            | ChunkId::MHDR
+            | ChunkId::MCIN
+            | ChunkId::MTEX
+            | ChunkId::MMDX
+            | ChunkId::MMID
+            | ChunkId::MWMO
+            | ChunkId::MWID
+            | ChunkId::MDDF
+            | ChunkId::MODF
+            | ChunkId::MCNK
+            | ChunkId::MFBO
+            | ChunkId::MH2O
+            | ChunkId::MTXF
+            | ChunkId::MAMP
+            | ChunkId::MTXP
+            | ChunkId::MBMH
+            | ChunkId::MBBB
+            | ChunkId::MBNV
+            | ChunkId::MBMI
+    )
+}
+
 /// Parse root ADT file from reader using discovery results.
 ///
 /// This function implements the second pass of two-pass parsing, extracting
@@ -385,6 +411,19 @@ pub fn parse_root_adt<R: Read + Seek>(
         None
     };
 
+    let mut extra_chunks = Vec::new();
+    let mut chunk_order = Vec::with_capacity(discovery.ordered_chunks.len());
+    for (id, location) in &discovery.ordered_chunks {
+        chunk_order.push(*id);
+        if is_known_root_chunk(*id) {
+            continue;
+        }
+        reader.seek(SeekFrom::Start(location.offset + 8))?;
+        let mut data = vec![0u8; location.size as usize];
+        reader.read_exact(&mut data)?;
+        extra_chunks.push((*id, data));
+    }
+
     let root = RootAdt {
         version,
         mhdr,
@@ -406,6 +445,8 @@ pub fn parse_root_adt<R: Read + Seek>(
         blend_mesh_bounds,
         blend_mesh_vertices,
         blend_mesh_indices,
+        extra_chunks,
+        chunk_order,
     };
 
     Ok((root, warnings))

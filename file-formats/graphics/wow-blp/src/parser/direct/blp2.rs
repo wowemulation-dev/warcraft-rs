@@ -97,8 +97,10 @@ pub fn parse_dxtn<'a>(
         }
 
         let image_bytes = &original_input[offset..end];
-        let n = blp_header.mipmap_pixels(i);
-        let blocks_n = ((n as f32) / 16.0).ceil() as usize;
+        let (width, height) = blp_header.mipmap_size(i);
+        // DXT blocks are ceil(width/4) x ceil(height/4); mip levels whose
+        // dimensions drop below 4 still require one full block per grid cell.
+        let blocks_n = width.div_ceil(4) as usize * height.div_ceil(4) as usize;
         let mut blocks_size = blocks_n * dxtn.block_size();
         trace!("Dxtn blocks count: {blocks_n}");
         trace!("Dxtn format: {dxtn:?}, block size: {}", dxtn.block_size());
@@ -112,6 +114,9 @@ pub fn parse_dxtn<'a>(
             let new_blocks_n = image_bytes.len() / dxtn.block_size();
             warn!("Reading {new_blocks_n} blocks");
             blocks_size = new_blocks_n * dxtn.block_size();
+        } else if blocks_size < image_bytes.len() {
+            // Preserve trailing bytes covered by the declared mipmap size.
+            blocks_size = image_bytes.len();
         }
 
         let mut reader = Cursor::new(image_bytes);

@@ -346,8 +346,8 @@ impl AdtSet {
     /// Serialize every loaded component of this split set without dropping
     /// secondary `_tex1.adt` / `_obj1.adt` companions or `_lod.adt` data.
     pub fn to_files(&self) -> Result<AdtSetFiles> {
-        let version = self.version();
-        let root = BuiltAdt::from_root_adt(self.root.clone(), Some(version)).to_bytes()?;
+        let root =
+            BuiltAdt::from_root_adt(self.root.clone(), Some(self.root.version)).to_bytes()?;
         let texture = self.texture.as_ref().map(Tex0Adt::to_bytes).transpose()?;
         let texture_lod1 = self
             .texture_lod1
@@ -543,6 +543,8 @@ mod tests {
             blend_mesh_bounds: None,
             blend_mesh_vertices: None,
             blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 
@@ -553,6 +555,8 @@ mod tests {
             texture_amplifier: None,
             texture_params: None,
             mcnk_textures: vec![],
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 
@@ -566,6 +570,8 @@ mod tests {
             doodad_placements: vec![],
             wmo_placements: vec![],
             mcnk_objects: vec![],
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 

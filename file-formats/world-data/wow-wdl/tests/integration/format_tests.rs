@@ -261,6 +261,52 @@ fn test_legion_file_roundtrip() {
 }
 
 #[test]
+fn test_unknown_chunk_roundtrip_and_conversion() {
+    let mut data = create_test_wdl_file(WdlVersion::Wotlk);
+    // Append an unrecognized top-level chunk in on-disk reversed form.
+    let mut unknown = Vec::new();
+    unknown.extend_from_slice(b"TSET");
+    unknown.extend_from_slice(&(5u32).to_le_bytes());
+    unknown.extend_from_slice(b"hello");
+    data.extend_from_slice(&unknown);
+
+    let parser = WdlParser::with_version(WdlVersion::Wotlk);
+    let file = parser.parse(&mut Cursor::new(&data)).unwrap();
+    let found = file
+        .chunks
+        .iter()
+        .find(|chunk| chunk.magic == *b"TSET")
+        .expect("unknown chunk missing after parse");
+    assert_eq!(found.data, b"hello");
+
+    let mut output = Vec::new();
+    parser.write(&mut Cursor::new(&mut output), &file).unwrap();
+    assert_eq!(output, data, "unknown WDL chunk was not preserved verbatim");
+
+    let converted = convert_wdl_file(&file, WdlVersion::Legion).unwrap();
+    assert!(
+        converted
+            .chunks
+            .iter()
+            .any(|chunk| chunk.magic == *b"TSET" && chunk.data == b"hello"),
+        "unknown WDL chunk was dropped by conversion"
+    );
+    let mut converted_bytes = Vec::new();
+    WdlParser::with_version(WdlVersion::Legion)
+        .write(&mut Cursor::new(&mut converted_bytes), &converted)
+        .unwrap();
+    let reparsed = WdlParser::with_version(WdlVersion::Legion)
+        .parse(&mut Cursor::new(&converted_bytes))
+        .unwrap();
+    let found = reparsed
+        .chunks
+        .iter()
+        .find(|chunk| chunk.magic == *b"TSET")
+        .expect("unknown chunk missing after conversion write");
+    assert_eq!(found.data, b"hello");
+}
+
+#[test]
 fn test_version_conversion() {
     // Create a WotLK test file
     let buffer = create_test_wdl_file(WdlVersion::Wotlk);

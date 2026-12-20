@@ -30,6 +30,9 @@ pub struct ChunkDiscovery {
 
     /// Total number of chunks discovered
     pub total_chunks: usize,
+
+    /// Chunks in original file order, including unknown chunks.
+    pub ordered_chunks: Vec<(ChunkId, ChunkLocation)>,
 }
 
 /// Location and metadata for a discovered chunk
@@ -49,6 +52,7 @@ impl ChunkDiscovery {
             chunks: HashMap::new(),
             file_size,
             total_chunks: 0,
+            ordered_chunks: Vec::new(),
         }
     }
 
@@ -111,6 +115,7 @@ impl ChunkDiscovery {
     /// Add discovered chunk location
     fn add_chunk(&mut self, id: ChunkId, location: ChunkLocation) {
         self.chunks.entry(id).or_default().push(location);
+        self.ordered_chunks.push((id, location));
         self.total_chunks += 1;
     }
 }

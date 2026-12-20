@@ -8,9 +8,10 @@ use crate::api::{McnkChunkObject, McnkChunkTexture, Obj0Adt, RootAdt, Tex0Adt};
 use crate::chunks::mh2o::Mh2oChunk;
 use crate::chunks::mcnk::{McrdChunk, McrfChunk, McrwChunk};
 use crate::chunks::{
-    DoodadPlacement, MampChunk, MbbbChunk, MbmhChunk, MbmiChunk, MbnvChunk, McnkChunk, MfboChunk,
-    MtxfChunk, MtxpChunk, WmoPlacement,
+    MhdrChunk, DoodadPlacement, MampChunk, MbbbChunk, MbmhChunk, MbmiChunk, MbnvChunk, McnkChunk,
+    MfboChunk, MtxfChunk, MtxpChunk, WmoPlacement,
 };
+use crate::chunk_id::ChunkId;
 use crate::error::Result;
 use crate::version::AdtVersion;
 
@@ -107,6 +108,15 @@ pub struct BuiltAdt {
     /// Preserve historical parsed MCNK header layout/presence fields on
     /// same-version rewrites instead of canonicalizing them.
     preserve_mcnk_layout: bool,
+
+    /// Unknown top-level chunks preserved verbatim.
+    extra_chunks: Vec<(ChunkId, Vec<u8>)>,
+
+    /// Original top-level chunk order.
+    chunk_order: Vec<ChunkId>,
+
+    /// Original MHDR flags/reserved fields on same-version rewrites.
+    original_mhdr: Option<MhdrChunk>,
 }
 
 impl BuiltAdt {
@@ -135,6 +145,9 @@ impl BuiltAdt {
         split_root: bool,
         emit_mtxf: bool,
         preserve_mcnk_layout: bool,
+        extra_chunks: Vec<(ChunkId, Vec<u8>)>,
+        chunk_order: Vec<ChunkId>,
+        original_mhdr: Option<MhdrChunk>,
     ) -> Self {
         Self {
             version,
@@ -156,6 +169,9 @@ impl BuiltAdt {
             split_root,
             emit_mtxf,
             preserve_mcnk_layout,
+            extra_chunks,
+            chunk_order,
+            original_mhdr,
         }
     }
 
@@ -332,6 +348,9 @@ impl BuiltAdt {
             split_root,
             emit_mtxf,
             preserve_mcnk_layout: source_version == version,
+            extra_chunks: root.extra_chunks,
+            chunk_order: root.chunk_order,
+            original_mhdr: (source_version == version).then_some(root.mhdr),
         }
     }
 
@@ -409,6 +428,18 @@ impl BuiltAdt {
 
     pub(crate) fn preserve_mcnk_layout(&self) -> bool {
         self.preserve_mcnk_layout
+    }
+
+    pub(crate) fn extra_chunks(&self) -> &[(ChunkId, Vec<u8>)] {
+        &self.extra_chunks
+    }
+
+    pub(crate) fn chunk_order(&self) -> &[ChunkId] {
+        &self.chunk_order
+    }
+
+    pub(crate) fn original_mhdr(&self) -> Option<&MhdrChunk> {
+        self.original_mhdr.as_ref()
     }
 
     /// Get texture amplifier (if present).
@@ -559,6 +590,8 @@ impl BuiltAdt {
             texture_amplifier: self.texture_amplifier,
             texture_params: self.texture_params.clone(),
             mcnk_textures,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 
@@ -603,6 +636,8 @@ impl BuiltAdt {
             doodad_placements: self.doodad_placements.clone(),
             wmo_placements: self.wmo_placements.clone(),
             mcnk_objects,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
         }
     }
 
@@ -653,6 +688,9 @@ mod tests {
             false,
             true,
             false,
+            Vec::new(),
+            Vec::new(),
+            None,
         )
     }
 

@@ -30,6 +30,38 @@ fn record_to_strings(records: &RecordSet) -> Vec<Vec<String>> {
         .collect()
 }
 
+fn value_to_string_lenient(value: &Value, records: &RecordSet) -> String {
+    match value {
+        Value::StringRef(r) => match records.get_string(*r) {
+            Ok(text) => format!("s:{text:?}"),
+            Err(_) => format!("s@{}", r.offset()),
+        },
+        Value::Array(values) => {
+            let parts: Vec<_> = values
+                .iter()
+                .map(|v| value_to_string_lenient(v, records))
+                .collect();
+            format!("[{}]", parts.join(","))
+        }
+        Value::Float32(v) => format!("f:{:08x}", v.to_bits()),
+        other => format!("{other:?}"),
+    }
+}
+
+fn record_to_strings_lenient(records: &RecordSet) -> Vec<Vec<String>> {
+    records
+        .records()
+        .iter()
+        .map(|record| {
+            record
+                .values()
+                .iter()
+                .map(|value| value_to_string_lenient(value, records))
+                .collect()
+        })
+        .collect()
+}
+
 fn test_schema() -> Schema {
     let mut schema = Schema::new("AllTypes");
     schema.add_field(SchemaField::new("ID", FieldType::UInt32));
@@ -590,5 +622,165 @@ fn test_raw_parse_rejects_mixed_width_records() {
     assert!(
         matches!(err, wow_cdbc::Error::InvalidHeader(_)),
         "expected InvalidHeader, got {err:?}"
+    );
+}
+
+fn collect_dbc_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_dbc_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("dbc") || value.eq_ignore_ascii_case("db2")
+            })
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires extracted DBC/DB2 corpus (WOW_DBC_CORPUS or /tmp/opencode/cdbcsweep/extracted)"]
+fn test_real_dbc_corpus_roundtrip() {
+    use std::path::PathBuf;
+    use wow_cdbc::{DbcVersion, SchemaDiscoverer};
+
+    let dirs: Vec<PathBuf> = if let Some(value) = std::env::var_os("WOW_DBC_CORPUS") {
+        std::env::split_paths(&value)
+            .filter(|path| path.is_dir())
+            .collect()
+    } else {
+        let path = PathBuf::from("/tmp/opencode/cdbcsweep/extracted");
+        path.is_dir().then_some(path).into_iter().collect()
+    };
+    if dirs.is_empty() {
+        eprintln!("skipping DBC corpus test: no corpus directories found");
+        return;
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_dbc_files(dir, &mut files);
+    }
+    files.sort();
+    assert!(!files.is_empty(), "no DBC/DB2 files found in corpus");
+
+    let mut tested = 0usize;
+    let mut skipped = 0usize;
+    let mut failures = Vec::new();
+    for path in &files {
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) => {
+                failures.push(format!("{}: read: {error}", path.display()));
+                continue;
+            }
+        };
+        let parser = match DbcParser::parse_bytes(&data) {
+            Ok(parser) => parser,
+            Err(error) => {
+                failures.push(format!("{}: parse: {error}", path.display()));
+                continue;
+            }
+        };
+        if parser.version() != DbcVersion::WDBC {
+            skipped += 1;
+            continue;
+        }
+        let header = *parser.header();
+        let raw_records = match parser.parse_records() {
+            Ok(records) => records,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let discoverer = SchemaDiscoverer::new(&header, parser.data(), raw_records.string_block())
+            .with_max_records(100)
+            .with_validate_strings(true)
+            .with_detect_arrays(true)
+            .with_detect_key(true);
+        let schema = match discoverer.discover().and_then(|discovered| {
+            if discovered.is_valid {
+                Ok(discovered.to_schema(&format!("Table_{}", path.display())))
+            } else {
+                Err(wow_cdbc::Error::SchemaValidation(
+                    discovered
+                        .validation_message
+                        .unwrap_or_else(|| "invalid discovered schema".to_string()),
+                ))
+            }
+        }) {
+            Ok(schema) => schema,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+
+        let parsed = match parser.with_schema(schema.clone()) {
+            Ok(parser) => parser,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let records = match parsed.parse_records() {
+            Ok(records) => records,
+            Err(error) => {
+                failures.push(format!("{}: parse records: {error}", path.display()));
+                continue;
+            }
+        };
+        let before = record_to_strings_lenient(&records);
+        let mut output = Cursor::new(Vec::new());
+        if let Err(error) = DbcWriter::new(&mut output)
+            .with_schema(schema.clone())
+            .write_records(&records)
+        {
+            failures.push(format!("{}: write: {error}", path.display()));
+            continue;
+        }
+        let bytes = output.into_inner();
+        let reparsed =
+            match DbcParser::parse_bytes(&bytes).and_then(|parser| parser.with_schema(schema)) {
+                Ok(parser) => parser,
+                Err(error) => {
+                    failures.push(format!("{}: reparse: {error}", path.display()));
+                    continue;
+                }
+            };
+        let records2 = match reparsed.parse_records() {
+            Ok(records) => records,
+            Err(error) => {
+                failures.push(format!("{}: reparse records: {error}", path.display()));
+                continue;
+            }
+        };
+        if before != record_to_strings_lenient(&records2) {
+            failures.push(format!("{}: semantic mismatch after write", path.display()));
+            continue;
+        }
+        tested += 1;
+    }
+    assert!(
+        failures.is_empty(),
+        "DBC corpus failures ({}):\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(50)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(tested > 0, "no DBC files round-tripped");
+    eprintln!(
+        "DBC corpus round-trip: {tested} WDBC files passed, {skipped} skipped (non-WDBC or no discovered schema)"
     );
 }

@@ -107,6 +107,25 @@ impl BoundingBox {
     }
 }
 
+/// Return true when a chunk is an unmodeled top-level WDL chunk that must be
+/// preserved verbatim rather than regenerated from semantic fields.
+pub(crate) fn is_unknown_wdl_chunk(magic: [u8; 4]) -> bool {
+    !matches!(
+        magic,
+        MVER_MAGIC
+            | MWMO_MAGIC
+            | MWID_MAGIC
+            | MODF_MAGIC
+            | MAOF_MAGIC
+            | MARE_MAGIC
+            | MAHO_MAGIC
+            | MLDD_MAGIC
+            | MLDX_MAGIC
+            | MLMD_MAGIC
+            | MLMX_MAGIC
+    )
+}
+
 /// A chunk in a WDL file
 #[derive(Debug, Clone)]
 pub struct Chunk {

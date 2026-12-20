@@ -73,6 +73,7 @@ fn create_test_adt(version: AdtVersion, num_mcnk: usize) -> Vec<u8> {
             doodad_disable: None,
             blend_batches: None,
             extra_subchunks: Vec::new(),
+            subchunk_order: Vec::new(),
         };
 
         builder = builder.add_mcnk_chunk(chunk);
