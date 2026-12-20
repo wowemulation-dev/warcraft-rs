@@ -422,6 +422,103 @@ fn test_real_mop_split_roundtrip() {
     check_split_dir("mop");
 }
 
+#[test]
+fn test_real_split_sets_preserve_all_components() {
+    let root_dir = test_data_dir();
+    let mut tested = 0usize;
+    for version_dir in ["cataclysm", "mop"] {
+        let dir = root_dir.join(version_dir);
+        if !dir.exists() {
+            continue;
+        }
+        let mut roots: Vec<_> = fs::read_dir(&dir)
+            .expect("read split fixture dir")
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.ends_with(".adt")
+                    && !name.contains("_tex")
+                    && !name.contains("_obj")
+                    && !name.contains("_lod")
+            })
+            .collect();
+        roots.sort();
+        for path in roots {
+            let data = fs::read(&path).unwrap();
+            let Ok(discovery) = discover_chunks(&mut Cursor::new(&data)) else {
+                continue;
+            };
+            if !discovery.has_chunk(wow_adt::ChunkId::MHDR)
+                || !discovery.has_chunk(wow_adt::ChunkId::MCNK)
+            {
+                continue;
+            }
+            let set = wow_adt::adt_set::AdtSet::load_from_path(&path)
+                .unwrap_or_else(|e| panic!("load {}: {e}", path.display()));
+            let errors = set.validate();
+            assert!(
+                errors.is_empty(),
+                "{} failed validation: {:?}",
+                path.display(),
+                errors
+            );
+            let files = set
+                .to_files_checked()
+                .unwrap_or_else(|e| panic!("serialize {}: {e}", path.display()));
+            let reparsed_root = parse(&files.root);
+            assert_adt_eq(&set.root, &reparsed_root);
+
+            if let (Some(original), Some(bytes)) = (&set.texture, &files.texture) {
+                let ParsedAdt::Tex0(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
+                    panic!("{} tex0 did not reparse", path.display());
+                };
+                assert_tex_eq(original, &reparsed);
+            }
+            if let (Some(original), Some(bytes)) = (&set.texture_lod1, &files.texture_lod1) {
+                let ParsedAdt::Tex1(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
+                    panic!("{} tex1 did not reparse", path.display());
+                };
+                assert_tex_eq(original, &reparsed);
+            }
+            if let (Some(original), Some(bytes)) = (&set.object, &files.object) {
+                let ParsedAdt::Obj0(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
+                    panic!("{} obj0 did not reparse", path.display());
+                };
+                assert_obj_eq(original, &reparsed);
+            }
+            if let (Some(original), Some(bytes)) = (&set.object_lod1, &files.object_lod1) {
+                let ParsedAdt::Obj1(reparsed) = parse_adt(&mut Cursor::new(bytes)).unwrap() else {
+                    panic!("{} obj1 did not reparse", path.display());
+                };
+                assert_obj_eq(original, &reparsed);
+            }
+            if let Some(lod) = &set.lod {
+                let bytes = lod.to_bytes().unwrap();
+                let ParsedAdt::Lod(reparsed) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+                    panic!("{} lod did not reparse", path.display());
+                };
+                assert_eq!(
+                    format!("{lod:?}"),
+                    format!("{reparsed:?}"),
+                    "{} lod round-trip",
+                    path.display()
+                );
+            }
+            if set.texture_lod1.is_some() || set.object_lod1.is_some() || set.lod.is_some() {
+                assert!(
+                    set.clone().merge().is_err(),
+                    "{} lossy merge unexpectedly succeeded",
+                    path.display()
+                );
+            }
+            tested += 1;
+        }
+    }
+    if tested == 0 {
+        eprintln!("no real split ADT fixtures present");
+    }
+}
+
 fn canonical_refs(mcnk: &McnkChunk) -> (Vec<u32>, Vec<u32>) {
     if let Some(refs) = &mcnk.refs {
         let n = mcnk.header.n_doodad_refs as usize;
@@ -711,7 +808,7 @@ fn test_real_adt_root_conversions() {
             continue;
         }
         let source = if is_split {
-            match wow_adt::adt_set::AdtSet::load_from_path(&path).and_then(|s| s.merge()) {
+            match wow_adt::adt_set::AdtSet::load_from_path(&path).and_then(|s| s.merge_primary()) {
                 Ok(root) => root,
                 Err(err) => {
                     eprintln!(

@@ -338,6 +338,10 @@ pub enum AdtError {
     /// ```
     #[error("Version detection failed: {0}")]
     VersionDetectionFailed(String),
+
+    /// Serialization was refused because validation or losslessness checks failed.
+    #[error("ADT validation failed: {0}")]
+    ValidationFailed(String),
 }
 
 impl From<binrw::Error> for AdtError {

@@ -652,9 +652,192 @@ fn test_adt_set_to_files_preserves_secondary_split_files() {
     assert_eq!(parsed_obj0.models, vec!["primary.m2".to_string()]);
     assert_eq!(parsed_obj1.models, vec!["secondary.m2".to_string()]);
 
-    let merged = set.merge().unwrap();
+    assert!(
+        set.clone().merge().is_err(),
+        "merge() must refuse to discard secondary split companions"
+    );
+    let merged = set.merge_primary().unwrap();
     assert_eq!(merged.version, AdtVersion::MoP);
     assert_eq!(merged.textures, vec!["primary.blp".to_string()]);
+}
+
+#[test]
+fn test_adt_set_mutation_preserves_secondary_and_validates() {
+    use std::fs;
+    use std::io::Cursor;
+    use wow_adt::adt_set::AdtSet;
+    use wow_adt::api::{McnkChunkObject, McnkChunkTexture, Obj0Adt, Tex0Adt};
+    use wow_adt::chunks::mcnk::{MclyChunk, MclyFlags, MclyLayer};
+    use wow_adt::chunks::{DoodadPlacement, McalChunk, McshChunk, McvtChunk};
+
+    let make_tex = |texture_name: &str| Tex0Adt {
+        version: AdtVersion::MoP,
+        textures: vec![texture_name.to_string()],
+        texture_amplifier: None,
+        texture_params: None,
+        mcnk_textures: vec![McnkChunkTexture {
+            index: 0,
+            layers: Some(MclyChunk {
+                layers: vec![MclyLayer {
+                    texture_id: 0,
+                    flags: MclyFlags { value: 0 },
+                    offset_in_mcal: 0,
+                    effect_id: 0,
+                }],
+            }),
+            alpha_maps: Some(McalChunk::new(vec![0x40; 16])),
+            materials: None,
+            shadow: Some(McshChunk {
+                shadow_map: vec![0x55; 128],
+            }),
+        }],
+    };
+    let make_obj = |model: &str, placement_z: f32| Obj0Adt {
+        version: AdtVersion::Cataclysm,
+        models: vec![model.to_string()],
+        model_indices: vec![0],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![DoodadPlacement {
+            name_id: 0,
+            unique_id: 7,
+            position: [1.0, 2.0, placement_z],
+            rotation: [0.0, 0.0, 0.0],
+            scale: 1024,
+            flags: 0,
+        }],
+        wmo_placements: vec![],
+        mcnk_objects: vec![McnkChunkObject {
+            index: 0,
+            doodad_refs: vec![0],
+            wmo_refs: vec![],
+        }],
+    };
+
+    let root = RootAdt {
+        version: AdtVersion::Cataclysm,
+        mhdr: Default::default(),
+        mcin: McinChunk { entries: vec![] },
+        textures: vec![],
+        models: vec![],
+        model_indices: vec![],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_chunks: vec![wow_adt::chunks::McnkChunk {
+            heights: Some(McvtChunk {
+                heights: vec![100.0; 145],
+            }),
+            ..Default::default()
+        }],
+        flight_bounds: None,
+        water_data: None,
+        texture_flags: None,
+        texture_amplifier: None,
+        texture_params: None,
+        blend_mesh_headers: None,
+        blend_mesh_bounds: None,
+        blend_mesh_vertices: None,
+        blend_mesh_indices: None,
+    };
+    let mut set = AdtSet {
+        root,
+        texture: Some(make_tex("base.blp")),
+        texture_lod1: Some(make_tex("secondary.blp")),
+        object: Some(make_obj("tree.m2", 10.0)),
+        object_lod1: Some(make_obj("rock.m2", 20.0)),
+        lod: None,
+    };
+    assert!(set.validate().is_empty(), "{:?}", set.validate());
+
+    let original_secondary_tex = set.texture_lod1.as_ref().unwrap().to_bytes().unwrap();
+    let original_secondary_obj = set.object_lod1.as_ref().unwrap().to_bytes().unwrap();
+
+    // Mutate primary components only.
+    set.root.mcnk_chunks[0].heights.as_mut().unwrap().heights[0] = 125.0;
+    set.texture.as_mut().unwrap().textures[0] = "edited.blp".to_string();
+    set.object.as_mut().unwrap().doodad_placements[0].position[2] = 99.0;
+
+    let files = set.to_files_checked().unwrap();
+    assert_eq!(
+        files.texture_lod1.as_ref().unwrap(),
+        &original_secondary_tex,
+        "secondary _tex1 bytes changed during primary edit"
+    );
+    assert_eq!(
+        files.object_lod1.as_ref().unwrap(),
+        &original_secondary_obj,
+        "secondary _obj1 bytes changed during primary edit"
+    );
+
+    let ParsedAdt::Root(reparsed_root) = parse_adt(&mut Cursor::new(&files.root)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(
+        reparsed_root.mcnk_chunks[0]
+            .heights
+            .as_ref()
+            .unwrap()
+            .heights[0],
+        125.0
+    );
+    let ParsedAdt::Tex0(reparsed_tex) =
+        parse_adt(&mut Cursor::new(files.texture.as_ref().unwrap())).unwrap()
+    else {
+        panic!("expected tex0");
+    };
+    assert_eq!(reparsed_tex.textures, vec!["edited.blp".to_string()]);
+    let ParsedAdt::Obj0(reparsed_obj) =
+        parse_adt(&mut Cursor::new(files.object.as_ref().unwrap())).unwrap()
+    else {
+        panic!("expected obj0");
+    };
+    assert_eq!(reparsed_obj.doodad_placements[0].position[2], 99.0);
+
+    // Invalid mutations must be refused before serialization/writing.
+    set.texture.as_mut().unwrap().mcnk_textures[0]
+        .layers
+        .as_mut()
+        .unwrap()
+        .layers[0]
+        .texture_id = 99;
+    assert!(!set.validate().is_empty());
+    assert!(set.to_files_checked().is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let out_root = dir.path().join("Test_0_0.adt");
+    assert!(set.write_to_dir(&out_root).is_err());
+    assert!(!out_root.exists());
+    assert!(!dir.path().join("Test_0_0_tex1.adt").exists());
+
+    // Restore validity and verify write_to_dir writes the complete set.
+    set.texture.as_mut().unwrap().mcnk_textures[0]
+        .layers
+        .as_mut()
+        .unwrap()
+        .layers[0]
+        .texture_id = 0;
+    set.write_to_dir(&out_root).unwrap();
+    for name in [
+        "Test_0_0.adt",
+        "Test_0_0_tex0.adt",
+        "Test_0_0_tex1.adt",
+        "Test_0_0_obj0.adt",
+        "Test_0_0_obj1.adt",
+    ] {
+        assert!(dir.path().join(name).exists(), "missing {name}");
+    }
+    let reloaded = AdtSet::load_from_path(&out_root).unwrap();
+    assert!(reloaded.validate().is_empty(), "{:?}", reloaded.validate());
+    assert_eq!(
+        reloaded.texture_lod1.unwrap().to_bytes().unwrap(),
+        original_secondary_tex
+    );
+    assert_eq!(
+        reloaded.object_lod1.unwrap().to_bytes().unwrap(),
+        original_secondary_obj
+    );
+    assert!(fs::metadata(&out_root).unwrap().len() > 0);
 }
 
 #[test]

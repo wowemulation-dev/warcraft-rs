@@ -133,8 +133,8 @@
 //!     println!("Version: {:?}", adt_set.version());
 //! }
 //!
-//! // Merge split files into unified structure
-//! let merged = adt_set.merge()?;
+//! // Merge primary components for read-only preview
+//! let merged = adt_set.merge_primary()?;
 //! println!("Merged {} MCNK chunks", merged.mcnk_chunks.len());
 //! println!("Textures: {}", merged.textures.len());
 //! println!("Models: {}", merged.models.len());

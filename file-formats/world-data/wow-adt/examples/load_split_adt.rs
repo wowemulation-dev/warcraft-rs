@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Merge split files into unified structure
     println!();
     println!("Merging split files...");
-    let merged = adt_set.merge()?;
+    let merged = adt_set.merge_primary()?;
 
     println!();
     println!("Merged ADT Information:");

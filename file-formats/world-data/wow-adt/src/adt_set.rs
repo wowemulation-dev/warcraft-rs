@@ -13,12 +13,13 @@
 //! // Load complete split file set
 //! let adt_set = AdtSet::load_from_path("Azeroth_30_30.adt")?;
 //!
-//! // Merge into unified structure
-//! let merged = adt_set.merge()?;
+//! // Merge primary components for read-only preview
+//! let merged = adt_set.merge_primary()?;
 //!
 //! println!("Merged {} MCNK chunks", merged.mcnk_chunks.len());
 //! println!("Textures: {}", merged.textures.len());
 //! println!("Models: {}", merged.models.len());
+//! // Edit/write flows must keep the AdtSet and use validate/to_files_checked/write_to_dir.
 //! # Ok(())
 //! # }
 //! ```
@@ -30,10 +31,10 @@
 
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::api::{LodAdt, Obj0Adt, RootAdt, Tex0Adt};
-use crate::error::Result;
+use crate::error::{AdtError, Result};
 use crate::merger::merge_split_files;
 use crate::split_set::SplitFileSet;
 use crate::{BuiltAdt, ParsedAdt, parse_adt};
@@ -58,8 +59,8 @@ use crate::{BuiltAdt, ParsedAdt, parse_adt};
 /// println!("Has object file: {}", adt_set.object.is_some());
 /// println!("Has LOD file: {}", adt_set.lod.is_some());
 ///
-/// // Merge into unified structure
-/// let merged = adt_set.merge()?;
+/// // Merge primary components for read-only preview
+/// let merged = adt_set.merge_primary()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -232,39 +233,114 @@ impl AdtSet {
         })
     }
 
+    /// Validate every loaded component and their cross-component structure.
+    ///
+    /// Returns a list of human-readable errors. An empty list means the set is
+    /// structurally valid and safe to edit/serialize with `to_files_checked()`.
+    #[must_use]
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = self.root.validate();
+        let root_chunk_count = self.root.mcnk_chunks.len();
+
+        for (label, texture) in [
+            ("_tex0", self.texture.as_ref()),
+            ("_tex1", self.texture_lod1.as_ref()),
+        ] {
+            let Some(texture) = texture else { continue };
+            for error in texture.validate() {
+                errors.push(format!("{label}: {error}"));
+            }
+            if root_chunk_count > 0
+                && !texture.mcnk_textures.is_empty()
+                && texture.mcnk_textures.len() != root_chunk_count
+            {
+                errors.push(format!(
+                    "{label}: {} texture MCNK entries do not match {} root MCNK chunks",
+                    texture.mcnk_textures.len(),
+                    root_chunk_count
+                ));
+            }
+            for (i, chunk) in texture.mcnk_textures.iter().enumerate() {
+                if root_chunk_count > 0 && chunk.index >= root_chunk_count {
+                    errors.push(format!(
+                        "{label}: texture MCNK {i} index {} exceeds root MCNK count {root_chunk_count}",
+                        chunk.index
+                    ));
+                }
+            }
+        }
+
+        for (label, object) in [
+            ("_obj0", self.object.as_ref()),
+            ("_obj1", self.object_lod1.as_ref()),
+        ] {
+            let Some(object) = object else { continue };
+            for error in object.validate() {
+                errors.push(format!("{label}: {error}"));
+            }
+            if root_chunk_count > 0
+                && !object.mcnk_objects.is_empty()
+                && object.mcnk_objects.len() != root_chunk_count
+            {
+                errors.push(format!(
+                    "{label}: {} object MCNK entries do not match {} root MCNK chunks",
+                    object.mcnk_objects.len(),
+                    root_chunk_count
+                ));
+            }
+            for (i, chunk) in object.mcnk_objects.iter().enumerate() {
+                if root_chunk_count > 0 && chunk.index >= root_chunk_count {
+                    errors.push(format!(
+                        "{label}: object MCNK {i} index {} exceeds root MCNK count {root_chunk_count}",
+                        chunk.index
+                    ));
+                }
+            }
+        }
+
+        errors
+    }
+
+    /// Merge only the primary split components into a `RootAdt` for read-only
+    /// preview/rendering.
+    ///
+    /// This intentionally ignores secondary `_tex1.adt` / `_obj1.adt`
+    /// companions and `_lod.adt`. It must not be used to serialize an edited
+    /// document; edit [`AdtSet`] components and use [`AdtSet::to_files_checked`]
+    /// or [`AdtSet::write_to_dir`] instead.
+    pub fn merge_primary(self) -> Result<RootAdt> {
+        merge_split_files(self.root, self.texture, self.object)
+    }
+
     /// Merge split files into unified RootAdt structure.
     ///
-    /// Combines data from texture and object files into the root ADT, producing
-    /// a unified structure that matches the pre-Cataclysm monolithic format.
-    ///
-    /// # Returns
-    ///
-    /// Merged `RootAdt` with all data from split files combined.
+    /// Refuses sets with secondary `_tex1.adt` / `_obj1.adt` / `_lod.adt`
+    /// companions because a `RootAdt` cannot represent them without data loss.
+    /// Use [`AdtSet::merge_primary`] for previews or edit/write the `AdtSet`
+    /// directly.
     ///
     /// # Errors
     ///
-    /// Returns error if MCNK chunk counts don't match between files.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use wow_adt::adt_set::AdtSet;
-    ///
-    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let adt_set = AdtSet::load_from_path("Azeroth_30_30.adt")?;
-    ///
-    /// // Merge into unified structure
-    /// let merged = adt_set.merge()?;
-    ///
-    /// // Access all data from single structure
-    /// println!("MCNK chunks: {}", merged.mcnk_chunks.len());
-    /// println!("Textures: {}", merged.textures.len());
-    /// println!("Models: {}", merged.models.len());
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Returns error if secondary companions are present or MCNK chunk counts
+    /// don't match between primary files.
     pub fn merge(self) -> Result<RootAdt> {
-        merge_split_files(self.root, self.texture, self.object)
+        let mut discarded = Vec::new();
+        if self.texture_lod1.is_some() {
+            discarded.push("_tex1.adt");
+        }
+        if self.object_lod1.is_some() {
+            discarded.push("_obj1.adt");
+        }
+        if self.lod.is_some() {
+            discarded.push("_lod.adt");
+        }
+        if !discarded.is_empty() {
+            return Err(AdtError::ValidationFailed(format!(
+                "refusing lossy merge: split set contains {}; use merge_primary() for read-only preview or edit/write AdtSet directly",
+                discarded.join(", ")
+            )));
+        }
+        self.merge_primary()
     }
 
     /// Serialize every loaded component of this split set without dropping
@@ -293,6 +369,80 @@ impl AdtSet {
             object_lod1,
             lod,
         })
+    }
+
+    /// Serialize all loaded components after validating the set.
+    ///
+    /// This is the write gate for editing workflows: validation errors refuse
+    /// serialization instead of silently writing a damaged or lossy set.
+    pub fn to_files_checked(&self) -> Result<AdtSetFiles> {
+        let errors = self.validate();
+        if !errors.is_empty() {
+            return Err(AdtError::ValidationFailed(errors.join("; ")));
+        }
+        self.to_files()
+    }
+
+    /// Validate and write the root ADT plus all loaded split companions.
+    ///
+    /// Companion filenames are derived from `root_path` (`_tex0.adt`,
+    /// `_tex1.adt`, `_obj0.adt`, `_obj1.adt`, `_lod.adt`). Files are written
+    /// through temporary siblings and renamed only after all writes succeed.
+    pub fn write_to_dir(&self, root_path: impl AsRef<Path>) -> Result<()> {
+        let root_path = root_path.as_ref();
+        let files = self.to_files_checked()?;
+        let parent = root_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let stem = root_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("terrain");
+        let mut outputs: Vec<(PathBuf, &[u8])> = vec![(root_path.to_path_buf(), &files.root)];
+        if let Some(data) = &files.texture {
+            outputs.push((parent.join(format!("{stem}_tex0.adt")), data));
+        }
+        if let Some(data) = &files.texture_lod1 {
+            outputs.push((parent.join(format!("{stem}_tex1.adt")), data));
+        }
+        if let Some(data) = &files.object {
+            outputs.push((parent.join(format!("{stem}_obj0.adt")), data));
+        }
+        if let Some(data) = &files.object_lod1 {
+            outputs.push((parent.join(format!("{stem}_obj1.adt")), data));
+        }
+        if let Some(data) = &files.lod {
+            outputs.push((parent.join(format!("{stem}_lod.adt")), data));
+        }
+
+        let mut temporary: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len());
+        for (path, data) in &outputs {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("adt");
+            let tmp = parent.join(format!(".{file_name}.tmp"));
+            if let Err(error) = fs::write(&tmp, data) {
+                let _ = fs::remove_file(&tmp);
+                for (tmp, _) in &temporary {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Err(error.into());
+            }
+            temporary.push((tmp, path.clone()));
+        }
+        for index in 0..temporary.len() {
+            let (tmp, path) = &temporary[index];
+            if let Err(error) = fs::rename(tmp, path) {
+                for (tmp, _) in &temporary[index..] {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 
     /// Check if this represents a complete Cataclysm+ split file set.

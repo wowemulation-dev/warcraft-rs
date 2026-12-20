@@ -2169,7 +2169,7 @@ fn combine_side_by_side(left: &image::RgbImage, right: &image::RgbImage) -> imag
 
 fn load_terrain(path: &Path) -> Result<RootAdt, Box<dyn Error>> {
     let set = AdtSet::load_from_path(path)?;
-    set.merge().map_err(Into::into)
+    set.merge_primary().map_err(Into::into)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

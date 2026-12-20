@@ -482,7 +482,19 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                                     set_version, obj.version
                                 ));
                             }
-                            match set.merge() {
+                            if let Some(tex) = &set.texture {
+                                errors.extend(tex.validate());
+                            }
+                            if let Some(tex) = &set.texture_lod1 {
+                                errors.extend(tex.validate());
+                            }
+                            if let Some(obj) = &set.object {
+                                errors.extend(obj.validate());
+                            }
+                            if let Some(obj) = &set.object_lod1 {
+                                errors.extend(obj.validate());
+                            }
+                            match set.merge_primary() {
                                 Ok(merged) => {
                                     println!(
                                         "Split set: root + {} companion(s)",
@@ -616,7 +628,25 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
     let root = if root.mcin.entries.is_empty() {
         let set = AdtSet::load_from_path(input)
             .with_context(|| format!("Failed to load split ADT set: {}", input))?;
-        set.merge()
+        let mut secondary = Vec::new();
+        if set.texture_lod1.is_some() {
+            secondary.push("_tex1.adt");
+        }
+        if set.object_lod1.is_some() {
+            secondary.push("_obj1.adt");
+        }
+        if set.lod.is_some() {
+            secondary.push("_lod.adt");
+        }
+        if !secondary.is_empty() {
+            anyhow::bail!(
+                "Refusing lossy ADT conversion: {} has secondary split companions ({}). \
+                 Conversion of these companions is not implemented without data loss.",
+                input,
+                secondary.join(", ")
+            );
+        }
+        set.merge_primary()
             .with_context(|| format!("Failed to merge split ADT set: {}", input))?
     } else {
         *root
