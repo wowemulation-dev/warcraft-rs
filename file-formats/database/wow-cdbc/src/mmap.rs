@@ -17,6 +17,10 @@ pub struct MmapDbcFile {
     version: DbcVersion,
     /// The DBC header
     header: DbcHeader,
+    /// Byte offset of record data
+    record_data_offset: u64,
+    /// Byte offset of the string block
+    string_block_offset: u64,
 }
 
 impl MmapDbcFile {
@@ -32,15 +36,26 @@ impl MmapDbcFile {
         let version = DbcVersion::detect(&mut cursor)?;
 
         // Parse the header based on the version
-        let header = match version {
-            DbcVersion::WDBC => DbcHeader::parse(&mut cursor)?,
+        let (header, record_data_offset, string_block_offset) = match version {
+            DbcVersion::WDBC => {
+                let header = DbcHeader::parse(&mut cursor)?;
+                (header, DbcHeader::SIZE as u64, header.string_block_offset())
+            }
             DbcVersion::WDB2 => {
                 let wdb2_header = Wdb2Header::parse(&mut cursor)?;
-                wdb2_header.to_dbc_header()
+                (
+                    wdb2_header.to_dbc_header(),
+                    wdb2_header.record_data_offset(),
+                    wdb2_header.string_block_offset(),
+                )
             }
             DbcVersion::WDB5 => {
                 let wdb5_header = Wdb5Header::parse(&mut cursor)?;
-                wdb5_header.to_dbc_header()
+                (
+                    wdb5_header.to_dbc_header(),
+                    Wdb5Header::SIZE as u64,
+                    wdb5_header.string_block_offset(),
+                )
             }
             _ => {
                 return Err(Error::InvalidHeader(format!(
@@ -53,6 +68,8 @@ impl MmapDbcFile {
             mmap,
             version,
             header,
+            record_data_offset,
+            string_block_offset,
         })
     }
 
@@ -71,6 +88,16 @@ impl MmapDbcFile {
         self.version
     }
 
+    /// Get the byte offset where records start (accounts for WDB2 index arrays)
+    pub fn record_data_offset(&self) -> u64 {
+        self.record_data_offset
+    }
+
+    /// Get the byte offset of the string block
+    pub fn string_block_offset(&self) -> u64 {
+        self.string_block_offset
+    }
+
     /// Create a DBC parser from the memory-mapped file
     pub fn parser(&self) -> DbcParser {
         DbcParser::parse_bytes(self.as_slice()).unwrap()
@@ -84,10 +111,10 @@ impl MmapDbcFile {
     /// Get the string block from the memory-mapped file
     pub fn string_block(&self) -> Result<StringBlock> {
         let mut cursor = Cursor::new(self.as_slice());
-        cursor.seek(SeekFrom::Start(self.header.string_block_offset()))?;
+        cursor.seek(SeekFrom::Start(self.string_block_offset))?;
         StringBlock::parse(
             &mut cursor,
-            self.header.string_block_offset(),
+            self.string_block_offset,
             self.header.string_block_size,
         )
     }

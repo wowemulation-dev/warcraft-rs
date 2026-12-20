@@ -295,7 +295,7 @@ fn execute_validate(path: PathBuf, version_str: String, show_warnings: bool) -> 
 
         if !errors.is_empty() {
             println!("{} {} error(s) found:", style("✗").red(), errors.len());
-            for error in errors {
+            for error in &errors {
                 println!("  {} {}", style("•").red(), error);
             }
         }
@@ -315,6 +315,10 @@ fn execute_validate(path: PathBuf, version_str: String, show_warnings: bool) -> 
                 style("ℹ").blue(),
                 warnings_only.len()
             );
+        }
+
+        if !errors.is_empty() {
+            anyhow::bail!("WDT validation failed with {} error(s)", errors.len());
         }
     }
 
@@ -355,13 +359,12 @@ fn execute_convert(
     println!();
 
     if changes.is_empty() || (changes.len() == 1 && changes[0].contains("No conversion needed")) {
-        println!("{} No conversion needed", style("ℹ").blue());
-        return Ok(());
-    }
-
-    println!("{}", style("Changes to be made:").bold());
-    for change in &changes {
-        println!("  {} {}", style("•").cyan(), change);
+        println!("{} No structural conversion needed", style("ℹ").blue());
+    } else {
+        println!("{}", style("Changes to be made:").bold());
+        for change in &changes {
+            println!("  {} {}", style("•").cyan(), change);
+        }
     }
 
     if preview {

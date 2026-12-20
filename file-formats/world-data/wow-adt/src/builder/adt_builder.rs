@@ -97,6 +97,9 @@ pub struct AdtBuilder {
 
     /// Blend mesh indices (MBMI chunk, MoP+)
     blend_mesh_indices: Option<MbmiChunk>,
+
+    /// Serialize as a Cataclysm+ split root (no MCIN/MTEX/object chunks).
+    split_root: bool,
 }
 
 impl AdtBuilder {
@@ -128,6 +131,7 @@ impl AdtBuilder {
             blend_mesh_bounds: None,
             blend_mesh_vertices: None,
             blend_mesh_indices: None,
+            split_root: false,
         }
     }
 
@@ -619,6 +623,8 @@ impl AdtBuilder {
     /// # }
     /// ```
     pub fn from_parsed(root: crate::api::RootAdt) -> Self {
+        // Cataclysm+ split root files have no MCIN or root-level MTEX.
+        let split_root = root.mcin.entries.is_empty();
         Self {
             version: root.version,
             textures: root.textures,
@@ -636,6 +642,7 @@ impl AdtBuilder {
             blend_mesh_bounds: root.blend_mesh_bounds,
             blend_mesh_vertices: root.blend_mesh_vertices,
             blend_mesh_indices: root.blend_mesh_indices,
+            split_root,
         }
     }
 
@@ -668,8 +675,9 @@ impl AdtBuilder {
     /// # }
     /// ```
     pub fn build(self) -> Result<BuiltAdt> {
-        // Validate required chunks
-        if self.textures.is_empty() {
+        // Validate required chunks. Split Cataclysm+ root files keep their
+        // textures in the companion _tex0.adt file.
+        if self.textures.is_empty() && !self.split_root {
             return Err(AdtError::MissingRequiredChunk(ChunkId::MTEX));
         }
 
@@ -738,6 +746,7 @@ impl AdtBuilder {
             self.blend_mesh_bounds,
             self.blend_mesh_vertices,
             self.blend_mesh_indices,
+            self.split_root,
         ))
     }
 }

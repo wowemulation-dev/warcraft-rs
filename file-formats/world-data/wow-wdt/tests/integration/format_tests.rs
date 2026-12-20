@@ -286,3 +286,135 @@ fn test_conversion_summary() {
     let summary3 = get_conversion_summary(WowVersion::Classic, WowVersion::Classic, false);
     assert!(summary3.iter().any(|s| s.contains("No conversion needed")));
 }
+
+#[test]
+fn test_real_wdt_conversions() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("data");
+    let sources = [
+        ("vanilla/Azeroth.wdt", WowVersion::Classic),
+        ("tbc/Expansion01.wdt", WowVersion::TBC),
+        ("wotlk/Northrend.wdt", WowVersion::WotLK),
+        ("cataclysm/Azeroth.wdt", WowVersion::Cataclysm),
+        ("mop/Azeroth.wdt", WowVersion::MoP),
+    ];
+    let targets = [
+        WowVersion::Classic,
+        WowVersion::TBC,
+        WowVersion::WotLK,
+        WowVersion::Cataclysm,
+        WowVersion::MoP,
+    ];
+    let mut tested = 0usize;
+    for (relative, source_version) in sources {
+        let path = dir.join(relative);
+        if !path.exists() {
+            continue;
+        }
+        let data = fs::read(&path).unwrap();
+        let mut reader = WdtReader::new(Cursor::new(&data), source_version);
+        let source = reader.read().unwrap();
+        for target in targets {
+            let mut converted = source.clone();
+            convert_wdt(&mut converted, source_version, target).unwrap();
+            let mut output = Vec::new();
+            WdtWriter::new(&mut output).write(&converted).unwrap();
+            let mut reader = WdtReader::new(Cursor::new(&output), target);
+            let reparsed = reader.read().unwrap();
+            if target >= WowVersion::Cataclysm {
+                assert!(
+                    reparsed.version() >= WowVersion::Cataclysm,
+                    "{} -> {target}: detected {:?}",
+                    relative,
+                    reparsed.version()
+                );
+            } else {
+                assert!(
+                    reparsed.version() < WowVersion::Cataclysm,
+                    "{} -> {target}: detected {:?}",
+                    relative,
+                    reparsed.version()
+                );
+            }
+            assert_eq!(
+                reparsed.count_existing_tiles(),
+                source.count_existing_tiles(),
+                "{} -> {target}: tile count",
+                relative
+            );
+            for y in 0..64 {
+                for x in 0..64 {
+                    let a = source.main.get(x, y).unwrap();
+                    let b = reparsed.main.get(x, y).unwrap();
+                    assert_eq!(a, b, "{} -> {target}: tile {x},{y}", relative);
+                }
+            }
+            if target < WowVersion::Cataclysm && !source.is_wmo_only() {
+                assert!(reparsed.mwmo.is_some(), "{} -> {target}: MWMO", relative);
+            }
+            if target >= WowVersion::Cataclysm && !source.is_wmo_only() {
+                assert!(
+                    reparsed.mwmo.is_none(),
+                    "{} -> {target}: MWMO removed",
+                    relative
+                );
+                assert!(
+                    reparsed.mphd.flags.contains(MphdFlags::UNK_FIRELANDS),
+                    "{} -> {target}: universal flag",
+                    relative
+                );
+            }
+            if target < WowVersion::Cataclysm {
+                assert!(
+                    !reparsed.mphd.flags.contains(MphdFlags::UNK_FIRELANDS),
+                    "{} -> {target}: universal flag removed",
+                    relative
+                );
+            }
+            tested += 1;
+        }
+    }
+    if tested == 0 {
+        eprintln!("no real WDT fixtures present under {}", dir.display());
+    }
+}
+
+#[test]
+fn test_unknown_chunk_roundtrip_and_conversion() {
+    let mut data = create_minimal_wdt();
+    // Append an unknown chunk ('TEST' in on-disk reversed form).
+    data.extend(b"TSET");
+    data.extend(&5u32.to_le_bytes());
+    data.extend(b"hello");
+
+    let mut reader = WdtReader::new(Cursor::new(&data), WowVersion::Classic);
+    let mut wdt = reader.read().unwrap();
+    assert_eq!(wdt.unknown_chunks.len(), 1);
+    assert_eq!(wdt.unknown_chunks[0].magic, *b"TSET");
+    assert_eq!(wdt.unknown_chunks[0].data, b"hello");
+
+    let mut output = Vec::new();
+    WdtWriter::new(&mut output).write(&wdt).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(&output), WowVersion::Classic);
+    let reparsed = reader.read().unwrap();
+    assert_eq!(reparsed.unknown_chunks, wdt.unknown_chunks);
+    assert!(
+        reparsed
+            .validate()
+            .iter()
+            .any(|w| w.contains("Unknown chunk"))
+    );
+
+    // Conversion retains the unknown chunk.
+    convert_wdt(&mut wdt, WowVersion::Classic, WowVersion::WotLK).unwrap();
+    assert_eq!(wdt.unknown_chunks.len(), 1);
+    let mut converted = Vec::new();
+    WdtWriter::new(&mut converted).write(&wdt).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(&converted), WowVersion::WotLK);
+    let reparsed = reader.read().unwrap();
+    assert_eq!(reparsed.unknown_chunks[0].data, b"hello");
+}

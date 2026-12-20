@@ -50,7 +50,7 @@ fn create_test_wdl_file(version: WdlVersion) -> Vec<u8> {
                 m2_id: 1000 + i,
                 position: Vec3d::new(100.0 * i as f32, 200.0, 50.0),
                 rotation: Vec3d::new(0.0, 0.0, 0.0),
-                scale: 1.0,
+                scale: 1024,
                 flags: 0,
             };
             file.m2_placements.push(placement);
@@ -68,13 +68,15 @@ fn create_test_wdl_file(version: WdlVersion) -> Vec<u8> {
 
         // Add WMO Legion placements
         for i in 0..2 {
-            let placement = M2Placement {
+            let placement = M2WmoPlacement {
                 id: i + 10,
-                m2_id: 2000 + i,
+                wmo_id: 2000 + i,
                 position: Vec3d::new(300.0 * i as f32, 400.0, 100.0),
                 rotation: Vec3d::new(0.0, 0.0, 0.0),
-                scale: 1.0,
                 flags: 0,
+                doodad_set: 0,
+                name_set: 0,
+                scale: 1024,
             };
             file.wmo_legion_placements.push(placement);
 
@@ -96,11 +98,11 @@ fn create_test_wdl_file(version: WdlVersion) -> Vec<u8> {
             let mut heightmap = HeightMapTile::new();
 
             // Set some height values
-            for i in 0..HeightMapTile::OUTER_COUNT {
-                heightmap.outer_values[i] = ((x + y) * 10 + (i as u32 % 10)) as i16;
+            for (i, value) in heightmap.outer_values.iter_mut().enumerate() {
+                *value = ((x + y) * 10 + (i as u32 % 10)) as i16;
             }
-            for i in 0..HeightMapTile::INNER_COUNT {
-                heightmap.inner_values[i] = ((x + y) * 5 + (i as u32 % 10)) as i16;
+            for (i, value) in heightmap.inner_values.iter_mut().enumerate() {
+                *value = ((x + y) * 5 + (i as u32 % 10)) as i16;
             }
 
             file.heightmap_tiles.insert((x, y), heightmap);
@@ -133,6 +135,57 @@ fn create_test_wdl_file(version: WdlVersion) -> Vec<u8> {
     buffer
 }
 
+fn assert_wdl_equal(a: &WdlFile, b: &WdlFile) {
+    assert_eq!(a.version, b.version);
+    assert_eq!(a.version_number, b.version_number);
+    assert_eq!(a.map_tile_offsets, b.map_tile_offsets);
+    assert_eq!(a.wmo_filenames, b.wmo_filenames);
+    assert_eq!(a.wmo_indices, b.wmo_indices);
+    assert_eq!(a.wmo_placements.len(), b.wmo_placements.len());
+    for (x, y) in a.wmo_placements.iter().zip(&b.wmo_placements) {
+        assert_eq!(x.id, y.id);
+        assert_eq!(x.wmo_id, y.wmo_id);
+        assert_eq!(x.position, y.position);
+        assert_eq!(x.rotation, y.rotation);
+        assert_eq!(x.bounds, y.bounds);
+        assert_eq!(x.flags, y.flags);
+        assert_eq!(x.doodad_set, y.doodad_set);
+        assert_eq!(x.name_set, y.name_set);
+        assert_eq!(x.padding, y.padding);
+    }
+    assert_eq!(a.heightmap_tiles.len(), b.heightmap_tiles.len());
+    for (key, tile) in &a.heightmap_tiles {
+        let other = b.heightmap_tiles.get(key).expect("heightmap missing");
+        assert_eq!(tile.outer_values, other.outer_values);
+        assert_eq!(tile.inner_values, other.inner_values);
+    }
+    assert_eq!(a.holes_data.len(), b.holes_data.len());
+    for (key, holes) in &a.holes_data {
+        let other = b.holes_data.get(key).expect("holes missing");
+        assert_eq!(holes.hole_masks, other.hole_masks);
+    }
+    assert_eq!(a.wmo_legion_placements.len(), b.wmo_legion_placements.len());
+    for (x, y) in a.wmo_legion_placements.iter().zip(&b.wmo_legion_placements) {
+        assert_eq!(x.wmo_id, y.wmo_id);
+        assert_eq!(x.id, y.id);
+        assert_eq!(x.position, y.position);
+        assert_eq!(x.rotation, y.rotation);
+        assert_eq!(x.flags, y.flags);
+        assert_eq!(x.doodad_set, y.doodad_set);
+        assert_eq!(x.name_set, y.name_set);
+        assert_eq!(x.scale, y.scale);
+    }
+    assert_eq!(a.m2_placements.len(), b.m2_placements.len());
+    for (x, y) in a.m2_placements.iter().zip(&b.m2_placements) {
+        assert_eq!(x.m2_id, y.m2_id);
+        assert_eq!(x.id, y.id);
+        assert_eq!(x.position, y.position);
+        assert_eq!(x.rotation, y.rotation);
+        assert_eq!(x.scale, y.scale);
+        assert_eq!(x.flags, y.flags);
+    }
+}
+
 #[test]
 fn test_wotlk_file_roundtrip() {
     // Create a WotLK test file
@@ -161,6 +214,11 @@ fn test_wotlk_file_roundtrip() {
     // Sizes should be similar (may not be identical due to padding/alignment)
     let size_diff = (buffer.len() as i64 - output.len() as i64).abs();
     assert!(size_diff < 1024, "Size difference too large: {}", size_diff);
+
+    // Re-parse the rewritten file and compare semantic contents exactly.
+    let mut reparsed_cursor = Cursor::new(output);
+    let reparsed = parser.parse(&mut reparsed_cursor).unwrap();
+    assert_wdl_equal(&file, &reparsed);
 }
 
 #[test]
@@ -177,7 +235,11 @@ fn test_legion_file_roundtrip() {
     assert_eq!(file.version, WdlVersion::Legion);
     assert_eq!(file.wmo_filenames.len(), 0); // Legion doesn't use these
     assert_eq!(file.m2_placements.len(), 2);
+    assert_eq!(file.m2_placements[0].m2_id, 1000);
+    assert_eq!(file.m2_placements[0].scale, 1024);
     assert_eq!(file.wmo_legion_placements.len(), 2);
+    assert_eq!(file.wmo_legion_placements[0].wmo_id, 2000);
+    assert_eq!(file.wmo_legion_placements[0].scale, 1024);
     assert_eq!(file.heightmap_tiles.len(), 16); // 4x4 grid
     assert_eq!(file.holes_data.len(), 16); // 4x4 grid
 
@@ -192,6 +254,10 @@ fn test_legion_file_roundtrip() {
     // Sizes should be similar
     let size_diff = (buffer.len() as i64 - output.len() as i64).abs();
     assert!(size_diff < 1024, "Size difference too large: {}", size_diff);
+
+    let mut reparsed_cursor = Cursor::new(output);
+    let reparsed = parser.parse(&mut reparsed_cursor).unwrap();
+    assert_wdl_equal(&file, &reparsed);
 }
 
 #[test]
@@ -233,4 +299,14 @@ fn test_version_conversion() {
 
     // Validate the converted file
     assert!(validate_wdl_file(&back_to_wotlk).is_ok());
+}
+
+#[test]
+fn test_validate_rejects_mwid_offset_outside_mwmo() {
+    let mut file = WdlFile::with_version(WdlVersion::Vanilla);
+    file.wmo_filenames.push("World/Test.wmo".to_string());
+    file.wmo_indices.push(999);
+    file.chunks
+        .push(Chunk::new(MWMO_MAGIC, b"World/Test.wmo\0".to_vec()));
+    assert!(validate_wdl_file(&file).is_err());
 }

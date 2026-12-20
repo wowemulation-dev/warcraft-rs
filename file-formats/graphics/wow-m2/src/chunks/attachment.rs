@@ -88,11 +88,12 @@ impl M2Attachment {
     /// Parse an attachment from a reader based on the M2 version
     ///
     /// Attachment structure is 48 bytes for all versions.
-    pub fn parse<R: Read + Seek>(reader: &mut R, _version: u32) -> Result<Self> {
+    pub fn parse<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
         let id = reader.read_u32_le()?;
-        let bone_index = reader.read_i32_le()?;
+        let bone_index = reader.read_u16_le()? as i32;
+        let _unknown = reader.read_u16_le()?;
         let position = C3Vector::parse(reader)?;
-        let scale_animation = M2AnimationBlock::parse(reader)?;
+        let scale_animation = M2AnimationBlock::parse_versioned(reader, version)?;
 
         Ok(Self {
             id,
@@ -103,11 +104,12 @@ impl M2Attachment {
     }
 
     /// Write an attachment to a writer based on the M2 version
-    pub fn write<W: Write>(&self, writer: &mut W, _version: u32) -> Result<()> {
+    pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
         writer.write_u32_le(self.id)?;
-        writer.write_i32_le(self.bone_index)?;
+        writer.write_u16_le(self.bone_index as u16)?;
+        writer.write_u16_le(0)?;
         self.position.write(writer)?;
-        self.scale_animation.write(writer)?;
+        self.scale_animation.write_versioned(writer, version)?;
 
         Ok(())
     }

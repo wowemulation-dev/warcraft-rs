@@ -4,6 +4,44 @@ use wow_wmo::chunk_discovery::discover_chunks;
 use wow_wmo::group_parser::parse_group_file;
 
 #[test]
+fn test_parse_moba_batches_use_24_byte_entries() {
+    let mut data = Vec::new();
+
+    // MVER
+    data.extend_from_slice(b"REVM");
+    data.extend_from_slice(&4u32.to_le_bytes());
+    data.extend_from_slice(&17u32.to_le_bytes());
+
+    // MOGP with a 68-byte header and two 24-byte MOBA entries.
+    let moba_entries = 2u32;
+    let moba_size = moba_entries * 24;
+    data.extend_from_slice(b"PGOM");
+    data.extend_from_slice(&(68 + 8 + moba_size).to_le_bytes());
+    data.extend_from_slice(&[0u8; 68]);
+
+    data.extend_from_slice(b"ABOM");
+    data.extend_from_slice(&moba_size.to_le_bytes());
+    for i in 0..moba_entries {
+        // MobaEntry: 12-byte bbox i16s, start_index u32, count u16,
+        // min/max u16, flags u8, material_id u8 = 24 bytes.
+        data.extend_from_slice(&[0u8; 12]);
+        data.extend_from_slice(&(i * 3).to_le_bytes());
+        data.extend_from_slice(&3u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&[0u8, i as u8]);
+    }
+
+    let mut reader = std::io::Cursor::new(data);
+    let discovery = discover_chunks(&mut reader).unwrap();
+    reader.seek(std::io::SeekFrom::Start(0)).unwrap();
+    let group = parse_group_file(&mut reader, discovery).unwrap();
+    assert_eq!(group.version, 17);
+    assert_eq!(group.render_batches.len(), 2);
+    assert_eq!(group.render_batches[1].material_id, 1);
+}
+
+#[test]
 #[ignore = "Requires WMO test files not available in CI"]
 fn test_parse_classic_group_file() {
     // Test with a real Classic group WMO file

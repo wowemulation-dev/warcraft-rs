@@ -44,7 +44,16 @@ pub mod version;
 use crate::chunks::{Chunk, MaidChunk, MainChunk, ModfChunk, MphdChunk, MverChunk, MwmoChunk};
 use crate::error::{Error, Result};
 use crate::version::{VersionConfig, WowVersion};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
+
+/// An unrecognized chunk preserved verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownChunk {
+    /// Four-byte chunk magic as stored in the file (reversed ASCII).
+    pub magic: [u8; 4],
+    /// Raw chunk payload.
+    pub data: Vec<u8>,
+}
 
 /// A complete WDT file representation
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +78,9 @@ pub struct WdtFile {
 
     /// Version configuration for validation
     pub version_config: VersionConfig,
+
+    /// Unrecognized chunks preserved in file order.
+    pub unknown_chunks: Vec<UnknownChunk>,
 }
 
 impl WdtFile {
@@ -82,6 +94,7 @@ impl WdtFile {
             mwmo: None,
             modf: None,
             version_config: VersionConfig::new(version),
+            unknown_chunks: Vec::new(),
         }
     }
 
@@ -176,6 +189,21 @@ impl WdtFile {
             warnings.push("MAID chunk present but not indicated in MPHD flags".to_string());
         }
 
+        for chunk in &self.unknown_chunks {
+            let reversed = [
+                chunk.magic[3],
+                chunk.magic[2],
+                chunk.magic[1],
+                chunk.magic[0],
+            ];
+            let magic = String::from_utf8_lossy(&reversed);
+            warnings.push(format!(
+                "Unknown chunk '{}' ({} bytes) preserved verbatim",
+                magic,
+                chunk.data.len()
+            ));
+        }
+
         warnings
     }
 }
@@ -238,8 +266,10 @@ impl<R: Read + Seek> WdtReader<R> {
                             wdt.modf = Some(ModfChunk::read(&mut self.reader, size)?);
                         }
                         _ => {
-                            // Skip unknown chunks
-                            self.reader.seek(SeekFrom::Current(size as i64))?;
+                            // Preserve unknown chunks verbatim.
+                            let mut data = vec![0u8; size];
+                            self.reader.read_exact(&mut data)?;
+                            wdt.unknown_chunks.push(UnknownChunk { magic, data });
                         }
                     }
                 }
@@ -380,6 +410,13 @@ impl<W: Write> WdtWriter<W> {
 
         if let Some(ref modf) = wdt.modf {
             modf.write_chunk(&mut self.writer)?;
+        }
+
+        for chunk in &wdt.unknown_chunks {
+            self.writer.write_all(&chunk.magic)?;
+            self.writer
+                .write_all(&(chunk.data.len() as u32).to_le_bytes())?;
+            self.writer.write_all(&chunk.data)?;
         }
 
         Ok(())

@@ -86,6 +86,28 @@ impl Default for FileAttributes {
     }
 }
 
+impl FileAttributes {
+    /// Verify the stored CRC32 against uncompressed file data.
+    ///
+    /// Returns `None` when the attributes file does not contain a CRC32 value.
+    pub fn matches_crc32(&self, data: &[u8]) -> Option<bool> {
+        self.crc32.map(|expected| crc32fast::hash(data) == expected)
+    }
+
+    /// Verify the stored MD5 hash against uncompressed file data.
+    ///
+    /// Returns `None` when the attributes file does not contain an MD5 value.
+    pub fn matches_md5(&self, data: &[u8]) -> Option<bool> {
+        use md5::{Digest, Md5};
+
+        self.md5.map(|expected| {
+            let mut hasher = Md5::new();
+            hasher.update(data);
+            hasher.finalize().as_slice() == expected
+        })
+    }
+}
+
 /// Parsed (attributes) file data
 #[derive(Debug, Clone)]
 pub struct Attributes {

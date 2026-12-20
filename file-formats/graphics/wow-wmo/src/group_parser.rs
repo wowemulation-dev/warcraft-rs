@@ -75,6 +75,8 @@ pub struct WmoGroup {
     pub bsp_face_indices: Vec<u16>,
     /// Liquid data (MLIQ)
     pub liquid_header: Option<MliqHeader>,
+    /// Raw MLIQ chunk payload (header + vertex data) for round-trip writes.
+    pub liquid_data: Option<Vec<u8>>,
     /// Query face start (MOGX - Dragonflight+)
     pub query_face_start: Option<u32>,
     /// Extended material info (MPY2 - Dragonflight+)
@@ -155,6 +157,7 @@ pub fn parse_group_file<R: Read + Seek>(
         bsp_nodes: Vec::new(),
         bsp_face_indices: Vec::new(),
         liquid_header: None,
+        liquid_data: None,
         query_face_start: None,
         extended_materials: Vec::new(),
         extended_vertex_indices: Vec::new(),
@@ -246,7 +249,7 @@ pub fn parse_group_file<R: Read + Seek>(
             }
             "MOBA" => {
                 // Read render batches
-                let count = chunk_info.size / 16; // Each batch is 16 bytes
+                let count = chunk_info.size / 24; // Each batch is 24 bytes
                 for _ in 0..count {
                     group.render_batches.push(MobaEntry::read(reader)?);
                 }
@@ -289,10 +292,12 @@ pub fn parse_group_file<R: Read + Seek>(
                 }
             }
             "MLIQ" => {
-                // Read liquid header (just the header for now)
-                if chunk_info.size >= 32 {
-                    group.liquid_header = Some(MliqHeader::read(reader)?);
+                let data = read_chunk_data(reader, chunk_info.size)?;
+                if data.len() >= 32 {
+                    group.liquid_header =
+                        Some(MliqHeader::read(&mut std::io::Cursor::new(&data[..32]))?);
                 }
+                group.liquid_data = Some(data);
             }
             "MOGX" => {
                 // Read query face start (Dragonflight+)
@@ -490,6 +495,20 @@ fn parse_nested_chunks<R: Read + Seek>(
                     group.vertex_colors.push(MocvEntry::read(reader)?);
                 }
             }
+            "MOLR" => {
+                // Read light references
+                let count = chunk_size / 2; // Each ref is 2 bytes
+                for _ in 0..count {
+                    group.light_refs.push(BinReaderExt::read_le(&mut *reader)?);
+                }
+            }
+            "MODR" => {
+                // Read doodad references
+                let count = chunk_size / 2; // Each ref is 2 bytes
+                for _ in 0..count {
+                    group.doodad_refs.push(BinReaderExt::read_le(&mut *reader)?);
+                }
+            }
             "MOBN" => {
                 // Read BSP tree nodes
                 let count = chunk_size / 16; // Each node is 16 bytes
@@ -507,10 +526,12 @@ fn parse_nested_chunks<R: Read + Seek>(
                 }
             }
             "MLIQ" => {
-                // Read liquid header if available
-                if chunk_size >= 32 {
-                    group.liquid_header = Some(MliqHeader::read(reader)?);
+                let data = read_chunk_data(reader, chunk_size)?;
+                if data.len() >= 32 {
+                    group.liquid_header =
+                        Some(MliqHeader::read(&mut std::io::Cursor::new(&data[..32]))?);
                 }
+                group.liquid_data = Some(data);
             }
             "MOGX" => {
                 // Read query face start (Dragonflight+)
@@ -578,6 +599,10 @@ fn parse_nested_chunks<R: Read + Seek>(
                 reader.seek(SeekFrom::Current(chunk_size as i64))?;
             }
         }
+
+        // Always advance to the next chunk, even if the parsed entry count
+        // did not consume the full declared chunk size.
+        reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
     }
 
     Ok(())

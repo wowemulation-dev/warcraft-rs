@@ -38,19 +38,19 @@ pub(super) struct ExtendedHeader {
 pub struct HetHeader {
     /// Size of the entire hash table including header
     pub table_size: u32,
-    /// Maximum number of files in the MPQ
+    /// Number of occupied entries in the HET table (`dwEntryCount`)
     pub max_file_count: u32,
-    /// Size of the hash table in bytes
+    /// Total number of hash/index entries (`dwTotalCount`)
     pub hash_table_size: u32,
-    /// Effective size of the hash entry in bits
+    /// Size of the name hash in bits (`dwNameHashBitSize`, 64 in WoW)
     pub hash_entry_size: u32,
-    /// Total size of file index in bits
+    /// Size of one file index entry in bits (`dwIndexSizeTotal`)
     pub total_index_size: u32,
     /// Extra bits in the file index
     pub index_size_extra: u32,
     /// Effective size of the file index in bits
     pub index_size: u32,
-    /// Size of the block index subtable in bytes
+    /// Size of the block index subtable in bytes (`dwIndexTableSize`)
     pub block_table_size: u32,
 }
 
@@ -161,10 +161,10 @@ impl HetTable {
         let hash_table_end = hash_table_start + header.hash_table_size as usize;
 
         let file_indices_start = hash_table_end;
-        // The total_index_size in StormLib is actually the total size in bits of ALL indices
-        // We need to calculate: (number_of_entries * index_size_bits) / 8
+        // Each index entry is `dwIndexSizeTotal` bits wide. In StormLib this
+        // is the bit width of one entry, not the total bit count of the table.
         let total_entries = header.hash_table_size as usize; // Number of hash entries = number of index entries
-        let total_index_bits = total_entries * header.index_size as usize;
+        let total_index_bits = total_entries * header.total_index_size as usize;
         let file_indices_size = total_index_bits.div_ceil(8); // Convert bits to bytes
         let file_indices_end = file_indices_start + file_indices_size;
 
@@ -271,8 +271,10 @@ impl HetTable {
                 "HET find_file_with_collision_info: checking index {index}, stored_hash=0x{stored_hash:02X}, looking for=0x{name_hash1:02X}"
             );
 
-            // Check for empty slot (0xFF = HET_TABLE_EMPTY)
-            if stored_hash == 0xFF {
+            // Empty HET slots store 0x00 (StormLib HET_ENTRY_FREE).
+            // The high bit of NameHash1 is always set by OrMask64, so a
+            // zero byte cannot be a valid name hash.
+            if stored_hash == 0x00 {
                 log::debug!(
                     "HET find_file_with_collision_info: hit empty slot at index {index}, search complete"
                 );
@@ -331,7 +333,8 @@ impl HetTable {
     /// Read a file index from the bit-packed file indices array
     fn read_file_index(&self, index: usize) -> Option<u32> {
         let index_size = self.header.index_size as usize;
-        let bit_offset = index * index_size;
+        let index_stride = self.header.total_index_size as usize;
+        let bit_offset = index * index_stride;
         let byte_offset = bit_offset / 8;
         let bit_shift = bit_offset % 8;
 

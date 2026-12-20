@@ -225,18 +225,35 @@ fn info_command(file: &Path) -> Result<()> {
     println!("Field Count: {}", header.field_count);
     println!("Record Size: {} bytes", header.record_size);
     println!("String Block Size: {} bytes", header.string_block_size);
-    println!("Total File Size: {} bytes", header.total_size());
-
-    // Parse raw records (no schema) to show sample data
-    let record_set = parser.parse_records().context("Failed to parse records")?;
+    println!("Total File Size: {} bytes", parser.file_size());
 
     println!();
     println!("String Block Stats:");
-    println!("  Offset: {}", header.string_block_offset());
+    println!("  Offset: {}", parser.string_block_offset());
     println!("  Size: {}", header.string_block_size);
 
+    // Parse raw records (no schema) to show sample data. WDB2 records can use
+    // mixed field widths (for example KeyChain.db2 has 33 fields in 36 bytes),
+    // so raw 32-bit parsing is impossible without a schema.
+    let uniform_u32 = header.record_size == header.field_count * 4;
+    let record_set = match parser.parse_records() {
+        Ok(record_set) => Some(record_set),
+        Err(e) if !uniform_u32 => {
+            println!();
+            println!(
+                "Note: record layout is not uniform 32-bit fields ({} fields in {} bytes); \
+                 typed parsing requires a schema. Raw parsing skipped: {e}",
+                header.field_count, header.record_size
+            );
+            None
+        }
+        Err(e) => return Err(e).context("Failed to parse records"),
+    };
+
     // Show sample record
-    if let Some(record) = record_set.get_record(0) {
+    if let Some(record_set) = record_set
+        && let Some(record) = record_set.get_record(0)
+    {
         println!();
         println!("Sample Record (First Record - Raw Values):");
         println!("=========================================");
@@ -578,7 +595,10 @@ fn validate_command(file: &Path, schema_path: &Path) -> Result<()> {
                     }
 
                     if invalid_strings > 0 {
-                        println!("⚠ Found {invalid_strings} invalid string references");
+                        println!("✗ Found {invalid_strings} invalid string references");
+                        anyhow::bail!(
+                            "DBC validation failed: {invalid_strings} invalid string reference(s)"
+                        );
                     } else {
                         println!("✓ All string references are valid");
                     }

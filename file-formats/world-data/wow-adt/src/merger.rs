@@ -126,6 +126,7 @@ pub fn merge_split_files(
 fn merge_texture_data(root: &mut RootAdt, texture: Tex0Adt) -> Result<()> {
     // Copy texture list and parameters
     root.textures = texture.textures;
+    root.texture_amplifier = texture.texture_amplifier;
     root.texture_params = texture.texture_params;
 
     // Merge MCNK texture chunks
@@ -145,12 +146,23 @@ fn merge_texture_data(root: &mut RootAdt, texture: Tex0Adt) -> Result<()> {
 
         // Merge texture layers
         if let Some(layers) = tex_chunk.layers {
+            root.mcnk_chunks[i].header.n_layers = layers.layers.len() as u32;
             root.mcnk_chunks[i].layers = Some(layers);
         }
 
         // Merge alpha maps
         if let Some(alpha_maps) = tex_chunk.alpha_maps {
             root.mcnk_chunks[i].alpha = Some(alpha_maps);
+        }
+
+        // Merge terrain materials
+        if let Some(materials) = tex_chunk.materials {
+            root.mcnk_chunks[i].materials = Some(materials);
+        }
+
+        // Merge shadow maps (stored in _tex0 in Cataclysm+ split files)
+        if let Some(shadow) = tex_chunk.shadow {
+            root.mcnk_chunks[i].shadow = Some(shadow);
         }
     }
 
@@ -197,6 +209,7 @@ fn merge_object_data(root: &mut RootAdt, object: Obj0Adt) -> Result<()> {
 
         // Merge doodad references
         if !obj_chunk.doodad_refs.is_empty() {
+            root.mcnk_chunks[i].header.n_doodad_refs = obj_chunk.doodad_refs.len() as u32;
             root.mcnk_chunks[i].doodad_refs = Some(crate::chunks::mcnk::McrdChunk {
                 doodad_refs: obj_chunk.doodad_refs,
             });
@@ -204,6 +217,7 @@ fn merge_object_data(root: &mut RootAdt, object: Obj0Adt) -> Result<()> {
 
         // Merge WMO references
         if !obj_chunk.wmo_refs.is_empty() {
+            root.mcnk_chunks[i].header.n_map_obj_refs = obj_chunk.wmo_refs.len() as u32;
             root.mcnk_chunks[i].wmo_refs = Some(crate::chunks::mcnk::McrwChunk {
                 wmo_refs: obj_chunk.wmo_refs,
             });
@@ -254,17 +268,22 @@ mod tests {
         Tex0Adt {
             version: AdtVersion::Cataclysm,
             textures: vec!["texture1.blp".to_string(), "texture2.blp".to_string()],
+            texture_amplifier: None,
             texture_params: None,
             mcnk_textures: vec![
                 McnkChunkTexture {
                     index: 0,
                     layers: None,
                     alpha_maps: None,
+                    materials: None,
+                    shadow: None,
                 },
                 McnkChunkTexture {
                     index: 1,
                     layers: None,
                     alpha_maps: None,
+                    materials: None,
+                    shadow: None,
                 },
             ],
         }
@@ -388,6 +407,8 @@ mod tests {
             index: 2,
             layers: None,
             alpha_maps: None,
+            materials: None,
+            shadow: None,
         });
 
         let result = merge_split_files(root, Some(tex), None);

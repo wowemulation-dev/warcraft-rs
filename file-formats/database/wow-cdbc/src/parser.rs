@@ -129,6 +129,14 @@ pub struct RecordSet {
     sorted_key_indices: Option<Vec<(Key, usize)>>,
 }
 
+fn key_value(value: &Value) -> Option<Key> {
+    match value {
+        Value::UInt32(key) => Some(*key),
+        Value::Int32(key) => Some(*key as Key),
+        _ => None,
+    }
+}
+
 impl RecordSet {
     /// Create a new record set
     pub(crate) fn new(
@@ -140,8 +148,8 @@ impl RecordSet {
             if let Some(key_field_index) = schema.key_field_index {
                 let mut map = HashMap::with_capacity(records.len());
                 for (i, record) in records.iter().enumerate() {
-                    if let Some(Value::UInt32(key)) = record.get_value(key_field_index) {
-                        map.insert(*key, i);
+                    if let Some(key) = record.get_value(key_field_index).and_then(key_value) {
+                        map.insert(key, i);
                     }
                 }
                 Some(map)
@@ -232,11 +240,10 @@ impl RecordSet {
             .iter()
             .enumerate()
             .filter_map(|(i, record)| {
-                if let Some(Value::UInt32(key)) = record.get_value(key_field_index) {
-                    Some((*key, i))
-                } else {
-                    None
-                }
+                record
+                    .get_value(key_field_index)
+                    .and_then(key_value)
+                    .map(|key| (key, i))
             })
             .collect();
 
@@ -452,6 +459,21 @@ impl DbcParser {
     /// Get the DBC version
     pub fn version(&self) -> DbcVersion {
         self.version
+    }
+
+    /// Get the byte offset where records start (accounts for WDB2 index arrays)
+    pub fn record_data_offset(&self) -> u64 {
+        self.record_data_offset
+    }
+
+    /// Get the byte offset of the string block
+    pub fn string_block_offset(&self) -> u64 {
+        self.string_block_offset
+    }
+
+    /// Get the total file size implied by the header and offset tables
+    pub fn file_size(&self) -> u64 {
+        self.string_block_offset + self.header.string_block_size as u64
     }
 
     /// Get the raw data

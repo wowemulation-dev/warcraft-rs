@@ -203,16 +203,16 @@ impl WdlParser {
             {
                 file.version = WdlVersion::Legion;
             }
-            // If we have WMO chunks, it's pre-Legion
-            else if mwmo_index.is_some() || mwid_index.is_some() || modf_index.is_some() {
-                // Check for MAHO to distinguish WotLK+ from Vanilla
-                if file.chunks.iter().any(|c| c.magic == MAHO_MAGIC) {
-                    file.version = WdlVersion::Wotlk;
-                } else {
-                    file.version = WdlVersion::Vanilla;
-                }
+            // MAHO was added in TBC 2.4.3 and is present through WotLK.
+            // There is no chunk that distinguishes TBC from WotLK WDL files,
+            // so keep the existing WotLK default for MAHO files.
+            else if file.chunks.iter().any(|c| c.magic == MAHO_MAGIC) {
+                file.version = WdlVersion::Wotlk;
+            } else {
+                // Only MVER/MAOF/MARE (or pre-Legion WMO chunks) remain.
+                // Without MAHO these are Vanilla-era files.
+                file.version = WdlVersion::Vanilla;
             }
-            // Otherwise keep the parser's version
         }
 
         // Parse MWMO chunk (WMO filenames)
@@ -300,7 +300,7 @@ impl WdlParser {
                 let mut cursor = Cursor::new(&chunk.data);
 
                 while cursor.position() < chunk.data.len() as u64 {
-                    match M2Placement::read(&mut cursor) {
+                    match M2WmoPlacement::read(&mut cursor) {
                         Ok(placement) => file.wmo_legion_placements.push(placement),
                         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
                         Err(e) => return Err(WdlError::Io(e)),
@@ -614,7 +614,7 @@ impl WdlParser {
                 file.heightmap_tiles.insert((x as u32, y as u32), heightmap);
 
                 // Check for MAHO chunk
-                if self.version.has_maho_chunk() {
+                if file.version.has_maho_chunk() {
                     match Chunk::read(reader) {
                         Ok(chunk) => {
                             if chunk.magic == MAHO_MAGIC {
@@ -662,7 +662,7 @@ mod tests {
     #[test]
     fn test_empty_write_read() {
         let parser = WdlParser::new();
-        let file = WdlFile::new();
+        let file = WdlFile::with_version(WdlVersion::Vanilla);
 
         let mut buffer = Vec::new();
         let mut cursor = Cursor::new(&mut buffer);
@@ -671,7 +671,9 @@ mod tests {
         let mut cursor = Cursor::new(buffer);
         let parsed_file = parser.parse(&mut cursor).unwrap();
 
-        assert_eq!(parsed_file.version, file.version);
+        // MVER only has the shared version 18. Without MAHO or Legion
+        // chunks, auto-detection classifies the file as Vanilla.
+        assert_eq!(parsed_file.version, WdlVersion::Vanilla);
         assert_eq!(parsed_file.version_number, file.version_number);
     }
 }

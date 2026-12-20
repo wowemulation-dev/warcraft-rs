@@ -258,6 +258,77 @@ fn handle_info(path: PathBuf, detailed: bool) -> Result<()> {
     Ok(())
 }
 
+fn skin_path_for(stem_path: &std::path::Path, index: usize) -> PathBuf {
+    let stem = stem_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let mut path = stem_path.to_path_buf();
+    path.set_file_name(format!("{stem}{index:02}.skin"));
+    path
+}
+
+/// Find an existing source skin path, matching path component casing on
+/// case-sensitive filesystems when extracted archive entries differ in case.
+fn resolve_existing_path(path: &std::path::Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+
+    let mut candidates: Vec<PathBuf> = if path.is_absolute() {
+        vec![PathBuf::from(std::path::MAIN_SEPARATOR.to_string())]
+    } else {
+        vec![PathBuf::new()]
+    };
+
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                candidates = candidates
+                    .into_iter()
+                    .map(|candidate| candidate.join(".."))
+                    .collect();
+            }
+            std::path::Component::Prefix(_) => {}
+            std::path::Component::Normal(name) => {
+                let wanted = name.to_string_lossy();
+                let mut next = Vec::new();
+                for candidate in &candidates {
+                    let dir = if candidate.as_os_str().is_empty() {
+                        std::path::Path::new(".")
+                    } else {
+                        candidate.as_path()
+                    };
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&wanted)
+                        {
+                            next.push(entry.path());
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    return None;
+                }
+                candidates = next;
+            }
+        }
+    }
+
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn source_skin_path(stem_path: &std::path::Path, index: usize) -> PathBuf {
+    let expected = skin_path_for(stem_path, index);
+    resolve_existing_path(&expected).unwrap_or(expected)
+}
+
 fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Result<()> {
     println!("Loading M2 model: {}", input.display());
 
@@ -267,13 +338,87 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
 
     let target_version = M2Version::from_expansion_name(&version_str)
         .with_context(|| format!("Invalid target version: {version_str}"))?;
+    let source_version = model
+        .header
+        .version()
+        .with_context(|| "Unknown source M2 version")?;
 
     println!("Converting to {target_version:?}");
 
     let converter = M2Converter::new();
-    let converted = converter
+    let mut converted = converter
         .convert(model, target_version)
         .with_context(|| "Failed to convert model")?;
+
+    let source_embedded = source_version <= M2Version::TBC;
+    let target_embedded = target_version <= M2Version::TBC;
+
+    if source_embedded && !target_embedded {
+        let input_data =
+            std::fs::read(&input).with_context(|| format!("Failed to read {}", input.display()))?;
+        let skins = model
+            .parse_all_embedded_skins(&input_data)
+            .with_context(|| "Failed to extract embedded skins from source model")?;
+        for (index, skin) in skins.iter().enumerate() {
+            let converted_skin = skin
+                .convert(target_version)
+                .with_context(|| "Failed to convert embedded skin")?;
+            let skin_path = skin_path_for(&output, index);
+            converted_skin
+                .save(&skin_path)
+                .with_context(|| format!("Failed to save skin {}", skin_path.display()))?;
+        }
+        if !skins.is_empty() {
+            println!("Wrote {} external skin file(s)", skins.len());
+        }
+    } else if !source_embedded && target_embedded {
+        let skin_count = model.header.num_skin_profiles.unwrap_or(0) as usize;
+        if skin_count == 0 {
+            anyhow::bail!(
+                "Source model has no external skin profiles; cannot embed geometry into a pre-WotLK M2"
+            );
+        }
+        let mut skins = Vec::with_capacity(skin_count);
+        for index in 0..skin_count {
+            let skin_path = source_skin_path(&input, index);
+            let skin = SkinFile::load(&skin_path)
+                .with_context(|| format!("Failed to load source skin {}", skin_path.display()))?;
+            skins.push(
+                skin.convert(target_version)
+                    .with_context(|| format!("Failed to convert skin {}", skin_path.display()))?,
+            );
+        }
+        converted
+            .embed_skins(&skins)
+            .with_context(|| "Failed to embed skins into converted model")?;
+        println!("Embedded {} skin profile(s)", skins.len());
+    } else if !source_embedded && !target_embedded {
+        let skin_count = model.header.num_skin_profiles.unwrap_or(0) as usize;
+        let mut written = 0usize;
+        for index in 0..skin_count {
+            let skin_path = source_skin_path(&input, index);
+            if !skin_path.exists() {
+                anyhow::bail!(
+                    "Missing source skin profile {}: {}",
+                    index,
+                    skin_path.display()
+                );
+            }
+            let skin = SkinFile::load(&skin_path)
+                .with_context(|| format!("Failed to load source skin {}", skin_path.display()))?;
+            let converted_skin = skin
+                .convert(target_version)
+                .with_context(|| format!("Failed to convert skin {}", skin_path.display()))?;
+            let output_skin = skin_path_for(&output, index);
+            converted_skin
+                .save(&output_skin)
+                .with_context(|| format!("Failed to save skin {}", output_skin.display()))?;
+            written += 1;
+        }
+        if written > 0 {
+            println!("Wrote {written} external skin file(s)");
+        }
+    }
 
     println!("Saving converted model to: {}", output.display());
     converted
@@ -284,27 +429,324 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
     Ok(())
 }
 
+fn validate_skin_file(
+    skin: &SkinFile,
+    model: &M2Model,
+    label: &str,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let submeshes = skin.submeshes();
+    let indices = skin.indices();
+    let triangles = skin.triangles();
+    let batches = skin.batches();
+    let bone_indices = skin.bone_indices();
+
+    let empty_model = model.vertices.is_empty();
+    if submeshes.is_empty() && !empty_model {
+        errors.push(format!("{label}: no submeshes"));
+    }
+    if indices.is_empty() && triangles.is_empty() && !empty_model {
+        errors.push(format!("{label}: no indices or triangles"));
+    }
+    if !triangles.len().is_multiple_of(3) {
+        errors.push(format!(
+            "{label}: triangle index count {} is not a multiple of 3",
+            triangles.len()
+        ));
+    }
+    if let Some((i, &v)) = triangles
+        .iter()
+        .enumerate()
+        .find(|&(_, &v)| v as usize >= model.vertices.len())
+    {
+        errors.push(format!(
+            "{label}: triangle entry {i} references vertex {v}, model has {} vertices",
+            model.vertices.len()
+        ));
+    }
+    if let Some((i, &v)) = indices
+        .iter()
+        .enumerate()
+        .find(|&(_, &v)| v as usize >= model.vertices.len())
+    {
+        errors.push(format!(
+            "{label}: index entry {i} references vertex {v}, model has {} vertices",
+            model.vertices.len()
+        ));
+    }
+    if !bone_indices.is_empty() && bone_indices.len() != indices.len() * 4 {
+        errors.push(format!(
+            "{label}: bone index byte count {} does not match 4 * vertex index count {}",
+            bone_indices.len(),
+            indices.len() * 4
+        ));
+    }
+    if !bone_indices.is_empty() {
+        let bone_limit = if !model.raw_data.bone_lookup_table.is_empty() {
+            model.raw_data.bone_lookup_table.len()
+        } else {
+            model.bones.len()
+        };
+        if let Some((i, &b)) = bone_indices
+            .iter()
+            .enumerate()
+            .find(|&(_, &b)| b as usize >= bone_limit)
+        {
+            errors.push(format!(
+                "{label}: bone index entry {i} references bone {b}, limit is {bone_limit}"
+            ));
+        }
+    }
+    for (i, submesh) in submeshes.iter().enumerate() {
+        let vertex_end = submesh.vertex_start as usize + submesh.vertex_count as usize;
+        if vertex_end > indices.len() {
+            errors.push(format!(
+                "{label}: submesh {i} vertex range {vertex_end} exceeds index count {}",
+                indices.len()
+            ));
+        }
+        let triangle_end = submesh.triangle_start as usize + submesh.triangle_count as usize;
+        if triangle_end > triangles.len() {
+            errors.push(format!(
+                "{label}: submesh {i} triangle range {triangle_end} exceeds triangle index count {}",
+                triangles.len()
+            ));
+        }
+    }
+    for (i, batch) in batches.iter().enumerate() {
+        if batch.skin_section_index as usize >= submeshes.len() {
+            errors.push(format!(
+                "{label}: batch {i} references submesh {}, only {} submeshes",
+                batch.skin_section_index,
+                submeshes.len()
+            ));
+        }
+        if !model.materials.is_empty() && batch.material_index as usize >= model.materials.len() {
+            errors.push(format!(
+                "{label}: batch {i} references material {}, only {} materials",
+                batch.material_index,
+                model.materials.len()
+            ));
+        }
+    }
+    if !skin.shadow_batches().is_empty() && skin.shadow_batches().len() > submeshes.len() * 2 {
+        warnings.push(format!(
+            "{label}: unusual shadow batch count {} for {} submeshes",
+            skin.shadow_batches().len(),
+            submeshes.len()
+        ));
+    }
+}
+
 fn handle_validate(path: PathBuf, show_warnings: bool) -> Result<()> {
     println!("Validating M2 model: {}", path.display());
 
     let m2_format = M2Model::load(&path)
         .with_context(|| format!("Failed to load M2 model from {}", path.display()))?;
     let model = m2_format.model();
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
 
-    // Validate the model
-    match model.validate() {
-        Ok(_) => {
-            println!("✓ Model validation passed!");
+    if let Err(e) = model.validate() {
+        errors.push(e.to_string());
+    }
+
+    let bbox_min = model.header.bounding_box_min;
+    let bbox_max = model.header.bounding_box_max;
+    if bbox_min
+        .iter()
+        .chain(bbox_max.iter())
+        .any(|v| !v.is_finite())
+        || (0..3).any(|i| bbox_min[i] > bbox_max[i])
+    {
+        errors.push(format!(
+            "invalid bounding box: min {bbox_min:?}, max {bbox_max:?}"
+        ));
+    }
+    if !model.header.bounding_sphere_radius.is_finite() || model.header.bounding_sphere_radius < 0.0
+    {
+        warnings.push(format!(
+            "unusual bounding sphere radius {}",
+            model.header.bounding_sphere_radius
+        ));
+    }
+
+    for (i, vertex) in model.vertices.iter().enumerate() {
+        let weight_sum: u16 = vertex.bone_weights.iter().map(|&w| u16::from(w)).sum();
+        if weight_sum != 0 && weight_sum != 255 {
+            warnings.push(format!(
+                "vertex {i}: bone weights sum to {weight_sum} (expected 0 or 255)"
+            ));
         }
-        Err(e) => {
-            println!("❌ Model validation failed: {e}");
-            if !show_warnings {
-                println!("Use --warnings to show additional details");
+        for (j, &bone) in vertex.bone_indices.iter().enumerate() {
+            if vertex.bone_weights[j] > 0 && bone as usize >= model.bones.len() {
+                errors.push(format!(
+                    "vertex {i}: weight {j} references invalid bone {bone} ({} bones)",
+                    model.bones.len()
+                ));
+                break;
             }
-            std::process::exit(1);
         }
     }
 
+    for (i, texture) in model.textures.iter().enumerate() {
+        if texture.filename.is_empty() {
+            warnings.push(format!("texture {i}: empty filename"));
+        }
+    }
+
+    for (i, anim) in model.animations.iter().enumerate() {
+        if let Some(end) = anim.end_timestamp {
+            if end < anim.start_timestamp {
+                errors.push(format!(
+                    "animation {i}: end timestamp {end} precedes start {}",
+                    anim.start_timestamp
+                ));
+            } else if end == anim.start_timestamp {
+                warnings.push(format!("animation {i}: zero length"));
+            }
+        } else if anim.start_timestamp == 0 {
+            warnings.push(format!("animation {i}: zero duration"));
+        }
+    }
+    for (i, &anim) in model.animation_lookup.iter().enumerate() {
+        if anim != 0xFFFF && anim as usize >= model.animations.len() {
+            errors.push(format!(
+                "animation lookup {i}: references animation {anim}, only {} animations",
+                model.animations.len()
+            ));
+        }
+    }
+    for (i, &bone) in model.key_bone_lookup.iter().enumerate() {
+        if bone != 0xFFFF && bone as usize >= model.bones.len() {
+            errors.push(format!(
+                "bone lookup {i}: references bone {bone}, only {} bones",
+                model.bones.len()
+            ));
+        }
+    }
+
+    for (i, attachment) in model.attachments.iter().enumerate() {
+        if attachment.bone_index >= 0 && attachment.bone_index as usize >= model.bones.len() {
+            errors.push(format!(
+                "attachment {i}: invalid bone index {} ({} bones)",
+                attachment.bone_index,
+                model.bones.len()
+            ));
+        }
+    }
+    for (i, light) in model.lights.iter().enumerate() {
+        if light.bone_index != 0xFFFF && light.bone_index as usize >= model.bones.len() {
+            errors.push(format!(
+                "light {i}: invalid bone index {} ({} bones)",
+                light.bone_index,
+                model.bones.len()
+            ));
+        }
+    }
+    for (i, emitter) in model.particle_emitters.iter().enumerate() {
+        if emitter.bone_index as usize >= model.bones.len() {
+            errors.push(format!(
+                "particle emitter {i}: invalid bone index {} ({} bones)",
+                emitter.bone_index,
+                model.bones.len()
+            ));
+        }
+        if emitter.texture_index as usize >= model.textures.len() {
+            errors.push(format!(
+                "particle emitter {i}: invalid texture index {} ({} textures)",
+                emitter.texture_index,
+                model.textures.len()
+            ));
+        }
+    }
+    for (i, emitter) in model.ribbon_emitters.iter().enumerate() {
+        if emitter.bone_index as usize >= model.bones.len() {
+            errors.push(format!(
+                "ribbon emitter {i}: invalid bone index {} ({} bones)",
+                emitter.bone_index,
+                model.bones.len()
+            ));
+        }
+    }
+
+    if let Some(version) = model.header.version() {
+        let source_embedded = version <= M2Version::TBC;
+        if source_embedded {
+            let input_data = std::fs::read(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            match model.parse_all_embedded_skins(&input_data) {
+                Ok(skins) => {
+                    if skins.is_empty() {
+                        errors.push("model has no embedded skin profiles".to_string());
+                    }
+                    for (index, skin) in skins.iter().enumerate() {
+                        validate_skin_file(
+                            skin,
+                            model,
+                            &format!("embedded skin {index}"),
+                            &mut errors,
+                            &mut warnings,
+                        );
+                    }
+                }
+                Err(e) => errors.push(format!("failed to parse embedded skins: {e}")),
+            }
+        } else {
+            let skin_count = model.header.num_skin_profiles.unwrap_or(0) as usize;
+            if skin_count == 0 {
+                warnings.push("model declares no external skin profiles".to_string());
+            }
+            println!("External skin profiles: {skin_count}");
+            for index in 0..skin_count {
+                let skin_path = source_skin_path(&path, index);
+                if !skin_path.exists() {
+                    errors.push(format!(
+                        "missing external skin profile {index}: {}",
+                        skin_path.display()
+                    ));
+                    continue;
+                }
+                match SkinFile::load(&skin_path) {
+                    Ok(skin) => validate_skin_file(
+                        &skin,
+                        model,
+                        &format!("skin {}", skin_path.display()),
+                        &mut errors,
+                        &mut warnings,
+                    ),
+                    Err(e) => {
+                        errors.push(format!("failed to load skin {}: {e}", skin_path.display()))
+                    }
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        println!("\nErrors ({}):", errors.len());
+        for error in &errors {
+            println!("  ✗ {error}");
+        }
+    }
+    if show_warnings && !warnings.is_empty() {
+        println!("\nWarnings ({}):", warnings.len());
+        for warning in &warnings {
+            println!("  ⚠ {warning}");
+        }
+    } else if !warnings.is_empty() {
+        println!("\n{} warning(s) (use --warnings to show)", warnings.len());
+    }
+
+    if !errors.is_empty() {
+        anyhow::bail!("M2 validation failed with {} error(s)", errors.len());
+    }
+    if warnings.is_empty() {
+        println!("✓ Model validation passed!");
+    } else {
+        println!("✓ Model validation passed with warnings");
+    }
     Ok(())
 }
 
@@ -683,15 +1125,33 @@ fn handle_tree(path: PathBuf, max_depth: usize, show_size: bool, show_refs: bool
         for anim in &model.raw_data.particle_animation_data {
             let track_name = match anim.track_type {
                 wow_m2::model::ParticleTrackType::EmissionSpeed => "emission_speed",
+                wow_m2::model::ParticleTrackType::SpeedVariation => "speed_variation",
+                wow_m2::model::ParticleTrackType::VerticalRange => "vertical_range",
+                wow_m2::model::ParticleTrackType::HorizontalRange => "horizontal_range",
+                wow_m2::model::ParticleTrackType::Gravity => "gravity",
+                wow_m2::model::ParticleTrackType::Lifespan => "lifespan",
                 wow_m2::model::ParticleTrackType::EmissionRate => "emission_rate",
                 wow_m2::model::ParticleTrackType::EmissionArea => "emission_area",
-                wow_m2::model::ParticleTrackType::XYScale => "xy_scale",
                 wow_m2::model::ParticleTrackType::ZScale => "z_scale",
+                wow_m2::model::ParticleTrackType::EnabledIn => "enabled_in",
+                wow_m2::model::ParticleTrackType::EmissionRateLegacy => "emission_rate",
+                wow_m2::model::ParticleTrackType::XYScale => "xy_scale",
                 wow_m2::model::ParticleTrackType::Color => "color",
                 wow_m2::model::ParticleTrackType::Transparency => "transparency",
                 wow_m2::model::ParticleTrackType::Size => "size",
                 wow_m2::model::ParticleTrackType::Intensity => "intensity",
                 wow_m2::model::ParticleTrackType::ZSource => "z_source",
+                wow_m2::model::ParticleTrackType::SplinePoints => "spline_points",
+                wow_m2::model::ParticleTrackType::ColorRampTimestamps
+                | wow_m2::model::ParticleTrackType::ColorRampKeys => "color_ramp",
+                wow_m2::model::ParticleTrackType::AlphaRampTimestamps
+                | wow_m2::model::ParticleTrackType::AlphaRampKeys => "alpha_ramp",
+                wow_m2::model::ParticleTrackType::ScaleRampTimestamps
+                | wow_m2::model::ParticleTrackType::ScaleRampKeys => "scale_ramp",
+                wow_m2::model::ParticleTrackType::HeadUvRampTimestamps
+                | wow_m2::model::ParticleTrackType::HeadUvRampKeys => "head_uv_ramp",
+                wow_m2::model::ParticleTrackType::TailUvRampTimestamps
+                | wow_m2::model::ParticleTrackType::TailUvRampKeys => "tail_uv_ramp",
             };
             *track_counts.entry(track_name).or_insert(0) += 1;
             total_keyframes += anim.timestamps.len() / 4;
@@ -725,6 +1185,8 @@ fn handle_tree(path: PathBuf, max_depth: usize, show_size: bool, show_refs: bool
                 wow_m2::model::RibbonTrackType::Alpha => alpha_count += 1,
                 wow_m2::model::RibbonTrackType::HeightAbove => height_above_count += 1,
                 wow_m2::model::RibbonTrackType::HeightBelow => height_below_count += 1,
+                wow_m2::model::RibbonTrackType::TextureSlot
+                | wow_m2::model::RibbonTrackType::Visibility => {}
             }
             total_keyframes += anim.timestamps.len() / 4;
         }
@@ -995,6 +1457,9 @@ fn handle_skin_info_auto(path: PathBuf, detailed: bool, force_old_format: bool) 
     println!("Bone Indices: {}", skin.bone_indices().len());
     println!("Submeshes: {}", skin.submeshes().len());
     println!("Batches: {}", skin.batches().len());
+    if !skin.shadow_batches().is_empty() {
+        println!("Shadow Batches: {}", skin.shadow_batches().len());
+    }
 
     if detailed {
         print_skin_details(skin.submeshes(), skin.batches());

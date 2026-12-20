@@ -45,7 +45,8 @@
 //! - [wowdev.wiki ADT/v18](https://wowdev.wiki/ADT/v18) - Split file specification
 //! - `SPLIT_FILE_ARCHITECTURE.md` - Comprehensive architecture documentation
 
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 /// Complete set of split ADT files for a single map tile.
 ///
@@ -112,6 +113,64 @@ pub struct SplitFileSet {
     pub lod: Option<PathBuf>,
 }
 
+/// Resolve an existing file path case-insensitively on case-sensitive
+/// filesystems. Client archives can contain root/companion entries whose
+/// directory casing differs (for example `world\maps\...` vs
+/// `World\Maps\...`); on Linux they extract into separate directories.
+fn resolve_existing_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+
+    let mut candidates: Vec<PathBuf> = if path.is_absolute() {
+        vec![PathBuf::from(std::path::MAIN_SEPARATOR.to_string())]
+    } else {
+        vec![PathBuf::new()]
+    };
+
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                candidates = candidates
+                    .into_iter()
+                    .map(|candidate| candidate.join(".."))
+                    .collect();
+            }
+            Component::Prefix(_) => {}
+            Component::Normal(name) => {
+                let wanted = name.to_string_lossy();
+                let mut next = Vec::new();
+                for candidate in &candidates {
+                    let dir = if candidate.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        candidate.as_path()
+                    };
+                    let Ok(entries) = fs::read_dir(dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&wanted)
+                        {
+                            next.push(entry.path());
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    return None;
+                }
+                candidates = next;
+            }
+        }
+    }
+
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
 impl SplitFileSet {
     /// Discover split file paths from a root ADT path.
     ///
@@ -159,13 +218,18 @@ impl SplitFileSet {
             .and_then(|s| s.to_str())
             .expect("Root path must have file stem");
 
+        let resolve = |name: String| {
+            let path = parent.join(name);
+            resolve_existing_path(&path).unwrap_or(path)
+        };
+
         Self {
             root: root.clone(),
-            tex0: Some(parent.join(format!("{}_tex0.adt", stem))),
-            tex1: Some(parent.join(format!("{}_tex1.adt", stem))),
-            obj0: Some(parent.join(format!("{}_obj0.adt", stem))),
-            obj1: Some(parent.join(format!("{}_obj1.adt", stem))),
-            lod: Some(parent.join(format!("{}_lod.adt", stem))),
+            tex0: Some(resolve(format!("{}_tex0.adt", stem))),
+            tex1: Some(resolve(format!("{}_tex1.adt", stem))),
+            obj0: Some(resolve(format!("{}_obj0.adt", stem))),
+            obj1: Some(resolve(format!("{}_obj1.adt", stem))),
+            lod: Some(resolve(format!("{}_lod.adt", stem))),
         }
     }
 
@@ -507,5 +571,28 @@ mod tests {
             has_lod: true,
         };
         assert_eq!(all.count(), 6);
+    }
+
+    #[test]
+    fn test_discover_resolves_case_mismatched_companions() {
+        let temp = tempfile::tempdir().unwrap();
+        let lower = temp.path().join("world").join("maps");
+        let upper = temp.path().join("World").join("Maps");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        let root = lower.join("Azeroth_1_2.adt");
+        let tex = upper.join("Azeroth_1_2_tex0.adt");
+        let obj = upper.join("Azeroth_1_2_obj0.adt");
+        std::fs::write(&root, b"").unwrap();
+        std::fs::write(&tex, b"").unwrap();
+        std::fs::write(&obj, b"").unwrap();
+
+        let set = SplitFileSet::discover(&root);
+        assert_eq!(set.tex0.as_deref(), Some(tex.as_path()));
+        assert_eq!(set.obj0.as_deref(), Some(obj.as_path()));
+        let presence = set.verify_existence();
+        assert!(presence.has_root);
+        assert!(presence.has_tex0);
+        assert!(presence.has_obj0);
     }
 }

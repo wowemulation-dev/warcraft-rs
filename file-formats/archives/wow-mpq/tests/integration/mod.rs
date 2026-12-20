@@ -9,4 +9,5 @@ pub mod archive;
 pub mod compression;
 pub mod patch_chain_test;
 pub mod path_separator_handling;
+pub mod real_archive;
 pub mod security;

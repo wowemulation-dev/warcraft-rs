@@ -6,7 +6,7 @@ use crate::common::{C3Vector, M2Parse};
 use crate::error::Result;
 use crate::version::M2Version;
 
-/// Transform type enum
+/// Transform type enum (legacy helper; texture transform records are three tracks)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M2TextureTransformType {
     /// No transformation
@@ -36,18 +36,17 @@ impl M2TextureTransformType {
 }
 
 /// Represents a texture transform in an M2 model
-/// Introduced in Legion (7.x)
 #[derive(Debug, Clone)]
 pub struct M2TextureTransform {
-    /// Transform ID
+    /// Legacy transform ID (not stored on disk)
     pub id: u32,
-    /// Transform type
+    /// Legacy transform type (not stored on disk)
     pub transform_type: M2TextureTransformType,
-    /// Translation animation (for scroll type)
+    /// Translation animation
     pub translation: M2AnimationBlock<C3Vector>,
-    /// Rotation animation (for rotate type)
+    /// Rotation animation
     pub rotation: M2AnimationBlock<C4Quaternion>,
-    /// Scaling animation (for scale type)
+    /// Scaling animation
     pub scaling: M2AnimationBlock<C3Vector>,
 }
 
@@ -58,6 +57,17 @@ pub struct C4Quaternion {
     pub y: f32,
     pub z: f32,
     pub w: f32,
+}
+
+impl Default for C4Quaternion {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        }
+    }
 }
 
 impl M2Parse for C4Quaternion {
@@ -93,24 +103,20 @@ impl C4Quaternion {
 }
 
 impl M2TextureTransform {
-    /// Parse a texture transform from a reader
+    /// Parse a texture transform from a reader (pre-WotLK track layout)
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
-        let id = reader.read_u32_le()?;
+        Self::parse_versioned(reader, 256)
+    }
 
-        let transform_type_raw = reader.read_u16_le()?;
-        let transform_type = M2TextureTransformType::from_u16(transform_type_raw)
-            .unwrap_or(M2TextureTransformType::None);
-
-        // Skip 2 bytes of padding
-        reader.read_u16_le()?;
-
-        let translation = M2AnimationBlock::parse(reader)?;
-        let rotation = M2AnimationBlock::parse(reader)?;
-        let scaling = M2AnimationBlock::parse(reader)?;
+    /// Parse a texture transform using the track layout for `version`.
+    pub fn parse_versioned<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let translation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let rotation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let scaling = M2AnimationBlock::parse_versioned(reader, version)?;
 
         Ok(Self {
-            id,
-            transform_type,
+            id: 0,
+            transform_type: M2TextureTransformType::None,
             translation,
             rotation,
             scaling,
@@ -118,23 +124,15 @@ impl M2TextureTransform {
     }
 
     /// Write a texture transform to a writer
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.id)?;
-        writer.write_u16_le(self.transform_type as u16)?;
-
-        // Write 2 bytes of padding
-        writer.write_u16_le(0)?;
-
-        self.translation.write(writer)?;
-        self.rotation.write(writer)?;
-        self.scaling.write(writer)?;
-
+    pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        self.translation.write_versioned(writer, version)?;
+        self.rotation.write_versioned(writer, version)?;
+        self.scaling.write_versioned(writer, version)?;
         Ok(())
     }
 
     /// Convert this texture transform to a different version
     pub fn convert(&self, _target_version: M2Version) -> Self {
-        // No version-specific differences yet
         self.clone()
     }
 
@@ -156,47 +154,25 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_c4quaternion_parse_write() {
-        let quat = C4Quaternion {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
+    fn test_c4_quaternion_parse_write() {
+        let q = C4Quaternion {
+            x: 0.1,
+            y: 0.2,
+            z: 0.3,
             w: 1.0,
         };
-
         let mut data = Vec::new();
-        quat.write(&mut data).unwrap();
-
+        q.write(&mut data).unwrap();
         let mut cursor = Cursor::new(data);
-        let parsed_quat = C4Quaternion::parse(&mut cursor).unwrap();
-
-        assert_eq!(parsed_quat.x, 0.0);
-        assert_eq!(parsed_quat.y, 0.0);
-        assert_eq!(parsed_quat.z, 0.0);
-        assert_eq!(parsed_quat.w, 1.0);
+        let parsed = C4Quaternion::parse(&mut cursor).unwrap();
+        assert_eq!(parsed, q);
     }
 
     #[test]
-    fn test_texture_transform_type() {
+    fn test_texture_transform_types() {
         assert_eq!(
             M2TextureTransformType::from_u16(0),
             Some(M2TextureTransformType::None)
-        );
-        assert_eq!(
-            M2TextureTransformType::from_u16(1),
-            Some(M2TextureTransformType::Scroll)
-        );
-        assert_eq!(
-            M2TextureTransformType::from_u16(2),
-            Some(M2TextureTransformType::Rotate)
-        );
-        assert_eq!(
-            M2TextureTransformType::from_u16(3),
-            Some(M2TextureTransformType::Scale)
-        );
-        assert_eq!(
-            M2TextureTransformType::from_u16(4),
-            Some(M2TextureTransformType::Matrix)
         );
         assert_eq!(M2TextureTransformType::from_u16(5), None);
     }

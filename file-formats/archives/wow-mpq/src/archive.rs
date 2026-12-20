@@ -519,12 +519,10 @@ impl Archive {
             }
         }
 
-        // Extended tables are authoritative only if both loaded successfully
-        // (mirrors the client, which discards the classic tables in that case).
-        let extended_loaded = self.het_table.is_some() && self.bet_table.is_some();
-        // Load classic tables only if the extended tables did not load
-        // successfully (the client discards them in that case).
-        if !extended_loaded && self.header.hash_table_size > 0 {
+        // Also load the classic hash/block tables when present. StormLib keeps
+        // them available alongside HET/BET (and some callers rely on them for
+        // enumeration/compatibility).
+        if self.header.hash_table_size > 0 {
             // Load hash table
             let hash_table_offset = self.archive_offset + self.header.get_hash_table_pos();
             let uncompressed_size = self.header.hash_table_size as usize * 16; // Each hash entry is 16 bytes
@@ -673,7 +671,7 @@ impl Archive {
             }
         }
 
-        if !extended_loaded && self.header.block_table_size > 0 {
+        if self.header.block_table_size > 0 {
             // Load block table
             let block_table_offset = self.archive_offset + self.header.get_block_table_pos();
             let uncompressed_size = self.header.block_table_size as usize * 16; // Each block entry is 16 bytes
@@ -823,8 +821,7 @@ impl Archive {
         }
 
         // Load hi-block table if present (v2+), only when using classic tables
-        if !extended_loaded
-            && let Some(hi_block_pos) = self.header.hi_block_table_pos
+        if let Some(hi_block_pos) = self.header.hi_block_table_pos
             && hi_block_pos != 0
         {
             let hi_block_offset = self.archive_offset + hi_block_pos;

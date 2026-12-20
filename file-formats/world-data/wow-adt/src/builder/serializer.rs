@@ -20,7 +20,7 @@ use crate::chunks::{
     MverChunk, MwidChunk, MwmoChunk,
 };
 use crate::error::{AdtError, Result};
-use crate::{BuiltAdt, ChunkId};
+use crate::{AdtVersion, BuiltAdt, ChunkId};
 
 /// Serialize BuiltAdt to a writer with automatic offset calculation.
 ///
@@ -61,6 +61,10 @@ use crate::{BuiltAdt, ChunkId};
 /// - Binary serialization fails
 /// - Seeking fails during offset updates
 pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> Result<()> {
+    if adt.is_split_root() {
+        return serialize_split_root_to_writer(adt, writer);
+    }
+
     // Track chunk positions for offset calculation
     let mut chunk_positions = ChunkPositions::default();
 
@@ -199,7 +203,7 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
         // Write user-provided MCNK chunks
         for mcnk in adt.mcnk_chunks() {
             let mcnk_start = writer.stream_position()?;
-            write_mcnk_chunk(writer, mcnk)?;
+            write_mcnk_chunk(writer, mcnk, adt.version(), false)?;
             let mcnk_end = writer.stream_position()?;
             let mcnk_size = (mcnk_end - mcnk_start - 8) as u32;
             chunk_positions.mcnk_entries.push((mcnk_start, mcnk_size));
@@ -230,6 +234,78 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
     // Flush to ensure all data is written
     writer.flush()?;
 
+    Ok(())
+}
+
+/// Serialize a Cataclysm+ split root ADT.
+///
+/// Split roots contain only terrain geometry, liquids, and flight bounds:
+/// MVER, MHDR, MH2O, MCNK[0..N], and MFBO. MCIN, MTEX, and object chunks live
+/// in the companion `_tex0.adt` and `_obj0.adt` files instead.
+fn serialize_split_root_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> Result<()> {
+    // 1. MVER
+    let mver = MverChunk { version: 18 };
+    write_chunk(writer, ChunkId::MVER, &mver)?;
+
+    // 2. MHDR placeholder
+    let mhdr_data_start = writer.stream_position()? + 8;
+    write_chunk(writer, ChunkId::MHDR, &MhdrChunk::default())?;
+
+    // 3. MH2O (before MCNK chunks, matching real Cataclysm/MoP files)
+    let mh2o_pos = if let Some(mh2o) = adt.water_data() {
+        let pos = writer.stream_position()?;
+        write_mh2o_chunk(writer, mh2o)?;
+        Some(pos)
+    } else {
+        None
+    };
+
+    // 4. MCNK chunks
+    if adt.mcnk_chunks().is_empty() {
+        for y in 0..16 {
+            for x in 0..16 {
+                write_minimal_mcnk_chunk(writer, x, y, adt.version())?;
+            }
+        }
+    } else {
+        for mcnk in adt.mcnk_chunks() {
+            write_mcnk_chunk(writer, mcnk, adt.version(), true)?;
+        }
+    }
+
+    // 5. MFBO (trailing in real split root files)
+    let mfbo_pos = if let Some(mfbo) = adt.flight_bounds() {
+        let pos = writer.stream_position()?;
+        write_chunk(writer, ChunkId::MFBO, mfbo)?;
+        Some(pos)
+    } else {
+        None
+    };
+
+    // Patch MHDR with offsets relative to MHDR data start.
+    let relative_offset =
+        |pos: Option<u64>| -> u32 { pos.map_or(0, |p| (p.saturating_sub(mhdr_data_start)) as u32) };
+    let mhdr = MhdrChunk {
+        flags: if mfbo_pos.is_some() { 0x01 } else { 0 },
+        mcin_offset: 0,
+        mtex_offset: 0,
+        mmdx_offset: 0,
+        mmid_offset: 0,
+        mwmo_offset: 0,
+        mwid_offset: 0,
+        mddf_offset: 0,
+        modf_offset: 0,
+        mfbo_offset: relative_offset(mfbo_pos),
+        mh2o_offset: relative_offset(mh2o_pos),
+        mtxf_offset: 0,
+        unused1: 0,
+        unused2: 0,
+        unused3: 0,
+        unused4: 0,
+    };
+    writer.seek(SeekFrom::Start(mhdr_data_start))?;
+    mhdr.write_le(writer)?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -269,9 +345,9 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
     // Track sub-chunk positions (relative to MCNK start, including 8-byte header)
     let mcnk_start = writer.stream_position()?;
 
-    // Reserve space for MCNK header (8-byte chunk header + 136-byte MCNK header)
+    // Reserve space for MCNK header (8-byte chunk header + 128-byte MCNK header)
     let header_start = writer.stream_position()?;
-    let placeholder = vec![0u8; 8 + 136]; // Total 144 bytes
+    let placeholder = vec![0u8; 8 + 128]; // Total 136 bytes
     writer.write_all(&placeholder)?;
 
     // Write MCVT sub-chunk (vertex heights)
@@ -287,17 +363,25 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
         writer.write_all(&height.to_le_bytes())?;
     }
 
-    // Write MCNR sub-chunk (vertex normals)
+    // Write MCNR sub-chunk (vertex normals). Padding is Cataclysm+ only.
     let mcnr_offset = (writer.stream_position()? - mcnk_start) as u32;
     let mcnr = McnrChunk::default(); // All normals pointing up
+    let mcnr_padding: &[u8] = if matches!(
+        version,
+        crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+    ) {
+        &mcnr.padding
+    } else {
+        &[]
+    };
     // Write manually due to Vec serialization issues
     writer.write_all(&ChunkId::MCNR.0)?;
-    let data_size = (mcnr.normals.len() * 3 + 13) as u32; // 3 bytes per normal + 13 padding
+    let data_size = (mcnr.normals.len() * 3 + mcnr_padding.len()) as u32;
     writer.write_all(&data_size.to_le_bytes())?;
     for normal in &mcnr.normals {
         writer.write_all(&[normal.x as u8, normal.z as u8, normal.y as u8])?;
     }
-    writer.write_all(&[0u8; 13])?; // Padding
+    writer.write_all(mcnr_padding)?;
 
     // Write MCLY sub-chunk (texture layers)
     let mcly_offset = (writer.stream_position()? - mcnk_start) as u32;
@@ -311,14 +395,10 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
     };
     write_chunk(writer, ChunkId::MCLY, &mcly)?;
 
-    // Write MCCV sub-chunk (vertex colors) for VanillaLate+ to enable proper version detection
+    // Write MCCV sub-chunk (vertex colors, WotLK+)
     let mccv_offset = if matches!(
         version,
-        crate::AdtVersion::VanillaLate
-            | crate::AdtVersion::TBC
-            | crate::AdtVersion::WotLK
-            | crate::AdtVersion::Cataclysm
-            | crate::AdtVersion::MoP
+        crate::AdtVersion::WotLK | crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
     ) {
         let offset = (writer.stream_position()? - mcnk_start) as u32;
         let mccv = MccvChunk::default(); // Neutral colors (127, 127, 127, 127)
@@ -340,7 +420,9 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
 
     // Build MCNK header with calculated offsets
     let header = McnkHeader {
-        flags: McnkFlags { value: 0 },
+        flags: McnkFlags {
+            value: if mccv_offset != 0 { 0x40 } else { 0 },
+        },
         index_x: x,
         index_y: y,
         n_layers: 1, // One texture layer
@@ -356,10 +438,9 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
         n_map_obj_refs: 0,
         holes_low_res: 0,
         unknown_but_used: 1, // Always 1 per spec
-        pred_tex: [0; 8],
+        pred_tex: [0; 16],
         no_effect_doodad: [0; 8],
-        unknown_8bytes: [0; 8], // Unknown 8-byte field
-        ofs_snd_emitters: 0,    // No MCSE
+        ofs_snd_emitters: 0, // No MCSE
         n_snd_emitters: 0,
         ofs_liquid: 0, // No MCLQ
         size_liquid: 0,
@@ -367,7 +448,6 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
         ofs_mccv: mccv_offset,
         ofs_mclv: 0, // No MCLV
         unused: 0,
-        _padding: [0; 8],
     };
 
     // Seek back and write the actual header
@@ -402,12 +482,17 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
 /// # Errors
 ///
 /// Returns error if I/O or serialization fails.
-fn write_mcnk_chunk<W: Write + Seek>(writer: &mut W, mcnk: &McnkChunk) -> Result<()> {
+fn write_mcnk_chunk<W: Write + Seek>(
+    writer: &mut W,
+    mcnk: &McnkChunk,
+    version: crate::AdtVersion,
+    split_root: bool,
+) -> Result<()> {
     let mcnk_start = writer.stream_position()?;
 
-    // Reserve space for MCNK header (8-byte chunk header + 136-byte MCNK header)
+    // Reserve space for MCNK header (8-byte chunk header + 128-byte MCNK header)
     let header_start = writer.stream_position()?;
-    let placeholder = vec![0u8; 8 + 136];
+    let placeholder = vec![0u8; 8 + 128];
     writer.write_all(&placeholder)?;
 
     // Track offsets for header
@@ -429,6 +514,18 @@ fn write_mcnk_chunk<W: Write + Seek>(writer: &mut W, mcnk: &McnkChunk) -> Result
     header.ofs_snd_emitters = 0;
     header.n_snd_emitters = 0;
     header.multipurpose_field = [0u8; 8]; // ofs_height and ofs_normal will be set when written
+    // Rebuild content-presence flags from the chunks actually emitted.
+    header.flags.value &= !(0x01 | 0x40);
+    if split_root {
+        // In Cataclysm+ split roots the texture and object subchunks live in
+        // _tex0/_obj0; keep the root MCNK header focused on terrain.
+        header.n_layers = 0;
+        header.n_doodad_refs = 0;
+        header.n_map_obj_refs = 0;
+        if mcnk.shadow.is_some() {
+            header.flags.value |= 0x01;
+        }
+    }
 
     // Write MCVT (heights) if present
     if let Some(mcvt) = &mcnk.heights {
@@ -450,44 +547,52 @@ fn write_mcnk_chunk<W: Write + Seek>(writer: &mut W, mcnk: &McnkChunk) -> Result
         // Update last 4 bytes of multipurpose_field with ofs_normal
         header.multipurpose_field[4..8].copy_from_slice(&offset.to_le_bytes());
         // Write manually due to Vec serialization issues
+        let mcnr_padding: &[u8] = if version >= AdtVersion::Cataclysm {
+            &mcnr.padding
+        } else {
+            &[]
+        };
         writer.write_all(&ChunkId::MCNR.0)?;
-        let data_size = (mcnr.normals.len() * 3 + 13) as u32; // 3 bytes per normal + 13 padding
+        let data_size = (mcnr.normals.len() * 3 + mcnr_padding.len()) as u32;
         writer.write_all(&data_size.to_le_bytes())?;
         for normal in &mcnr.normals {
             writer.write_all(&[normal.x as u8, normal.z as u8, normal.y as u8])?;
         }
-        writer.write_all(&[0u8; 13])?; // Padding
+        writer.write_all(mcnr_padding)?;
     }
 
-    // Write MCLY (texture layers) if present
-    if let Some(mcly) = &mcnk.layers {
-        header.ofs_layer = (writer.stream_position()? - mcnk_start) as u32;
-        header.n_layers = mcly.layers.len() as u32;
-        write_chunk(writer, ChunkId::MCLY, mcly)?;
-    }
+    if !split_root {
+        // Write MCLY (texture layers) if present
+        if let Some(mcly) = &mcnk.layers {
+            header.ofs_layer = (writer.stream_position()? - mcnk_start) as u32;
+            header.n_layers = mcly.layers.len() as u32;
+            write_chunk(writer, ChunkId::MCLY, mcly)?;
+        }
 
-    // Write MCRF (object references) if present
-    if let Some(mcrf) = &mcnk.refs {
-        header.ofs_refs = (writer.stream_position()? - mcnk_start) as u32;
-        write_chunk(writer, ChunkId::MCRF, mcrf)?;
-    }
+        // Write MCRF (object references) if present
+        if let Some(mcrf) = &mcnk.refs {
+            header.ofs_refs = (writer.stream_position()? - mcnk_start) as u32;
+            write_chunk(writer, ChunkId::MCRF, mcrf)?;
+        }
 
-    // Write MCAL (alpha maps) if present
-    if let Some(mcal) = &mcnk.alpha {
-        header.ofs_alpha = (writer.stream_position()? - mcnk_start) as u32;
-        let alpha_start = writer.stream_position()?;
-        write_chunk(writer, ChunkId::MCAL, mcal)?;
-        let alpha_end = writer.stream_position()?;
-        header.size_alpha = (alpha_end - alpha_start - 8) as u32;
-    }
+        // Write MCAL (alpha maps) if present
+        if let Some(mcal) = &mcnk.alpha {
+            header.ofs_alpha = (writer.stream_position()? - mcnk_start) as u32;
+            let alpha_start = writer.stream_position()?;
+            write_chunk(writer, ChunkId::MCAL, mcal)?;
+            let alpha_end = writer.stream_position()?;
+            header.size_alpha = (alpha_end - alpha_start - 8) as u32;
+        }
 
-    // Write MCSH (shadow map) if present
-    if let Some(mcsh) = &mcnk.shadow {
-        header.ofs_shadow = (writer.stream_position()? - mcnk_start) as u32;
-        let shadow_start = writer.stream_position()?;
-        write_chunk(writer, ChunkId::MCSH, mcsh)?;
-        let shadow_end = writer.stream_position()?;
-        header.size_shadow = (shadow_end - shadow_start - 8) as u32;
+        // Write MCSH (shadow map) if present
+        if let Some(mcsh) = &mcnk.shadow {
+            header.flags.value |= 0x01;
+            header.ofs_shadow = (writer.stream_position()? - mcnk_start) as u32;
+            let shadow_start = writer.stream_position()?;
+            write_chunk(writer, ChunkId::MCSH, mcsh)?;
+            let shadow_end = writer.stream_position()?;
+            header.size_shadow = (shadow_end - shadow_start - 8) as u32;
+        }
     }
 
     // Write MCLQ (liquid) if present
@@ -496,11 +601,12 @@ fn write_mcnk_chunk<W: Write + Seek>(writer: &mut W, mcnk: &McnkChunk) -> Result
         let liquid_start = writer.stream_position()?;
         write_chunk(writer, ChunkId::MCLQ, mclq)?;
         let liquid_end = writer.stream_position()?;
-        header.size_liquid = (liquid_end - liquid_start) as u32;
+        header.size_liquid = (liquid_end - liquid_start - 8) as u32;
     }
 
     // Write MCCV (vertex colors) if present
     if let Some(mccv) = &mcnk.vertex_colors {
+        header.flags.value |= 0x40;
         header.ofs_mccv = (writer.stream_position()? - mcnk_start) as u32;
         // Write manually due to Vec serialization issues
         writer.write_all(&ChunkId::MCCV.0)?;
@@ -524,28 +630,30 @@ fn write_mcnk_chunk<W: Write + Seek>(writer: &mut W, mcnk: &McnkChunk) -> Result
         write_chunk(writer, ChunkId::MCLV, mclv)?;
     }
 
-    // Write MCRD (doodad refs, split files, Cataclysm+) if present
-    if let Some(mcrd) = &mcnk.doodad_refs {
-        // MCRD shares ofs_refs with MCRF (Cataclysm+ split file architecture)
-        if header.ofs_refs == 0 {
-            header.ofs_refs = (writer.stream_position()? - mcnk_start) as u32;
+    if !split_root {
+        // Write MCRD (doodad refs, split files, Cataclysm+) if present
+        if let Some(mcrd) = &mcnk.doodad_refs {
+            // MCRD shares ofs_refs with MCRF (Cataclysm+ split file architecture)
+            if header.ofs_refs == 0 {
+                header.ofs_refs = (writer.stream_position()? - mcnk_start) as u32;
+            }
+            write_chunk(writer, ChunkId::MCRD, mcrd)?;
         }
-        write_chunk(writer, ChunkId::MCRD, mcrd)?;
-    }
 
-    // Write MCRW (WMO refs, split files, Cataclysm+) if present
-    if let Some(mcrw) = &mcnk.wmo_refs {
-        // MCRW shares ofs_refs with MCRF (Cataclysm+ split file architecture)
-        if header.ofs_refs == 0 {
-            header.ofs_refs = (writer.stream_position()? - mcnk_start) as u32;
+        // Write MCRW (WMO refs, split files, Cataclysm+) if present
+        if let Some(mcrw) = &mcnk.wmo_refs {
+            // MCRW shares ofs_refs with MCRF (Cataclysm+ split file architecture)
+            if header.ofs_refs == 0 {
+                header.ofs_refs = (writer.stream_position()? - mcnk_start) as u32;
+            }
+            write_chunk(writer, ChunkId::MCRW, mcrw)?;
         }
-        write_chunk(writer, ChunkId::MCRW, mcrw)?;
-    }
 
-    // Write MCMT (material IDs, Cataclysm+) if present
-    if let Some(mcmt) = &mcnk.materials {
-        // MCMT has no dedicated header offset field (parsed via chunk discovery in split files)
-        write_chunk(writer, ChunkId::MCMT, mcmt)?;
+        // Write MCMT (material IDs, Cataclysm+) if present
+        if let Some(mcmt) = &mcnk.materials {
+            // MCMT has no dedicated header offset field (parsed via chunk discovery in split files)
+            write_chunk(writer, ChunkId::MCMT, mcmt)?;
+        }
     }
 
     // Write MCDD (doodad disable, Cataclysm+) if present
@@ -655,11 +763,6 @@ fn calculate_mhdr_flags(positions: &ChunkPositions) -> u32 {
     // 0x01: MFBO present (flight bounds)
     if positions.mfbo.is_some() {
         flags |= 0x01;
-    }
-
-    // 0x02: MH2O present (water/lava)
-    if positions.mh2o.is_some() {
-        flags |= 0x02;
     }
 
     flags
@@ -993,9 +1096,8 @@ mod tests {
                 n_map_obj_refs: 0,
                 holes_low_res: 0,
                 unknown_but_used: 0,
-                pred_tex: [0; 8],
+                pred_tex: [0; 16],
                 no_effect_doodad: [0; 8],
-                unknown_8bytes: [0; 8],
                 ofs_snd_emitters: 0,
                 n_snd_emitters: 0,
                 ofs_liquid: 0,
@@ -1004,7 +1106,6 @@ mod tests {
                 ofs_mccv: 0,
                 ofs_mclv: 0,
                 unused: 0,
-                _padding: [0; 8],
             },
             heights: None,
             normals: None,
@@ -1182,7 +1283,8 @@ mod tests {
             ..Default::default()
         };
         let flags = calculate_mhdr_flags(&positions);
-        assert_eq!(flags, 0x02);
+        // MH2O is referenced by the offset, not an MHDR flag (0x02 = northrend).
+        assert_eq!(flags, 0);
     }
 
     #[test]
@@ -1193,7 +1295,7 @@ mod tests {
             ..Default::default()
         };
         let flags = calculate_mhdr_flags(&positions);
-        assert_eq!(flags, 0x03);
+        assert_eq!(flags, 0x01);
     }
 
     #[test]

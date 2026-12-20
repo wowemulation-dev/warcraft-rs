@@ -34,10 +34,10 @@ use crate::api::{LodAdt, McnkChunkObject, McnkChunkTexture, Obj0Adt, Tex0Adt};
 use crate::chunk_discovery::ChunkDiscovery;
 use crate::chunk_header::ChunkHeader;
 use crate::chunk_id::ChunkId;
-use crate::chunks::mcnk::{McrdChunk, McrwChunk};
+use crate::chunks::mcnk::{McmtChunk, McrdChunk, McrwChunk};
 use crate::chunks::{
-    McalChunk, MclyChunk, MddfChunk, MmdxChunk, MmidChunk, ModfChunk, MtexChunk, MtxpChunk,
-    MwidChunk, MwmoChunk,
+    MampChunk, McalChunk, MclyChunk, McshChunk, MddfChunk, MmdxChunk, MmidChunk, ModfChunk,
+    MtexChunk, MtxpChunk, MwidChunk, MwmoChunk,
 };
 use crate::error::Result;
 use crate::version::AdtVersion;
@@ -83,12 +83,32 @@ pub fn parse_tex_adt<R: Read + Seek>(
         Vec::new()
     };
 
+    // Parse MAMP chunk (texture amplifier, Cataclysm+)
+    let texture_amplifier = if let Some(chunks) = discovery.get_chunks(ChunkId::MAMP) {
+        if let Some(chunk_info) = chunks.first() {
+            reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+            let mut chunk_data = vec![0u8; chunk_info.size as usize];
+            reader.read_exact(&mut chunk_data)?;
+            let mut cursor = Cursor::new(chunk_data);
+            Some(MampChunk::read_le(&mut cursor)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Parse MTXP chunk (texture parameters, MoP+)
     let texture_params = if matches!(version, AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXP) {
             if let Some(chunk_info) = chunks.first() {
                 reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MtxpChunk::read_le(reader)?)
+                // MTXP is variable-length and parses until EOF, so bound it to
+                // the chunk payload instead of letting it read the next chunks.
+                let mut chunk_data = vec![0u8; chunk_info.size as usize];
+                reader.read_exact(&mut chunk_data)?;
+                let mut cursor = Cursor::new(chunk_data);
+                Some(MtxpChunk::read_le(&mut cursor)?)
             } else {
                 None
             }
@@ -105,6 +125,7 @@ pub fn parse_tex_adt<R: Read + Seek>(
     let tex = Tex0Adt {
         version,
         textures,
+        texture_amplifier,
         texture_params,
         mcnk_textures,
     };
@@ -272,15 +293,32 @@ pub fn parse_obj_adt<R: Read + Seek>(
 ///
 /// Tuple of (LodAdt, warnings)
 pub fn parse_lod_adt<R: Read + Seek>(
-    _reader: &mut R,
+    reader: &mut R,
     _discovery: &ChunkDiscovery,
     version: AdtVersion,
 ) -> Result<(LodAdt, Vec<String>)> {
-    let warnings = vec!["LOD file format not yet fully implemented".to_string()];
+    use crate::api::LodChunk;
 
-    let lod = LodAdt { version };
+    reader.seek(SeekFrom::Start(0))?;
+    let mut chunks = Vec::new();
+    loop {
+        let mut header_bytes = [0u8; 8];
+        match reader.read_exact(&mut header_bytes) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+        let mut header_cursor = Cursor::new(header_bytes.as_slice());
+        let header = ChunkHeader::read_le(&mut header_cursor)?;
+        let mut data = vec![0u8; header.size as usize];
+        reader.read_exact(&mut data)?;
+        chunks.push(LodChunk {
+            id: header.id,
+            data,
+        });
+    }
 
-    Ok((lod, warnings))
+    Ok((LodAdt { version, chunks }, Vec::new()))
 }
 
 /// Parse MCNK chunks from texture file to extract texture layers and alpha maps.
@@ -326,6 +364,8 @@ fn parse_mcnk_texture_chunks<R: Read + Seek>(
 
         let mut layers = None;
         let mut alpha_maps = None;
+        let mut materials = None;
+        let mut shadow = None;
 
         // Parse subchunks within MCNK
         while current_pos < mcnk_end {
@@ -357,6 +397,20 @@ fn parse_mcnk_texture_chunks<R: Read + Seek>(
                     let mut cursor = std::io::Cursor::new(chunk_data);
                     alpha_maps = Some(McalChunk::read_le(&mut cursor)?);
                 }
+                ChunkId::MCMT => {
+                    let mut chunk_data = vec![0u8; subchunk_header.size as usize];
+                    reader.seek(SeekFrom::Start(current_pos))?;
+                    reader.read_exact(&mut chunk_data)?;
+                    let mut cursor = std::io::Cursor::new(chunk_data);
+                    materials = Some(McmtChunk::read_le(&mut cursor)?);
+                }
+                ChunkId::MCSH => {
+                    let mut chunk_data = vec![0u8; subchunk_header.size as usize];
+                    reader.seek(SeekFrom::Start(current_pos))?;
+                    reader.read_exact(&mut chunk_data)?;
+                    let mut cursor = std::io::Cursor::new(chunk_data);
+                    shadow = Some(McshChunk::read_le(&mut cursor)?);
+                }
                 _ => {
                     // Skip unknown subchunk
                 }
@@ -369,6 +423,8 @@ fn parse_mcnk_texture_chunks<R: Read + Seek>(
             index,
             layers,
             alpha_maps,
+            materials,
+            shadow,
         });
     }
 
@@ -434,13 +490,17 @@ fn parse_mcnk_object_chunks<R: Read + Seek>(
             // Parse subchunk based on ID
             match subchunk_header.id {
                 ChunkId::MCRD => {
+                    let mut data = vec![0u8; subchunk_header.size as usize];
                     reader.seek(SeekFrom::Start(current_pos))?;
-                    let mcrd = McrdChunk::read_le(reader)?;
+                    reader.read_exact(&mut data)?;
+                    let mcrd = McrdChunk::read_le(&mut Cursor::new(data))?;
                     doodad_refs = mcrd.doodad_refs;
                 }
                 ChunkId::MCRW => {
+                    let mut data = vec![0u8; subchunk_header.size as usize];
                     reader.seek(SeekFrom::Start(current_pos))?;
-                    let mcrw = McrwChunk::read_le(reader)?;
+                    reader.read_exact(&mut data)?;
+                    let mcrw = McrwChunk::read_le(&mut Cursor::new(data))?;
                     wmo_refs = mcrw.wmo_refs;
                 }
                 _ => {
@@ -556,7 +616,13 @@ mod tests {
 
     #[test]
     fn test_parse_lod_adt() {
-        let data = Vec::new();
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+        data.extend_from_slice(b"DHLL"); // placeholder raw chunk id
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 3, 4]);
         let mut cursor = Cursor::new(data);
 
         let discovery = crate::chunk_discovery::ChunkDiscovery::new(0);
@@ -568,7 +634,11 @@ mod tests {
         let (lod, warnings) = result.unwrap();
 
         assert_eq!(lod.version, AdtVersion::Cataclysm);
-        assert!(!warnings.is_empty());
+        assert!(warnings.is_empty());
+        assert_eq!(lod.chunks.len(), 2);
+        assert_eq!(lod.chunks[0].id, ChunkId::MVER);
+        assert_eq!(lod.chunks[0].data, 18u32.to_le_bytes());
+        assert_eq!(lod.chunks[1].data, vec![1, 2, 3, 4]);
     }
 
     /// Create object ADT with MCNK chunks for testing.

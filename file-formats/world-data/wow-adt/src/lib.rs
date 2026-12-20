@@ -190,6 +190,7 @@ pub mod version;
 // Internal parser modules
 pub(crate) mod root_parser;
 pub(crate) mod split_parser;
+mod split_serializer;
 
 // Public re-exports for convenience
 pub use adt_set::AdtSet;
@@ -197,7 +198,7 @@ pub use api::{
     AdtMetadata, LodAdt, McnkChunkObject, McnkChunkTexture, Obj0Adt, ObjectAdt, ParsedAdt, RootAdt,
     Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata,
 };
-pub use builder::{AdtBuilder, BuiltAdt};
+pub use builder::{AdtBuilder, BuiltAdt, SplitAdtFiles};
 pub use chunk_discovery::{ChunkDiscovery, ChunkLocation, discover_chunks};
 pub use chunk_header::ChunkHeader;
 pub use chunk_id::ChunkId;

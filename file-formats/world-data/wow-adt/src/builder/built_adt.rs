@@ -4,8 +4,9 @@ use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 
-use crate::api::RootAdt;
+use crate::api::{McnkChunkObject, McnkChunkTexture, Obj0Adt, RootAdt, Tex0Adt};
 use crate::chunks::mh2o::Mh2oChunk;
+use crate::chunks::mcnk::{McrdChunk, McrfChunk, McrwChunk};
 use crate::chunks::{
     DoodadPlacement, MampChunk, MbbbChunk, MbmhChunk, MbmiChunk, MbnvChunk, McnkChunk, MfboChunk,
     MtxfChunk, MtxpChunk, WmoPlacement,
@@ -96,6 +97,9 @@ pub struct BuiltAdt {
 
     /// Blend mesh indices (MBMI chunk, MoP+)
     blend_mesh_indices: Option<MbmiChunk>,
+
+    /// Serialize as a Cataclysm+ split root (no MCIN/MTEX/object chunks).
+    split_root: bool,
 }
 
 impl BuiltAdt {
@@ -121,6 +125,7 @@ impl BuiltAdt {
         blend_mesh_bounds: Option<MbbbChunk>,
         blend_mesh_vertices: Option<MbnvChunk>,
         blend_mesh_indices: Option<MbmiChunk>,
+        split_root: bool,
     ) -> Self {
         Self {
             version,
@@ -139,6 +144,7 @@ impl BuiltAdt {
             blend_mesh_bounds,
             blend_mesh_vertices,
             blend_mesh_indices,
+            split_root,
         }
     }
 
@@ -177,6 +183,49 @@ impl BuiltAdt {
     #[must_use]
     pub fn from_root_adt(root: RootAdt, target_version: Option<AdtVersion>) -> Self {
         let version = target_version.unwrap_or(root.version);
+        let split_root = version >= AdtVersion::Cataclysm;
+
+        // Convert per-chunk object references between the monolithic MCRF form
+        // and the Cataclysm+ MCRD/MCRW form.
+        let mcnk_chunks: Vec<McnkChunk> = root
+            .mcnk_chunks
+            .into_iter()
+            .map(|mut mcnk| {
+                if version >= AdtVersion::Cataclysm {
+                    if let Some(refs) = mcnk.refs.take() {
+                        let doodad_count = mcnk.header.n_doodad_refs as usize;
+                        let doodads = refs.doodad_refs(doodad_count).to_vec();
+                        let wmos = refs.wmo_refs(doodad_count).to_vec();
+                        if !doodads.is_empty() {
+                            mcnk.doodad_refs = Some(McrdChunk {
+                                doodad_refs: doodads,
+                            });
+                        }
+                        if !wmos.is_empty() {
+                            mcnk.wmo_refs = Some(McrwChunk { wmo_refs: wmos });
+                        }
+                    }
+                } else {
+                    let mut references = Vec::new();
+                    let mut doodad_count = mcnk.header.n_doodad_refs;
+                    if let Some(mcrd) = mcnk.doodad_refs.take() {
+                        doodad_count = mcrd.doodad_refs.len() as u32;
+                        references.extend(mcrd.doodad_refs);
+                    }
+                    let mut wmo_count = mcnk.header.n_map_obj_refs;
+                    if let Some(mcrw) = mcnk.wmo_refs.take() {
+                        wmo_count = mcrw.wmo_refs.len() as u32;
+                        references.extend(mcrw.wmo_refs);
+                    }
+                    if !references.is_empty() {
+                        mcnk.refs = Some(McrfChunk { references });
+                    }
+                    mcnk.header.n_doodad_refs = doodad_count;
+                    mcnk.header.n_map_obj_refs = wmo_count;
+                }
+                mcnk
+            })
+            .collect();
 
         // Handle version-specific chunks based on target version
         let flight_bounds = if version >= AdtVersion::TBC {
@@ -245,7 +294,7 @@ impl BuiltAdt {
             wmos: root.wmos,
             doodad_placements: root.doodad_placements,
             wmo_placements: root.wmo_placements,
-            mcnk_chunks: root.mcnk_chunks,
+            mcnk_chunks,
             flight_bounds,
             water_data,
             texture_flags,
@@ -255,7 +304,14 @@ impl BuiltAdt {
             blend_mesh_bounds,
             blend_mesh_vertices,
             blend_mesh_indices,
+            split_root,
         }
+    }
+
+    /// Whether this ADT is serialized as a Cataclysm+ split root file.
+    #[must_use]
+    pub fn is_split_root(&self) -> bool {
+        self.split_root
     }
 
     /// Get ADT version.
@@ -440,6 +496,99 @@ impl BuiltAdt {
         serializer::serialize_to_writer(self, &mut buffer)?;
         Ok(buffer.into_inner())
     }
+
+    /// Build the companion `_tex0.adt` structure for a split root.
+    #[must_use]
+    pub fn tex0_data(&self) -> Tex0Adt {
+        let total_chunks = if self.mcnk_chunks.is_empty() {
+            256
+        } else {
+            self.mcnk_chunks.len()
+        };
+        let mut mcnk_textures = Vec::with_capacity(total_chunks);
+        for index in 0..total_chunks {
+            let mcnk = self.mcnk_chunks.get(index);
+            mcnk_textures.push(McnkChunkTexture {
+                index,
+                layers: mcnk.and_then(|m| m.layers.clone()),
+                alpha_maps: mcnk.and_then(|m| m.alpha.clone()),
+                materials: mcnk.and_then(|m| m.materials),
+                shadow: mcnk.and_then(|m| m.shadow.clone()),
+            });
+        }
+        Tex0Adt {
+            version: self.version,
+            textures: self.textures.clone(),
+            texture_amplifier: self.texture_amplifier,
+            texture_params: self.texture_params.clone(),
+            mcnk_textures,
+        }
+    }
+
+    /// Build the companion `_obj0.adt` structure for a split root.
+    #[must_use]
+    pub fn obj0_data(&self) -> Obj0Adt {
+        let total_chunks = if self.mcnk_chunks.is_empty() {
+            256
+        } else {
+            self.mcnk_chunks.len()
+        };
+        let mut mcnk_objects = Vec::with_capacity(total_chunks);
+        for index in 0..total_chunks {
+            let mut doodad_refs = Vec::new();
+            let mut wmo_refs = Vec::new();
+            if let Some(mcnk) = self.mcnk_chunks.get(index) {
+                if let Some(refs) = &mcnk.doodad_refs {
+                    doodad_refs = refs.doodad_refs.clone();
+                } else if let Some(refs) = &mcnk.refs {
+                    doodad_refs = refs
+                        .doodad_refs(mcnk.header.n_doodad_refs as usize)
+                        .to_vec();
+                }
+                if let Some(refs) = &mcnk.wmo_refs {
+                    wmo_refs = refs.wmo_refs.clone();
+                } else if let Some(refs) = &mcnk.refs {
+                    wmo_refs = refs.wmo_refs(mcnk.header.n_doodad_refs as usize).to_vec();
+                }
+            }
+            mcnk_objects.push(McnkChunkObject {
+                index,
+                doodad_refs,
+                wmo_refs,
+            });
+        }
+        Obj0Adt {
+            version: self.version,
+            models: self.models.clone(),
+            model_indices: Vec::new(),
+            wmos: self.wmos.clone(),
+            wmo_indices: Vec::new(),
+            doodad_placements: self.doodad_placements.clone(),
+            wmo_placements: self.wmo_placements.clone(),
+            mcnk_objects,
+        }
+    }
+
+    /// Serialize a split ADT root together with its `_tex0` and `_obj0`
+    /// companion files.
+    pub fn to_split_files(&self) -> Result<SplitAdtFiles> {
+        Ok(SplitAdtFiles {
+            root: self.to_bytes()?,
+            texture: self.tex0_data().to_bytes()?,
+            object: self.obj0_data().to_bytes()?,
+        })
+    }
+}
+
+/// Serialized Cataclysm+ split ADT file set.
+#[derive(Debug, Clone)]
+pub struct SplitAdtFiles {
+    /// Root terrain file bytes.
+    pub root: Vec<u8>,
+    /// Companion `_tex0.adt` bytes.
+    pub texture: Vec<u8>,
+    /// Companion `_obj0.adt` bytes.
+    pub object: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -464,6 +613,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
     }
 

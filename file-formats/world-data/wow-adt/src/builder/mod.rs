@@ -47,4 +47,4 @@ mod serializer;
 pub mod validation;
 
 pub use adt_builder::AdtBuilder;
-pub use built_adt::BuiltAdt;
+pub use built_adt::{BuiltAdt, SplitAdtFiles};

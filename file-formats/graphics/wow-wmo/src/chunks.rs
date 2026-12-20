@@ -148,9 +148,11 @@ pub struct MfogEntry {
     pub smaller_radius: f32,
     pub larger_radius: f32,
     pub fog_end: f32,
-    pub fog_start_multiplier: f32,
-    pub color_1: [u8; 4],
-    pub color_2: [u8; 4],
+    pub fog_start_scalar: f32,
+    pub fog_color: [u8; 4],
+    pub uw_fog_end: f32,
+    pub uw_fog_start_scalar: f32,
+    pub uw_fog_color: [u8; 4],
 }
 
 /// MCVP - Convex volume planes (Cataclysm+)

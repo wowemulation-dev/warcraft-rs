@@ -35,6 +35,6 @@ pub use mcnr::{McnrChunk, VertexNormal};
 pub use mcrd::McrdChunk;
 pub use mcrf::McrfChunk;
 pub use mcrw::McrwChunk;
-pub use mcse::{McseChunk, SoundEmitter};
+pub use mcse::{LegacySoundEmitter, McseChunk, SoundEmitter};
 pub use mcsh::McshChunk;
 pub use mcvt::McvtChunk;

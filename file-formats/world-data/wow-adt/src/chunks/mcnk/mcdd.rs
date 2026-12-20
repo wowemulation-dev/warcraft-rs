@@ -1,6 +1,6 @@
 use binrw::{BinRead, BinWrite};
 
-/// MCDD chunk - Doodad disable bitmap (WoD+)
+/// MCDD chunk - Doodad disable bitmap (Cata?+/WoD+)
 ///
 /// Contains an 8×8 bitmap indicating where detail doodads should be disabled
 /// within a terrain chunk. Each bit represents one cell in the chunk grid.
@@ -9,7 +9,7 @@ use binrw::{BinRead, BinWrite};
 ///
 /// ```text
 /// struct {
-///     uint8_t disable[8][8];  // 64 bytes, 8×8 grid
+///     uint8_t disable[8];  // 8 bytes, 8×8 bits
 /// } MCDD;
 /// ```
 ///
@@ -24,14 +24,14 @@ use binrw::{BinRead, BinWrite};
 /// ## High-Resolution Mode
 ///
 /// wowdev.wiki mentions a potential high-res 16×16 mode (256 bytes),
-/// but this is not used in live clients. Only 8×8 (64 bytes) is supported.
+/// but this is not used in live clients. Only 8×8 (8 bytes) is supported.
 ///
 /// ## Split File Architecture
 ///
 /// MCDD chunks appear in root ADT files (not _tex or _obj):
 ///
 /// **Location**: Root ADT files only
-/// **Size**: Fixed 64 bytes (8×8 grid)
+/// **Size**: Fixed 8 bytes (8×8 bits)
 /// **Header Offset**: None (discovered via chunk parsing)
 ///
 /// ## Use Cases
@@ -59,28 +59,22 @@ use binrw::{BinRead, BinWrite};
 ///
 /// ## Deviations
 ///
-/// None - straightforward 64-byte bitmap matching wowdev.wiki specification.
+/// None - straightforward 8-byte bitmap matching wowdev.wiki specification.
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCDD_sub-chunk>
-#[derive(Debug, Clone, Copy, BinRead, BinWrite)]
+#[derive(Debug, Clone, Copy, Default, BinRead, BinWrite)]
 #[brw(little)]
 pub struct McddChunk {
-    /// Doodad disable bitmap (8×8 grid, 64 bytes)
+    /// Doodad disable bitmap (8×8 bits, 8 bytes)
     ///
     /// Each byte represents one row, each bit represents one column.
     /// 1 = doodads disabled, 0 = doodads enabled.
-    pub disable: [u8; 64],
-}
-
-impl Default for McddChunk {
-    fn default() -> Self {
-        Self { disable: [0; 64] }
-    }
+    pub disable: [u8; 8],
 }
 
 impl McddChunk {
     /// Fixed size in bytes.
-    pub const SIZE_BYTES: usize = 64;
+    pub const SIZE_BYTES: usize = 8;
 
     /// Grid resolution (8×8).
     pub const GRID_SIZE: usize = 8;
@@ -160,13 +154,13 @@ mod tests {
 
     #[test]
     fn test_mcdd_size() {
-        assert_eq!(McddChunk::SIZE_BYTES, 64);
+        assert_eq!(McddChunk::SIZE_BYTES, 8);
         assert_eq!(McddChunk::GRID_SIZE, 8);
     }
 
     #[test]
     fn test_mcdd_parse() {
-        let mut data = vec![0u8; 64];
+        let mut data = vec![0u8; 8];
         data[0] = 0xFF; // Row 0: all disabled
         data[1] = 0x0F; // Row 1: columns 0-3 disabled
         data[7] = 0x80; // Row 7: column 7 disabled
@@ -187,7 +181,7 @@ mod tests {
 
         let mut buffer = Cursor::new(Vec::new());
         buffer.write_le(&original).unwrap();
-        assert_eq!(buffer.position(), 64);
+        assert_eq!(buffer.position(), 8);
 
         let data = buffer.into_inner();
         let mut cursor = Cursor::new(data);
@@ -279,7 +273,7 @@ mod tests {
     #[test]
     fn test_mcdd_default() {
         let mcdd = McddChunk::default();
-        assert_eq!(mcdd.disable, [0u8; 64]);
+        assert_eq!(mcdd.disable, [0u8; 8]);
         assert_eq!(mcdd.disabled_count(), 0);
         assert!(mcdd.all_enabled());
     }

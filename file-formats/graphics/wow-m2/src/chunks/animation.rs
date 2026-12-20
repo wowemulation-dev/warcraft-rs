@@ -48,28 +48,28 @@ bitflags::bitflags! {
     }
 }
 
-/// Animation value ranges
+/// Animation value ranges (inclusive u32 bounds)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct M2Range {
     /// Minimum value
-    pub minimum: f32,
+    pub minimum: u32,
     /// Maximum value
-    pub maximum: f32,
+    pub maximum: u32,
 }
 
 impl M2Range {
     /// Parse a range from a reader
     pub fn parse<R: Read>(reader: &mut R) -> Result<Self> {
-        let minimum = reader.read_f32_le()?;
-        let maximum = reader.read_f32_le()?;
+        let minimum = reader.read_u32_le()?;
+        let maximum = reader.read_u32_le()?;
 
         Ok(Self { minimum, maximum })
     }
 
     /// Write a range to a writer
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_f32_le(self.minimum)?;
-        writer.write_f32_le(self.maximum)?;
+        writer.write_u32_le(self.minimum)?;
+        writer.write_u32_le(self.maximum)?;
 
         Ok(())
     }
@@ -105,14 +105,36 @@ impl<T: M2Parse> Default for M2AnimationTrack<T> {
 impl<T: M2Parse> M2AnimationTrack<T> {
     /// Parse an animation track from a reader
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
+        Self::parse_versioned(reader, 256)
+    }
+
+    /// Parse an animation track using the track layout for `version`.
+    ///
+    /// Pre-WotLK (version < 264) has an extra interpolation-ranges M2Array
+    /// and a single flat value array. WotLK+ (version >= 264) stores nested
+    /// per-sequence arrays and has no interpolation-ranges field.
+    pub fn parse_versioned<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
         let interpolation_type_raw = reader.read_u16_le()?;
         let interpolation_type = M2InterpolationType::from_u16(interpolation_type_raw)
             .unwrap_or(M2InterpolationType::None);
 
         let global_sequence = reader.read_i16_le()?;
-        let interpolation_ranges = M2Array::parse(reader)?;
+        let interpolation_ranges = if version < 264 {
+            M2Array::parse(reader)?
+        } else {
+            M2Array::new(0, 0)
+        };
         let timestamps = M2Array::parse(reader)?;
-        let values = M2Vec::<T>::parse(reader)?;
+        let values = if version < 264 {
+            M2Vec::<T>::parse(reader)?
+        } else {
+            // WotLK+ stores an array of per-sequence arrays; keep the array
+            // reference header without eagerly decoding it as T values.
+            M2Vec {
+                array: M2Array::parse(reader)?,
+                data: Vec::new(),
+            }
+        };
 
         Ok(Self {
             interpolation_type,
@@ -125,9 +147,16 @@ impl<T: M2Parse> M2AnimationTrack<T> {
 
     /// Write an animation track to a writer
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+        self.write_versioned(writer, 256)
+    }
+
+    /// Write an animation track using the track layout for `version`.
+    pub fn write_versioned<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
         writer.write_u16_le(self.interpolation_type as u16)?;
         writer.write_i16_le(self.global_sequence)?;
-        self.interpolation_ranges.write(writer)?;
+        if version < 264 {
+            self.interpolation_ranges.write(writer)?;
+        }
         self.timestamps.write(writer)?;
         self.values.write(writer)?;
 
@@ -163,10 +192,26 @@ impl<T: M2Parse> M2AnimationBlock<T> {
         })
     }
 
+    /// Parse an animation block using the layout for `version`.
+    pub fn parse_versioned<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let track = M2AnimationTrack::parse_versioned(reader, version)?;
+
+        Ok(Self {
+            track,
+            _phantom: std::marker::PhantomData,
+        })
+    }
+
     /// Write an animation block to a writer
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         self.track.write(writer)?;
 
+        Ok(())
+    }
+
+    /// Write an animation block using the layout for `version`.
+    pub fn write_versioned<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        self.track.write_versioned(writer, version)?;
         Ok(())
     }
 }
@@ -190,8 +235,10 @@ pub struct M2Animation {
     pub frequency: i16,
     /// Padding/Realignment
     pub padding: u16,
-    /// Replay range (Classic only)
+    /// Replay range (u32 repeat bounds)
     pub replay: Option<M2Range>,
+    /// Transition blend time in milliseconds
+    pub blend_time: u32,
     /// Minimum extent (BC+ only)
     pub minimum_extent: Option<[f32; 3]>,
     /// Maximum extent (BC+ only)
@@ -210,73 +257,53 @@ impl M2Animation {
         let animation_id = reader.read_u16_le()?;
         let sub_animation_id = reader.read_u16_le()?;
 
-        // Version differences: Classic (256) vs BC+ (260+)
-        if version <= 256 {
-            // Vanilla format
-            let start_timestamp = reader.read_u32_le()?;
-            let end_timestamp = reader.read_u32_le()?;
-            let movement_speed = reader.read_f32_le()?;
-            let flags = reader.read_u32_le()?;
-            let frequency = reader.read_i16_le()?;
-            let padding = reader.read_u16_le()?;
-            let replay = M2Range::parse(reader)?;
-
-            Ok(Self {
-                animation_id,
-                sub_animation_id,
-                start_timestamp,
-                end_timestamp: Some(end_timestamp),
-                movement_speed,
-                flags,
-                frequency,
-                padding,
-                replay: Some(replay),
-                minimum_extent: None,
-                maximum_extent: None,
-                extent_radius: None,
-                next_animation: None,
-                aliasing: None,
-            })
+        // WotLK (264+) replaces the start/end timestamps with a duration.
+        let (start_timestamp, end_timestamp) = if version < 264 {
+            (reader.read_u32_le()?, Some(reader.read_u32_le()?))
         } else {
-            // BC+ format
-            let duration = reader.read_u32_le()?;
-            let movement_speed = reader.read_f32_le()?;
-            let flags = reader.read_u32_le()?;
-            let frequency = reader.read_i16_le()?;
-            let padding = reader.read_u16_le()?;
+            (reader.read_u32_le()?, None)
+        };
 
-            let mut minimum_extent = [0.0; 3];
-            let mut maximum_extent = [0.0; 3];
+        let movement_speed = reader.read_f32_le()?;
+        let flags = reader.read_u32_le()?;
+        let frequency = reader.read_i16_le()?;
+        let padding = reader.read_u16_le()?;
 
-            for item in &mut minimum_extent {
-                *item = reader.read_f32_le()?;
-            }
+        let replay = M2Range::parse(reader)?;
+        let blend_time = reader.read_u32_le()?;
 
-            for item in &mut maximum_extent {
-                *item = reader.read_f32_le()?;
-            }
+        let mut minimum_extent = [0.0; 3];
+        let mut maximum_extent = [0.0; 3];
 
-            let extent_radius = reader.read_f32_le()?;
-            let next_animation = reader.read_i16_le()?;
-            let aliasing = reader.read_u16_le()?;
-
-            Ok(Self {
-                animation_id,
-                sub_animation_id,
-                start_timestamp: duration, // In BC+, this field is duration
-                end_timestamp: None,
-                movement_speed,
-                flags,
-                frequency,
-                padding,
-                replay: None,
-                minimum_extent: Some(minimum_extent),
-                maximum_extent: Some(maximum_extent),
-                extent_radius: Some(extent_radius),
-                next_animation: Some(next_animation),
-                aliasing: Some(aliasing),
-            })
+        for item in &mut minimum_extent {
+            *item = reader.read_f32_le()?;
         }
+
+        for item in &mut maximum_extent {
+            *item = reader.read_f32_le()?;
+        }
+
+        let extent_radius = reader.read_f32_le()?;
+        let next_animation = reader.read_i16_le()?;
+        let aliasing = reader.read_u16_le()?;
+
+        Ok(Self {
+            animation_id,
+            sub_animation_id,
+            start_timestamp,
+            end_timestamp,
+            movement_speed,
+            flags,
+            frequency,
+            padding,
+            replay: Some(replay),
+            blend_time,
+            minimum_extent: Some(minimum_extent),
+            maximum_extent: Some(maximum_extent),
+            extent_radius: Some(extent_radius),
+            next_animation: Some(next_animation),
+            aliasing: Some(aliasing),
+        })
     }
 
     /// Write an animation to a writer
@@ -284,54 +311,62 @@ impl M2Animation {
         writer.write_u16_le(self.animation_id)?;
         writer.write_u16_le(self.sub_animation_id)?;
 
-        if version <= 256 {
-            // Vanilla format
+        if version < 264 {
             writer.write_u32_le(self.start_timestamp)?;
             writer.write_u32_le(self.end_timestamp.unwrap_or(self.start_timestamp + 1000))?;
-            writer.write_f32_le(self.movement_speed)?;
-            writer.write_u32_le(self.flags)?;
-            writer.write_i16_le(self.frequency)?;
-            writer.write_u16_le(self.padding)?;
-
-            if let Some(replay) = &self.replay {
-                replay.write(writer)?;
-            } else {
-                // Default replay range
-                M2Range {
-                    minimum: 0.0,
-                    maximum: 1.0,
-                }
-                .write(writer)?;
-            }
         } else {
-            // BC+ format
-            writer.write_u32_le(self.start_timestamp)?; // This is duration in BC+
-            writer.write_f32_le(self.movement_speed)?;
-            writer.write_u32_le(self.flags)?;
-            writer.write_i16_le(self.frequency)?;
-            writer.write_u16_le(self.padding)?;
-
-            let minimum_extent = self.minimum_extent.unwrap_or([0.0, 0.0, 0.0]);
-            let maximum_extent = self.maximum_extent.unwrap_or([0.0, 0.0, 0.0]);
-
-            for &value in &minimum_extent {
-                writer.write_f32_le(value)?;
-            }
-
-            for &value in &maximum_extent {
-                writer.write_f32_le(value)?;
-            }
-
-            writer.write_f32_le(self.extent_radius.unwrap_or(0.0))?;
-            writer.write_i16_le(self.next_animation.unwrap_or(-1))?;
-            writer.write_u16_le(self.aliasing.unwrap_or(0))?;
+            writer.write_u32_le(self.start_timestamp)?; // duration
         }
+        writer.write_f32_le(self.movement_speed)?;
+        writer.write_u32_le(self.flags)?;
+        writer.write_i16_le(self.frequency)?;
+        writer.write_u16_le(self.padding)?;
+
+        if let Some(replay) = &self.replay {
+            replay.write(writer)?;
+        } else {
+            M2Range {
+                minimum: 0,
+                maximum: 0,
+            }
+            .write(writer)?;
+        }
+        writer.write_u32_le(self.blend_time)?;
+
+        let minimum_extent = self.minimum_extent.unwrap_or([0.0, 0.0, 0.0]);
+        let maximum_extent = self.maximum_extent.unwrap_or([0.0, 0.0, 0.0]);
+
+        for &value in &minimum_extent {
+            writer.write_f32_le(value)?;
+        }
+        for &value in &maximum_extent {
+            writer.write_f32_le(value)?;
+        }
+
+        writer.write_f32_le(self.extent_radius.unwrap_or(0.0))?;
+        writer.write_i16_le(self.next_animation.unwrap_or(-1))?;
+        writer.write_u16_le(self.aliasing.unwrap_or(0))?;
 
         Ok(())
     }
 
-    /// Convert this animation to a different version (no version differences for animations yet)
-    pub fn convert(&self, _target_version: M2Version) -> Self {
-        self.clone()
+    /// Convert this animation to a different version.
+    ///
+    /// Pre-WotLK stores absolute start/end timestamps while WotLK+ stores the
+    /// sequence duration in the first timestamp field.
+    pub fn convert(&self, target_version: M2Version) -> Self {
+        let mut converted = self.clone();
+        let target_num = target_version.to_header_version();
+        if target_num >= 264 {
+            if let Some(end) = self.end_timestamp {
+                converted.start_timestamp = end.saturating_sub(self.start_timestamp);
+            }
+            converted.end_timestamp = None;
+        } else if self.end_timestamp.is_none() {
+            let duration = self.start_timestamp;
+            converted.start_timestamp = 0;
+            converted.end_timestamp = Some(duration);
+        }
+        converted
     }
 }

@@ -24,12 +24,17 @@ impl M2CompQuat {
         let w = reader.read_i16_le()?;
 
         // Negate X component to match Python reference implementation
-        Ok(Self { x: -x, y, z, w })
+        Ok(Self {
+            x: x.wrapping_neg(),
+            y,
+            z,
+            w,
+        })
     }
 
     /// Write a compressed quaternion to a writer
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_i16_le(self.x)?;
+        writer.write_i16_le(self.x.wrapping_neg())?;
         writer.write_i16_le(self.y)?;
         writer.write_i16_le(self.z)?;
         writer.write_i16_le(self.w)?;

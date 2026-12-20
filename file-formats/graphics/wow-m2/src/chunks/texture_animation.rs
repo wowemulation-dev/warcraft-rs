@@ -1,11 +1,12 @@
-use crate::io_ext::{ReadExt, WriteExt};
 use std::io::{Read, Seek, Write};
 
 use crate::chunks::animation::{M2AnimationBlock, M2AnimationTrack};
+use crate::chunks::texture_transform::C4Quaternion;
+use crate::common::C3Vector;
 use crate::error::Result;
 use crate::version::M2Version;
 
-/// Texture animation type enum
+/// Texture animation type enum (legacy helper; the on-disk record is three tracks)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M2TextureAnimationType {
     /// No animation
@@ -34,66 +35,48 @@ impl M2TextureAnimationType {
     }
 }
 
-/// Texture animation structure
+/// Texture transform / animation structure (3 tracks, 60 bytes in WotLK)
 #[derive(Debug, Clone)]
 pub struct M2TextureAnimation {
-    /// Animation type
+    /// Legacy animation type (not stored on disk)
     pub animation_type: M2TextureAnimationType,
-    /// Animation for U coordinate
-    pub translation_u: M2AnimationBlock<f32>,
-    /// Animation for V coordinate
-    pub translation_v: M2AnimationBlock<f32>,
-    /// Rotation animation
-    pub rotation: M2AnimationBlock<f32>,
-    /// Scale U animation
-    pub scale_u: M2AnimationBlock<f32>,
-    /// Scale V animation
-    pub scale_v: M2AnimationBlock<f32>,
+    /// UV translation keyframes
+    pub translation: M2AnimationBlock<C3Vector>,
+    /// UV rotation keyframes
+    pub rotation: M2AnimationBlock<C4Quaternion>,
+    /// UV scaling keyframes
+    pub scaling: M2AnimationBlock<C3Vector>,
 }
 
 impl M2TextureAnimation {
-    /// Parse a texture animation from a reader
+    /// Parse a texture animation from a reader (pre-WotLK track layout)
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
-        let type_raw = reader.read_u16_le()?;
-        let animation_type =
-            M2TextureAnimationType::from_u16(type_raw).unwrap_or(M2TextureAnimationType::None);
+        Self::parse_versioned(reader, 256)
+    }
 
-        // Skip 2 bytes of padding
-        reader.read_u16_le()?;
-
-        let translation_u = M2AnimationBlock::parse(reader)?;
-        let translation_v = M2AnimationBlock::parse(reader)?;
-        let rotation = M2AnimationBlock::parse(reader)?;
-        let scale_u = M2AnimationBlock::parse(reader)?;
-        let scale_v = M2AnimationBlock::parse(reader)?;
+    /// Parse a texture animation using the track layout for `version`.
+    pub fn parse_versioned<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let translation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let rotation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let scaling = M2AnimationBlock::parse_versioned(reader, version)?;
 
         Ok(Self {
-            animation_type,
-            translation_u,
-            translation_v,
+            animation_type: M2TextureAnimationType::None,
+            translation,
             rotation,
-            scale_u,
-            scale_v,
+            scaling,
         })
     }
 
     /// Write a texture animation to a writer
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u16_le(self.animation_type as u16)?;
-
-        // Write 2 bytes of padding
-        writer.write_u16_le(0)?;
-
-        self.translation_u.write(writer)?;
-        self.translation_v.write(writer)?;
-        self.rotation.write(writer)?;
-        self.scale_u.write(writer)?;
-        self.scale_v.write(writer)?;
-
+    pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        self.translation.write_versioned(writer, version)?;
+        self.rotation.write_versioned(writer, version)?;
+        self.scaling.write_versioned(writer, version)?;
         Ok(())
     }
 
-    /// Convert this texture animation to a different version (no version differences yet)
+    /// Convert this texture animation to a different version
     pub fn convert(&self, _target_version: M2Version) -> Self {
         self.clone()
     }
@@ -102,12 +85,16 @@ impl M2TextureAnimation {
     pub fn new(animation_type: M2TextureAnimationType) -> Self {
         Self {
             animation_type,
-            translation_u: M2AnimationBlock::new(M2AnimationTrack::default()),
-            translation_v: M2AnimationBlock::new(M2AnimationTrack::default()),
+            translation: M2AnimationBlock::new(M2AnimationTrack::default()),
             rotation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            scale_u: M2AnimationBlock::new(M2AnimationTrack::default()),
-            scale_v: M2AnimationBlock::new(M2AnimationTrack::default()),
+            scaling: M2AnimationBlock::new(M2AnimationTrack::default()),
         }
+    }
+}
+
+impl Default for M2TextureAnimation {
+    fn default() -> Self {
+        Self::new(M2TextureAnimationType::None)
     }
 }
 
@@ -118,74 +105,14 @@ mod tests {
 
     #[test]
     fn test_texture_animation_parse_write() {
+        let anim = M2TextureAnimation::default();
+        let version = M2Version::WotLK.to_header_version();
         let mut data = Vec::new();
-
-        // Animation type (Scroll)
-        data.extend_from_slice(&1u16.to_le_bytes());
-
-        // Padding
-        data.extend_from_slice(&0u16.to_le_bytes());
-
-        // Translation U animation track
-        data.extend_from_slice(&1u16.to_le_bytes()); // Interpolation type (Linear)
-        data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values offset
-
-        // Translation V animation track
-        data.extend_from_slice(&1u16.to_le_bytes()); // Interpolation type (Linear)
-        data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values offset
-
-        // Rotation animation track
-        data.extend_from_slice(&1u16.to_le_bytes()); // Interpolation type (Linear)
-        data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values offset
-
-        // Scale U animation track
-        data.extend_from_slice(&1u16.to_le_bytes()); // Interpolation type (Linear)
-        data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values offset
-
-        // Scale V animation track
-        data.extend_from_slice(&1u16.to_le_bytes()); // Interpolation type (Linear)
-        data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps offset
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values count
-        data.extend_from_slice(&0u32.to_le_bytes()); // Values offset
+        anim.write(&mut data, version).unwrap();
+        assert_eq!(data.len(), 3 * 20);
 
         let mut cursor = Cursor::new(data);
-        let tex_anim = M2TextureAnimation::parse(&mut cursor).unwrap();
-
-        assert_eq!(tex_anim.animation_type, M2TextureAnimationType::Scroll);
-
-        // Test write
-        let mut output = Vec::new();
-        tex_anim.write(&mut output).unwrap();
-
-        // Check output size (should be the same as input)
-        assert_eq!(output.len(), cursor.get_ref().len());
+        let parsed = M2TextureAnimation::parse_versioned(&mut cursor, version).unwrap();
+        assert_eq!(parsed.translation.track.interpolation_type as u16, 0);
     }
 }

@@ -14,14 +14,24 @@ pub struct M2TransparencyAnimation {
 impl M2TransparencyAnimation {
     /// Parse a transparency animation from a reader
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
-        let alpha = M2AnimationBlock::parse(reader)?;
+        Self::parse_versioned(reader, 256)
+    }
+
+    /// Parse a transparency animation using the track layout for `version`.
+    pub fn parse_versioned<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let alpha = M2AnimationBlock::parse_versioned(reader, version)?;
 
         Ok(Self { alpha })
     }
 
     /// Write a transparency animation to a writer
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        self.alpha.write(writer)?;
+        self.write_versioned(writer, 256)
+    }
+
+    /// Write a transparency animation using the track layout for `version`.
+    pub fn write_versioned<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        self.alpha.write_versioned(writer, version)?;
 
         Ok(())
     }

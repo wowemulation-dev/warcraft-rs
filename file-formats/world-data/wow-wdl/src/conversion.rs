@@ -27,13 +27,9 @@ pub fn convert_wdl_file(file: &WdlFile, target_version: WdlVersion) -> Result<Wd
                 new_file.holes_data.insert(key, HolesData::new());
             }
         }
-    } else if file.version.has_maho_chunk() && !file.holes_data.is_empty() {
-        // Target doesn't support holes, but source has them
-        // This is a data loss situation, we should warn
-        return Err(WdlError::VersionConversionError(
-            "Cannot convert from a version with holes data to one without holes support"
-                .to_string(),
-        ));
+    } else {
+        // Target version has no MAHO chunk; drop hole data cleanly.
+        new_file.holes_data.clear();
     }
 
     // Handle model data conversion
@@ -83,24 +79,23 @@ fn convert_wmo_to_ml(source: &WdlFile, target: &mut WdlFile) -> Result<()> {
 
     // Convert WMO placements to Legion format
     for placement in &source.wmo_placements {
-        // Create an M2Placement
-        let m2_placement = M2Placement {
+        let wmo_placement = M2WmoPlacement {
+            wmo_id: placement.wmo_id, // Use WMO ID as the FileDataID
             id: placement.id,
-            m2_id: placement.wmo_id, // Use WMO ID as the FileDataID
             position: placement.position.clone(),
             rotation: placement.rotation.clone(),
-            scale: 1.0, // Default scale
-            flags: placement.flags as u32,
+            flags: placement.flags,
+            doodad_set: placement.doodad_set,
+            name_set: placement.name_set,
+            scale: 1024,
         };
 
-        // Create a visibility info from the bounding box
         let visibility_info = M2VisibilityInfo {
             bounds: placement.bounds.clone(),
             radius: calculate_radius(&placement.bounds),
         };
 
-        // Add to Legion WMO structures
-        target.wmo_legion_placements.push(m2_placement);
+        target.wmo_legion_placements.push(wmo_placement);
         target.wmo_legion_visibility.push(visibility_info);
     }
 
@@ -122,7 +117,7 @@ fn convert_ml_to_wmo(source: &WdlFile, target: &mut WdlFile) -> Result<()> {
     // Process WMO placements
     for (i, placement) in source.wmo_legion_placements.iter().enumerate() {
         // Get or create an index for this FileDataID
-        let idx = match file_ids.get(&placement.m2_id) {
+        let idx = match file_ids.get(&placement.wmo_id) {
             Some(&idx) => idx,
             None => {
                 let idx = next_idx;
@@ -131,8 +126,8 @@ fn convert_ml_to_wmo(source: &WdlFile, target: &mut WdlFile) -> Result<()> {
                 // Add a dummy filename
                 target
                     .wmo_filenames
-                    .push(format!("FileDataID_{}", placement.m2_id));
-                file_ids.insert(placement.m2_id, idx);
+                    .push(format!("FileDataID_{}", placement.wmo_id));
+                file_ids.insert(placement.wmo_id, idx);
                 idx
             }
         };
@@ -158,10 +153,10 @@ fn convert_ml_to_wmo(source: &WdlFile, target: &mut WdlFile) -> Result<()> {
             position: placement.position.clone(),
             rotation: placement.rotation.clone(),
             bounds: visibility.bounds.clone(),
-            flags: placement.flags as u16,
-            doodad_set: 0, // Default
-            name_set: 0,   // Default
-            padding: 0,
+            flags: placement.flags,
+            doodad_set: placement.doodad_set,
+            name_set: placement.name_set,
+            padding: placement.scale,
         };
 
         // Add to legacy WMO structures
@@ -247,21 +242,7 @@ fn rebuild_chunks(file: &mut WdlFile) -> Result<()> {
         if !file.m2_placements.is_empty() {
             let mut mldd_data = Vec::new();
             for placement in &file.m2_placements {
-                // Pack the data (simple example)
-                mldd_data.extend_from_slice(&placement.id.to_le_bytes());
-                mldd_data.extend_from_slice(&placement.m2_id.to_le_bytes());
-                // Position
-                mldd_data.extend_from_slice(&placement.position.x.to_le_bytes());
-                mldd_data.extend_from_slice(&placement.position.y.to_le_bytes());
-                mldd_data.extend_from_slice(&placement.position.z.to_le_bytes());
-                // Rotation
-                mldd_data.extend_from_slice(&placement.rotation.x.to_le_bytes());
-                mldd_data.extend_from_slice(&placement.rotation.y.to_le_bytes());
-                mldd_data.extend_from_slice(&placement.rotation.z.to_le_bytes());
-                // Scale
-                mldd_data.extend_from_slice(&placement.scale.to_le_bytes());
-                // Flags
-                mldd_data.extend_from_slice(&placement.flags.to_le_bytes());
+                placement.write(&mut mldd_data).map_err(WdlError::Io)?;
             }
             file.chunks.push(Chunk::new(MLDD_MAGIC, mldd_data));
         }
@@ -289,21 +270,7 @@ fn rebuild_chunks(file: &mut WdlFile) -> Result<()> {
         if !file.wmo_legion_placements.is_empty() {
             let mut mlmd_data = Vec::new();
             for placement in &file.wmo_legion_placements {
-                // Pack the data (simple example)
-                mlmd_data.extend_from_slice(&placement.id.to_le_bytes());
-                mlmd_data.extend_from_slice(&placement.m2_id.to_le_bytes());
-                // Position
-                mlmd_data.extend_from_slice(&placement.position.x.to_le_bytes());
-                mlmd_data.extend_from_slice(&placement.position.y.to_le_bytes());
-                mlmd_data.extend_from_slice(&placement.position.z.to_le_bytes());
-                // Rotation
-                mlmd_data.extend_from_slice(&placement.rotation.x.to_le_bytes());
-                mlmd_data.extend_from_slice(&placement.rotation.y.to_le_bytes());
-                mlmd_data.extend_from_slice(&placement.rotation.z.to_le_bytes());
-                // Scale
-                mlmd_data.extend_from_slice(&placement.scale.to_le_bytes());
-                // Flags
-                mlmd_data.extend_from_slice(&placement.flags.to_le_bytes());
+                placement.write(&mut mlmd_data).map_err(WdlError::Io)?;
             }
             file.chunks.push(Chunk::new(MLMD_MAGIC, mlmd_data));
         }
@@ -437,7 +404,7 @@ mod tests {
             m2_id: 1234, // FileDataID
             position: Vec3d::new(1.0, 2.0, 3.0),
             rotation: Vec3d::new(0.0, 0.0, 0.0),
-            scale: 1.0,
+            scale: 1024,
             flags: 0,
         };
         legion_file.m2_placements.push(m2_placement);
@@ -453,13 +420,15 @@ mod tests {
         legion_file.m2_visibility.push(visibility);
 
         // Add a WMO placement
-        let wmo_placement = M2Placement {
+        let wmo_placement = M2WmoPlacement {
             id: 2,
-            m2_id: 5678, // FileDataID
+            wmo_id: 5678, // FileDataID
             position: Vec3d::new(4.0, 5.0, 6.0),
             rotation: Vec3d::new(0.0, 0.0, 0.0),
-            scale: 1.0,
             flags: 0,
+            doodad_set: 0,
+            name_set: 0,
+            scale: 1024,
         };
         legion_file.wmo_legion_placements.push(wmo_placement);
 

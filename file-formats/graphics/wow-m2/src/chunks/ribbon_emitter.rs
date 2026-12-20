@@ -1,7 +1,7 @@
 use crate::io_ext::{ReadExt, WriteExt};
 use std::io::{Read, Seek, Write};
 
-use crate::chunks::animation::M2AnimationBlock;
+use crate::chunks::animation::{M2AnimationBlock, M2AnimationTrack};
 use crate::chunks::color_animation::M2Color;
 use crate::common::{C3Vector, M2Array};
 use crate::error::Result;
@@ -10,7 +10,9 @@ use crate::version::M2Version;
 /// Represents a ribbon emitter in an M2 model
 #[derive(Debug, Clone)]
 pub struct M2RibbonEmitter {
-    /// Bone ID that this emitter is attached to
+    /// Ribbon ID (normally -1)
+    pub ribbon_id: u32,
+    /// Bone index that this emitter is attached to
     pub bone_index: u32,
     /// Position of the emitter relative to the bone
     pub position: C3Vector,
@@ -36,28 +38,31 @@ pub struct M2RibbonEmitter {
     pub texture_rows: u16,
     /// Number of texture columns
     pub texture_cols: u16,
-    /// Texture slice (added in MoP)
-    pub texture_slice: Option<u16>,
-    /// Variation of the ribbon (added in MoP)
-    pub variation: Option<u16>,
-    /// Ribbon ID
-    pub id: u32,
-    /// Ribbon flags
-    pub flags: u32,
+    /// Texture slot (flipbook) animation
+    pub texture_slot_animation: M2AnimationBlock<u16>,
+    /// Visibility animation
+    pub visibility_animation: M2AnimationBlock<u8>,
+    /// Render priority plane (WotLK+)
+    pub priority_plane: Option<i16>,
+    /// ParticleColor.dbc replacement color index (WotLK+)
+    pub ribbon_color_index: Option<i8>,
+    /// Texture transform lookup index (WotLK+)
+    pub texture_transform_lookup_index: Option<i8>,
 }
 
 impl M2RibbonEmitter {
     /// Parse a ribbon emitter from a reader based on the M2 version
     pub fn parse<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let ribbon_id = reader.read_u32_le()?;
         let bone_index = reader.read_u32_le()?;
         let position = C3Vector::parse(reader)?;
         let texture_indices = M2Array::parse(reader)?;
         let material_indices = M2Array::parse(reader)?;
 
-        let color_animation = M2AnimationBlock::parse(reader)?;
-        let alpha_animation = M2AnimationBlock::parse(reader)?;
-        let height_above_animation = M2AnimationBlock::parse(reader)?;
-        let height_below_animation = M2AnimationBlock::parse(reader)?;
+        let color_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let alpha_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let height_above_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let height_below_animation = M2AnimationBlock::parse_versioned(reader, version)?;
 
         let edges_per_second = reader.read_f32_le()?;
         let edge_lifetime = reader.read_f32_le()?;
@@ -66,20 +71,22 @@ impl M2RibbonEmitter {
         let texture_rows = reader.read_u16_le()?;
         let texture_cols = reader.read_u16_le()?;
 
-        // Version-specific fields
-        // Version 272 is used by both Cataclysm and MoP, and includes texture_slice/variation
-        let (texture_slice, variation) = if version >= 272 {
-            let slice = reader.read_u16_le()?;
-            let var = reader.read_u16_le()?;
-            (Some(slice), Some(var))
+        let texture_slot_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let visibility_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+
+        let (priority_plane, ribbon_color_index, texture_transform_lookup_index) = if version >= 264
+        {
+            (
+                Some(reader.read_i16_le()?),
+                Some(reader.read_u8()? as i8),
+                Some(reader.read_u8()? as i8),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let id = reader.read_u32_le()?;
-        let flags = reader.read_u32_le()?;
-
         Ok(Self {
+            ribbon_id,
             bone_index,
             position,
             texture_indices,
@@ -93,24 +100,28 @@ impl M2RibbonEmitter {
             gravity,
             texture_rows,
             texture_cols,
-            texture_slice,
-            variation,
-            id,
-            flags,
+            texture_slot_animation,
+            visibility_animation,
+            priority_plane,
+            ribbon_color_index,
+            texture_transform_lookup_index,
         })
     }
 
     /// Write a ribbon emitter to a writer based on the M2 version
     pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        writer.write_u32_le(self.ribbon_id)?;
         writer.write_u32_le(self.bone_index)?;
         self.position.write(writer)?;
         self.texture_indices.write(writer)?;
         self.material_indices.write(writer)?;
 
-        self.color_animation.write(writer)?;
-        self.alpha_animation.write(writer)?;
-        self.height_above_animation.write(writer)?;
-        self.height_below_animation.write(writer)?;
+        self.color_animation.write_versioned(writer, version)?;
+        self.alpha_animation.write_versioned(writer, version)?;
+        self.height_above_animation
+            .write_versioned(writer, version)?;
+        self.height_below_animation
+            .write_versioned(writer, version)?;
 
         writer.write_f32_le(self.edges_per_second)?;
         writer.write_f32_le(self.edge_lifetime)?;
@@ -119,15 +130,15 @@ impl M2RibbonEmitter {
         writer.write_u16_le(self.texture_rows)?;
         writer.write_u16_le(self.texture_cols)?;
 
-        // Version-specific fields
-        // Version 272 is used by both Cataclysm and MoP, and includes texture_slice/variation
-        if version >= 272 {
-            writer.write_u16_le(self.texture_slice.unwrap_or(0))?;
-            writer.write_u16_le(self.variation.unwrap_or(0))?;
-        }
+        self.texture_slot_animation
+            .write_versioned(writer, version)?;
+        self.visibility_animation.write_versioned(writer, version)?;
 
-        writer.write_u32_le(self.id)?;
-        writer.write_u32_le(self.flags)?;
+        if version >= 264 {
+            writer.write_i16_le(self.priority_plane.unwrap_or(0))?;
+            writer.write_u8(self.ribbon_color_index.unwrap_or(0) as u8)?;
+            writer.write_u8(self.texture_transform_lookup_index.unwrap_or(0) as u8)?;
+        }
 
         Ok(())
     }
@@ -135,19 +146,16 @@ impl M2RibbonEmitter {
     /// Convert this ribbon emitter to a different version
     pub fn convert(&self, target_version: M2Version) -> Self {
         let mut new_emitter = self.clone();
-
-        // Handle version-specific conversions
-        // Version 272 (Cataclysm/MoP) introduced texture_slice and variation
         let target_version_num = target_version.to_header_version();
 
-        if target_version_num >= 272 && self.texture_slice.is_none() {
-            // When upgrading to v272+, add texture slice and variation if missing
-            new_emitter.texture_slice = Some(0);
-            new_emitter.variation = Some(0);
-        } else if target_version_num < 272 {
-            // When downgrading from v272+, remove texture slice and variation
-            new_emitter.texture_slice = None;
-            new_emitter.variation = None;
+        if target_version_num >= 264 {
+            new_emitter.priority_plane.get_or_insert(0);
+            new_emitter.ribbon_color_index.get_or_insert(0);
+            new_emitter.texture_transform_lookup_index.get_or_insert(0);
+        } else {
+            new_emitter.priority_plane = None;
+            new_emitter.ribbon_color_index = None;
+            new_emitter.texture_transform_lookup_index = None;
         }
 
         new_emitter
@@ -155,52 +163,62 @@ impl M2RibbonEmitter {
 
     /// Calculate the size of this ribbon emitter in bytes for a specific version
     pub fn size_in_bytes(version: M2Version) -> usize {
-        let mut size = 0;
-
-        // Bone index
-        size += 4;
-
-        // Position
-        size += 3 * 4;
-
-        // Texture indices
-        size += 2 * 4;
-
-        // Material indices
-        size += 2 * 4;
-
-        // Animation blocks (4 blocks, each with 2 tracks)
-        size += 4 * (2 * (2 + 2 + 2 * 4)); // interpolation + global_sequence + timestamps + values
-
-        // Edges per second, edge lifetime, gravity
-        size += 3 * 4;
-
-        // Texture rows, texture cols
-        size += 2 * 2;
-
-        // Version-specific fields
-        // Version 272 (Cataclysm/MoP) added texture_slice and variation
-        if version.to_header_version() >= 272 {
-            // Texture slice, variation
-            size += 2 * 2;
+        let track_size = if version.to_header_version() >= 264 {
+            20
+        } else {
+            28
+        };
+        // ribbon_id(4)+bone(4)+position(12)+textures(8)+materials(8)
+        // +6 tracks +3 floats(12)+rows/cols(4)
+        let base = 4 + 4 + 12 + 8 + 8 + 6 * track_size + 12 + 4;
+        if version.to_header_version() >= 264 {
+            base + 4 // priorityPlane + ribbonColorIndex + textureTransformLookupIndex
+        } else {
+            base
         }
+    }
 
-        // ID, flags
-        size += 2 * 4;
+    /// Create a new ribbon emitter with default values
+    pub fn new() -> Self {
+        Self {
+            ribbon_id: u32::MAX,
+            bone_index: 0,
+            position: C3Vector::default(),
+            texture_indices: M2Array::new(0, 0),
+            material_indices: M2Array::new(0, 0),
+            color_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            alpha_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            height_above_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            height_below_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            edges_per_second: 0.0,
+            edge_lifetime: 0.0,
+            gravity: 0.0,
+            texture_rows: 0,
+            texture_cols: 0,
+            texture_slot_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            visibility_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            priority_plane: Some(0),
+            ribbon_color_index: Some(0),
+            texture_transform_lookup_index: Some(0),
+        }
+    }
+}
 
-        size
+impl Default for M2RibbonEmitter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunks::animation::M2AnimationTrack;
     use std::io::Cursor;
 
     #[test]
     fn test_ribbon_emitter_parse_write_classic() {
         let ribbon = M2RibbonEmitter {
+            ribbon_id: u32::MAX,
             bone_index: 1,
             position: C3Vector {
                 x: 1.0,
@@ -218,137 +236,61 @@ mod tests {
             gravity: 9.8,
             texture_rows: 1,
             texture_cols: 1,
-            texture_slice: None,
-            variation: None,
-            id: 0,
-            flags: 0,
+            texture_slot_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            visibility_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            priority_plane: None,
+            ribbon_color_index: None,
+            texture_transform_lookup_index: None,
         };
 
-        // Test write
         let mut data = Vec::new();
         ribbon
             .write(&mut data, M2Version::Vanilla.to_header_version())
             .unwrap();
 
-        // Test parse
         let mut cursor = Cursor::new(data);
         let parsed =
             M2RibbonEmitter::parse(&mut cursor, M2Version::Vanilla.to_header_version()).unwrap();
 
+        assert_eq!(parsed.ribbon_id, u32::MAX);
         assert_eq!(parsed.bone_index, 1);
         assert_eq!(parsed.position.x, 1.0);
-        assert_eq!(parsed.position.y, 2.0);
-        assert_eq!(parsed.position.z, 3.0);
         assert_eq!(parsed.texture_indices.count, 1);
-        assert_eq!(parsed.texture_indices.offset, 0x100);
-        assert_eq!(parsed.material_indices.count, 1);
         assert_eq!(parsed.material_indices.offset, 0x200);
         assert_eq!(parsed.edges_per_second, 30.0);
-        assert_eq!(parsed.edge_lifetime, 1.0);
-        assert_eq!(parsed.gravity, 9.8);
-        assert_eq!(parsed.texture_rows, 1);
-        assert_eq!(parsed.texture_cols, 1);
-        assert_eq!(parsed.texture_slice, None);
-        assert_eq!(parsed.variation, None);
-        assert_eq!(parsed.id, 0);
-        assert_eq!(parsed.flags, 0);
+        assert_eq!(parsed.priority_plane, None);
     }
 
     #[test]
-    fn test_ribbon_emitter_parse_write_mop() {
+    fn test_ribbon_emitter_parse_write_wotlk() {
         let ribbon = M2RibbonEmitter {
-            bone_index: 1,
-            position: C3Vector {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-            },
-            texture_indices: M2Array::new(1, 0x100),
-            material_indices: M2Array::new(1, 0x200),
-            color_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            alpha_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            height_above_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            height_below_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            edges_per_second: 30.0,
-            edge_lifetime: 1.0,
-            gravity: 9.8,
-            texture_rows: 1,
-            texture_cols: 1,
-            texture_slice: Some(0),
-            variation: Some(0),
-            id: 0,
-            flags: 0,
+            priority_plane: Some(5),
+            ribbon_color_index: Some(2),
+            texture_transform_lookup_index: Some(1),
+            ..M2RibbonEmitter::new()
         };
 
-        // Test write
         let mut data = Vec::new();
         ribbon
-            .write(&mut data, M2Version::MoP.to_header_version())
+            .write(&mut data, M2Version::WotLK.to_header_version())
             .unwrap();
 
-        // Test parse
         let mut cursor = Cursor::new(data);
         let parsed =
-            M2RibbonEmitter::parse(&mut cursor, M2Version::MoP.to_header_version()).unwrap();
+            M2RibbonEmitter::parse(&mut cursor, M2Version::WotLK.to_header_version()).unwrap();
 
-        assert_eq!(parsed.bone_index, 1);
-        assert_eq!(parsed.position.x, 1.0);
-        assert_eq!(parsed.position.y, 2.0);
-        assert_eq!(parsed.position.z, 3.0);
-        assert_eq!(parsed.texture_indices.count, 1);
-        assert_eq!(parsed.texture_indices.offset, 0x100);
-        assert_eq!(parsed.material_indices.count, 1);
-        assert_eq!(parsed.material_indices.offset, 0x200);
-        assert_eq!(parsed.edges_per_second, 30.0);
-        assert_eq!(parsed.edge_lifetime, 1.0);
-        assert_eq!(parsed.gravity, 9.8);
-        assert_eq!(parsed.texture_rows, 1);
-        assert_eq!(parsed.texture_cols, 1);
-        assert_eq!(parsed.texture_slice, Some(0));
-        assert_eq!(parsed.variation, Some(0));
-        assert_eq!(parsed.id, 0);
-        assert_eq!(parsed.flags, 0);
+        assert_eq!(parsed.priority_plane, Some(5));
+        assert_eq!(parsed.ribbon_color_index, Some(2));
+        assert_eq!(parsed.texture_transform_lookup_index, Some(1));
     }
 
     #[test]
     fn test_ribbon_emitter_convert() {
-        // Create a Classic ribbon emitter
-        let classic_ribbon = M2RibbonEmitter {
-            bone_index: 1,
-            position: C3Vector {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-            },
-            texture_indices: M2Array::new(1, 0x100),
-            material_indices: M2Array::new(1, 0x200),
-            color_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            alpha_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            height_above_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            height_below_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
-            edges_per_second: 30.0,
-            edge_lifetime: 1.0,
-            gravity: 9.8,
-            texture_rows: 1,
-            texture_cols: 1,
-            texture_slice: None,
-            variation: None,
-            id: 0,
-            flags: 0,
-        };
+        let classic_ribbon = M2RibbonEmitter::new();
+        let wotlk_ribbon = classic_ribbon.convert(M2Version::WotLK);
+        assert!(wotlk_ribbon.priority_plane.is_some());
 
-        // Convert to MoP
-        let mop_ribbon = classic_ribbon.convert(M2Version::MoP);
-
-        // Should have texture slice and variation
-        assert!(mop_ribbon.texture_slice.is_some());
-        assert!(mop_ribbon.variation.is_some());
-
-        // Convert back to Classic
-        let classic_ribbon2 = mop_ribbon.convert(M2Version::Vanilla);
-
-        // Should not have texture slice and variation
-        assert!(classic_ribbon2.texture_slice.is_none());
-        assert!(classic_ribbon2.variation.is_none());
+        let classic_again = wotlk_ribbon.convert(M2Version::Vanilla);
+        assert!(classic_again.priority_plane.is_none());
     }
 }

@@ -13,7 +13,7 @@ use wow_mpq::{
     },
     path::mpq_path_to_system,
     rebuild_archive,
-    single_archive_parallel::{ParallelArchive, ParallelConfig},
+    single_archive_parallel::ParallelConfig,
 };
 
 use crate::utils::{
@@ -1137,65 +1137,165 @@ fn show_file_info(archive: &mut Archive, filename: &str) -> Result<()> {
 }
 
 fn validate_archive(path: &str, check_checksums: bool, threads: Option<usize>) -> Result<()> {
-    // Use parallel validation by default
+    use wow_mpq::{SignatureStatus, single_archive_parallel::extract_with_config};
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
     let spinner = create_spinner("Opening archive...");
-    let parallel_archive = ParallelArchive::open(path).context("Failed to open archive")?;
+    let mut archive = Archive::open(path).context("Failed to open archive")?;
+    let info = archive.get_info().context("Failed to inspect archive")?;
     spinner.finish_and_clear();
 
-    let files: Vec<&str> = parallel_archive
-        .list_files()
-        .iter()
-        .map(|s| s.as_str())
-        .collect();
-    let pb = create_progress_bar(files.len() as u64, "Validating files");
+    println!("MPQ Validation");
+    println!("==============");
+    println!("Archive: {}", info.path.display());
+    println!("Format: {:?}", info.format_version);
+    println!("Files: {}", info.file_count);
+    println!("Size: {}", format_bytes(info.file_size));
 
-    // Configure parallel processing
+    // Table loading and integrity status.
+    for (name, table) in [
+        ("hash table", &info.hash_table_info),
+        ("block table", &info.block_table_info),
+    ] {
+        if table.failed_to_load {
+            errors.push(format!("failed to load {name}"));
+        }
+    }
+    for (name, table) in [
+        ("HET table", info.het_table_info.as_ref()),
+        ("BET table", info.bet_table_info.as_ref()),
+        ("hi-block table", info.hi_block_table_info.as_ref()),
+    ] {
+        if table.is_some_and(|t| t.failed_to_load) {
+            errors.push(format!("failed to load {name}"));
+        }
+    }
+
+    match &info.signature_status {
+        SignatureStatus::WeakInvalid | SignatureStatus::StrongInvalid => {
+            errors.push(format!(
+                "invalid digital signature: {:?}",
+                info.signature_status
+            ));
+        }
+        SignatureStatus::StrongNoKey => {
+            warnings.push("strong signature present but no public key available".to_string());
+        }
+        SignatureStatus::None | SignatureStatus::WeakValid | SignatureStatus::StrongValid => {}
+    }
+
+    if let Some(md5) = &info.md5_status {
+        for (name, valid) in [
+            ("hash table", md5.hash_table_valid),
+            ("block table", md5.block_table_valid),
+            ("hi-block table", md5.hi_block_table_valid),
+            ("HET table", md5.het_table_valid),
+            ("BET table", md5.bet_table_valid),
+            ("header", md5.header_valid),
+        ] {
+            if !valid {
+                errors.push(format!("V4 MD5 mismatch for {name}"));
+            }
+        }
+    }
+
+    let _ = archive.load_attributes();
+    if info.has_attributes && archive.attributes().is_none() {
+        errors.push("archive has an (attributes) file that could not be loaded".to_string());
+    }
+    let has_attributes = archive.attributes().is_some();
+
+    if check_checksums && !has_attributes {
+        warnings.push("no (attributes) file: CRC32/MD5 checksums not available".to_string());
+    }
+
+    let entries = archive.list().context("Failed to list archive files")?;
+    let file_names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+
+    // Build per-file attributes lookup keyed by archive name.
+    let mut attributes: std::collections::HashMap<String, wow_mpq::special_files::FileAttributes> =
+        std::collections::HashMap::new();
+    if has_attributes {
+        for entry in &entries {
+            if let Ok(Some(file_info)) = archive.find_file(&entry.name)
+                && let Some(attrs) = archive.get_file_attributes(file_info.block_index)
+            {
+                attributes.insert(entry.name.clone(), attrs.clone());
+            }
+        }
+    }
+
+    let file_refs: Vec<&str> = file_names.iter().map(String::as_str).collect();
+    let pb = create_progress_bar(file_refs.len() as u64, "Validating files");
+
     let mut config = ParallelConfig::new().skip_errors(true);
     if let Some(num_threads) = threads {
         config = config.threads(num_threads);
     }
 
-    // Validate files by trying to read them
-    use wow_mpq::single_archive_parallel::extract_with_config;
-    let validation_results = extract_with_config(path, &files, config)?;
-
-    let mut errors = 0;
+    let validation_results = extract_with_config(path, &file_refs, config)?;
     let mut total_size = 0u64;
+    let mut checked_crc = 0usize;
+    let mut checked_md5 = 0usize;
 
     for (filename, result) in validation_results {
         pb.set_message(format!("Validating: {filename}"));
         match result {
             Ok(data) => {
                 total_size += data.len() as u64;
-                if check_checksums {
-                    // TODO: Implement checksum validation
+                if check_checksums && let Some(attrs) = attributes.get(&filename) {
+                    match attrs.matches_crc32(&data) {
+                        Some(true) => checked_crc += 1,
+                        Some(false) => errors.push(format!("CRC32 mismatch for {filename}")),
+                        None => {}
+                    }
+                    match attrs.matches_md5(&data) {
+                        Some(true) => checked_md5 += 1,
+                        Some(false) => errors.push(format!("MD5 mismatch for {filename}")),
+                        None => {}
+                    }
                 }
             }
-            Err(e) => {
-                log::error!("Failed to read {filename}: {e}");
-                errors += 1;
-            }
+            Err(e) => errors.push(format!("failed to read {filename}: {e}")),
         }
         pb.inc(1);
     }
 
     pb.finish_and_clear();
 
-    if errors == 0 {
-        println!(
-            "✓ Archive validation passed - {} files ({} total)",
-            files.len(),
-            format_bytes(total_size)
-        );
-    } else {
-        println!("✗ Archive validation failed with {errors} errors");
-        println!(
-            "  Successfully validated: {} files ({})",
-            files.len() - errors,
-            format_bytes(total_size)
+    if check_checksums && has_attributes {
+        println!("Checksums verified: {checked_crc} CRC32, {checked_md5} MD5");
+    }
+
+    if !errors.is_empty() {
+        println!("\nErrors ({}):", errors.len());
+        for error in &errors {
+            println!("  ✗ {error}");
+        }
+    }
+    if !warnings.is_empty() {
+        println!("\nWarnings ({}):", warnings.len());
+        for warning in &warnings {
+            println!("  ⚠ {warning}");
+        }
+    }
+
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "Archive validation failed with {} error(s) ({} of {} files readable)",
+            errors.len(),
+            file_names.len().saturating_sub(errors.len()),
+            file_names.len()
         );
     }
 
+    println!(
+        "✓ Archive validation passed - {} files ({})",
+        file_names.len(),
+        format_bytes(total_size)
+    );
     Ok(())
 }
 

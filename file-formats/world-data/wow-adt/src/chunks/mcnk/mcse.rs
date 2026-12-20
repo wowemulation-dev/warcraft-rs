@@ -1,4 +1,5 @@
 use binrw::{BinRead, BinWrite};
+use std::io::{Read, Seek, Write};
 
 /// Sound emitter entry (28 bytes).
 ///
@@ -18,8 +19,8 @@ use binrw::{BinRead, BinWrite};
 ///
 /// Total: 28 bytes (modern format)
 ///
-/// Note: Older clients had size_max (12 bytes) for 40-byte entries.
-/// Modern format uses only size_min for spherical bounds.
+/// Note: Vanilla 1.12.1 uses the legacy 52-byte `CWSoundEmitter` layout;
+/// WotLK+ uses this 28-byte layout. TBC 2.4.3 has no MCSE chunks.
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCSE_sub-chunk>
 #[derive(Debug, Clone, Copy, BinRead, BinWrite)]
@@ -83,6 +84,65 @@ impl SoundEmitter {
     }
 }
 
+/// Legacy Vanilla 1.12.1 sound emitter entry (52 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, BinRead, BinWrite)]
+#[brw(little)]
+pub struct LegacySoundEmitter {
+    /// Sound point ID
+    pub sound_point_id: u32,
+    /// SoundEntries.dbc ID
+    pub sound_name_id: u32,
+    /// World position [X, Y, Z]
+    pub position: [f32; 3],
+    /// Minimum distance
+    pub min_distance: f32,
+    /// Maximum distance
+    pub max_distance: f32,
+    /// Cutoff distance
+    pub cutoff_distance: f32,
+    /// Start time (day minutes)
+    pub start_time: u16,
+    /// End time (day minutes)
+    pub end_time: u16,
+    /// Mode
+    pub mode: u16,
+    /// Loop count minimum
+    pub loop_count_min: u8,
+    /// Loop count maximum
+    pub loop_count_max: u8,
+    /// Group silence minimum (ms)
+    pub group_silence_min: u16,
+    /// Group silence maximum (ms)
+    pub group_silence_max: u16,
+    /// Play instances minimum
+    pub play_instances_min: u16,
+    /// Play instances maximum
+    pub play_instances_max: u16,
+    /// Inter-sound gap minimum (ms)
+    pub inter_sound_gap_min: u16,
+    /// Inter-sound gap maximum (ms)
+    pub inter_sound_gap_max: u16,
+}
+
+impl LegacySoundEmitter {
+    /// Size in bytes.
+    pub const SIZE: usize = 52;
+
+    /// Effective radius.
+    pub fn radius(&self) -> f32 {
+        self.max_distance
+    }
+
+    /// Check if position is within range.
+    pub fn is_in_range(&self, pos: [f32; 3]) -> bool {
+        let dx = pos[0] - self.position[0];
+        let dy = pos[1] - self.position[1];
+        let dz = pos[2] - self.position[2];
+        let radius = self.radius();
+        dx * dx + dy * dy + dz * dz <= radius * radius
+    }
+}
+
 /// MCSE chunk - Sound emitters (Vanilla+).
 ///
 /// Contains positioned ambient sound sources for environmental audio.
@@ -97,21 +157,84 @@ impl SoundEmitter {
 /// - **MoP (5.4.8)**: ✅ Present
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCSE_sub-chunk>
-#[derive(Debug, Clone, Default, BinRead, BinWrite)]
-#[brw(little)]
+#[derive(Debug, Clone, Default)]
 pub struct McseChunk {
-    /// Sound emitter entries
-    #[br(parse_with = binrw::helpers::until_eof)]
+    /// Modern (WotLK+) sound emitter entries (28 bytes each)
     pub emitters: Vec<SoundEmitter>,
+    /// Legacy Vanilla (1.12.1) sound emitter entries (52 bytes each)
+    pub legacy_emitters: Vec<LegacySoundEmitter>,
+}
+
+impl binrw::meta::ReadEndian for McseChunk {
+    const ENDIAN: binrw::meta::EndianKind = binrw::meta::EndianKind::Endian(binrw::Endian::Little);
+}
+
+impl binrw::meta::WriteEndian for McseChunk {
+    const ENDIAN: binrw::meta::EndianKind = binrw::meta::EndianKind::Endian(binrw::Endian::Little);
+}
+
+impl BinRead for McseChunk {
+    type Args<'a> = ();
+
+    fn read_options<R: Read + Seek>(
+        reader: &mut R,
+        endian: binrw::Endian,
+        _args: Self::Args<'_>,
+    ) -> binrw::BinResult<Self> {
+        let mut emitters = Vec::new();
+        while let Ok(emitter) = SoundEmitter::read_options(reader, endian, ()) {
+            emitters.push(emitter);
+        }
+        Ok(Self {
+            emitters,
+            legacy_emitters: Vec::new(),
+        })
+    }
+}
+
+impl BinWrite for McseChunk {
+    type Args<'a> = ();
+
+    fn write_options<W: Write + Seek>(
+        &self,
+        writer: &mut W,
+        endian: binrw::Endian,
+        _args: Self::Args<'_>,
+    ) -> binrw::BinResult<()> {
+        if !self.legacy_emitters.is_empty() {
+            for emitter in &self.legacy_emitters {
+                emitter.write_options(writer, endian, ())?;
+            }
+        } else {
+            for emitter in &self.emitters {
+                emitter.write_options(writer, endian, ())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl McseChunk {
-    /// Entry size in bytes.
+    /// Modern entry size in bytes.
     pub const ENTRY_SIZE: usize = 28;
+    /// Legacy Vanilla entry size in bytes.
+    pub const LEGACY_ENTRY_SIZE: usize = 52;
+
+    /// Parse legacy 52-byte emitters from a reader.
+    pub fn read_legacy<R: Read + Seek>(reader: &mut R) -> binrw::BinResult<Self> {
+        let mut legacy_emitters = Vec::new();
+        while let Ok(emitter) = LegacySoundEmitter::read(reader) {
+            legacy_emitters.push(emitter);
+        }
+        Ok(Self {
+            emitters: Vec::new(),
+            legacy_emitters,
+        })
+    }
 
     /// Get number of sound emitters.
     pub fn count(&self) -> usize {
-        self.emitters.len()
+        self.emitters.len() + self.legacy_emitters.len()
     }
 
     /// Validate emitter count matches header.
@@ -120,7 +243,7 @@ impl McseChunk {
     ///
     /// * `expected_count` - Count from `McnkHeader.n_snd_emitters`
     pub fn validate_count(&self, expected_count: usize) -> bool {
-        self.emitters.len() == expected_count
+        self.count() == expected_count
     }
 
     /// Find emitters within range of a position.
@@ -475,6 +598,7 @@ mod tests {
                     _padding: [],
                 },
             ],
+            legacy_emitters: Vec::new(),
         };
 
         let mut buffer = Vec::new();
@@ -495,5 +619,40 @@ mod tests {
     #[test]
     fn test_mcse_entry_size_constant() {
         assert_eq!(McseChunk::ENTRY_SIZE, 28);
+    }
+
+    #[test]
+    fn test_legacy_emitter_round_trip() {
+        let emitter = LegacySoundEmitter {
+            sound_point_id: 1,
+            sound_name_id: 2,
+            position: [10.0, 20.0, 30.0],
+            min_distance: 5.0,
+            max_distance: 100.0,
+            cutoff_distance: 120.0,
+            start_time: 1,
+            end_time: 2,
+            mode: 3,
+            loop_count_min: 0,
+            loop_count_max: 1,
+            group_silence_min: 10,
+            group_silence_max: 20,
+            play_instances_min: 1,
+            play_instances_max: 2,
+            inter_sound_gap_min: 30,
+            inter_sound_gap_max: 40,
+        };
+        let original = McseChunk {
+            emitters: Vec::new(),
+            legacy_emitters: vec![emitter],
+        };
+        let mut buffer = Cursor::new(Vec::new());
+        original.write(&mut buffer).unwrap();
+        assert_eq!(buffer.get_ref().len(), 52);
+
+        let mut cursor = Cursor::new(buffer.into_inner());
+        let parsed = McseChunk::read_legacy(&mut cursor).unwrap();
+        assert_eq!(parsed.legacy_emitters.len(), 1);
+        assert_eq!(parsed.legacy_emitters[0], emitter);
     }
 }

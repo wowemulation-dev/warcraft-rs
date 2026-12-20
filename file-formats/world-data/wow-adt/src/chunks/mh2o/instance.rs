@@ -181,18 +181,30 @@ impl Mh2oInstance {
         self.offset_exists_bitmap != 0
     }
 
+    /// Effective tile rectangle. For LiquidObject IDs (>= 42) the file fields
+    /// are assumed to be `(0, 0, 8, 8)` regardless of stored bytes.
+    pub fn effective_dimensions(&self) -> (u8, u8, u8, u8) {
+        if self.liquid_object_or_lvf >= 42 {
+            (0, 0, 8, 8)
+        } else {
+            (self.x_offset, self.y_offset, self.width, self.height)
+        }
+    }
+
     /// Calculate vertex count.
     ///
     /// Returns `(width + 1) * (height + 1)` for vertex grid.
     pub fn vertex_count(&self) -> usize {
-        (self.width as usize + 1) * (self.height as usize + 1)
+        let (_, _, width, height) = self.effective_dimensions();
+        (width as usize + 1) * (height as usize + 1)
     }
 
     /// Calculate tile quad count.
     ///
     /// Returns `width * height` for renderable tile quads.
     pub fn tile_count(&self) -> usize {
-        self.width as usize * self.height as usize
+        let (_, _, width, height) = self.effective_dimensions();
+        width as usize * height as usize
     }
 
     /// Calculate exists bitmap size in bytes.
@@ -202,10 +214,8 @@ impl Mh2oInstance {
         self.tile_count().div_ceil(8)
     }
 
-    /// Get LVF from liquid_object_or_lvf field (WotLK only).
-    ///
-    /// In WotLK, values <42 directly encode LVF (0-3).
-    /// In Cataclysm+, this requires database lookup.
+    /// Get LVF from liquid_object_or_lvf, falling back to a byte-size inference
+    /// for LiquidObject IDs (>= 42) when DBC resolution is unavailable.
     pub fn get_lvf_wotlk(&self) -> Option<LiquidVertexFormat> {
         if self.liquid_object_or_lvf < 42 {
             match self.liquid_object_or_lvf {
@@ -218,6 +228,13 @@ impl Mh2oInstance {
         } else {
             None
         }
+    }
+
+    /// Resolve LVF for this instance, optionally using bytes-per-vertex
+    /// inferred from chunk layout for LiquidObject IDs (>= 42).
+    pub fn resolve_lvf(&self, bytes_per_vertex: Option<usize>) -> Option<LiquidVertexFormat> {
+        self.get_lvf_wotlk()
+            .or_else(|| bytes_per_vertex.and_then(LiquidVertexFormat::from_bytes_per_vertex))
     }
 
     /// Calculate expected vertex data size for given LVF.
@@ -235,12 +252,13 @@ impl Mh2oInstance {
 
     /// Validate instance dimensions.
     pub fn validate_dimensions(&self) -> bool {
-        self.width >= 1
-            && self.width <= Self::MAX_TILE_SIZE as u8
-            && self.height >= 1
-            && self.height <= Self::MAX_TILE_SIZE as u8
-            && self.x_offset <= (Self::MAX_TILE_SIZE - self.width as usize) as u8
-            && self.y_offset <= (Self::MAX_TILE_SIZE - self.height as usize) as u8
+        let (x_offset, y_offset, width, height) = self.effective_dimensions();
+        width >= 1
+            && width <= Self::MAX_TILE_SIZE as u8
+            && height >= 1
+            && height <= Self::MAX_TILE_SIZE as u8
+            && x_offset <= (Self::MAX_TILE_SIZE - width as usize) as u8
+            && y_offset <= (Self::MAX_TILE_SIZE - height as usize) as u8
     }
 }
 

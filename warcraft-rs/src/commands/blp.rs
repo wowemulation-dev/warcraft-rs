@@ -676,9 +676,31 @@ fn validate_blp(file: PathBuf, strict: bool) -> Result<()> {
         let actual_levels = blp.image_count();
 
         if actual_levels < expected_levels {
-            warnings.push(format!(
+            let message = format!(
                 "Incomplete mipmap chain: expected {expected_levels} levels, got {actual_levels}"
-            ));
+            );
+            if strict {
+                errors.push(message);
+            } else {
+                warnings.push(message);
+            }
+        }
+    }
+
+    // Decode every stored mipmap and verify its dimensions.
+    for level in 0..blp.image_count() {
+        match blp_to_image(&blp, level) {
+            Ok(image) => {
+                let (expected_w, expected_h) = blp.header.mipmap_size(level);
+                if image.width() != expected_w || image.height() != expected_h {
+                    errors.push(format!(
+                        "Mipmap {level} decoded as {}x{}, expected {expected_w}x{expected_h}",
+                        image.width(),
+                        image.height()
+                    ));
+                }
+            }
+            Err(e) => errors.push(format!("Failed to decode mipmap {level}: {e}")),
         }
     }
 

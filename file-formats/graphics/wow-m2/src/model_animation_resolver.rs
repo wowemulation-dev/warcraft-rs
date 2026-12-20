@@ -37,9 +37,72 @@ pub struct ResolvedBoneAnimation {
 impl ResolvedBoneAnimation {
     /// Extract bind pose from the first keyframe or use defaults
     pub fn from_bone<R: Read + Seek>(bone: &M2Bone, reader: &mut R) -> Result<Self> {
+        Self::from_bone_versioned(bone, reader, 256)
+    }
+
+    /// Extract bind pose using the track layout for `version`.
+    pub fn from_bone_versioned<R: Read + Seek>(
+        bone: &M2Bone,
+        reader: &mut R,
+        version: u32,
+    ) -> Result<Self> {
+        use crate::chunks::m2_track_resolver::M2TrackResolver;
+
+        let resolve_translation = |reader: &mut R| -> Result<(Vec<u32>, Vec<C3Vector>)> {
+            if version >= 264 {
+                let ts = M2TrackResolver::resolve_nested_timestamps(reader, &bone.translation)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let vals = M2TrackResolver::resolve_nested_vec3_values(reader, &bone.translation)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                Ok((ts, vals))
+            } else {
+                let (ts, vals, _) = bone.translation.resolve_data(reader)?;
+                Ok((ts, vals))
+            }
+        };
+
+        let resolve_rotation = |reader: &mut R| -> Result<(Vec<u32>, Vec<[i16; 4]>)> {
+            if version >= 264 {
+                let ts = M2TrackResolver::resolve_nested_timestamps(reader, &bone.rotation)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let vals = M2TrackResolver::resolve_nested_quat_values(reader, &bone.rotation)?
+                    .into_iter()
+                    .flatten()
+                    .map(|q| [q.x, q.y, q.z, q.w])
+                    .collect();
+                Ok((ts, vals))
+            } else {
+                let (ts, vals, _) = bone.rotation.resolve_data(reader)?;
+                Ok((ts, vals.iter().map(|q| [q.x, q.y, q.z, q.w]).collect()))
+            }
+        };
+
+        let resolve_scale = |reader: &mut R| -> Result<(Vec<u32>, Vec<C3Vector>)> {
+            if version >= 264 {
+                let ts = M2TrackResolver::resolve_nested_timestamps(reader, &bone.scale)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let vals = M2TrackResolver::resolve_nested_vec3_values(reader, &bone.scale)?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                Ok((ts, vals))
+            } else {
+                let (ts, vals, _) = bone.scale.resolve_data(reader)?;
+                Ok((ts, vals))
+            }
+        };
+
         // Try to resolve translation track
         let (translation, bind_pose_translation) = if bone.translation.has_data() {
-            let (timestamps, values, _ranges) = bone.translation.resolve_data(reader)?;
+            let (timestamps, values) = resolve_translation(reader)?;
             let bind_trans = if !values.is_empty() {
                 values[0]
             } else {
@@ -63,29 +126,24 @@ impl ResolvedBoneAnimation {
 
         // Try to resolve rotation track
         let (rotation, bind_pose_rotation) = if bone.rotation.has_data() {
-            let (timestamps, values, _ranges) = bone.rotation.resolve_data(reader)?;
+            let (timestamps, quat_values) = resolve_rotation(reader)?;
 
-            // Convert M2CompQuat to simple i16 arrays for storage
-            let quat_values: Vec<[i16; 4]> = values.iter().map(|q| [q.x, q.y, q.z, q.w]).collect();
-
-            let bind_rot = if !values.is_empty() {
-                // Convert compressed quaternion to float quaternion for bind pose
-                let q = &values[0];
+            let bind_rot = if !quat_values.is_empty() {
+                let q = &quat_values[0];
                 let quat = [
-                    q.x as f32 / 32767.0,
-                    q.y as f32 / 32767.0,
-                    q.z as f32 / 32767.0,
-                    q.w as f32 / 32767.0,
+                    q[0] as f32 / 32767.0,
+                    q[1] as f32 / 32767.0,
+                    q[2] as f32 / 32767.0,
+                    q[3] as f32 / 32767.0,
                 ];
 
-                // Check if quaternion is all zeros (invalid) and use identity instead
                 if quat == [0.0, 0.0, 0.0, 0.0] {
-                    [0.0, 0.0, 0.0, 1.0] // Identity quaternion
+                    [0.0, 0.0, 0.0, 1.0]
                 } else {
                     quat
                 }
             } else {
-                [0.0, 0.0, 0.0, 1.0] // Identity quaternion
+                [0.0, 0.0, 0.0, 1.0]
             };
 
             (Some((timestamps, quat_values)), bind_rot)
@@ -95,7 +153,7 @@ impl ResolvedBoneAnimation {
 
         // Try to resolve scale track
         let (scale, bind_pose_scale) = if bone.scale.has_data() {
-            let (timestamps, values, _ranges) = bone.scale.resolve_data(reader)?;
+            let (timestamps, values) = resolve_scale(reader)?;
             let bind_scale = if !values.is_empty() {
                 values[0]
             } else {
@@ -166,7 +224,11 @@ impl M2ModelAnimationExt for M2Model {
         let mut resolved = Vec::with_capacity(self.bones.len());
 
         for bone in &self.bones {
-            resolved.push(ResolvedBoneAnimation::from_bone(bone, &mut cursor)?);
+            resolved.push(ResolvedBoneAnimation::from_bone_versioned(
+                bone,
+                &mut cursor,
+                self.header.version,
+            )?);
         }
 
         Ok(resolved)

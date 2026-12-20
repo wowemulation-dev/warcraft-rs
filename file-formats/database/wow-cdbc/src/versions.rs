@@ -54,7 +54,7 @@ impl DbcVersion {
 /// WDB2 header (Cataclysm 4.0+)
 ///
 /// The WDB2 format was introduced in Cataclysm and has two variants:
-/// - Basic header (build <= 12880): 28 bytes
+/// - Basic header (build <= 12880): 32 bytes
 /// - Extended header (build > 12880): 48 bytes + optional index arrays
 ///
 /// Reference: <https://wowdev.wiki/DB2>
@@ -94,7 +94,7 @@ pub struct Wdb2Header {
 
 impl Wdb2Header {
     /// The size of a basic WDB2 header in bytes (build <= 12880)
-    pub const BASIC_SIZE: usize = 28;
+    pub const BASIC_SIZE: usize = 32;
 
     /// The size of an extended WDB2 header in bytes (build > 12880)
     pub const EXTENDED_SIZE: usize = 48;
@@ -276,7 +276,7 @@ pub struct Wdb5Header {
 
 impl Wdb5Header {
     /// The size of a WDB5 header in bytes
-    pub const SIZE: usize = 48;
+    pub const SIZE: usize = 44;
 
     /// Parse a WDB5 header from a reader
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
@@ -367,5 +367,91 @@ impl Wdb5Header {
     /// Calculates the total size of the WDB5 file
     pub fn total_size(&self) -> u64 {
         self.string_block_offset() + self.string_block_size as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn wdb2_bytes(build: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"WDB2");
+        data.extend_from_slice(&2u32.to_le_bytes()); // record_count
+        data.extend_from_slice(&3u32.to_le_bytes()); // field_count
+        data.extend_from_slice(&12u32.to_le_bytes()); // record_size
+        data.extend_from_slice(&4u32.to_le_bytes()); // string_block_size
+        data.extend_from_slice(&0x12345678u32.to_le_bytes()); // table_hash
+        data.extend_from_slice(&build.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+        if build > Wdb2Header::EXTENDED_BUILD_THRESHOLD {
+            data.extend_from_slice(&1i32.to_le_bytes()); // min_index
+            data.extend_from_slice(&2i32.to_le_bytes()); // max_index
+            data.extend_from_slice(&1i32.to_le_bytes()); // locale
+            data.extend_from_slice(&0u32.to_le_bytes()); // copy_table_size
+            // index array (2 * 4 bytes) + string length array (2 * 2 bytes)
+            data.extend_from_slice(&[0u8; 12]);
+        }
+        data.extend_from_slice(&[0u8; 24]); // records
+        data.extend_from_slice(&[0u8; 4]); // strings
+        data
+    }
+
+    #[test]
+    fn test_wdb2_basic_header_size() {
+        let data = wdb2_bytes(8125);
+        let mut cursor = Cursor::new(&data);
+        let header = Wdb2Header::parse(&mut cursor).unwrap();
+        assert!(!header.has_extended_header);
+        assert_eq!(header.header_size(), Wdb2Header::BASIC_SIZE as u64);
+        assert_eq!(header.record_data_offset(), 32);
+        assert_eq!(header.string_block_offset(), 32 + 24);
+        assert_eq!(header.total_size(), data.len() as u64);
+    }
+
+    #[test]
+    fn test_wdb2_extended_header_with_index_arrays() {
+        let data = wdb2_bytes(15595);
+        let mut cursor = Cursor::new(&data);
+        let header = Wdb2Header::parse(&mut cursor).unwrap();
+        assert!(header.has_extended_header);
+        assert_eq!(header.min_index, 1);
+        assert_eq!(header.max_index, 2);
+        assert_eq!(header.index_array_size, 12);
+        assert_eq!(header.record_data_offset(), 48 + 12);
+        assert_eq!(header.string_block_offset(), 48 + 12 + 24);
+        assert_eq!(header.total_size(), data.len() as u64);
+    }
+
+    #[test]
+    fn test_wdb2_negative_max_index_disables_index_arrays() {
+        let mut data = wdb2_bytes(15595);
+        // Overwrite max_index (offset 0x24) with -1, matching 4.3.4
+        // tables that have no sparse index.
+        data[0x24..0x28].copy_from_slice(&(-1i32).to_le_bytes());
+        // Remove the 12 bytes of index arrays to mirror real sparse-less files.
+        data.drain(48..60);
+        let mut cursor = Cursor::new(&data);
+        let header = Wdb2Header::parse(&mut cursor).unwrap();
+        assert_eq!(header.index_array_size, 0);
+        assert_eq!(header.record_data_offset(), 48);
+    }
+
+    #[test]
+    fn test_wdb5_header_size() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"WDB5");
+        for value in [1u32, 2, 8, 4, 0x1234, 0x5678, 1, 1, 1] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0u16.to_le_bytes()); // flags
+        data.extend_from_slice(&0u16.to_le_bytes()); // id_index
+        assert_eq!(data.len(), Wdb5Header::SIZE);
+        let mut cursor = Cursor::new(&data);
+        let header = Wdb5Header::parse(&mut cursor).unwrap();
+        assert_eq!(header.record_count, 1);
+        assert_eq!(header.field_count, 2);
+        assert_eq!(header.string_block_offset(), Wdb5Header::SIZE as u64 + 8);
     }
 }

@@ -70,6 +70,8 @@ struct ArchiveMetadata {
     table_compression_enabled: bool,
     table_compression_method: u8,
     file_count: usize,
+    has_listfile: bool,
+    has_attributes: bool,
 }
 
 /// Metadata for an individual file in the archive
@@ -190,6 +192,8 @@ fn analyze_archive(archive: &mut Archive) -> Result<ArchiveMetadata> {
 
     // Then get header (immutable borrow after mutable borrow is dropped)
     let header = archive.header();
+    let has_listfile = archive.find_file("(listfile)")?.is_some();
+    let has_attributes = archive.find_file("(attributes)")?.is_some();
 
     Ok(ArchiveMetadata {
         format_version: header.format_version,
@@ -201,6 +205,8 @@ fn analyze_archive(archive: &mut Archive) -> Result<ArchiveMetadata> {
         table_compression_enabled: false, // TODO: Detect from archive
         table_compression_method: compression_flags::ZLIB,
         file_count: info.file_count,
+        has_listfile,
+        has_attributes,
     })
 }
 
@@ -254,7 +260,10 @@ fn extract_files_with_metadata(
         // Extract metadata
         let file_meta = FileMetadata {
             name: file.name.clone(),
-            original_index: i, // Use list order as proxy for original index
+            original_index: file
+                .table_indices
+                .and_then(|(_, block_index)| block_index)
+                .unwrap_or(i),
             compression: extract_compression_method(file.flags),
             encrypted: file.flags & crate::tables::BlockEntry::FLAG_ENCRYPTED != 0,
             use_fix_key: file.flags & crate::tables::BlockEntry::FLAG_FIX_KEY != 0,
@@ -265,6 +274,38 @@ fn extract_files_with_metadata(
         };
 
         extracted_files.push((data, file_meta));
+    }
+
+    // Preserve the original listfile and attributes files verbatim so the
+    // rebuilt archive keeps its exact file list and per-file checksums.
+    for (name, present) in [
+        ("(listfile)", metadata.has_listfile),
+        ("(attributes)", metadata.has_attributes),
+    ] {
+        if !present || extracted_files.iter().any(|(_, meta)| meta.name == name) {
+            continue;
+        }
+        match (archive.find_file(name)?, archive.read_file(name)) {
+            (Some(info), Ok(data)) => {
+                let file_size = data.len() as u64;
+                extracted_files.push((
+                    data,
+                    FileMetadata {
+                        name: name.to_string(),
+                        original_index: info.block_index,
+                        compression: extract_compression_method(info.flags),
+                        encrypted: info.is_encrypted(),
+                        use_fix_key: info.has_fix_key(),
+                        locale: info.locale,
+                        file_size,
+                        compressed_size: info.compressed_size,
+                        flags: info.flags,
+                    },
+                ));
+            }
+            (_, Err(e)) => log::warn!("Failed to read {name}: {e}"),
+            (None, _) => {}
+        }
     }
 
     // Sort by original index if preserving order
@@ -351,12 +392,26 @@ fn determine_target_format(metadata: &ArchiveMetadata, options: &RebuildOptions)
 
 /// Extract compression method from block entry flags
 fn extract_compression_method(flags: u32) -> u8 {
-    if flags & crate::tables::BlockEntry::FLAG_COMPRESS != 0 {
-        // Default to ZLIB if compressed (we can't determine exact method from flags alone)
-        compression_flags::ZLIB
-    } else {
-        0 // No compression
+    use crate::tables::BlockEntry;
+
+    if flags & BlockEntry::FLAG_IMPLODE != 0 && flags & BlockEntry::FLAG_COMPRESS == 0 {
+        return compression_flags::IMPLODE;
     }
+    if flags & BlockEntry::FLAG_COMPRESS != 0 {
+        let mask = ((flags & 0x0000_FF00) >> 8) as u8;
+        return match mask {
+            0x01 => compression_flags::IMPLODE,
+            0x02 => compression_flags::ZLIB,
+            0x08 => compression_flags::PKWARE,
+            0x10 => compression_flags::BZIP2,
+            0x20 => compression_flags::SPARSE,
+            0x40 => compression_flags::ADPCM_MONO,
+            0x80 => compression_flags::ADPCM_STEREO,
+            other if other != 0 => other,
+            _ => compression_flags::ZLIB,
+        };
+    }
+    0
 }
 
 /// Check if a file is a digital signature file

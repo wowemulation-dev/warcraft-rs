@@ -4,6 +4,44 @@ use crate::{Error, FieldType, Record, RecordSet, Result, Schema, Value};
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 
+/// Header options for writing a WDB2 file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wdb2WriteOptions {
+    /// Table hash.
+    pub table_hash: u32,
+    /// Client build number (values above 12880 use the extended header).
+    pub build: u32,
+    /// Timestamp stored in the basic header.
+    pub timestamp: u32,
+    /// Minimum record ID for the optional index table.
+    pub min_index: i32,
+    /// Maximum record ID (values > 0 emit index/length tables).
+    pub max_index: i32,
+    /// Locale flags.
+    pub locale: i32,
+    /// Copy table size.
+    pub copy_table_size: u32,
+}
+
+/// Header options for writing a WDB5 file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wdb5WriteOptions {
+    /// Table hash.
+    pub table_hash: u32,
+    /// Layout hash.
+    pub layout_hash: u32,
+    /// Minimum record ID.
+    pub min_id: u32,
+    /// Maximum record ID.
+    pub max_id: u32,
+    /// Locale flags.
+    pub locale: u32,
+    /// Header flags.
+    pub flags: u16,
+    /// ID index.
+    pub id_index: u16,
+}
+
 /// Writer for DBC files
 #[derive(Debug)]
 pub struct DbcWriter<W: Write + Seek> {
@@ -11,6 +49,16 @@ pub struct DbcWriter<W: Write + Seek> {
     writer: W,
     /// The schema to use for writing
     schema: Option<Schema>,
+}
+
+struct PreparedRecords {
+    schema: Schema,
+    string_block: Vec<u8>,
+    string_offsets: HashMap<String, u32>,
+    record_count: u32,
+    field_count: u32,
+    record_size: u32,
+    string_block_size: u32,
 }
 
 impl<W: Write + Seek> DbcWriter<W> {
@@ -28,9 +76,118 @@ impl<W: Write + Seek> DbcWriter<W> {
         self
     }
 
-    /// Write a record set to the output
+    /// Write a record set as a standard WDBC file.
     pub fn write_records(&mut self, record_set: &RecordSet) -> Result<()> {
-        // Ensure we have a schema
+        let prepared = self.prepare(record_set)?;
+
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(&crate::header::DBC_MAGIC)?;
+        self.writer
+            .write_all(&prepared.record_count.to_le_bytes())?;
+        self.writer.write_all(&prepared.field_count.to_le_bytes())?;
+        self.writer.write_all(&prepared.record_size.to_le_bytes())?;
+        self.writer
+            .write_all(&prepared.string_block_size.to_le_bytes())?;
+
+        self.write_payload(record_set, &prepared)
+    }
+
+    /// Write a record set using a WDB2 header.
+    pub fn write_records_wdb2(
+        &mut self,
+        record_set: &RecordSet,
+        options: Wdb2WriteOptions,
+    ) -> Result<()> {
+        let prepared = self.prepare(record_set)?;
+        let has_extended_header =
+            options.build > crate::versions::Wdb2Header::EXTENDED_BUILD_THRESHOLD;
+
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(b"WDB2")?;
+        self.writer
+            .write_all(&prepared.record_count.to_le_bytes())?;
+        self.writer.write_all(&prepared.field_count.to_le_bytes())?;
+        self.writer.write_all(&prepared.record_size.to_le_bytes())?;
+        self.writer
+            .write_all(&prepared.string_block_size.to_le_bytes())?;
+        self.writer.write_all(&options.table_hash.to_le_bytes())?;
+        self.writer.write_all(&options.build.to_le_bytes())?;
+        self.writer.write_all(&options.timestamp.to_le_bytes())?;
+
+        if has_extended_header {
+            self.writer.write_all(&options.min_index.to_le_bytes())?;
+            self.writer.write_all(&options.max_index.to_le_bytes())?;
+            self.writer.write_all(&options.locale.to_le_bytes())?;
+            self.writer
+                .write_all(&options.copy_table_size.to_le_bytes())?;
+
+            if options.max_index > 0 {
+                let diff = (options.max_index - options.min_index + 1).max(0) as usize;
+                let key_field = prepared.schema.key_field_index.and_then(|index| {
+                    prepared
+                        .schema
+                        .fields
+                        .get(index)
+                        .filter(|field| !field.is_array)
+                        .map(|field| (index, field.field_type))
+                });
+                for id in options.min_index..=options.max_index {
+                    let record_index = key_field
+                        .and_then(|(index, field_type)| {
+                            record_set.records().iter().position(|record| {
+                                match (record.get_value(index), field_type) {
+                                    (Some(Value::UInt32(key)), FieldType::UInt32) => {
+                                        *key as i64 == id as i64
+                                    }
+                                    (Some(Value::Int32(key)), FieldType::Int32) => {
+                                        *key as i64 == id as i64
+                                    }
+                                    _ => false,
+                                }
+                            })
+                        })
+                        .map(|index| index as u32)
+                        .unwrap_or(0xFFFF_FFFF);
+                    self.writer.write_all(&record_index.to_le_bytes())?;
+                }
+                // String length array (one u16 per indexed ID).
+                for _ in 0..diff {
+                    self.writer.write_all(&0u16.to_le_bytes())?;
+                }
+            }
+        }
+
+        self.write_payload(record_set, &prepared)
+    }
+
+    /// Write a record set using a WDB5 header.
+    pub fn write_records_wdb5(
+        &mut self,
+        record_set: &RecordSet,
+        options: Wdb5WriteOptions,
+    ) -> Result<()> {
+        let prepared = self.prepare(record_set)?;
+
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(b"WDB5")?;
+        self.writer
+            .write_all(&prepared.record_count.to_le_bytes())?;
+        self.writer.write_all(&prepared.field_count.to_le_bytes())?;
+        self.writer.write_all(&prepared.record_size.to_le_bytes())?;
+        self.writer
+            .write_all(&prepared.string_block_size.to_le_bytes())?;
+        self.writer.write_all(&options.table_hash.to_le_bytes())?;
+        self.writer.write_all(&options.layout_hash.to_le_bytes())?;
+        self.writer.write_all(&options.min_id.to_le_bytes())?;
+        self.writer.write_all(&options.max_id.to_le_bytes())?;
+        self.writer.write_all(&options.locale.to_le_bytes())?;
+        self.writer.write_all(&options.flags.to_le_bytes())?;
+        self.writer.write_all(&options.id_index.to_le_bytes())?;
+
+        self.write_payload(record_set, &prepared)
+    }
+
+    fn prepare(&self, record_set: &RecordSet) -> Result<PreparedRecords> {
         let schema = if let Some(schema) = self.schema.as_ref() {
             schema.clone()
         } else if let Some(schema) = record_set.schema() {
@@ -40,32 +197,42 @@ impl<W: Write + Seek> DbcWriter<W> {
                 "No schema provided for writing records".to_string(),
             ));
         };
-
-        // Build the string block
         let (string_block, string_offsets) = self.build_string_block(record_set)?;
-
-        // Calculate header values
         let record_count = record_set.len() as u32;
-        let field_count = schema.fields.len() as u32;
+        let field_count: u32 = schema
+            .fields
+            .iter()
+            .map(|field| {
+                if field.is_array {
+                    field.array_size.unwrap_or(0)
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>() as u32;
         let record_size = schema.record_size() as u32;
         let string_block_size = string_block.len() as u32;
+        Ok(PreparedRecords {
+            schema,
+            string_block,
+            string_offsets,
+            record_count,
+            field_count,
+            record_size,
+            string_block_size,
+        })
+    }
 
-        // Write header
-        self.writer.seek(SeekFrom::Start(0))?;
-        self.writer.write_all(&crate::header::DBC_MAGIC)?;
-        self.writer.write_all(&record_count.to_le_bytes())?;
-        self.writer.write_all(&field_count.to_le_bytes())?;
-        self.writer.write_all(&record_size.to_le_bytes())?;
-        self.writer.write_all(&string_block_size.to_le_bytes())?;
-
-        // Write records
+    fn write_payload(&mut self, record_set: &RecordSet, prepared: &PreparedRecords) -> Result<()> {
         for record in record_set.records() {
-            self.write_record(record, &schema, record_set, &string_offsets)?;
+            self.write_record(
+                record,
+                &prepared.schema,
+                record_set,
+                &prepared.string_offsets,
+            )?;
         }
-
-        // Write string block
-        self.writer.write_all(&string_block)?;
-
+        self.writer.write_all(&prepared.string_block)?;
         Ok(())
     }
 
@@ -81,21 +248,11 @@ impl<W: Write + Seek> DbcWriter<W> {
         string_block.push(0);
         string_offsets.insert(String::new(), 0);
 
-        // Add all strings from the record set
+        // Add all strings from the record set, including strings nested in
+        // array fields.
         for record in record_set.records() {
             for value in record.values() {
-                if let Value::StringRef(string_ref) = value {
-                    let string = record_set.get_string(*string_ref)?;
-
-                    if !string_offsets.contains_key(string) {
-                        let offset = string_block.len() as u32;
-                        string_offsets.insert(string.to_string(), offset);
-
-                        // Add the string to the block
-                        string_block.extend_from_slice(string.as_bytes());
-                        string_block.push(0); // Null terminator
-                    }
-                }
+                collect_strings(value, record_set, &mut string_block, &mut string_offsets)?;
             }
         }
 
@@ -171,4 +328,31 @@ impl<W: Write + Seek> DbcWriter<W> {
 
         Ok(())
     }
+}
+
+/// Recursively register all strings referenced by a value.
+fn collect_strings(
+    value: &Value,
+    record_set: &RecordSet,
+    string_block: &mut Vec<u8>,
+    string_offsets: &mut HashMap<String, u32>,
+) -> Result<()> {
+    match value {
+        Value::StringRef(string_ref) => {
+            let string = record_set.get_string(*string_ref)?;
+            if !string_offsets.contains_key(string) {
+                let offset = string_block.len() as u32;
+                string_offsets.insert(string.to_string(), offset);
+                string_block.extend_from_slice(string.as_bytes());
+                string_block.push(0);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect_strings(value, record_set, string_block, string_offsets)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

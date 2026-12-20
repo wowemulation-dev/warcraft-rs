@@ -15,8 +15,8 @@ pub struct BetTable {
     pub file_flags: Vec<u32>,
     /// File table (bit-packed)
     pub file_table: Vec<u8>,
-    /// BET hash array
-    pub bet_hashes: Vec<u64>,
+    /// BET name hash array (bit-packed, `total_bet_hash_size` bits per entry)
+    pub bet_hash_data: Vec<u8>,
 }
 
 /// Block Entry Table (BET) header structure for MPQ v3+
@@ -194,18 +194,15 @@ impl BetTable {
         let mut file_table = vec![0u8; file_table_size];
         cursor.read_exact(&mut file_table)?;
 
-        // Read BET hashes
-        let hash_count = header.bet_hash_array_size / 8; // Each hash is 8 bytes
-        let mut bet_hashes = Vec::with_capacity(hash_count as usize);
-        for _ in 0..hash_count {
-            bet_hashes.push(cursor.read_u64::<LittleEndian>()?);
-        }
+        // Read BET hashes (bit-packed, not byte-aligned)
+        let mut bet_hash_data = vec![0u8; header.bet_hash_array_size as usize];
+        cursor.read_exact(&mut bet_hash_data)?;
 
         Ok(Self {
             header,
             file_flags,
             file_table,
-            bet_hashes,
+            bet_hash_data,
         })
     }
 
@@ -353,42 +350,48 @@ impl BetTable {
     /// This hash is used for collision resolution when HET returns multiple candidates.
     /// The hash is a Jenkins hashlittle2 hash of the filename (same as HET).
     pub fn get_file_hash(&self, file_index: u32) -> Option<u64> {
-        let index = file_index as usize;
-        if index < self.bet_hashes.len() {
-            Some(self.bet_hashes[index])
-        } else {
-            log::debug!(
-                "BET get_file_hash: index {} out of bounds (bet_hashes.len()={})",
-                index,
-                self.bet_hashes.len()
-            );
-            None
+        let stride = self.header.total_bet_hash_size as usize;
+        let bit_count = self.header.bet_hash_size;
+        if stride == 0 || bit_count == 0 || bit_count > 64 {
+            return None;
         }
+
+        let bit_position = file_index as usize * stride;
+        let byte_offset = bit_position / 8;
+        let bit_shift = bit_position % 8;
+        let bytes_needed = (bit_shift + bit_count as usize).div_ceil(8);
+        if bytes_needed > 8 || byte_offset + bytes_needed > self.bet_hash_data.len() {
+            return None;
+        }
+
+        let mut value = 0u64;
+        for i in 0..bytes_needed {
+            value |= (self.bet_hash_data[byte_offset + i] as u64) << (i * 8);
+        }
+
+        let mask = if bit_count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bit_count) - 1
+        };
+        Some((value >> bit_shift) & mask)
     }
 
     /// Verify if a file index matches the expected hash for a filename
     ///
-    /// Returns true if the BET hash for the given file_index matches the computed
-    /// Jenkins hashlittle2 hash for the filename.
-    ///
-    /// Note: BET uses the SAME hash algorithm as HET (jenkins_hashlittle2 with uppercase).
-    /// The stored hash may be truncated to bet_hash_size bits.
+    /// Returns true if the BET hash for the given file_index matches the
+    /// lower `dwBitCount_NameHash2` bits of the full 64-bit Jenkins
+    /// hashlittle2 hash (the upper 8 bits are stored in HET as NameHash1).
     pub fn verify_file_hash(&self, file_index: u32, filename: &str) -> bool {
         if let Some(stored_hash) = self.get_file_hash(file_index) {
-            // BET uses the same hash as HET: jenkins_hashlittle2 with uppercase normalization
-            // The bet_hash_size field tells us how many bits are stored
             let bet_hash_size = self.header.bet_hash_size;
-
-            // Compute the hash using hashlittle2 (same as HET)
-            let (full_hash, _name_hash1) = crate::crypto::het_hash(filename, bet_hash_size);
-
-            // Mask to the number of bits stored in BET
+            let raw_hash = crate::crypto::jenkins_hashlittle2_raw(filename);
             let mask = if bet_hash_size >= 64 {
                 u64::MAX
             } else {
                 (1u64 << bet_hash_size) - 1
             };
-            let computed_hash = full_hash & mask;
+            let computed_hash = raw_hash & mask;
 
             log::debug!(
                 "BET verify_file_hash: file_index={}, stored=0x{:016X}, computed=0x{:016X} (bet_hash_size={}), match={}",
@@ -401,7 +404,6 @@ impl BetTable {
 
             stored_hash == computed_hash
         } else {
-            // No hash stored for this index - can't verify
             log::debug!(
                 "BET verify_file_hash: no hash stored for file_index={}",
                 file_index

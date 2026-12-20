@@ -141,7 +141,7 @@ fn test_mcdd_compliance() {
     mcdd.write_le(&mut buffer).unwrap();
 
     let data = buffer.into_inner();
-    assert_eq!(data.len(), 64); // Fixed 64 bytes
+    assert_eq!(data.len(), 8); // Fixed 8 bytes (8x8 bits)
 
     let mut cursor = Cursor::new(data);
     let parsed: McddChunk = cursor.read_le().unwrap();
@@ -233,7 +233,7 @@ fn test_mcdd_edge_cases() {
     mcdd_full.disable.fill(0xFF);
     assert!(mcdd_full.all_disabled());
     assert!(!mcdd_full.all_enabled());
-    assert_eq!(mcdd_full.disabled_count(), 512); // 64 bytes × 8 bits
+    assert_eq!(mcdd_full.disabled_count(), 64); // 8 bytes × 8 bits
 }
 
 /// Test cross-chunk consistency (MCRD + MCMT + MCLV together).

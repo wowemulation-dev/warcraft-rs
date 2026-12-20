@@ -1,8 +1,8 @@
 use crate::chunk_discovery::ChunkDiscovery;
 use crate::chunks::{
-    GfidEntry, McvpEntry, MfogEntry, ModdEntry, ModiEntry, Modn, ModsEntry, MogiEntry, Mogn,
-    MoltEntry, MolvEntry, Mom3Entry, MomtEntry, MopeEntry, MoprEntry, MoptEntry, MopvEntry, Mosb,
-    Motx, MouvEntry, MovbEntry, MovvEntry,
+    GfidEntry, McvpEntry, MfogEntry, ModdEntry, ModiEntry, ModsEntry, MogiEntry, MoltEntry,
+    MolvEntry, Mom3Entry, MomtEntry, MopeEntry, MoprEntry, MoptEntry, MopvEntry, Mosb, Motx,
+    MouvEntry, MovbEntry, MovvEntry,
 };
 use binrw::{BinRead, BinReaderExt};
 use std::collections::HashMap;
@@ -44,10 +44,14 @@ pub struct WmoRoot {
     /// Texture filenames (MOTX)
     pub textures: Vec<String>,
     pub texture_offset_index_map: HashMap<u32, u32>,
+    /// Byte offsets of the strings in MOTX, aligned with `textures`.
+    pub texture_offsets: Vec<u32>,
     /// Materials (MOMT)
     pub materials: Vec<MomtEntry>,
     /// Group names (MOGN)
     pub group_names: Vec<String>,
+    /// Byte offsets of the strings in MOGN, aligned with `group_names`.
+    pub group_name_offsets: Vec<u32>,
     /// Group information (MOGI)
     pub group_info: Vec<MogiEntry>,
     /// Skybox name (MOSB)
@@ -68,6 +72,8 @@ pub struct WmoRoot {
     pub doodad_sets: Vec<ModsEntry>,
     /// Doodad names (MODN)
     pub doodad_names: Vec<String>,
+    /// Byte offsets of the strings in MODN, aligned with `doodad_names`.
+    pub doodad_name_offsets: Vec<u32>,
     /// Doodad definitions (MODD)
     pub doodad_defs: Vec<ModdEntry>,
     /// Fog definitions (MFOG)
@@ -121,6 +127,27 @@ struct Mohd {
     num_lod: u16,
 }
 
+/// Parse non-empty NUL-terminated strings together with their byte offsets.
+fn parse_names_with_offsets(
+    data: &[u8],
+) -> Result<(Vec<String>, Vec<u32>), Box<dyn std::error::Error>> {
+    let mut names = Vec::new();
+    let mut offsets = Vec::new();
+    let mut start = 0;
+
+    for (i, &byte) in data.iter().enumerate() {
+        if byte == 0 {
+            if i > start {
+                names.push(String::from_utf8(data[start..i].to_vec())?);
+                offsets.push(start as u32);
+            }
+            start = i + 1;
+        }
+    }
+
+    Ok((names, offsets))
+}
+
 /// Parse a WMO root file using discovered chunks
 pub fn parse_root_file<R: Read + Seek>(
     reader: &mut R,
@@ -143,8 +170,10 @@ pub fn parse_root_file<R: Read + Seek>(
         num_lod: 0,
         textures: Vec::new(),
         texture_offset_index_map: HashMap::new(),
+        texture_offsets: Vec::new(),
         materials: Vec::new(),
         group_names: Vec::new(),
+        group_name_offsets: Vec::new(),
         group_info: Vec::new(),
         skybox: None,
         portal_vertices: Vec::new(),
@@ -155,6 +184,7 @@ pub fn parse_root_file<R: Read + Seek>(
         lights: Vec::new(),
         doodad_sets: Vec::new(),
         doodad_names: Vec::new(),
+        doodad_name_offsets: Vec::new(),
         doodad_defs: Vec::new(),
         fogs: Vec::new(),
         convex_volume_planes: Vec::new(),
@@ -200,6 +230,13 @@ pub fn parse_root_file<R: Read + Seek>(
                 let motx = Motx::parse(&data)?;
                 root.textures = motx.textures;
                 root.texture_offset_index_map = motx.texture_offset_index_map;
+                let mut offsets = vec![0u32; root.textures.len()];
+                for (&offset, &index) in &root.texture_offset_index_map {
+                    if let Some(slot) = offsets.get_mut(index as usize) {
+                        *slot = offset;
+                    }
+                }
+                root.texture_offsets = offsets;
             }
             "MOMT" => {
                 // Read materials
@@ -212,8 +249,9 @@ pub fn parse_root_file<R: Read + Seek>(
                 // Read group names
                 let mut data = vec![0u8; chunk_info.size as usize];
                 reader.read_exact(&mut data)?;
-                let mogn = Mogn::parse(&data)?;
-                root.group_names = mogn.names;
+                let (names, offsets) = parse_names_with_offsets(&data)?;
+                root.group_names = names;
+                root.group_name_offsets = offsets;
             }
             "MOGI" => {
                 // Read group information
@@ -282,8 +320,9 @@ pub fn parse_root_file<R: Read + Seek>(
                 // Read doodad names
                 let mut data = vec![0u8; chunk_info.size as usize];
                 reader.read_exact(&mut data)?;
-                let modn = Modn::parse(&data)?;
-                root.doodad_names = modn.names;
+                let (names, offsets) = parse_names_with_offsets(&data)?;
+                root.doodad_names = names;
+                root.doodad_name_offsets = offsets;
             }
             "MODD" => {
                 // Read doodad definitions

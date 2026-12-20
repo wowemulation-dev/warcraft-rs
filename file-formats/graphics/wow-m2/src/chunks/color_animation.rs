@@ -85,16 +85,26 @@ pub struct M2ColorAnimation {
 impl M2ColorAnimation {
     /// Parse a color animation from a reader
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
-        let color = M2AnimationBlock::parse(reader)?;
-        let alpha = M2AnimationBlock::parse(reader)?;
+        Self::parse_versioned(reader, 256)
+    }
+
+    /// Parse a color animation using the track layout for `version`.
+    pub fn parse_versioned<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let color = M2AnimationBlock::parse_versioned(reader, version)?;
+        let alpha = M2AnimationBlock::parse_versioned(reader, version)?;
 
         Ok(Self { color, alpha })
     }
 
     /// Write a color animation to a writer
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        self.color.write(writer)?;
-        self.alpha.write(writer)?;
+        self.write_versioned(writer, 256)
+    }
+
+    /// Write a color animation using the track layout for `version`.
+    pub fn write_versioned<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        self.color.write_versioned(writer, version)?;
+        self.alpha.write_versioned(writer, version)?;
 
         Ok(())
     }

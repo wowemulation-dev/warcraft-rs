@@ -241,6 +241,7 @@ impl EnhancedEmitter {
             particle_initial_state_variation: None,
             particle_convergence_time: None,
             physics_parameters: None,
+            ..Default::default()
         };
 
         Ok(Self {
@@ -902,7 +903,7 @@ impl ExtendedTextureAnimation {
     /// Write extended texture animation
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         // Write base animation first
-        self.base_animation.write(writer)?;
+        self.base_animation.write(writer, 272)?;
 
         // Write extended properties
         writer.write_f32_le(self.extended_properties.flow_direction[0])?;
@@ -1763,13 +1764,8 @@ mod tests {
         // Count of texture animations
         data.extend_from_slice(&1u32.to_le_bytes());
 
-        // Base texture animation data (simplified)
-        data.extend_from_slice(&1u16.to_le_bytes()); // Animation type (Scroll)
-        data.extend_from_slice(&0u16.to_le_bytes()); // Padding
-
-        // Add minimal animation block data (would be more complex in reality)
-        for _ in 0..5 {
-            // Each animation block: interpolation_type, global_sequence, timestamps, values
+        // Base texture animation data: 3 animation blocks (translation, rotation, scale)
+        for _ in 0..3 {
             data.extend_from_slice(&0u16.to_le_bytes()); // Interpolation type
             data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
             data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count

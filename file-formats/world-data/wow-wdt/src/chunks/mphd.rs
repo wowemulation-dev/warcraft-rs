@@ -123,6 +123,10 @@ impl MphdChunk {
         self.tex_file_data_id = None;
         self.wdl_file_data_id = None;
         self.pd4_file_data_id = None;
+        // Reset legacy backing fields too so a pre-BfA write does not emit
+        // stale FileDataIDs.
+        self.something = 0;
+        self.unused = [0; 6];
     }
 }
 

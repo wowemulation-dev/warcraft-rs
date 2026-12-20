@@ -32,8 +32,8 @@ fn test_create_v3_archive_with_het_bet() {
     println!("HET table: {:?}", archive.het_table().is_some());
     println!("BET table: {:?}", archive.bet_table().is_some());
 
-    // Current implementation detects swapped table offsets and skips BET loading
-    // The archive should still be functional through classic hash/block tables
+    assert!(archive.het_table().is_some(), "HET table should load");
+    assert!(archive.bet_table().is_some(), "BET table should load");
     assert!(archive.hash_table().is_some(), "Hash table should exist");
     assert!(archive.block_table().is_some(), "Block table should exist");
 
@@ -87,10 +87,8 @@ fn test_v3_archive_with_classic_table_compatibility() {
     // Open and verify
     let mut archive = Archive::open(&archive_path).expect("Failed to open archive");
 
-    // V3 archives may have table offset issues, but should still work via classic tables
-    // HET/BET tables may not load due to swapped offsets detection
-
-    // Verify classic tables exist for compatibility and functionality
+    assert!(archive.het_table().is_some(), "HET table should load");
+    assert!(archive.bet_table().is_some(), "BET table should load");
     assert!(archive.hash_table().is_some(), "Hash table should exist");
     assert!(archive.block_table().is_some(), "Block table should exist");
 

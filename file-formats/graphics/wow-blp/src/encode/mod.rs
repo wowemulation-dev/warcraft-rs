@@ -7,7 +7,7 @@ use crate::path::make_mipmap_path;
 use error::Error;
 use log::*;
 use primitives::push_le_u32;
-use std::iter::{repeat_n, zip};
+use std::iter::zip;
 use std::path::Path;
 
 /// BLP file bytes with vector of external mipmaps encoded
@@ -136,6 +136,55 @@ fn encode_content(
     }
 }
 
+/// Append mipmap bytes at the header-declared offset.
+///
+/// Some BLP files (notably BLP1) repeat the same offset/size for all mipmap
+/// slots when only the base image is stored. Those duplicate entries point at
+/// already-written bytes. Accept an existing identical range and only append
+/// the not-yet-written tail; reject genuine overlaps with different contents.
+fn write_mipmap_at(
+    output: &mut Vec<u8>,
+    offset: usize,
+    declared_size: usize,
+    bytes: &[u8],
+    mipmap: usize,
+) -> Result<(), Error> {
+    if bytes.len() > declared_size {
+        return Err(Error::InvalidMipmapSize {
+            mipmap,
+            in_header: declared_size,
+            actual: bytes.len(),
+        });
+    }
+
+    if offset > output.len() {
+        output.resize(offset, 0);
+    }
+
+    if offset == output.len() {
+        output.extend_from_slice(bytes);
+    } else {
+        let end = offset + bytes.len();
+        let overlap_end = end.min(output.len());
+        let overlap_len = overlap_end - offset;
+        if output[offset..overlap_end] != bytes[..overlap_len] {
+            return Err(Error::InvalidOffset {
+                mipmap,
+                offset,
+                filled: output.len(),
+            });
+        }
+        output.extend_from_slice(&bytes[overlap_len..]);
+    }
+
+    // The header's declared size is what bounded readers validate against.
+    let declared_end = offset + declared_size;
+    if output.len() < declared_end {
+        output.resize(declared_end, 0);
+    }
+    Ok(())
+}
+
 fn encode_jpeg(
     header: &BlpHeader,
     content: &BlpJpeg,
@@ -167,26 +216,7 @@ fn encode_jpeg(
             );
             for (i, ((offset, size), image)) in zip(pairs, content.images.iter()).enumerate() {
                 trace!("Writing mipmap {i}");
-                let padding = (if offset as usize >= output.len() {
-                    Ok(offset as usize - output.len())
-                } else {
-                    Err(Error::InvalidOffset {
-                        mipmap: i,
-                        offset: offset as usize,
-                        filled: output.len(),
-                    })
-                })?;
-                if padding > 0 {
-                    output.extend(repeat_n(0, padding));
-                }
-                if image.len() != size as usize {
-                    return Err(Error::InvalidMipmapSize {
-                        mipmap: i,
-                        in_header: size as usize,
-                        actual: image.len(),
-                    });
-                }
-                output.extend(image);
+                write_mipmap_at(output, offset as usize, size as usize, image, i)?;
             }
         }
     }
@@ -232,28 +262,9 @@ where
             );
             for (i, ((offset, size), image)) in zip(pairs, images.iter()).enumerate() {
                 trace!("Writing mipmap {i}");
-                let padding = (if offset as usize >= output.len() {
-                    Ok(offset as usize - output.len())
-                } else {
-                    Err(Error::InvalidOffset {
-                        mipmap: i,
-                        offset: offset as usize,
-                        filled: output.len(),
-                    })
-                })?;
-                if padding > 0 {
-                    output.extend(repeat_n(0, padding));
-                }
                 let mut image_bytes = vec![];
                 encoder(image, &mut image_bytes);
-                if image_bytes.len() != size as usize {
-                    return Err(Error::InvalidMipmapSize {
-                        mipmap: i,
-                        in_header: size as usize,
-                        actual: image_bytes.len(),
-                    });
-                }
-                output.extend(image_bytes);
+                write_mipmap_at(output, offset as usize, size as usize, &image_bytes, i)?;
             }
         }
     }
@@ -330,26 +341,7 @@ fn encode_dxtn(
 
     for (i, ((offset, size), image)) in zip(pairs, images.iter()).enumerate() {
         trace!("Writing mipmap {i}");
-        let padding = (if offset as usize >= output.len() {
-            Ok(offset as usize - output.len())
-        } else {
-            Err(Error::InvalidOffset {
-                mipmap: i,
-                offset: offset as usize,
-                filled: output.len(),
-            })
-        })?;
-        if padding > 0 {
-            output.extend(repeat_n(0, padding));
-        }
-        if image.content.len() != size as usize {
-            return Err(Error::InvalidMipmapSize {
-                mipmap: i,
-                in_header: size as usize,
-                actual: image.len(),
-            });
-        }
-        output.extend(&image.content);
+        write_mipmap_at(output, offset as usize, size as usize, &image.content, i)?;
     }
     Ok(())
 }

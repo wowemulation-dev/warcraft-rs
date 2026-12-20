@@ -10,10 +10,14 @@ use crate::version::M2Version;
 /// Magic signature for Skin files ("SKIN")
 pub const SKIN_MAGIC: [u8; 4] = *b"SKIN";
 
-/// Detect SKIN format variant based on the second u32 field
-/// Returns true for new format (camera files with version), false for old format (character models)
+/// Detect SKIN format variant based on the second u32 field and header
+/// validation. Returns true for new format (camera files with version), false
+/// for the legacy WotLK..MoP profile layout.
 fn detect_skin_format<R: Read + Seek>(reader: &mut R) -> Result<bool> {
     let start_pos = reader.stream_position()?;
+    reader.seek(SeekFrom::End(0))?;
+    let file_size = reader.stream_position()?;
+    reader.seek(SeekFrom::Start(start_pos))?;
 
     // Skip magic
     reader.seek(SeekFrom::Current(4))?;
@@ -21,12 +25,38 @@ fn detect_skin_format<R: Read + Seek>(reader: &mut R) -> Result<bool> {
     // Read the second u32 field
     let second_field = reader.read_u32_le()?;
 
-    // Reset position
-    reader.seek(SeekFrom::Start(start_pos))?;
+    let looks_new = if second_field <= 4 && file_size < 60 {
+        true
+    } else if second_field <= 4 {
+        // Validate the new-format header shape: name + vertex_count + 5 arrays.
+        let new_header_size = 60u64;
+        let result = (|| -> Result<bool> {
+            let name_count = reader.read_u32_le()?;
+            let name_offset = reader.read_u32_le()?;
+            let _vertex_count = reader.read_u32_le()?;
+            let mut plausible = true;
+            if name_count > 0
+                && (name_offset < new_header_size as u32
+                    || name_offset as u64 + name_count as u64 > file_size)
+            {
+                plausible = false;
+            }
+            for _ in 0..5 {
+                let count = reader.read_u32_le()?;
+                let offset = reader.read_u32_le()?;
+                if count > 0 && (offset < new_header_size as u32 || offset as u64 > file_size) {
+                    plausible = false;
+                }
+            }
+            Ok(plausible)
+        })();
+        matches!(result, Ok(true))
+    } else {
+        false
+    };
 
-    // If <= 4, it's likely a version field (new format)
-    // If > 4, it's likely an indices count (old format)
-    Ok(second_field <= 4)
+    reader.seek(SeekFrom::Start(start_pos))?;
+    Ok(looks_new)
 }
 
 /// Parse a SKIN file with automatic format detection
@@ -101,6 +131,7 @@ pub fn parse_embedded_skin<R: Read + Seek>(reader: &mut R, m2_version: u32) -> R
         bone_indices,
         submeshes,
         batches,
+        shadow_batches: Vec::new(),
     };
 
     Ok(SkinFile::Old(skin))
@@ -129,6 +160,12 @@ pub trait SkinHeaderT: Sized {
     fn bone_indices(&self) -> &M2Array<u8>;
     fn submeshes(&self) -> &M2Array<SkinSubmesh>;
     fn batches(&self) -> &M2Array<SkinBatch>;
+
+    fn shadow_batches(&self) -> Option<&M2Array<SkinShadowBatch>> {
+        None
+    }
+
+    fn set_shadow_batches(&mut self, _shadow_batches: M2Array<SkinShadowBatch>) {}
 }
 
 /// Skin file header
@@ -398,6 +435,43 @@ impl SkinHeader {
     }
 }
 
+/// One M2 skin shadow batch (12 bytes, Cataclysm+)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkinShadowBatch {
+    pub flags: u8,
+    pub flags2: u8,
+    pub unknown1: u16,
+    pub submesh_id: u16,
+    pub texture_id: u16,
+    pub color_id: u16,
+    pub transparency_id: u16,
+}
+
+impl SkinShadowBatch {
+    pub fn parse<R: Read>(reader: &mut R) -> Result<Self> {
+        Ok(Self {
+            flags: reader.read_u8()?,
+            flags2: reader.read_u8()?,
+            unknown1: reader.read_u16_le()?,
+            submesh_id: reader.read_u16_le()?,
+            texture_id: reader.read_u16_le()?,
+            color_id: reader.read_u16_le()?,
+            transparency_id: reader.read_u16_le()?,
+        })
+    }
+
+    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+        writer.write_u8(self.flags)?;
+        writer.write_u8(self.flags2)?;
+        writer.write_u16_le(self.unknown1)?;
+        writer.write_u16_le(self.submesh_id)?;
+        writer.write_u16_le(self.texture_id)?;
+        writer.write_u16_le(self.color_id)?;
+        writer.write_u16_le(self.transparency_id)?;
+        Ok(())
+    }
+}
+
 /// OldSkin file header
 #[derive(Debug, Clone)]
 pub struct OldSkinHeader {
@@ -416,6 +490,8 @@ pub struct OldSkinHeader {
     pub batches: M2Array<SkinBatch>,
     /// Maximum bones per draw call
     pub bone_count_max: u32,
+    /// Shadow batches (Cataclysm/MoP only; None for older files)
+    pub shadow_batches: Option<M2Array<SkinShadowBatch>>,
 }
 
 impl OldSkinHeader {
@@ -437,6 +513,7 @@ impl OldSkinHeader {
             submeshes,
             batches,
             bone_count_max: 0, // Default for embedded skins
+            shadow_batches: None,
         })
     }
 }
@@ -465,6 +542,26 @@ impl SkinHeaderT for OldSkinHeader {
         // Read bone_count_max (maximum bones per draw call)
         let bone_count_max = reader.read_u32_le()?;
 
+        // Cataclysm/MoP files add a shadow-batch M2Array after bone_count_max.
+        // Detect it from the header/data gap (pre-Cata headers are 48 bytes,
+        // Cata/MoP headers are 56 bytes before the first 16-byte aligned block).
+        let min_data_offset = [
+            indices.offset,
+            triangles.offset,
+            bone_indices.offset,
+            submeshes.offset,
+            batches.offset,
+        ]
+        .into_iter()
+        .filter(|&o| o != 0)
+        .min()
+        .unwrap_or(0);
+        let shadow_batches = if min_data_offset >= 56 {
+            Some(M2Array::parse(reader)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             magic,
             indices,
@@ -473,6 +570,7 @@ impl SkinHeaderT for OldSkinHeader {
             submeshes,
             batches,
             bone_count_max,
+            shadow_batches,
         })
     }
 
@@ -491,6 +589,10 @@ impl SkinHeaderT for OldSkinHeader {
         // Write bone_count_max
         writer.write_u32_le(self.bone_count_max)?;
 
+        if let Some(shadow_batches) = &self.shadow_batches {
+            shadow_batches.write(writer)?;
+        }
+
         Ok(())
     }
 
@@ -503,6 +605,10 @@ impl SkinHeaderT for OldSkinHeader {
 
         // bone_count_max field
         size += 4;
+
+        if self.shadow_batches.is_some() {
+            size += 8;
+        }
 
         size
     }
@@ -541,6 +647,14 @@ impl SkinHeaderT for OldSkinHeader {
     fn batches(&self) -> &M2Array<SkinBatch> {
         &self.batches
     }
+
+    fn shadow_batches(&self) -> Option<&M2Array<SkinShadowBatch>> {
+        self.shadow_batches.as_ref()
+    }
+
+    fn set_shadow_batches(&mut self, shadow_batches: M2Array<SkinShadowBatch>) {
+        self.shadow_batches = Some(shadow_batches);
+    }
 }
 
 impl OldSkinHeader {
@@ -554,6 +668,7 @@ impl OldSkinHeader {
             submeshes: M2Array::new(0, 0),
             batches: M2Array::new(0, 0),
             bone_count_max: 0,
+            shadow_batches: None,
         }
     }
 }
@@ -712,6 +827,32 @@ impl SkinSubmesh {
 
         Ok(())
     }
+
+    /// Write a vanilla-format (32-byte) submesh.
+    pub fn write_vanilla<W: Write>(&self, writer: &mut W) -> Result<()> {
+        writer.write_u16_le(self.id)?;
+        writer.write_u16_le(self.level)?;
+        writer.write_u16_le(self.vertex_start)?;
+        writer.write_u16_le(self.vertex_count)?;
+        writer.write_u16_le(self.triangle_start)?;
+        writer.write_u16_le(self.triangle_count)?;
+        writer.write_u16_le(self.bone_count)?;
+        writer.write_u16_le(self.bone_start)?;
+        for &value in &self.center {
+            writer.write_f32_le(value)?;
+        }
+        writer.write_f32_le(self.bounding_radius)?;
+        Ok(())
+    }
+
+    /// Write a submesh using the layout for the given M2 header version.
+    pub fn write_with_version<W: Write>(&self, writer: &mut W, m2_version: u32) -> Result<()> {
+        if m2_version < 260 {
+            self.write_vanilla(writer)
+        } else {
+            self.write(writer)
+        }
+    }
 }
 
 /// Main Skin structure
@@ -732,6 +873,8 @@ where
     pub submeshes: Vec<SkinSubmesh>,
     /// Batches
     pub batches: Vec<SkinBatch>,
+    /// Shadow batches (Cataclysm/MoP legacy skins)
+    pub shadow_batches: Vec<SkinShadowBatch>,
 }
 
 impl<H> SkinG<H>
@@ -786,6 +929,19 @@ where
             batches.push(SkinBatch::parse(reader)?);
         }
 
+        // Parse Cata/MoP shadow batches when present
+        let mut shadow_batches = Vec::new();
+        if let Some(header_shadow) = header.shadow_batches()
+            && header_shadow.count > 0
+            && header_shadow.offset > 0
+        {
+            reader.seek(SeekFrom::Start(header_shadow.offset as u64))?;
+            shadow_batches.reserve(header_shadow.count as usize);
+            for _ in 0..header_shadow.count {
+                shadow_batches.push(SkinShadowBatch::parse(reader)?);
+            }
+        }
+
         Ok(Self {
             header,
             indices,
@@ -793,6 +949,7 @@ where
             bone_indices,
             submeshes,
             batches,
+            shadow_batches,
         })
     }
 
@@ -818,8 +975,16 @@ where
         let header_size = header.calculate_size();
         let mut current_offset = header_size as u32;
 
+        // Arrays are aligned to 16 bytes in real .skin files.
+        let align_section = |data_section: &mut Vec<u8>, current_offset: &mut u32| {
+            let pad = ((16 - (*current_offset % 16)) % 16) as usize;
+            data_section.resize(data_section.len() + pad, 0);
+            *current_offset += pad as u32;
+        };
+
         // Write indices
         let indices = if !self.indices.is_empty() {
+            align_section(&mut data_section, &mut current_offset);
             let indices = M2Array::new(self.indices.len() as u32, current_offset);
 
             for &index in &self.indices {
@@ -834,6 +999,7 @@ where
 
         // Write triangles
         let triangles = if !self.triangles.is_empty() {
+            align_section(&mut data_section, &mut current_offset);
             let triangles = M2Array::new(self.triangles.len() as u32, current_offset);
 
             for &triangle in &self.triangles {
@@ -850,6 +1016,7 @@ where
         // Write bone indices
         // Note: M2Array count is vertex count, but we store 4 bytes per vertex (ubyte4)
         let bone_indices = if !self.bone_indices.is_empty() {
+            align_section(&mut data_section, &mut current_offset);
             // Count is number of vertices (len / 4), not number of bytes
             let vertex_count = (self.bone_indices.len() / 4) as u32;
             let bone_indices = M2Array::new(vertex_count, current_offset);
@@ -867,15 +1034,18 @@ where
 
         // Write submeshes
         let submeshes = if !self.submeshes.is_empty() {
+            align_section(&mut data_section, &mut current_offset);
             let submeshes = M2Array::new(self.submeshes.len() as u32, current_offset);
 
+            let mut written = 0usize;
             for submesh in &self.submeshes {
                 let mut submesh_data = Vec::new();
                 submesh.write(&mut submesh_data)?;
+                written += submesh_data.len();
                 data_section.extend_from_slice(&submesh_data);
             }
 
-            current_offset += (self.submeshes.len() * 40) as u32; // Each submesh is 40 bytes
+            current_offset += written as u32;
             submeshes
         } else {
             M2Array::new(0, 0)
@@ -883,19 +1053,43 @@ where
 
         // Write material lookup
         let batches = if !self.batches.is_empty() {
+            align_section(&mut data_section, &mut current_offset);
             let batches = M2Array::new(self.batches.len() as u32, current_offset);
 
+            let mut written = 0usize;
             for material in &self.batches {
                 let mut material_data = Vec::new();
                 material.write(&mut material_data)?;
+                written += material_data.len();
                 data_section.extend_from_slice(&material_data);
             }
 
-            // current_offset += (self.batches.len() * std::mem::size_of::<u16>()) as u32;
+            current_offset += written as u32;
             batches
         } else {
             M2Array::new(0, 0)
         };
+
+        // Write Cata/MoP shadow batches when the header carries them.
+        let has_shadow = header.shadow_batches().is_some() || !self.shadow_batches.is_empty();
+        if has_shadow {
+            let shadow_batches = if !self.shadow_batches.is_empty() {
+                align_section(&mut data_section, &mut current_offset);
+                let shadow_batches = M2Array::new(self.shadow_batches.len() as u32, current_offset);
+                let mut written = 0usize;
+                for batch in &self.shadow_batches {
+                    let mut batch_data = Vec::new();
+                    batch.write(&mut batch_data)?;
+                    written += batch_data.len();
+                    data_section.extend_from_slice(&batch_data);
+                }
+                let _ = written;
+                shadow_batches
+            } else {
+                M2Array::new(0, 0)
+            };
+            header.set_shadow_batches(shadow_batches);
+        }
 
         header.set_array_fields(indices, triangles, bone_indices, submeshes, batches);
 
@@ -993,12 +1187,14 @@ impl SkinG<SkinHeader> {
                 submeshes: self.header.submeshes.clone(),
                 batches: self.header.batches.clone(),
                 bone_count_max,
+                shadow_batches: None,
             },
             indices: self.indices.clone(),
             triangles: self.triangles.clone(),
             bone_indices: self.bone_indices.clone(),
             submeshes: self.submeshes.clone(),
             batches: self.batches.clone(),
+            shadow_batches: Vec::new(),
         }
     }
 }
@@ -1028,6 +1224,7 @@ impl SkinG<OldSkinHeader> {
             bone_indices: self.bone_indices.clone(),
             submeshes: self.submeshes.clone(),
             batches: self.batches.clone(),
+            shadow_batches: self.shadow_batches.clone(),
         }
     }
 }
@@ -1124,6 +1321,14 @@ impl SkinFile {
         }
     }
 
+    /// Get shadow batches (Cataclysm/MoP legacy skins)
+    pub fn shadow_batches(&self) -> &Vec<SkinShadowBatch> {
+        match self {
+            SkinFile::New(skin) => &skin.shadow_batches,
+            SkinFile::Old(skin) => &skin.shadow_batches,
+        }
+    }
+
     /// Convert this skin file to a target version
     ///
     /// This handles cross-format conversion automatically:
@@ -1154,8 +1359,20 @@ impl SkinFile {
                 Ok(SkinFile::New(new_skin))
             }
 
-            // Old format -> Old format: no conversion needed (format is the same)
-            (SkinFile::Old(skin), false) => Ok(SkinFile::Old(skin.clone())),
+            // Old format -> Old format: Cataclysm/MoP add an optional shadow
+            // batch array header; WotLK must not carry one.
+            (SkinFile::Old(skin), false) => {
+                let mut converted = skin.clone();
+                if target_version >= M2Version::Cataclysm && target_version <= M2Version::MoP {
+                    if converted.header.shadow_batches.is_none() {
+                        converted.header.shadow_batches = Some(M2Array::new(0, 0));
+                    }
+                } else {
+                    converted.header.shadow_batches = None;
+                    converted.shadow_batches.clear();
+                }
+                Ok(SkinFile::Old(converted))
+            }
         }
     }
 
@@ -1456,6 +1673,61 @@ mod tests {
     }
 
     #[test]
+    fn test_old_skin_shadow_batches_roundtrip() {
+        use crate::common::M2Array;
+
+        let skin = OldSkin {
+            header: OldSkinHeader {
+                magic: SKIN_MAGIC,
+                indices: M2Array::new(3, 0),
+                triangles: M2Array::new(3, 0),
+                bone_indices: M2Array::new(3, 0),
+                submeshes: M2Array::new(0, 0),
+                batches: M2Array::new(0, 0),
+                bone_count_max: 64,
+                shadow_batches: Some(M2Array::new(1, 0)),
+            },
+            indices: vec![0, 1, 2],
+            triangles: vec![0, 1, 2],
+            bone_indices: vec![0, 0, 0, 1, 1, 1, 2, 2, 2],
+            submeshes: vec![],
+            batches: vec![],
+            shadow_batches: vec![SkinShadowBatch {
+                flags: 1,
+                flags2: 2,
+                unknown1: 3,
+                submesh_id: 4,
+                texture_id: 5,
+                color_id: 6,
+                transparency_id: 7,
+            }],
+        };
+
+        let mut output = Cursor::new(Vec::new());
+        skin.write(&mut output).unwrap();
+
+        let mut cursor = Cursor::new(output.into_inner());
+        let parsed = SkinFile::parse(&mut cursor).unwrap();
+        let SkinFile::Old(parsed) = parsed else {
+            panic!("expected legacy skin");
+        };
+        assert!(parsed.header.shadow_batches.is_some());
+        assert_eq!(parsed.shadow_batches.len(), 1);
+        assert_eq!(
+            parsed.shadow_batches[0],
+            SkinShadowBatch {
+                flags: 1,
+                flags2: 2,
+                unknown1: 3,
+                submesh_id: 4,
+                texture_id: 5,
+                color_id: 6,
+                transparency_id: 7,
+            }
+        );
+    }
+
+    #[test]
     fn test_submesh_parse_write() {
         let submesh = SkinSubmesh {
             id: 1,
@@ -1498,8 +1770,8 @@ mod tests {
         assert!(!M2Version::WotLK.uses_new_skin_format());
 
         // Cataclysm and later should use new format
-        assert!(M2Version::Cataclysm.uses_new_skin_format());
-        assert!(M2Version::MoP.uses_new_skin_format());
+        assert!(!M2Version::Cataclysm.uses_new_skin_format());
+        assert!(!M2Version::MoP.uses_new_skin_format());
         assert!(M2Version::WoD.uses_new_skin_format());
         assert!(M2Version::Legion.uses_new_skin_format());
     }
@@ -1529,6 +1801,7 @@ mod tests {
                 bounding_radius: 1.0,
             }],
             batches: vec![],
+            shadow_batches: vec![],
         };
 
         // Convert to old format
@@ -1556,6 +1829,7 @@ mod tests {
                 submeshes: M2Array::new(1, 0),
                 batches: M2Array::new(0, 0),
                 bone_count_max: 64,
+                shadow_batches: None,
             },
             indices: vec![0, 1, 2, 3, 4],
             triangles: vec![0, 1, 2, 1, 2, 3],
@@ -1575,6 +1849,7 @@ mod tests {
                 bounding_radius: 1.0,
             }],
             batches: vec![],
+            shadow_batches: vec![],
         };
 
         // Convert to new format for Cataclysm
@@ -1592,14 +1867,15 @@ mod tests {
     fn test_skinfile_convert_cataclysm_to_wotlk() {
         use crate::M2Version;
 
-        // Create a new format skin (Cataclysm)
+        // Create a new format skin (WoD)
         let cata_skin = Skin {
-            header: SkinHeader::new(M2Version::Cataclysm),
+            header: SkinHeader::new(M2Version::WoD),
             indices: vec![0, 1, 2],
             triangles: vec![0, 1, 2],
             bone_indices: vec![0],
             submeshes: vec![],
             batches: vec![],
+            shadow_batches: vec![],
         };
 
         let skin_file = SkinFile::New(cata_skin);
@@ -1627,20 +1903,29 @@ mod tests {
                 submeshes: M2Array::new(0, 0),
                 batches: M2Array::new(0, 0),
                 bone_count_max: 64,
+                shadow_batches: None,
             },
             indices: vec![0, 1, 2],
             triangles: vec![0, 1, 2],
             bone_indices: vec![0],
             submeshes: vec![],
             batches: vec![],
+            shadow_batches: vec![],
         };
 
         let skin_file = SkinFile::Old(wotlk_skin);
 
-        // Convert to Cataclysm
+        // Cataclysm still uses the legacy skin layout.
         let converted = skin_file.convert(M2Version::Cataclysm).unwrap();
+        assert!(converted.is_old_format());
 
-        // Should now be new format
+        // WoD uses the new format.
+        let converted = SkinFile::Old(match converted {
+            SkinFile::Old(old) => old,
+            SkinFile::New(_) => unreachable!(),
+        })
+        .convert(M2Version::WoD)
+        .unwrap();
         assert!(converted.is_new_format());
         assert!(!converted.is_old_format());
     }

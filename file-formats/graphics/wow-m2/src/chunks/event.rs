@@ -86,8 +86,9 @@ pub struct M2Event {
 impl M2Event {
     /// Parse an event from a reader based on the M2 version
     ///
-    /// Event structure is 44 bytes for all versions.
-    pub fn parse<R: Read>(reader: &mut R, _version: u32) -> Result<Self> {
+    /// Pre-WotLK events are 44 bytes (with interpolation ranges); WotLK+
+    /// events are 36 bytes (timestamp-only track).
+    pub fn parse<R: Read>(reader: &mut R, version: u32) -> Result<Self> {
         let mut identifier = [0u8; 4];
         reader.read_exact(&mut identifier)?;
 
@@ -103,7 +104,11 @@ impl M2Event {
         let interp_type = reader.read_u16_le()?;
         let global_sequence = reader.read_i16_le()?;
 
-        let ranges = M2Array::parse(reader)?;
+        let ranges = if version < 264 {
+            M2Array::parse(reader)?
+        } else {
+            M2Array::new(0, 0)
+        };
         let times = M2Array::parse(reader)?;
 
         Ok(Self {
@@ -120,7 +125,7 @@ impl M2Event {
     }
 
     /// Write an event to a writer based on the M2 version
-    pub fn write<W: Write>(&self, writer: &mut W, _version: u32) -> Result<()> {
+    pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
         writer.write_all(&self.identifier)?;
         writer.write_u32_le(self.data)?;
         writer.write_i16_le(self.bone_index)?;
@@ -133,7 +138,9 @@ impl M2Event {
         writer.write_u16_le(self.interp_type)?;
         writer.write_i16_le(self.global_sequence)?;
 
-        self.ranges.write(writer)?;
+        if version < 264 {
+            self.ranges.write(writer)?;
+        }
         self.times.write(writer)?;
 
         Ok(())

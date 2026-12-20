@@ -65,6 +65,22 @@ fn validate_model_references(file: &WdlFile) -> Result<()> {
     // MWID contains offsets into MWMO chunk data, not indices
     // We don't need to validate them as indices
 
+    // MWID entries are byte offsets into the MWMO string block.
+    if let Some(mwmo) = file.chunks.iter().find(|c| c.magic == MWMO_MAGIC) {
+        for (i, &offset) in file.wmo_indices.iter().enumerate() {
+            if offset as usize >= mwmo.data.len() {
+                return Err(WdlError::ValidationError(format!(
+                    "MWID entry {i} offset {offset} is outside MWMO data ({} bytes)",
+                    mwmo.data.len()
+                )));
+            }
+        }
+    } else if !file.wmo_indices.is_empty() {
+        return Err(WdlError::ValidationError(
+            "MWID entries present without an MWMO chunk".to_string(),
+        ));
+    }
+
     // Validate that MODF references valid indices into the MWID array
     for placement in &file.wmo_placements {
         if (placement.wmo_id as usize) >= file.wmo_indices.len() {

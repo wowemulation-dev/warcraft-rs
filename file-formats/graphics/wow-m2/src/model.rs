@@ -13,7 +13,7 @@ use crate::chunks::color_animation::M2ColorAnimation;
 use crate::chunks::event::M2Event;
 use crate::chunks::infrastructure::{ChunkHeader, ChunkReader};
 use crate::chunks::light::M2Light;
-use crate::chunks::m2_track::{M2Track, M2TrackQuat, M2TrackVec3};
+use crate::chunks::m2_track::{M2CompQuat, M2Track, M2TrackQuat, M2TrackVec3};
 use crate::chunks::material::M2Material;
 use crate::chunks::particle_emitter::M2ParticleEmitter;
 use crate::chunks::ribbon_emitter::M2RibbonEmitter;
@@ -28,6 +28,7 @@ use crate::chunks::{
     TextureFileIds, WaterfallEffect,
 };
 use crate::common::{M2Array, M2Parse, read_array, read_raw_bytes};
+use crate::skin::{SkinFile, SkinSubmesh};
 use crate::error::{M2Error, Result};
 use crate::file_resolver::FileResolver;
 use crate::header::{M2_MAGIC_CHUNKED, M2_MAGIC_LEGACY, M2Header, M2ModelFlags};
@@ -162,14 +163,28 @@ pub enum ParticleTrackType {
     /// Emission speed animation
     #[default]
     EmissionSpeed,
+    /// Speed variation animation
+    SpeedVariation,
+    /// Vertical range animation
+    VerticalRange,
+    /// Horizontal range animation
+    HorizontalRange,
+    /// Gravity animation
+    Gravity,
+    /// Lifespan animation
+    Lifespan,
     /// Emission rate animation
     EmissionRate,
-    /// Emission area animation
+    /// Emission area width animation
     EmissionArea,
+    /// Emission area length animation
+    ZScale,
+    /// Emission enabled-in track
+    EnabledIn,
+    /// Emission rate animation (legacy)
+    EmissionRateLegacy,
     /// XY scale animation (C2Vector = 8 bytes)
     XYScale,
-    /// Z scale animation
-    ZScale,
     /// Color animation (M2Color = 12 bytes)
     Color,
     /// Transparency animation
@@ -180,15 +195,47 @@ pub enum ParticleTrackType {
     Intensity,
     /// Z source animation
     ZSource,
+    /// Spline path C3Vector array
+    SplinePoints,
+    /// WotLK color ramp timestamps (u16)
+    ColorRampTimestamps,
+    /// WotLK color ramp keys (C3Vector)
+    ColorRampKeys,
+    /// WotLK alpha ramp timestamps (u16)
+    AlphaRampTimestamps,
+    /// WotLK alpha ramp keys (u16)
+    AlphaRampKeys,
+    /// WotLK scale ramp timestamps (u16)
+    ScaleRampTimestamps,
+    /// WotLK scale ramp keys (C2Vector)
+    ScaleRampKeys,
+    /// WotLK head UV ramp timestamps (u16)
+    HeadUvRampTimestamps,
+    /// WotLK head UV ramp keys (u16)
+    HeadUvRampKeys,
+    /// WotLK tail UV ramp timestamps (u16)
+    TailUvRampTimestamps,
+    /// WotLK tail UV ramp keys (u16)
+    TailUvRampKeys,
 }
 
 impl ParticleTrackType {
     /// Returns the size in bytes of each value for this track type
     pub fn value_size(&self) -> usize {
         match self {
-            ParticleTrackType::XYScale => 8, // C2Vector
-            ParticleTrackType::Color => 12,  // M2Color (3 floats)
-            _ => 4,                          // f32
+            ParticleTrackType::XYScale | ParticleTrackType::ScaleRampKeys => 8, // C2Vector
+            ParticleTrackType::Color | ParticleTrackType::ColorRampKeys => 12,  // C3Vector
+            ParticleTrackType::ColorRampTimestamps
+            | ParticleTrackType::AlphaRampTimestamps
+            | ParticleTrackType::ScaleRampTimestamps
+            | ParticleTrackType::HeadUvRampTimestamps
+            | ParticleTrackType::TailUvRampTimestamps
+            | ParticleTrackType::AlphaRampKeys
+            | ParticleTrackType::HeadUvRampKeys
+            | ParticleTrackType::TailUvRampKeys => 2, // u16
+            ParticleTrackType::EnabledIn => 1,                                  // u8
+            ParticleTrackType::SplinePoints => 12,                              // C3Vector
+            _ => 4,                                                             // f32
         }
     }
 }
@@ -205,14 +252,20 @@ pub enum RibbonTrackType {
     HeightAbove,
     /// Height below center animation
     HeightBelow,
+    /// Flipbook texture slot animation (u16 = 2 bytes)
+    TextureSlot,
+    /// Visibility animation (u8 = 1 byte)
+    Visibility,
 }
 
 impl RibbonTrackType {
     /// Returns the size in bytes of each value for this track type
     pub fn value_size(&self) -> usize {
         match self {
-            RibbonTrackType::Color => 12, // M2Color (3 floats)
-            _ => 4,                       // f32
+            RibbonTrackType::Color => 12,      // M2Color (3 floats)
+            RibbonTrackType::TextureSlot => 2, // u16
+            RibbonTrackType::Visibility => 1,  // u8
+            _ => 4,                            // f32
         }
     }
 }
@@ -236,7 +289,11 @@ pub enum TextureTrackType {
 impl TextureTrackType {
     /// Returns the size in bytes of each value for this track type
     pub fn value_size(&self) -> usize {
-        4 // All texture animation tracks use f32
+        match self {
+            TextureTrackType::TranslationU | TextureTrackType::ScaleU => 12, // C3Vector
+            TextureTrackType::Rotation => 16,                                // C4Quaternion
+            _ => 4,
+        }
     }
 }
 
@@ -262,6 +319,10 @@ pub struct BoneAnimationRaw {
     pub original_values_offset: u32,
     /// Original file offset for ranges array (pre-WotLK only)
     pub original_ranges_offset: Option<u32>,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Raw embedded skin data for a single ModelView in pre-WotLK M2 files
@@ -319,6 +380,10 @@ pub struct ParticleAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Raw animation data for a single ribbon emitter track
@@ -344,6 +409,10 @@ pub struct RibbonAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Raw animation data for a single texture animation track
@@ -369,6 +438,10 @@ pub struct TextureAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Type of animation track within a color animation
@@ -414,6 +487,10 @@ pub struct ColorAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Type of animation track within a transparency animation
@@ -454,6 +531,10 @@ pub struct TransparencyAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Raw event track data for a single event
@@ -473,6 +554,10 @@ pub struct EventRaw {
     pub timestamps: Vec<u8>,
     /// Original file offset for timestamps array
     pub original_timestamps_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Type of animation track within an attachment
@@ -512,6 +597,10 @@ pub struct AttachmentAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Type of animation track for camera structures
@@ -524,6 +613,8 @@ pub enum CameraTrackType {
     TargetPosition,
     /// Roll animation (f32 = 4 bytes)
     Roll,
+    /// Field-of-view animation (f32 = 4 bytes, Cataclysm/MoP)
+    Fov,
 }
 
 impl CameraTrackType {
@@ -531,7 +622,7 @@ impl CameraTrackType {
     pub fn value_size(&self) -> usize {
         match self {
             CameraTrackType::Position | CameraTrackType::TargetPosition => 12, // C3Vector
-            CameraTrackType::Roll => 4,                                        // f32
+            CameraTrackType::Roll | CameraTrackType::Fov => 4,                 // f32
         }
     }
 }
@@ -559,6 +650,10 @@ pub struct CameraAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Type of animation track for light structures
@@ -567,8 +662,12 @@ pub enum LightTrackType {
     /// Ambient color animation (M2Color = 12 bytes: RGB as f32)
     #[default]
     AmbientColor,
+    /// Ambient intensity animation (f32 = 4 bytes)
+    AmbientIntensity,
     /// Diffuse color animation (M2Color = 12 bytes: RGB as f32)
     DiffuseColor,
+    /// Diffuse intensity animation (f32 = 4 bytes)
+    DiffuseIntensity,
     /// Attenuation start animation (f32 = 4 bytes)
     AttenuationStart,
     /// Attenuation end animation (f32 = 4 bytes)
@@ -582,7 +681,9 @@ impl LightTrackType {
     pub fn value_size(&self) -> usize {
         match self {
             LightTrackType::AmbientColor | LightTrackType::DiffuseColor => 12, // M2Color (3 f32s)
-            LightTrackType::AttenuationStart
+            LightTrackType::AmbientIntensity
+            | LightTrackType::DiffuseIntensity
+            | LightTrackType::AttenuationStart
             | LightTrackType::AttenuationEnd
             | LightTrackType::Visibility => 4, // f32
         }
@@ -612,6 +713,10 @@ pub struct LightAnimationRaw {
     pub original_timestamps_offset: u32,
     /// Original file offset for values array
     pub original_values_offset: u32,
+    /// Outer sequence count when WotLK+ nested track blobs are stored
+    pub nested_timestamps_outer_count: u32,
+    /// Outer sequence count for nested value blobs
+    pub nested_values_outer_count: u32,
 }
 
 /// Raw data for sections that are not fully parsed
@@ -719,6 +824,879 @@ pub fn parse_m2<R: Read + Seek>(reader: &mut R) -> Result<M2Format> {
     }
 }
 
+/// Reads a WotLK+ nested M2Array<M2Array<T>> into a self-contained blob:
+/// outer headers (8 bytes each) followed by inner data. Inner offsets are
+/// stored relative to the blob start and patched to absolute offsets on write.
+fn read_nested_track_raw<R: Read + Seek>(
+    reader: &mut R,
+    outer_count: u32,
+    outer_offset: u32,
+    element_size: usize,
+) -> Result<Vec<u8>> {
+    if outer_count == 0 || outer_offset == 0 {
+        return Ok(Vec::new());
+    }
+
+    reader.seek(SeekFrom::Start(outer_offset as u64))?;
+    let mut headers = Vec::with_capacity(outer_count as usize);
+    for _ in 0..outer_count {
+        let count = reader.read_u32_le()?;
+        let offset = reader.read_u32_le()?;
+        headers.push((count, offset));
+    }
+
+    let header_size = outer_count as usize * 8;
+    let mut blob = vec![0u8; header_size];
+    for (i, (count, offset)) in headers.into_iter().enumerate() {
+        let header_pos = i * 8;
+        if count == 0 || offset == 0 {
+            // Keep the header slot empty.
+            continue;
+        }
+        let relative_offset = blob.len() as u32;
+        blob[header_pos..header_pos + 4].copy_from_slice(&count.to_le_bytes());
+        blob[header_pos + 4..header_pos + 8].copy_from_slice(&relative_offset.to_le_bytes());
+        reader.seek(SeekFrom::Start(offset as u64))?;
+        let data_len = count as usize * element_size;
+        let start = blob.len();
+        blob.resize(start + data_len, 0);
+        reader.read_exact(&mut blob[start..])?;
+    }
+
+    Ok(blob)
+}
+
+/// Writes raw track bytes, patching relative nested-array inner offsets using
+/// the relocation map when `nested_outer_count` is non-zero.
+fn write_raw_track_bytes(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    original_offset: u32,
+    nested_outer_count: u32,
+    offset_map: &HashMap<u32, u32>,
+) {
+    if nested_outer_count == 0 || bytes.is_empty() {
+        out.extend_from_slice(bytes);
+        return;
+    }
+
+    let base = offset_map.get(&original_offset).copied().unwrap_or(0);
+    let mut patched = bytes.to_vec();
+    for i in 0..nested_outer_count as usize {
+        let off_pos = i * 8 + 4;
+        if off_pos + 4 > patched.len() {
+            break;
+        }
+        let rel = u32::from_le_bytes(patched[off_pos..off_pos + 4].try_into().unwrap());
+        if rel != 0 {
+            patched[off_pos..off_pos + 4].copy_from_slice(&(base.wrapping_add(rel)).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&patched);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuaternionTransform {
+    None,
+    FloatToCompressed,
+    CompressedToFloat,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConvertedTrackLayout {
+    ranges: Option<Vec<u8>>,
+    ranges_count: u32,
+    timestamps: Vec<u8>,
+    values: Vec<u8>,
+    timestamps_count: u32,
+    values_count: u32,
+    nested_timestamps_outer_count: u32,
+    nested_values_outer_count: u32,
+}
+
+fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u8> {
+    match transform {
+        QuaternionTransform::None => bytes.to_vec(),
+        QuaternionTransform::FloatToCompressed => {
+            let mut out = Vec::with_capacity((bytes.len() / 16) * 8);
+            let (chunks, _) = bytes.as_chunks::<16>();
+            for chunk in chunks {
+                let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+                let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+                let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+                let q = M2CompQuat::from_float_quaternion(x, y, z, w);
+                out.extend_from_slice(&q.x.wrapping_neg().to_le_bytes());
+                out.extend_from_slice(&q.y.to_le_bytes());
+                out.extend_from_slice(&q.z.to_le_bytes());
+                out.extend_from_slice(&q.w.to_le_bytes());
+            }
+            out
+        }
+        QuaternionTransform::CompressedToFloat => {
+            let mut out = Vec::with_capacity((bytes.len() / 8) * 16);
+            let (chunks, _) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                let raw_x = i16::from_le_bytes(chunk[0..2].try_into().unwrap());
+                let y = i16::from_le_bytes(chunk[2..4].try_into().unwrap());
+                let z = i16::from_le_bytes(chunk[4..6].try_into().unwrap());
+                let w = i16::from_le_bytes(chunk[6..8].try_into().unwrap());
+                let q = M2CompQuat {
+                    x: raw_x.wrapping_neg(),
+                    y,
+                    z,
+                    w,
+                };
+                let (fx, fy, fz, fw) = q.to_float_quaternion();
+                out.extend_from_slice(&fx.to_le_bytes());
+                out.extend_from_slice(&fy.to_le_bytes());
+                out.extend_from_slice(&fz.to_le_bytes());
+                out.extend_from_slice(&fw.to_le_bytes());
+            }
+            out
+        }
+    }
+}
+
+fn decode_nested_arrays(blob: &[u8], outer_count: u32, element_size: usize) -> Vec<Vec<u8>> {
+    let mut result = Vec::with_capacity(outer_count as usize);
+    if blob.is_empty() || outer_count == 0 {
+        return result;
+    }
+    for i in 0..outer_count as usize {
+        let header_pos = i * 8;
+        if header_pos + 8 > blob.len() {
+            result.push(Vec::new());
+            continue;
+        }
+        let count = u32::from_le_bytes(blob[header_pos..header_pos + 4].try_into().unwrap());
+        let offset =
+            u32::from_le_bytes(blob[header_pos + 4..header_pos + 8].try_into().unwrap()) as usize;
+        if count == 0 || offset == 0 {
+            result.push(Vec::new());
+            continue;
+        }
+        let len = count as usize * element_size;
+        if offset.checked_add(len).is_none_or(|end| end > blob.len()) {
+            result.push(Vec::new());
+            continue;
+        }
+        result.push(blob[offset..offset + len].to_vec());
+    }
+    result
+}
+
+fn encode_nested_arrays(arrays: &[Vec<u8>], element_size: usize) -> Vec<u8> {
+    let header_size = arrays.len() * 8;
+    let mut blob = vec![0u8; header_size];
+    if element_size == 0 {
+        return blob;
+    }
+    for (i, array) in arrays.iter().enumerate() {
+        let count = array.len() / element_size;
+        if count == 0 {
+            continue;
+        }
+        let len = count * element_size;
+        let rel_offset = blob.len() as u32;
+        blob[i * 8..i * 8 + 4].copy_from_slice(&(count as u32).to_le_bytes());
+        blob[i * 8 + 4..i * 8 + 8].copy_from_slice(&rel_offset.to_le_bytes());
+        blob.extend_from_slice(&array[..len]);
+    }
+    blob
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_track_layout(
+    source_version: u32,
+    target_version: u32,
+    num_sequences: u32,
+    num_global_sequences: u32,
+    global_sequence: i16,
+    source_value_size: usize,
+    target_value_size: usize,
+    quat_transform: QuaternionTransform,
+    source_ranges: &[u8],
+    source_timestamps: &[u8],
+    source_values: &[u8],
+    nested_ts_outer: u32,
+    nested_val_outer: u32,
+) -> ConvertedTrackLayout {
+    // Both pre-WotLK: only a value-format conversion (Vanilla quaternions)
+    // can be needed; keep the flat layout and ranges intact.
+    if source_version < 264 && target_version < 264 {
+        let values = transform_track_values(source_values, quat_transform);
+        let ranges_count = (source_ranges.len() / 8) as u32;
+        return ConvertedTrackLayout {
+            ranges: if source_ranges.is_empty() {
+                None
+            } else {
+                Some(source_ranges.to_vec())
+            },
+            ranges_count,
+            timestamps: source_timestamps.to_vec(),
+            values,
+            timestamps_count: (source_timestamps.len() / 4) as u32,
+            values_count: if target_value_size == 0 {
+                0
+            } else {
+                // Recompute after the conversion below.
+                0
+            },
+            nested_timestamps_outer_count: 0,
+            nested_values_outer_count: 0,
+        }
+        .with_value_count(target_value_size);
+    }
+
+    let is_global = global_sequence >= 0;
+    let seq_count = if is_global {
+        1usize
+    } else {
+        num_sequences as usize
+    };
+
+    let mut seq_timestamps: Vec<Vec<u8>>;
+    let mut seq_values: Vec<Vec<u8>>;
+
+    if source_version >= 264 {
+        let ts_lists = decode_nested_arrays(source_timestamps, nested_ts_outer, 4);
+        let val_lists =
+            decode_nested_arrays(source_values, nested_val_outer, source_value_size.max(1));
+        if is_global {
+            seq_timestamps = vec![ts_lists.into_iter().flatten().collect()];
+            seq_values = vec![val_lists.into_iter().flatten().collect()];
+        } else {
+            seq_timestamps = (0..seq_count)
+                .map(|i| ts_lists.get(i).cloned().unwrap_or_default())
+                .collect();
+            seq_values = (0..seq_count)
+                .map(|i| val_lists.get(i).cloned().unwrap_or_default())
+                .collect();
+        }
+    } else if is_global {
+        seq_timestamps = vec![source_timestamps.to_vec()];
+        seq_values = vec![source_values.to_vec()];
+    } else if source_ranges.is_empty() && !source_timestamps.is_empty() {
+        // A static pre-WotLK track has one timestamp/value and no ranges.
+        // WotLK+ represents it as the same single key for each sequence.
+        seq_timestamps = vec![source_timestamps.to_vec(); seq_count];
+        seq_values = vec![source_values.to_vec(); seq_count];
+    } else {
+        let pair_count = source_ranges.len() / 8;
+        let ts_count = source_timestamps.len() / 4;
+        let val_count = source_values
+            .len()
+            .checked_div(source_value_size)
+            .unwrap_or(0);
+        seq_timestamps = Vec::with_capacity(seq_count);
+        seq_values = Vec::with_capacity(seq_count);
+        for i in 0..seq_count {
+            if i < pair_count {
+                let start = u32::from_le_bytes(source_ranges[i * 8..i * 8 + 4].try_into().unwrap())
+                    as usize;
+                let end =
+                    u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
+                        as usize;
+                if start < end && end <= ts_count && end <= val_count && start <= val_count {
+                    seq_timestamps.push(source_timestamps[start * 4..end * 4].to_vec());
+                    seq_values.push(
+                        source_values[start * source_value_size..end * source_value_size].to_vec(),
+                    );
+                } else {
+                    seq_timestamps.push(Vec::new());
+                    seq_values.push(Vec::new());
+                }
+            } else {
+                seq_timestamps.push(Vec::new());
+                seq_values.push(Vec::new());
+            }
+        }
+    }
+
+    for values in &mut seq_values {
+        if quat_transform != QuaternionTransform::None {
+            *values = transform_track_values(values, quat_transform);
+        }
+    }
+
+    if target_version >= 264 {
+        let outer_count = if is_global {
+            1usize
+        } else {
+            num_sequences as usize
+        };
+        seq_timestamps.resize_with(outer_count, Vec::new);
+        seq_values.resize_with(outer_count, Vec::new);
+        let timestamps = encode_nested_arrays(&seq_timestamps, 4);
+        let values = encode_nested_arrays(&seq_values, target_value_size.max(1));
+        return ConvertedTrackLayout {
+            ranges: None,
+            ranges_count: 0,
+            timestamps,
+            values,
+            timestamps_count: outer_count as u32,
+            values_count: outer_count as u32,
+            nested_timestamps_outer_count: outer_count as u32,
+            nested_values_outer_count: outer_count as u32,
+        };
+    }
+
+    // Target is pre-WotLK: flatten all sequences and synthesize ranges.
+    let mut flat_timestamps = Vec::new();
+    let mut flat_values = Vec::new();
+    let mut range_pairs: Vec<(u32, u32)> = Vec::new();
+    for i in 0..seq_count {
+        let ts = &seq_timestamps[i];
+        let vals = &seq_values[i];
+        let ts_count = ts.len() / 4;
+        let val_count = vals
+            .len()
+            .checked_div(target_value_size)
+            .unwrap_or(ts_count);
+        if ts_count > 0 && ts_count == val_count {
+            let start = (flat_timestamps.len() / 4) as u32;
+            let end = start + ts_count as u32;
+            flat_timestamps.extend_from_slice(ts);
+            flat_values.extend_from_slice(vals);
+            range_pairs.push((start, end));
+        } else {
+            range_pairs.push((0, 0));
+        }
+    }
+
+    if !is_global {
+        // Real pre-WotLK tracks reserve one extra slot per global sequence.
+        range_pairs.resize(seq_count + num_global_sequences as usize, (0, 0));
+    }
+    let ranges = if is_global || range_pairs.is_empty() {
+        None
+    } else {
+        let mut bytes = Vec::with_capacity(range_pairs.len() * 8);
+        for (start, end) in &range_pairs {
+            bytes.extend_from_slice(&start.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+        }
+        Some(bytes)
+    };
+    let ranges_count = if is_global {
+        0
+    } else {
+        range_pairs.len() as u32
+    };
+    ConvertedTrackLayout {
+        ranges,
+        ranges_count,
+        timestamps_count: (flat_timestamps.len() / 4) as u32,
+        values_count: flat_values
+            .len()
+            .checked_div(target_value_size)
+            .unwrap_or(0) as u32,
+        timestamps: flat_timestamps,
+        values: flat_values,
+        nested_timestamps_outer_count: 0,
+        nested_values_outer_count: 0,
+    }
+}
+
+impl ConvertedTrackLayout {
+    fn with_value_count(mut self, target_value_size: usize) -> Self {
+        if target_value_size > 0 && self.values.len().is_multiple_of(target_value_size) {
+            self.values_count = (self.values.len() / target_value_size) as u32;
+        }
+        self
+    }
+}
+
+fn apply_animation_block_layout<T: M2Parse>(
+    block: &mut M2AnimationBlock<T>,
+    converted: &ConvertedTrackLayout,
+    source_version: u32,
+    target_version: u32,
+    ranges_key: Option<u32>,
+) {
+    if source_version >= 264 && target_version >= 264 {
+        return;
+    }
+    if source_version < 264 && target_version < 264 {
+        return;
+    }
+    if target_version >= 264 {
+        block.track.interpolation_ranges = M2Array::new(0, 0);
+        block.track.timestamps.count = converted.timestamps_count;
+        block.track.values.array.count = converted.values_count;
+    } else {
+        block.track.timestamps.count = converted.timestamps_count;
+        block.track.values.array.count = converted.values_count;
+        block.track.interpolation_ranges = if converted.ranges_count > 0 {
+            M2Array::new(converted.ranges_count, ranges_key.unwrap_or(0))
+        } else {
+            M2Array::new(0, 0)
+        };
+    }
+}
+
+fn apply_m2_track_layout<T>(
+    track: &mut M2Track<T>,
+    converted: &ConvertedTrackLayout,
+    source_version: u32,
+    target_version: u32,
+    ranges_key: Option<u32>,
+) {
+    if source_version >= 264 && target_version >= 264 {
+        return;
+    }
+    if source_version < 264 && target_version < 264 {
+        return;
+    }
+    if target_version >= 264 {
+        track.ranges = None;
+        track.timestamps.count = converted.timestamps_count;
+        track.values.count = converted.values_count;
+    } else {
+        track.timestamps.count = converted.timestamps_count;
+        track.values.count = converted.values_count;
+        track.ranges = if converted.ranges_count > 0 {
+            Some(M2Array::new(
+                converted.ranges_count,
+                ranges_key.unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConvertedEventLayout {
+    ranges: Option<Vec<u8>>,
+    ranges_count: u32,
+    timestamps: Vec<u8>,
+    timestamps_count: u32,
+    nested_outer: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_event_layout(
+    source_version: u32,
+    target_version: u32,
+    num_sequences: u32,
+    num_global_sequences: u32,
+    global_sequence: i16,
+    source_ranges: &[u8],
+    source_timestamps: &[u8],
+    nested_ts_outer: u32,
+) -> ConvertedEventLayout {
+    let is_global = global_sequence >= 0;
+    let seq_count = if is_global {
+        1usize
+    } else {
+        num_sequences as usize
+    };
+
+    let mut seqs: Vec<Vec<u8>>;
+    if source_version >= 264 {
+        let lists = decode_nested_arrays(source_timestamps, nested_ts_outer, 4);
+        if is_global {
+            seqs = vec![lists.into_iter().flatten().collect()];
+        } else {
+            seqs = (0..seq_count)
+                .map(|i| lists.get(i).cloned().unwrap_or_default())
+                .collect();
+        }
+    } else if is_global {
+        seqs = vec![source_timestamps.to_vec()];
+    } else if source_ranges.is_empty() && !source_timestamps.is_empty() {
+        seqs = vec![source_timestamps.to_vec(); seq_count];
+    } else {
+        let pair_count = source_ranges.len() / 8;
+        let ts_count = source_timestamps.len() / 4;
+        seqs = Vec::with_capacity(seq_count);
+        for i in 0..seq_count {
+            if i < pair_count {
+                let start = u32::from_le_bytes(source_ranges[i * 8..i * 8 + 4].try_into().unwrap())
+                    as usize;
+                let end =
+                    u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
+                        as usize;
+                if start < end && end <= ts_count {
+                    seqs.push(source_timestamps[start * 4..end * 4].to_vec());
+                } else {
+                    seqs.push(Vec::new());
+                }
+            } else {
+                seqs.push(Vec::new());
+            }
+        }
+    }
+
+    if target_version >= 264 {
+        let outer_count = if is_global {
+            1usize
+        } else {
+            num_sequences as usize
+        };
+        seqs.resize_with(outer_count, Vec::new);
+        return ConvertedEventLayout {
+            ranges: None,
+            ranges_count: 0,
+            timestamps: encode_nested_arrays(&seqs, 4),
+            timestamps_count: outer_count as u32,
+            nested_outer: outer_count as u32,
+        };
+    }
+
+    let mut flat = Vec::new();
+    let mut range_pairs = Vec::new();
+    for seq in &seqs {
+        let count = seq.len() / 4;
+        if count > 0 {
+            let start = (flat.len() / 4) as u32;
+            flat.extend_from_slice(seq);
+            range_pairs.push((start, start + count as u32));
+        } else {
+            range_pairs.push((0, 0));
+        }
+    }
+    if !is_global {
+        range_pairs.resize(seqs.len() + num_global_sequences as usize, (0, 0));
+    }
+    let ranges = if is_global || range_pairs.is_empty() {
+        None
+    } else {
+        let mut bytes = Vec::with_capacity(range_pairs.len() * 8);
+        for (start, end) in &range_pairs {
+            bytes.extend_from_slice(&start.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+        }
+        Some(bytes)
+    };
+    ConvertedEventLayout {
+        ranges,
+        ranges_count: if is_global {
+            0
+        } else {
+            range_pairs.len() as u32
+        },
+        timestamps_count: (flat.len() / 4) as u32,
+        timestamps: flat,
+        nested_outer: 0,
+    }
+}
+
+fn apply_event_layout(
+    event: &mut M2Event,
+    converted: &ConvertedEventLayout,
+    source_version: u32,
+    target_version: u32,
+    ranges_key: Option<u32>,
+) {
+    if source_version >= 264 && target_version >= 264 {
+        return;
+    }
+    if source_version < 264 && target_version < 264 {
+        return;
+    }
+    if target_version >= 264 {
+        event.ranges = M2Array::new(0, 0);
+        event.times.count = converted.timestamps_count;
+    } else {
+        event.times.count = converted.timestamps_count;
+        event.ranges = if converted.ranges_count > 0 {
+            M2Array::new(converted.ranges_count, ranges_key.unwrap_or(0))
+        } else {
+            M2Array::new(0, 0)
+        };
+    }
+}
+
+fn encode_u16_values(values: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn encode_f32_values(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn new_particle_array_raw(
+    emitter_index: usize,
+    track_type: ParticleTrackType,
+    key: u32,
+    values: Vec<u8>,
+) -> ParticleAnimationRaw {
+    ParticleAnimationRaw {
+        emitter_index,
+        track_type,
+        interpolation_ranges: Vec::new(),
+        timestamps: Vec::new(),
+        values,
+        original_ranges_offset: 0,
+        original_timestamps_offset: 0,
+        original_values_offset: key,
+        nested_timestamps_outer_count: 0,
+        nested_values_outer_count: 0,
+    }
+}
+
+fn is_particle_ramp_array(track_type: ParticleTrackType) -> bool {
+    use ParticleTrackType as P;
+    matches!(
+        track_type,
+        P::ColorRampTimestamps
+            | P::ColorRampKeys
+            | P::AlphaRampTimestamps
+            | P::AlphaRampKeys
+            | P::ScaleRampTimestamps
+            | P::ScaleRampKeys
+            | P::HeadUvRampTimestamps
+            | P::HeadUvRampKeys
+            | P::TailUvRampTimestamps
+            | P::TailUvRampKeys
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParticleRampArrays {
+    color_timestamps: Vec<u16>,
+    color_keys: Vec<f32>,
+    alpha_timestamps: Vec<u16>,
+    alpha_keys: Vec<f32>,
+    scale_timestamps: Vec<u16>,
+    scale_keys: Vec<f32>,
+    head_timestamps: Vec<u16>,
+    head_keys: Vec<f32>,
+    tail_timestamps: Vec<u16>,
+    tail_keys: Vec<f32>,
+}
+
+fn decode_u16_array(bytes: &[u8]) -> Vec<u16> {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    chunks
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn decode_f32_array(bytes: &[u8]) -> Vec<f32> {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn sample_ramp_component(
+    timestamps: &[u16],
+    keys: &[f32],
+    stride: usize,
+    component: usize,
+    t: u16,
+    default: f32,
+) -> f32 {
+    if stride == 0 || keys.len() < stride {
+        return default;
+    }
+    let key_count = keys.len() / stride;
+    let count = key_count.min(timestamps.len().max(key_count));
+    if count == 0 {
+        return default;
+    }
+    if key_count == 1 || timestamps.len() < 2 {
+        return keys[component];
+    }
+    let get_key = |i: usize| keys[i * stride + component];
+    let count = key_count.min(timestamps.len());
+    if t <= timestamps[0] {
+        return get_key(0);
+    }
+    if t >= timestamps[count - 1] {
+        return get_key(count - 1);
+    }
+    for i in 0..count - 1 {
+        let t0 = timestamps[i] as f32;
+        let t1 = timestamps[i + 1] as f32;
+        if t <= timestamps[i + 1] {
+            if t1 <= t0 {
+                return get_key(i + 1);
+            }
+            let ratio = (t as f32 - t0) / (t1 - t0);
+            let a = get_key(i);
+            let b = get_key(i + 1);
+            return a + (b - a) * ratio;
+        }
+    }
+    get_key(count - 1)
+}
+
+fn convert_particle_ramps_to_pre_wotlk(
+    emitter: &mut M2ParticleEmitter,
+    ramps: &ParticleRampArrays,
+) {
+    let mid_t = ramps
+        .color_timestamps
+        .get(1)
+        .copied()
+        .or_else(|| ramps.scale_timestamps.get(1).copied())
+        .or_else(|| ramps.alpha_timestamps.get(1).copied())
+        .unwrap_or(16384);
+    emitter.mid_point = if mid_t == 0 || mid_t == 32767 {
+        0.5
+    } else {
+        mid_t as f32 / 32767.0
+    };
+
+    let samples = [0u16, mid_t, 32767u16];
+    let has_color = !ramps.color_keys.is_empty();
+    let has_alpha = !ramps.alpha_keys.is_empty();
+    if has_color || has_alpha {
+        for (i, &t) in samples.iter().enumerate() {
+            let r = sample_ramp_component(&ramps.color_timestamps, &ramps.color_keys, 3, 0, t, 0.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let g = sample_ramp_component(&ramps.color_timestamps, &ramps.color_keys, 3, 1, t, 0.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let b = sample_ramp_component(&ramps.color_timestamps, &ramps.color_keys, 3, 2, t, 0.0)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let alpha = if has_alpha {
+                sample_ramp_component(&ramps.alpha_timestamps, &ramps.alpha_keys, 1, 0, t, 32767.0)
+                    .clamp(0.0, 32767.0)
+                    / 32767.0
+                    * 255.0
+            } else {
+                255.0
+            }
+            .round() as u8;
+            emitter.color_values[i] = [b, g, r, alpha];
+        }
+    }
+    if !ramps.scale_keys.is_empty() {
+        for (i, &t) in samples.iter().enumerate() {
+            emitter.scale_values[i] =
+                sample_ramp_component(&ramps.scale_timestamps, &ramps.scale_keys, 2, 0, t, 1.0);
+        }
+    }
+    if ramps.head_keys.len() >= 4 && !ramps.head_timestamps.is_empty() {
+        emitter.lifespan_uv_anim = [
+            ramps.head_keys[0].clamp(0.0, u16::MAX as f32) as u16,
+            ramps.head_keys[1].clamp(0.0, u16::MAX as f32) as u16,
+            1,
+        ];
+        emitter.decay_uv_anim = [
+            ramps.head_keys[2].clamp(0.0, u16::MAX as f32) as u16,
+            ramps.head_keys[3].clamp(0.0, u16::MAX as f32) as u16,
+            1,
+        ];
+    }
+    if ramps.tail_keys.len() >= 4 && !ramps.tail_timestamps.is_empty() {
+        emitter.tail_uv_anim = [ramps.tail_keys[0] as i16, ramps.tail_keys[1] as i16];
+        emitter.tail_decay_uv_anim = [ramps.tail_keys[2] as i16, ramps.tail_keys[3] as i16];
+    }
+    emitter.base_spin = if emitter.spin_speed.abs() > f32::EPSILON {
+        emitter.spin_speed
+    } else {
+        emitter.base_spin
+    };
+    emitter.base_spin_variation = 0.0;
+    emitter.spin_speed = 0.0;
+    emitter.spin_speed_variation = 0.0;
+    // Ramp arrays are not part of pre-WotLK particle records.
+    emitter.color_ramp_timestamps = M2Array::new(0, 0);
+    emitter.color_ramp_keys = M2Array::new(0, 0);
+    emitter.alpha_ramp_timestamps = M2Array::new(0, 0);
+    emitter.alpha_ramp_keys = M2Array::new(0, 0);
+    emitter.scale_ramp_timestamps = M2Array::new(0, 0);
+    emitter.scale_ramp_keys = M2Array::new(0, 0);
+    emitter.head_uv_ramp_timestamps = M2Array::new(0, 0);
+    emitter.head_uv_ramp_keys = M2Array::new(0, 0);
+    emitter.tail_uv_ramp_timestamps = M2Array::new(0, 0);
+    emitter.tail_uv_ramp_keys = M2Array::new(0, 0);
+}
+
+struct CollectedBlockRaw {
+    interpolation_ranges: Vec<u8>,
+    timestamps: Vec<u8>,
+    values: Vec<u8>,
+    original_ranges_offset: u32,
+    original_timestamps_offset: u32,
+    original_values_offset: u32,
+    nested_timestamps_outer_count: u32,
+    nested_values_outer_count: u32,
+}
+
+fn collect_animation_block_raw<R: Read + Seek, T: M2Parse>(
+    reader: &mut R,
+    block: &M2AnimationBlock<T>,
+    version: u32,
+    value_size: usize,
+) -> Result<Option<CollectedBlockRaw>> {
+    let track = &block.track;
+
+    if track.timestamps.is_empty() && track.values.array.is_empty() {
+        return Ok(None);
+    }
+
+    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
+        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
+    } else {
+        Vec::new()
+    };
+
+    let (timestamps, nested_timestamps_outer_count) = if !track.timestamps.is_empty() {
+        if version >= 264 {
+            (
+                read_nested_track_raw(reader, track.timestamps.count, track.timestamps.offset, 4)?,
+                track.timestamps.count,
+            )
+        } else {
+            (read_raw_bytes(reader, &track.timestamps.convert(), 4)?, 0)
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let (values, nested_values_outer_count) = if !track.values.array.is_empty() {
+        if version >= 264 {
+            (
+                read_nested_track_raw(
+                    reader,
+                    track.values.array.count,
+                    track.values.array.offset,
+                    value_size,
+                )?,
+                track.values.array.count,
+            )
+        } else {
+            (
+                read_raw_bytes(reader, &track.values.array.convert(), value_size)?,
+                0,
+            )
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+
+    Ok(Some(CollectedBlockRaw {
+        interpolation_ranges,
+        timestamps,
+        values,
+        original_ranges_offset: track.interpolation_ranges.offset,
+        original_timestamps_offset: track.timestamps.offset,
+        original_values_offset: track.values.array.offset,
+        nested_timestamps_outer_count,
+        nested_values_outer_count,
+    }))
+}
+
 /// Collects raw animation keyframe data for a single M2Track
 ///
 /// Returns None if the track has no data, otherwise returns BoneAnimationRaw
@@ -736,19 +1714,32 @@ fn collect_track_data<R: Read + Seek, T>(
         return Ok(None);
     }
 
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values
-    let values = if !track.values.is_empty() {
-        read_raw_bytes(reader, &track.values.convert(), value_element_size)?
-    } else {
-        Vec::new()
-    };
+    let (timestamps, values, nested_timestamps_outer_count, nested_values_outer_count) =
+        if version >= 264 {
+            (
+                read_nested_track_raw(reader, track.timestamps.count, track.timestamps.offset, 4)?,
+                read_nested_track_raw(
+                    reader,
+                    track.values.count,
+                    track.values.offset,
+                    value_element_size,
+                )?,
+                track.timestamps.count,
+                track.values.count,
+            )
+        } else {
+            let timestamps = if !track.timestamps.is_empty() {
+                read_raw_bytes(reader, &track.timestamps.convert(), 4)?
+            } else {
+                Vec::new()
+            };
+            let values = if !track.values.is_empty() {
+                read_raw_bytes(reader, &track.values.convert(), value_element_size)?
+            } else {
+                Vec::new()
+            };
+            (timestamps, values, 0, 0)
+        };
 
     // Read ranges for pre-WotLK (8 bytes per range: start u32 + end u32)
     let (ranges, original_ranges_offset) = if version < 264 {
@@ -777,6 +1768,8 @@ fn collect_track_data<R: Read + Seek, T>(
         original_timestamps_offset: track.timestamps.offset,
         original_values_offset: track.values.offset,
         original_ranges_offset,
+        nested_timestamps_outer_count,
+        nested_values_outer_count,
     }))
 }
 
@@ -804,12 +1797,13 @@ fn collect_bone_animation_data<R: Read + Seek>(
             animation_data.push(data);
         }
 
-        // Collect rotation track (M2CompQuat = 8 bytes per value)
+        // Collect rotation track (vanilla stores raw C4Quaternion, TBC+ M2CompQuat)
+        let rotation_value_size = if version < 260 { 16 } else { 8 };
         if let Some(data) = collect_track_data(
             reader,
             &bone.rotation,
             version,
-            8,
+            rotation_value_size,
             bone_idx,
             TrackType::Rotation,
         )? {
@@ -922,16 +1916,46 @@ fn relocate_particle_animation_offsets(
         }
     }
 
+    fn relocate_array<T>(array: &mut M2Array<T>, offset_map: &HashMap<u32, u32>) {
+        if array.is_empty() {
+            return;
+        }
+        if let Some(&new_offset) = offset_map.get(&array.offset) {
+            array.offset = new_offset;
+        } else {
+            array.count = 0;
+            array.offset = 0;
+        }
+    }
+
     relocate_or_zero_animation_block(&mut emitter.emission_speed_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.speed_variation_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.vertical_range_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.horizontal_range_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.gravity_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.lifespan_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.emission_rate_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.emission_area_animation, offset_map);
-    relocate_or_zero_animation_block(&mut emitter.xy_scale_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.z_scale_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.z_source_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.enabled_in_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.xy_scale_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.color_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.transparency_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.size_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.intensity_animation, offset_map);
-    relocate_or_zero_animation_block(&mut emitter.z_source_animation, offset_map);
+
+    relocate_array(&mut emitter.spline_points, offset_map);
+    relocate_array(&mut emitter.color_ramp_timestamps, offset_map);
+    relocate_array(&mut emitter.color_ramp_keys, offset_map);
+    relocate_array(&mut emitter.alpha_ramp_timestamps, offset_map);
+    relocate_array(&mut emitter.alpha_ramp_keys, offset_map);
+    relocate_array(&mut emitter.scale_ramp_timestamps, offset_map);
+    relocate_array(&mut emitter.scale_ramp_keys, offset_map);
+    relocate_array(&mut emitter.head_uv_ramp_timestamps, offset_map);
+    relocate_array(&mut emitter.head_uv_ramp_keys, offset_map);
+    relocate_array(&mut emitter.tail_uv_ramp_timestamps, offset_map);
+    relocate_array(&mut emitter.tail_uv_ramp_keys, offset_map);
 }
 
 /// Updates M2AnimationBlock offsets in a ribbon emitter using the relocation map
@@ -986,6 +2010,8 @@ fn relocate_ribbon_animation_offsets(
     relocate_or_zero_animation_block(&mut emitter.alpha_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.height_above_animation, offset_map);
     relocate_or_zero_animation_block(&mut emitter.height_below_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.texture_slot_animation, offset_map);
+    relocate_or_zero_animation_block(&mut emitter.visibility_animation, offset_map);
 }
 
 /// Relocates texture animation offsets in a texture animation to new positions
@@ -1033,11 +2059,9 @@ fn relocate_texture_animation_offsets(
         }
     }
 
-    relocate_or_zero_animation_block(&mut animation.translation_u, offset_map);
-    relocate_or_zero_animation_block(&mut animation.translation_v, offset_map);
+    relocate_or_zero_animation_block(&mut animation.translation, offset_map);
     relocate_or_zero_animation_block(&mut animation.rotation, offset_map);
-    relocate_or_zero_animation_block(&mut animation.scale_u, offset_map);
-    relocate_or_zero_animation_block(&mut animation.scale_v, offset_map);
+    relocate_or_zero_animation_block(&mut animation.scaling, offset_map);
 }
 
 /// Relocates color animation offsets in a color animation to new positions
@@ -1257,6 +2281,9 @@ fn relocate_camera_animation_offsets(camera: &mut M2Camera, offset_map: &HashMap
     relocate_or_zero_animation_block(&mut camera.position_animation, offset_map);
     relocate_or_zero_animation_block(&mut camera.target_position_animation, offset_map);
     relocate_or_zero_animation_block(&mut camera.roll_animation, offset_map);
+    if let Some(fov) = &mut camera.fov_animation {
+        relocate_or_zero_animation_block(fov, offset_map);
+    }
 }
 
 /// Relocates light animation offsets to new positions
@@ -1305,7 +2332,9 @@ fn relocate_light_animation_offsets(light: &mut M2Light, offset_map: &HashMap<u3
     }
 
     relocate_or_zero_animation_block(&mut light.ambient_color_animation, offset_map);
+    relocate_or_zero_animation_block(&mut light.ambient_intensity_animation, offset_map);
     relocate_or_zero_animation_block(&mut light.diffuse_color_animation, offset_map);
+    relocate_or_zero_animation_block(&mut light.diffuse_intensity_animation, offset_map);
     relocate_or_zero_animation_block(&mut light.attenuation_start_animation, offset_map);
     relocate_or_zero_animation_block(&mut light.attenuation_end_animation, offset_map);
     relocate_or_zero_animation_block(&mut light.visibility_animation, offset_map);
@@ -1320,48 +2349,50 @@ fn collect_particle_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     emitter_index: usize,
     track_type: ParticleTrackType,
+    version: u32,
 ) -> Result<Option<ParticleAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (size depends on track type)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(ParticleAnimationRaw {
         emitter_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
+    }))
+}
+
+/// Collects raw bytes for an M2Array field (used by WotLK+ FBlock ramps and
+/// particle spline arrays that are not M2AnimationBlock tracks).
+fn collect_particle_raw_array<R: Read + Seek, T>(
+    reader: &mut R,
+    array: &M2Array<T>,
+    emitter_index: usize,
+    track_type: ParticleTrackType,
+) -> Result<Option<ParticleAnimationRaw>> {
+    if array.is_empty() || array.offset == 0 {
+        return Ok(None);
+    }
+    let bytes = read_raw_bytes(reader, &array.convert(), track_type.value_size())?;
+    Ok(Some(ParticleAnimationRaw {
+        emitter_index,
+        track_type,
+        interpolation_ranges: Vec::new(),
+        timestamps: Vec::new(),
+        values: bytes,
+        original_ranges_offset: 0,
+        original_timestamps_offset: 0,
+        original_values_offset: array.offset,
+        nested_timestamps_outer_count: 0,
+        nested_values_outer_count: 0,
     }))
 }
 
@@ -1372,109 +2403,80 @@ fn collect_particle_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_particle_animation_data<R: Read + Seek>(
     reader: &mut R,
     emitters: &[M2ParticleEmitter],
+    version: u32,
 ) -> Result<Vec<ParticleAnimationRaw>> {
     let mut animation_data = Vec::new();
 
     for (emitter_idx, emitter) in emitters.iter().enumerate() {
-        // Collect emission speed track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.emission_speed_animation,
-            emitter_idx,
-            ParticleTrackType::EmissionSpeed,
-        )? {
-            animation_data.push(data);
+        macro_rules! collect_track {
+            ($field:ident, $kind:expr) => {
+                if let Some(data) = collect_particle_track_data(
+                    reader,
+                    &emitter.$field,
+                    emitter_idx,
+                    $kind,
+                    version,
+                )? {
+                    animation_data.push(data);
+                }
+            };
+        }
+        macro_rules! collect_array {
+            ($field:ident, $kind:expr) => {
+                if let Some(data) =
+                    collect_particle_raw_array(reader, &emitter.$field, emitter_idx, $kind)?
+                {
+                    animation_data.push(data);
+                }
+            };
         }
 
-        // Collect emission rate track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.emission_rate_animation,
-            emitter_idx,
-            ParticleTrackType::EmissionRate,
-        )? {
-            animation_data.push(data);
-        }
+        collect_track!(emission_speed_animation, ParticleTrackType::EmissionSpeed);
+        collect_track!(speed_variation_animation, ParticleTrackType::SpeedVariation);
+        collect_track!(vertical_range_animation, ParticleTrackType::VerticalRange);
+        collect_track!(
+            horizontal_range_animation,
+            ParticleTrackType::HorizontalRange
+        );
+        collect_track!(gravity_animation, ParticleTrackType::Gravity);
+        collect_track!(lifespan_animation, ParticleTrackType::Lifespan);
+        collect_track!(emission_rate_animation, ParticleTrackType::EmissionRate);
+        collect_track!(emission_area_animation, ParticleTrackType::EmissionArea);
+        collect_track!(z_scale_animation, ParticleTrackType::ZScale);
+        collect_track!(z_source_animation, ParticleTrackType::ZSource);
+        collect_track!(enabled_in_animation, ParticleTrackType::EnabledIn);
+        collect_track!(xy_scale_animation, ParticleTrackType::XYScale);
+        collect_track!(color_animation, ParticleTrackType::Color);
+        collect_track!(transparency_animation, ParticleTrackType::Transparency);
+        collect_track!(size_animation, ParticleTrackType::Size);
+        collect_track!(intensity_animation, ParticleTrackType::Intensity);
 
-        // Collect emission area track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.emission_area_animation,
-            emitter_idx,
-            ParticleTrackType::EmissionArea,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect XY scale track (C2Vector = 8 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.xy_scale_animation,
-            emitter_idx,
-            ParticleTrackType::XYScale,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect Z scale track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.z_scale_animation,
-            emitter_idx,
-            ParticleTrackType::ZScale,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect color track (M2Color = 12 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.color_animation,
-            emitter_idx,
-            ParticleTrackType::Color,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect transparency track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.transparency_animation,
-            emitter_idx,
-            ParticleTrackType::Transparency,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect size track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.size_animation,
-            emitter_idx,
-            ParticleTrackType::Size,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect intensity track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.intensity_animation,
-            emitter_idx,
-            ParticleTrackType::Intensity,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect Z source track (f32 = 4 bytes)
-        if let Some(data) = collect_particle_track_data(
-            reader,
-            &emitter.z_source_animation,
-            emitter_idx,
-            ParticleTrackType::ZSource,
-        )? {
-            animation_data.push(data);
-        }
+        collect_array!(spline_points, ParticleTrackType::SplinePoints);
+        collect_array!(
+            color_ramp_timestamps,
+            ParticleTrackType::ColorRampTimestamps
+        );
+        collect_array!(color_ramp_keys, ParticleTrackType::ColorRampKeys);
+        collect_array!(
+            alpha_ramp_timestamps,
+            ParticleTrackType::AlphaRampTimestamps
+        );
+        collect_array!(alpha_ramp_keys, ParticleTrackType::AlphaRampKeys);
+        collect_array!(
+            scale_ramp_timestamps,
+            ParticleTrackType::ScaleRampTimestamps
+        );
+        collect_array!(scale_ramp_keys, ParticleTrackType::ScaleRampKeys);
+        collect_array!(
+            head_uv_ramp_timestamps,
+            ParticleTrackType::HeadUvRampTimestamps
+        );
+        collect_array!(head_uv_ramp_keys, ParticleTrackType::HeadUvRampKeys);
+        collect_array!(
+            tail_uv_ramp_timestamps,
+            ParticleTrackType::TailUvRampTimestamps
+        );
+        collect_array!(tail_uv_ramp_keys, ParticleTrackType::TailUvRampKeys);
     }
 
     Ok(animation_data)
@@ -1489,48 +2491,24 @@ fn collect_ribbon_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     emitter_index: usize,
     track_type: RibbonTrackType,
+    version: u32,
 ) -> Result<Option<RibbonAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (size depends on track type)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(RibbonAnimationRaw {
         emitter_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -1541,6 +2519,7 @@ fn collect_ribbon_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_ribbon_animation_data<R: Read + Seek>(
     reader: &mut R,
     emitters: &[M2RibbonEmitter],
+    version: u32,
 ) -> Result<Vec<RibbonAnimationRaw>> {
     let mut animation_data = Vec::new();
 
@@ -1551,6 +2530,7 @@ fn collect_ribbon_animation_data<R: Read + Seek>(
             &emitter.color_animation,
             emitter_idx,
             RibbonTrackType::Color,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -1561,6 +2541,7 @@ fn collect_ribbon_animation_data<R: Read + Seek>(
             &emitter.alpha_animation,
             emitter_idx,
             RibbonTrackType::Alpha,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -1571,6 +2552,7 @@ fn collect_ribbon_animation_data<R: Read + Seek>(
             &emitter.height_above_animation,
             emitter_idx,
             RibbonTrackType::HeightAbove,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -1581,6 +2563,29 @@ fn collect_ribbon_animation_data<R: Read + Seek>(
             &emitter.height_below_animation,
             emitter_idx,
             RibbonTrackType::HeightBelow,
+            version,
+        )? {
+            animation_data.push(data);
+        }
+
+        // Collect texture slot track (u16 = 2 bytes)
+        if let Some(data) = collect_ribbon_track_data(
+            reader,
+            &emitter.texture_slot_animation,
+            emitter_idx,
+            RibbonTrackType::TextureSlot,
+            version,
+        )? {
+            animation_data.push(data);
+        }
+
+        // Collect visibility track (u8 = 1 byte)
+        if let Some(data) = collect_ribbon_track_data(
+            reader,
+            &emitter.visibility_animation,
+            emitter_idx,
+            RibbonTrackType::Visibility,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -1595,48 +2600,24 @@ fn collect_texture_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     animation_index: usize,
     track_type: TextureTrackType,
+    version: u32,
 ) -> Result<Option<TextureAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (4 bytes per f32 value)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(TextureAnimationRaw {
         animation_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -1647,51 +2628,41 @@ fn collect_texture_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_texture_animation_data<R: Read + Seek>(
     reader: &mut R,
     animations: &[M2TextureAnimation],
+    version: u32,
 ) -> Result<Vec<TextureAnimationRaw>> {
     let mut animation_data = Vec::new();
 
     for (anim_idx, anim) in animations.iter().enumerate() {
-        // Collect translation_u track (f32 = 4 bytes)
+        // Collect translation track (C3Vector = 12 bytes)
         if let Some(data) = collect_texture_track_data(
             reader,
-            &anim.translation_u,
+            &anim.translation,
             anim_idx,
             TextureTrackType::TranslationU,
+            version,
         )? {
             animation_data.push(data);
         }
 
-        // Collect translation_v track (f32 = 4 bytes)
-        if let Some(data) = collect_texture_track_data(
-            reader,
-            &anim.translation_v,
-            anim_idx,
-            TextureTrackType::TranslationV,
-        )? {
-            animation_data.push(data);
-        }
-
-        // Collect rotation track (f32 = 4 bytes)
+        // Collect rotation track (C4Quaternion = 16 bytes)
         if let Some(data) = collect_texture_track_data(
             reader,
             &anim.rotation,
             anim_idx,
             TextureTrackType::Rotation,
+            version,
         )? {
             animation_data.push(data);
         }
 
-        // Collect scale_u track (f32 = 4 bytes)
-        if let Some(data) =
-            collect_texture_track_data(reader, &anim.scale_u, anim_idx, TextureTrackType::ScaleU)?
-        {
-            animation_data.push(data);
-        }
-
-        // Collect scale_v track (f32 = 4 bytes)
-        if let Some(data) =
-            collect_texture_track_data(reader, &anim.scale_v, anim_idx, TextureTrackType::ScaleV)?
-        {
+        // Collect scaling track (C3Vector = 12 bytes)
+        if let Some(data) = collect_texture_track_data(
+            reader,
+            &anim.scaling,
+            anim_idx,
+            TextureTrackType::ScaleU,
+            version,
+        )? {
             animation_data.push(data);
         }
     }
@@ -1705,48 +2676,24 @@ fn collect_color_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     animation_index: usize,
     track_type: ColorTrackType,
+    version: u32,
 ) -> Result<Option<ColorAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (size depends on track type)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(ColorAnimationRaw {
         animation_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -1757,21 +2704,30 @@ fn collect_color_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_color_animation_data<R: Read + Seek>(
     reader: &mut R,
     animations: &[M2ColorAnimation],
+    version: u32,
 ) -> Result<Vec<ColorAnimationRaw>> {
     let mut animation_data = Vec::new();
 
     for (anim_idx, anim) in animations.iter().enumerate() {
         // Collect color track (M2Color = 12 bytes)
-        if let Some(data) =
-            collect_color_track_data(reader, &anim.color, anim_idx, ColorTrackType::Color)?
-        {
+        if let Some(data) = collect_color_track_data(
+            reader,
+            &anim.color,
+            anim_idx,
+            ColorTrackType::Color,
+            version,
+        )? {
             animation_data.push(data);
         }
 
         // Collect alpha track (u16 = 2 bytes)
-        if let Some(data) =
-            collect_color_track_data(reader, &anim.alpha, anim_idx, ColorTrackType::Alpha)?
-        {
+        if let Some(data) = collect_color_track_data(
+            reader,
+            &anim.alpha,
+            anim_idx,
+            ColorTrackType::Alpha,
+            version,
+        )? {
             animation_data.push(data);
         }
     }
@@ -1785,48 +2741,24 @@ fn collect_transparency_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     animation_index: usize,
     track_type: TransparencyTrackType,
+    version: u32,
 ) -> Result<Option<TransparencyAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (f32 = 4 bytes per alpha value)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(TransparencyAnimationRaw {
         animation_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -1837,6 +2769,7 @@ fn collect_transparency_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_transparency_animation_data<R: Read + Seek>(
     reader: &mut R,
     animations: &[M2TransparencyAnimation],
+    version: u32,
 ) -> Result<Vec<TransparencyAnimationRaw>> {
     let mut animation_data = Vec::new();
 
@@ -1847,6 +2780,7 @@ fn collect_transparency_animation_data<R: Read + Seek>(
             &anim.alpha,
             anim_idx,
             TransparencyTrackType::Alpha,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -1859,7 +2793,11 @@ fn collect_transparency_animation_data<R: Read + Seek>(
 ///
 /// Events have two M2Arrays: ranges (per-animation timing) and times (timestamps).
 /// This is different from M2AnimationBlock - events are simpler trigger points.
-fn collect_event_data<R: Read + Seek>(reader: &mut R, events: &[M2Event]) -> Result<Vec<EventRaw>> {
+fn collect_event_data<R: Read + Seek>(
+    reader: &mut R,
+    events: &[M2Event],
+    version: u32,
+) -> Result<Vec<EventRaw>> {
     let mut event_data = Vec::new();
 
     for (event_idx, event) in events.iter().enumerate() {
@@ -1875,11 +2813,16 @@ fn collect_event_data<R: Read + Seek>(reader: &mut R, events: &[M2Event]) -> Res
             Vec::new()
         };
 
-        // Read timestamps (4 bytes per u32 timestamp)
-        let timestamps = if event.times.count > 0 {
-            read_raw_bytes(reader, &event.times.convert(), 4)?
+        // WotLK+ event timestamps are nested per-sequence arrays.
+        let (timestamps, nested_timestamps_outer_count) = if version >= 264 {
+            (
+                read_nested_track_raw(reader, event.times.count, event.times.offset, 4)?,
+                event.times.count,
+            )
+        } else if event.times.count > 0 {
+            (read_raw_bytes(reader, &event.times.convert(), 4)?, 0)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
 
         event_data.push(EventRaw {
@@ -1888,6 +2831,8 @@ fn collect_event_data<R: Read + Seek>(reader: &mut R, events: &[M2Event]) -> Res
             original_ranges_offset: event.ranges.offset,
             timestamps,
             original_timestamps_offset: event.times.offset,
+            nested_timestamps_outer_count,
+            nested_values_outer_count: 0,
         });
     }
 
@@ -1900,48 +2845,24 @@ fn collect_attachment_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     attachment_index: usize,
     track_type: AttachmentTrackType,
+    version: u32,
 ) -> Result<Option<AttachmentAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (size depends on track type)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(AttachmentAnimationRaw {
         attachment_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -1952,6 +2873,7 @@ fn collect_attachment_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_attachment_animation_data<R: Read + Seek>(
     reader: &mut R,
     attachments: &[M2Attachment],
+    version: u32,
 ) -> Result<Vec<AttachmentAnimationRaw>> {
     let mut animation_data = Vec::new();
 
@@ -1962,6 +2884,7 @@ fn collect_attachment_animation_data<R: Read + Seek>(
             &attachment.scale_animation,
             attach_idx,
             AttachmentTrackType::Scale,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -1976,48 +2899,24 @@ fn collect_camera_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     camera_index: usize,
     track_type: CameraTrackType,
+    version: u32,
 ) -> Result<Option<CameraAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (size depends on track type)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(CameraAnimationRaw {
         camera_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -2028,6 +2927,7 @@ fn collect_camera_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_camera_animation_data<R: Read + Seek>(
     reader: &mut R,
     cameras: &[M2Camera],
+    version: u32,
 ) -> Result<Vec<CameraAnimationRaw>> {
     let mut animation_data = Vec::new();
 
@@ -2038,6 +2938,7 @@ fn collect_camera_animation_data<R: Read + Seek>(
             &camera.position_animation,
             camera_idx,
             CameraTrackType::Position,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -2048,6 +2949,7 @@ fn collect_camera_animation_data<R: Read + Seek>(
             &camera.target_position_animation,
             camera_idx,
             CameraTrackType::TargetPosition,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -2058,7 +2960,16 @@ fn collect_camera_animation_data<R: Read + Seek>(
             &camera.roll_animation,
             camera_idx,
             CameraTrackType::Roll,
+            version,
         )? {
+            animation_data.push(data);
+        }
+
+        // Cata/MoP add a fourth field-of-view track.
+        if let Some(fov) = &camera.fov_animation
+            && let Some(data) =
+                collect_camera_track_data(reader, fov, camera_idx, CameraTrackType::Fov, version)?
+        {
             animation_data.push(data);
         }
     }
@@ -2072,48 +2983,24 @@ fn collect_light_track_data<R: Read + Seek, T: M2Parse>(
     block: &M2AnimationBlock<T>,
     light_index: usize,
     track_type: LightTrackType,
+    version: u32,
 ) -> Result<Option<LightAnimationRaw>> {
-    let track = &block.track;
-
-    // Skip empty tracks
-    if track.timestamps.is_empty() && track.values.array.is_empty() {
+    let Some(raw) = collect_animation_block_raw(reader, block, version, track_type.value_size())?
+    else {
         return Ok(None);
-    }
-
-    // Read interpolation ranges (8 bytes per range: start u32 + end u32)
-    let interpolation_ranges = if !track.interpolation_ranges.is_empty() {
-        read_raw_bytes(reader, &track.interpolation_ranges.convert(), 8)?
-    } else {
-        Vec::new()
-    };
-
-    // Read timestamps (4 bytes per timestamp)
-    let timestamps = if !track.timestamps.is_empty() {
-        read_raw_bytes(reader, &track.timestamps.convert(), 4)?
-    } else {
-        Vec::new()
-    };
-
-    // Read values (size depends on track type)
-    let values = if !track.values.array.is_empty() {
-        read_raw_bytes(
-            reader,
-            &track.values.array.convert(),
-            track_type.value_size(),
-        )?
-    } else {
-        Vec::new()
     };
 
     Ok(Some(LightAnimationRaw {
         light_index,
         track_type,
-        interpolation_ranges,
-        timestamps,
-        values,
-        original_ranges_offset: track.interpolation_ranges.offset,
-        original_timestamps_offset: track.timestamps.offset,
-        original_values_offset: track.values.array.offset,
+        interpolation_ranges: raw.interpolation_ranges,
+        timestamps: raw.timestamps,
+        values: raw.values,
+        original_ranges_offset: raw.original_ranges_offset,
+        original_timestamps_offset: raw.original_timestamps_offset,
+        original_values_offset: raw.original_values_offset,
+        nested_timestamps_outer_count: raw.nested_timestamps_outer_count,
+        nested_values_outer_count: raw.nested_values_outer_count,
     }))
 }
 
@@ -2124,6 +3011,7 @@ fn collect_light_track_data<R: Read + Seek, T: M2Parse>(
 fn collect_light_animation_data<R: Read + Seek>(
     reader: &mut R,
     lights: &[M2Light],
+    version: u32,
 ) -> Result<Vec<LightAnimationRaw>> {
     let mut animation_data = Vec::new();
 
@@ -2134,6 +3022,17 @@ fn collect_light_animation_data<R: Read + Seek>(
             &light.ambient_color_animation,
             light_idx,
             LightTrackType::AmbientColor,
+            version,
+        )? {
+            animation_data.push(data);
+        }
+
+        if let Some(data) = collect_light_track_data(
+            reader,
+            &light.ambient_intensity_animation,
+            light_idx,
+            LightTrackType::AmbientIntensity,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -2144,6 +3043,17 @@ fn collect_light_animation_data<R: Read + Seek>(
             &light.diffuse_color_animation,
             light_idx,
             LightTrackType::DiffuseColor,
+            version,
+        )? {
+            animation_data.push(data);
+        }
+
+        if let Some(data) = collect_light_track_data(
+            reader,
+            &light.diffuse_intensity_animation,
+            light_idx,
+            LightTrackType::DiffuseIntensity,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -2154,6 +3064,7 @@ fn collect_light_animation_data<R: Read + Seek>(
             &light.attenuation_start_animation,
             light_idx,
             LightTrackType::AttenuationStart,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -2164,6 +3075,7 @@ fn collect_light_animation_data<R: Read + Seek>(
             &light.attenuation_end_animation,
             light_idx,
             LightTrackType::AttenuationEnd,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -2174,6 +3086,7 @@ fn collect_light_animation_data<R: Read + Seek>(
             &light.visibility_animation,
             light_idx,
             LightTrackType::Visibility,
+            version,
         )? {
             animation_data.push(data);
         }
@@ -3411,7 +4324,7 @@ impl M2Model {
         // Parse texture animations. Cosmetic; degrade to empty on a malformed read rather than
         // failing the whole model. See https://github.com/wowemulation-dev/warcraft-rs/issues/56.
         let texture_animations = read_array(reader, &header.texture_animations.convert(), |r| {
-            M2TextureAnimation::parse(r)
+            M2TextureAnimation::parse_versioned(r, header.version)
         })
         .unwrap_or_else(|e| {
             log::warn!("M2: skipping texture animations (parse error: {e})");
@@ -3420,14 +4333,14 @@ impl M2Model {
 
         // Parse color animations
         let color_animations = read_array(reader, &header.color_animations.convert(), |r| {
-            M2ColorAnimation::parse(r)
+            M2ColorAnimation::parse_versioned(r, header.version)
         })?;
 
         // Parse transparency animations (stored in header.transparency_lookup field,
         // which despite its name contains M2TransparencyAnimation structures, not lookup indices)
         let transparency_animations =
             read_array(reader, &header.transparency_lookup.convert(), |r| {
-                M2TransparencyAnimation::parse(r)
+                M2TransparencyAnimation::parse_versioned(r, header.version)
             })?;
 
         // Parse events (timeline triggers for sounds, effects, etc.)
@@ -3460,34 +4373,40 @@ impl M2Model {
 
         // Collect raw animation keyframe data for particle emitters (cosmetic; degrade to empty).
         let particle_animation_data =
-            collect_particle_animation_data(reader, &particle_emitters).unwrap_or_default();
+            collect_particle_animation_data(reader, &particle_emitters, header.version)
+                .unwrap_or_default();
 
         // Collect raw animation keyframe data for ribbon emitters
-        let ribbon_animation_data = collect_ribbon_animation_data(reader, &ribbon_emitters)?;
+        let ribbon_animation_data =
+            collect_ribbon_animation_data(reader, &ribbon_emitters, header.version)?;
 
         // Collect raw animation keyframe data for texture animations (cosmetic; degrade to empty).
         let texture_animation_data =
-            collect_texture_animation_data(reader, &texture_animations).unwrap_or_default();
+            collect_texture_animation_data(reader, &texture_animations, header.version)
+                .unwrap_or_default();
 
         // Collect raw animation keyframe data for color animations
-        let color_animation_data = collect_color_animation_data(reader, &color_animations)?;
+        let color_animation_data =
+            collect_color_animation_data(reader, &color_animations, header.version)?;
 
         // Collect raw animation keyframe data for transparency animations
         let transparency_animation_data =
-            collect_transparency_animation_data(reader, &transparency_animations)?;
+            collect_transparency_animation_data(reader, &transparency_animations, header.version)?;
 
         // Collect raw event track data
-        let event_data = collect_event_data(reader, &events)?;
+        let event_data = collect_event_data(reader, &events, header.version)?;
 
         // Collect raw animation keyframe data for attachments
-        let attachment_animation_data = collect_attachment_animation_data(reader, &attachments)?;
+        let attachment_animation_data =
+            collect_attachment_animation_data(reader, &attachments, header.version)?;
 
         // Collect raw animation keyframe data for cameras
-        let camera_animation_data = collect_camera_animation_data(reader, &cameras)?;
+        let camera_animation_data =
+            collect_camera_animation_data(reader, &cameras, header.version)?;
 
         // Collect raw animation keyframe data for lights (cosmetic; degrade to empty).
         let light_animation_data =
-            collect_light_animation_data(reader, &lights).unwrap_or_default();
+            collect_light_animation_data(reader, &lights, header.version).unwrap_or_default();
 
         // Collect embedded skin data for pre-WotLK models (version <= 263)
         let embedded_skins = collect_embedded_skin_data(reader, &header)?;
@@ -3643,16 +4562,16 @@ impl M2Model {
         if !self.animations.is_empty() {
             header.animations = M2Array::new(self.animations.len() as u32, current_offset);
 
+            let mut animations_bytes = 0usize;
             for anim in &self.animations {
                 // For each animation, write its data
                 let mut anim_data = Vec::new();
                 anim.write(&mut anim_data, header.version)?;
+                animations_bytes += anim_data.len();
                 data_section.extend_from_slice(&anim_data);
             }
 
-            // Animation size depends on version: 32 bytes for Classic, 52 bytes for BC+
-            let anim_size = if header.version <= 256 { 32 } else { 52 };
-            current_offset += (self.animations.len() * anim_size) as u32;
+            current_offset += animations_bytes as u32;
         } else {
             header.animations = M2Array::new(0, 0);
         }
@@ -3746,14 +4665,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write ranges only if not already written
@@ -3823,61 +4754,41 @@ impl M2Model {
         if !self.textures.is_empty() {
             header.textures = M2Array::new(self.textures.len() as u32, current_offset);
 
-            // First, we need to write the texture definitions
-            let mut texture_name_offsets = Vec::new();
-            let texture_def_size = 16; // Each texture definition is 16 bytes
+            const TEXTURE_DEF_SIZE: usize = 16;
+            let texture_defs_start = data_section.len();
 
+            // Write the texture definitions first. Filename references are
+            // patched after the filenames themselves have been appended.
             for texture in &self.textures {
-                // Save the current offset for this texture's filename
-                texture_name_offsets
-                    .push(current_offset + (self.textures.len() * texture_def_size) as u32);
-
-                // Write the texture definition (without the actual filename)
-                let mut texture_def = Vec::new();
-
-                // Write texture type
-                texture_def.extend_from_slice(&(texture.texture_type as u32).to_le_bytes());
-
-                // Write flags
-                texture_def.extend_from_slice(&texture.flags.bits().to_le_bytes());
-
-                // Write filename offset and length (will be filled in later)
-                texture_def.extend_from_slice(&0u32.to_le_bytes()); // Count
-                texture_def.extend_from_slice(&0u32.to_le_bytes()); // Offset
-
-                data_section.extend_from_slice(&texture_def);
+                data_section.extend_from_slice(&(texture.texture_type as u32).to_le_bytes());
+                data_section.extend_from_slice(&texture.flags.bits().to_le_bytes());
+                data_section.extend_from_slice(&0u32.to_le_bytes());
+                data_section.extend_from_slice(&0u32.to_le_bytes());
             }
+            current_offset += (self.textures.len() * TEXTURE_DEF_SIZE) as u32;
 
-            // Now write the filenames
-            current_offset += (self.textures.len() * texture_def_size) as u32;
-
-            // For each texture, update the offset in the definition and write the filename
             for (i, texture) in self.textures.iter().enumerate() {
-                // Get the filename
-                let filename_offset = texture.filename.array.offset as usize;
-                let filename_len = texture.filename.array.count as usize;
-                // Not every texture has a filename (some are hardcoded)
-                if filename_offset == 0 || filename_len == 0 {
+                let string_data = &texture.filename.string.data;
+                let array_count = texture.filename.array.count;
+                let filename_len = if !string_data.is_empty() {
+                    string_data.len() + 1
+                } else if array_count > 0 {
+                    1 // preserve an explicitly present empty string
+                } else {
+                    0
+                };
+                if filename_len == 0 {
                     continue;
                 }
 
-                // Calculate the offset in the data section where this texture's definition was written
-                // The texture definitions start at (header.textures.offset - base_data_offset)
-                let base_data_offset = std::mem::size_of::<M2Header>();
-                let def_offset_in_data = (header.textures.offset as usize - base_data_offset)
-                    + (i * texture_def_size)
-                    + 8;
-
-                // Update the count and offset for the filename
+                let def_offset_in_data = texture_defs_start + i * TEXTURE_DEF_SIZE + 8;
                 data_section[def_offset_in_data..def_offset_in_data + 4]
                     .copy_from_slice(&(filename_len as u32).to_le_bytes());
                 data_section[def_offset_in_data + 4..def_offset_in_data + 8]
                     .copy_from_slice(&current_offset.to_le_bytes());
 
-                // Write the filename
-                data_section.extend_from_slice(&texture.filename.string.data);
-                data_section.push(0); // Null terminator
-
+                data_section.extend_from_slice(string_data);
+                data_section.push(0);
                 current_offset += filename_len as u32;
             }
         } else {
@@ -4133,7 +5044,7 @@ impl M2Model {
                 } else {
                     (skin.submeshes.len() / submesh_size) as u32
                 };
-                let n_batches = (skin.batches.len() / 96) as u32;
+                let n_batches = (skin.batches.len() / 24) as u32;
 
                 // Extract bone_count_max from original ModelView (last 4 bytes)
                 let bone_count_max = if skin.model_view.len() >= 44 {
@@ -4261,14 +5172,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -4280,15 +5203,32 @@ impl M2Model {
                     let mut static_emitter = emitter.clone();
                     // Zero out all animation blocks by setting them to default
                     static_emitter.emission_speed_animation = M2AnimationBlock::default();
+                    static_emitter.speed_variation_animation = M2AnimationBlock::default();
+                    static_emitter.vertical_range_animation = M2AnimationBlock::default();
+                    static_emitter.horizontal_range_animation = M2AnimationBlock::default();
+                    static_emitter.gravity_animation = M2AnimationBlock::default();
+                    static_emitter.lifespan_animation = M2AnimationBlock::default();
                     static_emitter.emission_rate_animation = M2AnimationBlock::default();
                     static_emitter.emission_area_animation = M2AnimationBlock::default();
-                    static_emitter.xy_scale_animation = M2AnimationBlock::default();
                     static_emitter.z_scale_animation = M2AnimationBlock::default();
+                    static_emitter.z_source_animation = M2AnimationBlock::default();
+                    static_emitter.enabled_in_animation = M2AnimationBlock::default();
+                    static_emitter.xy_scale_animation = M2AnimationBlock::default();
                     static_emitter.color_animation = M2AnimationBlock::default();
                     static_emitter.transparency_animation = M2AnimationBlock::default();
                     static_emitter.size_animation = M2AnimationBlock::default();
                     static_emitter.intensity_animation = M2AnimationBlock::default();
-                    static_emitter.z_source_animation = M2AnimationBlock::default();
+                    static_emitter.spline_points = M2Array::new(0, 0);
+                    static_emitter.color_ramp_timestamps = M2Array::new(0, 0);
+                    static_emitter.color_ramp_keys = M2Array::new(0, 0);
+                    static_emitter.alpha_ramp_timestamps = M2Array::new(0, 0);
+                    static_emitter.alpha_ramp_keys = M2Array::new(0, 0);
+                    static_emitter.scale_ramp_timestamps = M2Array::new(0, 0);
+                    static_emitter.scale_ramp_keys = M2Array::new(0, 0);
+                    static_emitter.head_uv_ramp_timestamps = M2Array::new(0, 0);
+                    static_emitter.head_uv_ramp_keys = M2Array::new(0, 0);
+                    static_emitter.tail_uv_ramp_timestamps = M2Array::new(0, 0);
+                    static_emitter.tail_uv_ramp_keys = M2Array::new(0, 0);
 
                     let mut emitter_data = Vec::new();
                     static_emitter.write(&mut emitter_data, header.version)?;
@@ -4379,14 +5319,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -4401,6 +5353,8 @@ impl M2Model {
                     static_emitter.alpha_animation = M2AnimationBlock::default();
                     static_emitter.height_above_animation = M2AnimationBlock::default();
                     static_emitter.height_below_animation = M2AnimationBlock::default();
+                    static_emitter.texture_slot_animation = M2AnimationBlock::default();
+                    static_emitter.visibility_animation = M2AnimationBlock::default();
 
                     let mut emitter_data = Vec::new();
                     static_emitter.write(&mut emitter_data, header.version)?;
@@ -4423,7 +5377,7 @@ impl M2Model {
             let mut temp_anim_data = Vec::new();
             for anim in &self.texture_animations {
                 let mut anim_data = Vec::new();
-                anim.write(&mut anim_data)?;
+                anim.write(&mut anim_data, header.version)?;
                 temp_anim_data.push(anim_data);
             }
             let anims_total_size: usize = temp_anim_data.iter().map(|v| v.len()).sum();
@@ -4471,7 +5425,7 @@ impl M2Model {
                     relocate_texture_animation_offsets(&mut relocated_anim, &offset_map);
 
                     let mut anim_data = Vec::new();
-                    relocated_anim.write(&mut anim_data)?;
+                    relocated_anim.write(&mut anim_data, header.version)?;
                     data_section.extend_from_slice(&anim_data);
                 }
 
@@ -4491,14 +5445,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -4509,14 +5475,12 @@ impl M2Model {
                 for anim in &self.texture_animations {
                     let mut static_anim = anim.clone();
                     // Zero out all animation blocks by setting them to default
-                    static_anim.translation_u = M2AnimationBlock::default();
-                    static_anim.translation_v = M2AnimationBlock::default();
+                    static_anim.translation = M2AnimationBlock::default();
                     static_anim.rotation = M2AnimationBlock::default();
-                    static_anim.scale_u = M2AnimationBlock::default();
-                    static_anim.scale_v = M2AnimationBlock::default();
+                    static_anim.scaling = M2AnimationBlock::default();
 
                     let mut anim_data = Vec::new();
-                    static_anim.write(&mut anim_data)?;
+                    static_anim.write(&mut anim_data, header.version)?;
                     data_section.extend_from_slice(&anim_data);
                 }
 
@@ -4536,7 +5500,7 @@ impl M2Model {
             let mut temp_anim_data = Vec::new();
             for anim in &self.color_animations {
                 let mut anim_data = Vec::new();
-                anim.write(&mut anim_data)?;
+                anim.write_versioned(&mut anim_data, header.version)?;
                 temp_anim_data.push(anim_data);
             }
             let anims_total_size: usize = temp_anim_data.iter().map(|v| v.len()).sum();
@@ -4584,7 +5548,7 @@ impl M2Model {
                     relocate_color_animation_offsets(&mut relocated_anim, &offset_map);
 
                     let mut anim_data = Vec::new();
-                    relocated_anim.write(&mut anim_data)?;
+                    relocated_anim.write_versioned(&mut anim_data, header.version)?;
                     data_section.extend_from_slice(&anim_data);
                 }
 
@@ -4604,14 +5568,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -4625,7 +5601,7 @@ impl M2Model {
                     static_anim.alpha = M2AnimationBlock::default();
 
                     let mut anim_data = Vec::new();
-                    static_anim.write(&mut anim_data)?;
+                    static_anim.write_versioned(&mut anim_data, header.version)?;
                     data_section.extend_from_slice(&anim_data);
                 }
 
@@ -4645,7 +5621,7 @@ impl M2Model {
             let mut temp_anim_data = Vec::new();
             for anim in &self.transparency_animations {
                 let mut anim_data = Vec::new();
-                anim.write(&mut anim_data)?;
+                anim.write_versioned(&mut anim_data, header.version)?;
                 temp_anim_data.push(anim_data);
             }
             let anims_total_size: usize = temp_anim_data.iter().map(|v| v.len()).sum();
@@ -4693,7 +5669,7 @@ impl M2Model {
                     relocate_transparency_animation_offsets(&mut relocated_anim, &offset_map);
 
                     let mut anim_data = Vec::new();
-                    relocated_anim.write(&mut anim_data)?;
+                    relocated_anim.write_versioned(&mut anim_data, header.version)?;
                     data_section.extend_from_slice(&anim_data);
                 }
 
@@ -4713,14 +5689,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -4733,7 +5721,7 @@ impl M2Model {
                     static_anim.alpha = M2AnimationBlock::default();
 
                     let mut anim_data = Vec::new();
-                    static_anim.write(&mut anim_data)?;
+                    static_anim.write_versioned(&mut anim_data, header.version)?;
                     data_section.extend_from_slice(&anim_data);
                 }
 
@@ -4808,7 +5796,13 @@ impl M2Model {
                     if !event_raw.timestamps.is_empty()
                         && written_offsets.insert(event_raw.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&event_raw.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &event_raw.timestamps,
+                            event_raw.original_timestamps_offset,
+                            event_raw.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -4913,14 +5907,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -5024,14 +6030,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -5137,14 +6155,26 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        data_section.extend_from_slice(&anim.timestamps);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.timestamps,
+                            anim.original_timestamps_offset,
+                            anim.nested_timestamps_outer_count,
+                            &offset_map,
+                        );
                     }
 
                     // Write values only if not already written
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        data_section.extend_from_slice(&anim.values);
+                        write_raw_track_bytes(
+                            &mut data_section,
+                            &anim.values,
+                            anim.original_values_offset,
+                            anim.nested_values_outer_count,
+                            &offset_map,
+                        );
                     }
                 }
 
@@ -5155,7 +6185,9 @@ impl M2Model {
                     let mut static_light = light.clone();
                     // Zero out all animation blocks
                     static_light.ambient_color_animation = M2AnimationBlock::default();
+                    static_light.ambient_intensity_animation = M2AnimationBlock::default();
                     static_light.diffuse_color_animation = M2AnimationBlock::default();
+                    static_light.diffuse_intensity_animation = M2AnimationBlock::default();
                     static_light.attenuation_start_animation = M2AnimationBlock::default();
                     static_light.attenuation_end_animation = M2AnimationBlock::default();
                     static_light.visibility_animation = M2AnimationBlock::default();
@@ -5224,35 +6256,82 @@ impl M2Model {
             return Ok(self.clone());
         }
 
+        let source_num = source_version.to_header_version();
+        let target_num = target_version.to_header_version();
+
         // Convert the header
         let header = self.header.convert(target_version)?;
 
-        // Convert vertices
+        // Convert component records using their version-aware rules.
         let vertices = self
             .vertices
             .iter()
             .map(|v| v.convert(target_version))
             .collect();
-
-        // Convert textures
         let textures = self
             .textures
             .iter()
             .map(|t| t.convert(target_version))
             .collect();
-
-        // Convert bones
         let bones = self
             .bones
             .iter()
             .map(|b| b.convert(target_version))
             .collect();
-
-        // Convert materials
         let materials = self
             .materials
             .iter()
             .map(|m| m.convert(target_version))
+            .collect();
+        let animations = self
+            .animations
+            .iter()
+            .map(|a| a.convert(target_version))
+            .collect();
+        let particle_emitters = self
+            .particle_emitters
+            .iter()
+            .map(|p| p.convert(target_version))
+            .collect();
+        let ribbon_emitters = self
+            .ribbon_emitters
+            .iter()
+            .map(|r| r.convert(target_version))
+            .collect();
+        let texture_animations = self
+            .texture_animations
+            .iter()
+            .map(|t| t.convert(target_version))
+            .collect();
+        let color_animations = self
+            .color_animations
+            .iter()
+            .map(|c| c.convert(target_version))
+            .collect();
+        let transparency_animations = self
+            .transparency_animations
+            .iter()
+            .map(|t| t.convert(target_version))
+            .collect();
+        let events = self
+            .events
+            .iter()
+            .map(|e| e.convert(target_version))
+            .collect();
+        let attachments = self
+            .attachments
+            .iter()
+            .map(|a| a.convert(target_version))
+            .collect();
+        let cameras = self
+            .cameras
+            .iter()
+            .map(|c| c.convert(target_version))
+            .collect();
+        let lights = self
+            .lights
+            .iter()
+            .map(|l| l.convert(target_version))
             .collect();
 
         // Create the new model
@@ -5262,6 +6341,19 @@ impl M2Model {
         new_model.textures = textures;
         new_model.bones = bones;
         new_model.materials = materials;
+        new_model.animations = animations;
+        new_model.particle_emitters = particle_emitters;
+        new_model.ribbon_emitters = ribbon_emitters;
+        new_model.texture_animations = texture_animations;
+        new_model.color_animations = color_animations;
+        new_model.transparency_animations = transparency_animations;
+        new_model.events = events;
+        new_model.attachments = attachments;
+        new_model.cameras = cameras;
+        new_model.lights = lights;
+
+        new_model.convert_embedded_skin_submeshes(source_num, target_num)?;
+        new_model.convert_raw_animation_data(source_num, target_num)?;
 
         // Chunked format fields are preserved for compatibility
         // They will be None for legacy format conversions
@@ -5271,6 +6363,641 @@ impl M2Model {
         new_model.lod_data = self.lod_data.clone();
 
         Ok(new_model)
+    }
+
+    /// Embed external skin files into a pre-WotLK model.
+    ///
+    /// The target model header version must be Vanilla or TBC. Submeshes are
+    /// converted to the matching 32-byte (Vanilla) or 48-byte (TBC+) layout.
+    pub fn embed_skins(&mut self, skins: &[SkinFile]) -> Result<()> {
+        let target_version = self.header.version;
+        if target_version >= 264 {
+            return Err(M2Error::ConversionError {
+                from: self.header.version,
+                to: self.header.version,
+                reason: "Embedded skins are only supported for pre-WotLK models".to_string(),
+            });
+        }
+        let submesh_size = if target_version < 260 {
+            32usize
+        } else {
+            48usize
+        };
+        let mut embedded = Vec::with_capacity(skins.len());
+        for skin in skins {
+            let bone_count_max = match skin {
+                SkinFile::Old(old) => old.header.bone_count_max,
+                SkinFile::New(new) => new
+                    .submeshes
+                    .iter()
+                    .map(|s| s.bone_count as u32)
+                    .max()
+                    .unwrap_or(0),
+            };
+            let mut model_view = vec![0u8; 44];
+            model_view[40..44].copy_from_slice(&bone_count_max.to_le_bytes());
+
+            let mut indices = Vec::with_capacity(skin.indices().len() * 2);
+            for &index in skin.indices() {
+                indices.extend_from_slice(&index.to_le_bytes());
+            }
+            let mut triangles = Vec::with_capacity(skin.triangles().len() * 2);
+            for &triangle in skin.triangles() {
+                triangles.extend_from_slice(&triangle.to_le_bytes());
+            }
+            let properties = skin.bone_indices().clone();
+
+            let mut submeshes = Vec::with_capacity(skin.submeshes().len() * submesh_size);
+            for submesh in skin.submeshes() {
+                submesh.write_with_version(&mut submeshes, target_version)?;
+            }
+            let mut batches = Vec::with_capacity(skin.batches().len() * 24);
+            for batch in skin.batches() {
+                batch.write(&mut batches)?;
+            }
+            embedded.push(EmbeddedSkinRaw {
+                model_view,
+                indices,
+                triangles,
+                properties,
+                submeshes,
+                batches,
+                original_model_view_offset: 0,
+                original_indices_offset: 0,
+                original_triangles_offset: 0,
+                original_properties_offset: 0,
+                original_submeshes_offset: 0,
+                original_batches_offset: 0,
+            });
+        }
+        self.raw_data.embedded_skins = embedded;
+        Ok(())
+    }
+
+    /// Convert raw embedded skin submeshes across the Vanilla/TBC boundary.
+    fn convert_embedded_skin_submeshes(
+        &mut self,
+        source_version: u32,
+        target_version: u32,
+    ) -> Result<()> {
+        let source_vanilla = source_version < 260;
+        let target_vanilla = target_version < 260;
+        if source_vanilla == target_vanilla || self.raw_data.embedded_skins.is_empty() {
+            return Ok(());
+        }
+        let source_submesh_size = if source_vanilla { 32 } else { 48 };
+        for skin in &mut self.raw_data.embedded_skins {
+            if skin.submeshes.len() % source_submesh_size != 0 {
+                continue;
+            }
+            let mut converted = Vec::with_capacity(
+                (skin.submeshes.len() / source_submesh_size) * if target_vanilla { 32 } else { 48 },
+            );
+            for chunk in skin.submeshes.chunks_exact(source_submesh_size) {
+                let mut cursor = std::io::Cursor::new(chunk);
+                let submesh = if source_vanilla {
+                    SkinSubmesh::parse_vanilla(&mut cursor)?
+                } else {
+                    SkinSubmesh::parse(&mut cursor)?
+                };
+                submesh.write_with_version(&mut converted, target_version)?;
+            }
+            skin.submeshes = converted;
+        }
+        Ok(())
+    }
+
+    /// Convert raw animation keyframe blobs between the flat pre-WotLK and
+    /// nested WotLK+ track layouts, and convert Vanilla float quaternions.
+    fn convert_raw_animation_data(
+        &mut self,
+        source_version: u32,
+        target_version: u32,
+    ) -> Result<()> {
+        let cross_wotlk = (source_version < 264) != (target_version < 264);
+        let cross_rotation = (source_version < 260) != (target_version < 260);
+
+        if !cross_wotlk {
+            if !cross_rotation {
+                return Ok(());
+            }
+            // Vanilla -> TBC or TBC -> Vanilla: only bone rotation values
+            // change between float quaternions and compressed quaternions.
+            let transform = if source_version < 260 {
+                QuaternionTransform::FloatToCompressed
+            } else {
+                QuaternionTransform::CompressedToFloat
+            };
+            for raw in &mut self.raw_data.bone_animation_data {
+                if raw.track_type == TrackType::Rotation {
+                    raw.values = transform_track_values(&raw.values, transform);
+                }
+            }
+            return Ok(());
+        }
+
+        let num_sequences = self.animations.len() as u32;
+        let num_global_sequences = self.global_sequences.len() as u32;
+        let mut next_synth_offset = 0x7000_0000u32;
+        let mut alloc_synth = || {
+            let value = next_synth_offset;
+            next_synth_offset = next_synth_offset.wrapping_add(0x1000);
+            value
+        };
+
+        let mut raw_data = std::mem::take(&mut self.raw_data);
+
+        macro_rules! convert_block_raw {
+            ($raw:expr, $block:expr, $value_size:expr) => {{
+                if !$raw.timestamps.is_empty() || !$raw.interpolation_ranges.is_empty() {
+                    let global = $block.track.global_sequence;
+                    let converted = convert_track_layout(
+                        source_version,
+                        target_version,
+                        num_sequences,
+                        num_global_sequences,
+                        global,
+                        $value_size,
+                        $value_size,
+                        QuaternionTransform::None,
+                        &$raw.interpolation_ranges,
+                        &$raw.timestamps,
+                        &$raw.values,
+                        $raw.nested_timestamps_outer_count,
+                        $raw.nested_values_outer_count,
+                    );
+                    let new_key = if source_version >= 264
+                        && target_version < 264
+                        && converted.ranges_count > 0
+                    {
+                        Some(alloc_synth())
+                    } else {
+                        None
+                    };
+                    apply_animation_block_layout(
+                        &mut $block,
+                        &converted,
+                        source_version,
+                        target_version,
+                        new_key,
+                    );
+                    $raw.interpolation_ranges = converted.ranges.unwrap_or_default();
+                    $raw.timestamps = converted.timestamps;
+                    $raw.values = converted.values;
+                    $raw.nested_timestamps_outer_count = converted.nested_timestamps_outer_count;
+                    $raw.nested_values_outer_count = converted.nested_values_outer_count;
+                    if source_version >= 264 && target_version < 264 {
+                        $raw.original_ranges_offset = new_key.unwrap_or(0);
+                    }
+                }
+            }};
+        }
+
+        macro_rules! convert_bone_raw {
+            ($raw:expr, $track:expr, $src_size:expr, $dst_size:expr, $transform:expr) => {{
+                let old_ranges = $raw.ranges.take();
+                let source_ranges = old_ranges.as_deref().unwrap_or(&[]);
+                let global = if $track.base.global_sequence == 0xFFFF {
+                    -1
+                } else {
+                    $track.base.global_sequence as i16
+                };
+                let converted = convert_track_layout(
+                    source_version,
+                    target_version,
+                    num_sequences,
+                    num_global_sequences,
+                    global,
+                    $src_size,
+                    $dst_size,
+                    $transform,
+                    source_ranges,
+                    &$raw.timestamps,
+                    &$raw.values,
+                    $raw.nested_timestamps_outer_count,
+                    $raw.nested_values_outer_count,
+                );
+                let new_key = if source_version >= 264
+                    && target_version < 264
+                    && converted.ranges_count > 0
+                {
+                    Some(alloc_synth())
+                } else {
+                    None
+                };
+                apply_m2_track_layout(
+                    &mut $track,
+                    &converted,
+                    source_version,
+                    target_version,
+                    new_key,
+                );
+                $raw.ranges = converted.ranges;
+                $raw.timestamps = converted.timestamps;
+                $raw.values = converted.values;
+                $raw.nested_timestamps_outer_count = converted.nested_timestamps_outer_count;
+                $raw.nested_values_outer_count = converted.nested_values_outer_count;
+                if source_version >= 264 && target_version < 264 {
+                    $raw.original_ranges_offset = new_key;
+                } else if target_version >= 264 {
+                    $raw.original_ranges_offset = None;
+                }
+            }};
+        }
+
+        // Bones
+        for raw in &mut raw_data.bone_animation_data {
+            let Some(bone) = self.bones.get_mut(raw.bone_index) else {
+                continue;
+            };
+            match raw.track_type {
+                TrackType::Translation => {
+                    convert_bone_raw!(raw, bone.translation, 12, 12, QuaternionTransform::None);
+                }
+                TrackType::Rotation => {
+                    let src_size = if source_version < 260 { 16 } else { 8 };
+                    let dst_size = if target_version < 260 { 16 } else { 8 };
+                    let transform = match (src_size, dst_size) {
+                        (16, 8) => QuaternionTransform::FloatToCompressed,
+                        (8, 16) => QuaternionTransform::CompressedToFloat,
+                        _ => QuaternionTransform::None,
+                    };
+                    convert_bone_raw!(raw, bone.rotation, src_size, dst_size, transform);
+                }
+                TrackType::Scale => {
+                    convert_bone_raw!(raw, bone.scale, 12, 12, QuaternionTransform::None);
+                }
+            }
+        }
+
+        // Particle emitters: convert FBlock ramps to pre-WotLK inline values
+        // before the raw ramp arrays are dropped.
+        if source_version >= 264 && target_version < 264 {
+            let mut ramps = vec![ParticleRampArrays::default(); self.particle_emitters.len()];
+            for raw in &raw_data.particle_animation_data {
+                if !is_particle_ramp_array(raw.track_type) {
+                    continue;
+                }
+                let Some(target) = ramps.get_mut(raw.emitter_index) else {
+                    continue;
+                };
+                use ParticleTrackType as P;
+                match raw.track_type {
+                    P::ColorRampTimestamps => {
+                        target.color_timestamps = decode_u16_array(&raw.values);
+                    }
+                    P::ColorRampKeys => {
+                        target.color_keys = decode_f32_array(&raw.values);
+                    }
+                    P::AlphaRampTimestamps => {
+                        target.alpha_timestamps = decode_u16_array(&raw.values);
+                    }
+                    P::AlphaRampKeys => {
+                        target.alpha_keys = decode_u16_array(&raw.values)
+                            .into_iter()
+                            .map(|v| v as f32)
+                            .collect();
+                    }
+                    P::ScaleRampTimestamps => {
+                        target.scale_timestamps = decode_u16_array(&raw.values);
+                    }
+                    P::ScaleRampKeys => {
+                        target.scale_keys = decode_f32_array(&raw.values);
+                    }
+                    P::HeadUvRampTimestamps => {
+                        target.head_timestamps = decode_u16_array(&raw.values);
+                    }
+                    P::HeadUvRampKeys => {
+                        target.head_keys = decode_u16_array(&raw.values)
+                            .into_iter()
+                            .map(|v| v as f32)
+                            .collect();
+                    }
+                    P::TailUvRampTimestamps => {
+                        target.tail_timestamps = decode_u16_array(&raw.values);
+                    }
+                    P::TailUvRampKeys => {
+                        target.tail_keys = decode_u16_array(&raw.values)
+                            .into_iter()
+                            .map(|v| v as f32)
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            for (emitter, ramp) in self.particle_emitters.iter_mut().zip(ramps.iter()) {
+                convert_particle_ramps_to_pre_wotlk(emitter, ramp);
+            }
+        }
+
+        for raw in &mut raw_data.particle_animation_data {
+            if raw.timestamps.is_empty() && raw.interpolation_ranges.is_empty() {
+                if target_version < 264 && is_particle_ramp_array(raw.track_type) {
+                    raw.values.clear();
+                    raw.original_values_offset = 0;
+                }
+                continue;
+            }
+            let Some(emitter) = self.particle_emitters.get_mut(raw.emitter_index) else {
+                continue;
+            };
+            use ParticleTrackType as P;
+            match raw.track_type {
+                P::EmissionSpeed => convert_block_raw!(raw, emitter.emission_speed_animation, 4),
+                P::SpeedVariation => convert_block_raw!(raw, emitter.speed_variation_animation, 4),
+                P::VerticalRange => convert_block_raw!(raw, emitter.vertical_range_animation, 4),
+                P::HorizontalRange => {
+                    convert_block_raw!(raw, emitter.horizontal_range_animation, 4)
+                }
+                P::Gravity => convert_block_raw!(raw, emitter.gravity_animation, 4),
+                P::Lifespan => convert_block_raw!(raw, emitter.lifespan_animation, 4),
+                P::EmissionRate | P::EmissionRateLegacy => {
+                    convert_block_raw!(raw, emitter.emission_rate_animation, 4)
+                }
+                P::EmissionArea => convert_block_raw!(raw, emitter.emission_area_animation, 4),
+                P::ZScale => convert_block_raw!(raw, emitter.z_scale_animation, 4),
+                P::ZSource => convert_block_raw!(raw, emitter.z_source_animation, 4),
+                P::EnabledIn => convert_block_raw!(raw, emitter.enabled_in_animation, 1),
+                P::XYScale => convert_block_raw!(raw, emitter.xy_scale_animation, 8),
+                P::Color => convert_block_raw!(raw, emitter.color_animation, 12),
+                P::Transparency => convert_block_raw!(raw, emitter.transparency_animation, 4),
+                P::Size => convert_block_raw!(raw, emitter.size_animation, 4),
+                P::Intensity => convert_block_raw!(raw, emitter.intensity_animation, 4),
+                _ => {}
+            }
+        }
+
+        // Pre-WotLK -> WotLK+: synthesize the FBlock ramps from inline fields.
+        if source_version < 264 && target_version >= 264 {
+            let mut new_entries = Vec::new();
+            for (emitter_index, emitter) in self.particle_emitters.iter_mut().enumerate() {
+                emitter.spin_speed = emitter.base_spin;
+                emitter.base_spin = 0.0;
+                emitter.base_spin_variation = 0.0;
+                emitter.spin_speed_variation = 0.0;
+
+                let mid = (emitter.mid_point.clamp(0.0, 1.0) * 32767.0).round() as u16;
+                let timestamps = [0u16, mid, 32767u16];
+                let ts_bytes = encode_u16_values(&timestamps);
+
+                let mut color_keys = Vec::with_capacity(9);
+                let mut alpha_keys = Vec::with_capacity(3);
+                for color in &emitter.color_values {
+                    color_keys.push(color[2] as f32);
+                    color_keys.push(color[1] as f32);
+                    color_keys.push(color[0] as f32);
+                    alpha_keys.push(
+                        ((color[3] as f32 / 255.0) * 32767.0)
+                            .round()
+                            .clamp(0.0, 32767.0) as u16,
+                    );
+                }
+
+                use ParticleTrackType as P;
+                let key = alloc_synth();
+                emitter.color_ramp_timestamps = M2Array::new(3, key);
+                new_entries.push(new_particle_array_raw(
+                    emitter_index,
+                    P::ColorRampTimestamps,
+                    key,
+                    ts_bytes.clone(),
+                ));
+                let key = alloc_synth();
+                emitter.color_ramp_keys = M2Array::new(3, key);
+                new_entries.push(new_particle_array_raw(
+                    emitter_index,
+                    P::ColorRampKeys,
+                    key,
+                    encode_f32_values(&color_keys),
+                ));
+                let key = alloc_synth();
+                emitter.alpha_ramp_timestamps = M2Array::new(3, key);
+                new_entries.push(new_particle_array_raw(
+                    emitter_index,
+                    P::AlphaRampTimestamps,
+                    key,
+                    ts_bytes.clone(),
+                ));
+                let key = alloc_synth();
+                emitter.alpha_ramp_keys = M2Array::new(3, key);
+                new_entries.push(new_particle_array_raw(
+                    emitter_index,
+                    P::AlphaRampKeys,
+                    key,
+                    encode_u16_values(&alpha_keys),
+                ));
+
+                let key = alloc_synth();
+                emitter.scale_ramp_timestamps = M2Array::new(3, key);
+                new_entries.push(new_particle_array_raw(
+                    emitter_index,
+                    P::ScaleRampTimestamps,
+                    key,
+                    ts_bytes.clone(),
+                ));
+                let mut scale_keys = Vec::with_capacity(6);
+                for scale in &emitter.scale_values {
+                    scale_keys.push(*scale);
+                    scale_keys.push(*scale);
+                }
+                let key = alloc_synth();
+                emitter.scale_ramp_keys = M2Array::new(3, key);
+                new_entries.push(new_particle_array_raw(
+                    emitter_index,
+                    P::ScaleRampKeys,
+                    key,
+                    encode_f32_values(&scale_keys),
+                ));
+
+                let head_keys = [
+                    emitter.lifespan_uv_anim[0],
+                    emitter.lifespan_uv_anim[1],
+                    emitter.decay_uv_anim[0],
+                    emitter.decay_uv_anim[1],
+                ];
+                if head_keys.iter().any(|&v| v != 0) {
+                    let head_timestamps = [0u16, mid, mid, 32767u16];
+                    let key = alloc_synth();
+                    emitter.head_uv_ramp_timestamps = M2Array::new(4, key);
+                    new_entries.push(new_particle_array_raw(
+                        emitter_index,
+                        P::HeadUvRampTimestamps,
+                        key,
+                        encode_u16_values(&head_timestamps),
+                    ));
+                    let key = alloc_synth();
+                    emitter.head_uv_ramp_keys = M2Array::new(4, key);
+                    new_entries.push(new_particle_array_raw(
+                        emitter_index,
+                        P::HeadUvRampKeys,
+                        key,
+                        encode_u16_values(&head_keys),
+                    ));
+                }
+
+                let tail_keys = [
+                    emitter.tail_uv_anim[0] as u16,
+                    emitter.tail_uv_anim[1] as u16,
+                    emitter.tail_decay_uv_anim[0] as u16,
+                    emitter.tail_decay_uv_anim[1] as u16,
+                ];
+                if tail_keys.iter().any(|&v| v != 0) {
+                    let tail_timestamps = [0u16, mid, mid, 32767u16];
+                    let key = alloc_synth();
+                    emitter.tail_uv_ramp_timestamps = M2Array::new(4, key);
+                    new_entries.push(new_particle_array_raw(
+                        emitter_index,
+                        P::TailUvRampTimestamps,
+                        key,
+                        encode_u16_values(&tail_timestamps),
+                    ));
+                    let key = alloc_synth();
+                    emitter.tail_uv_ramp_keys = M2Array::new(4, key);
+                    new_entries.push(new_particle_array_raw(
+                        emitter_index,
+                        P::TailUvRampKeys,
+                        key,
+                        encode_u16_values(&tail_keys),
+                    ));
+                }
+            }
+            raw_data.particle_animation_data.extend(new_entries);
+        }
+
+        // Ribbons
+        for raw in &mut raw_data.ribbon_animation_data {
+            let Some(emitter) = self.ribbon_emitters.get_mut(raw.emitter_index) else {
+                continue;
+            };
+            use RibbonTrackType as R;
+            match raw.track_type {
+                R::Color => convert_block_raw!(raw, emitter.color_animation, 12),
+                R::Alpha => convert_block_raw!(raw, emitter.alpha_animation, 4),
+                R::HeightAbove => convert_block_raw!(raw, emitter.height_above_animation, 4),
+                R::HeightBelow => convert_block_raw!(raw, emitter.height_below_animation, 4),
+                R::TextureSlot => convert_block_raw!(raw, emitter.texture_slot_animation, 2),
+                R::Visibility => convert_block_raw!(raw, emitter.visibility_animation, 1),
+            }
+        }
+
+        // Texture animations
+        for raw in &mut raw_data.texture_animation_data {
+            let Some(anim) = self.texture_animations.get_mut(raw.animation_index) else {
+                continue;
+            };
+            use TextureTrackType as T;
+            match raw.track_type {
+                T::TranslationU => convert_block_raw!(raw, anim.translation, 12),
+                T::Rotation => convert_block_raw!(raw, anim.rotation, 16),
+                T::ScaleU => convert_block_raw!(raw, anim.scaling, 12),
+                _ => {}
+            }
+        }
+
+        // Color animations
+        for raw in &mut raw_data.color_animation_data {
+            let Some(anim) = self.color_animations.get_mut(raw.animation_index) else {
+                continue;
+            };
+            use ColorTrackType as C;
+            match raw.track_type {
+                C::Color => convert_block_raw!(raw, anim.color, 12),
+                C::Alpha => convert_block_raw!(raw, anim.alpha, 2),
+            }
+        }
+
+        // Transparency animations
+        for raw in &mut raw_data.transparency_animation_data {
+            let Some(anim) = self.transparency_animations.get_mut(raw.animation_index) else {
+                continue;
+            };
+            convert_block_raw!(raw, anim.alpha, 4);
+        }
+
+        // Attachments
+        for raw in &mut raw_data.attachment_animation_data {
+            let Some(attachment) = self.attachments.get_mut(raw.attachment_index) else {
+                continue;
+            };
+            convert_block_raw!(raw, attachment.scale_animation, 4);
+        }
+
+        // Cameras
+        for raw in &mut raw_data.camera_animation_data {
+            let Some(camera) = self.cameras.get_mut(raw.camera_index) else {
+                continue;
+            };
+            use CameraTrackType as C;
+            match raw.track_type {
+                C::Position => convert_block_raw!(raw, camera.position_animation, 12),
+                C::TargetPosition => {
+                    convert_block_raw!(raw, camera.target_position_animation, 12)
+                }
+                C::Roll => convert_block_raw!(raw, camera.roll_animation, 4),
+                C::Fov => {
+                    if let Some(fov) = &mut camera.fov_animation {
+                        convert_block_raw!(raw, *fov, 4);
+                    }
+                }
+            }
+        }
+
+        // Lights
+        for raw in &mut raw_data.light_animation_data {
+            let Some(light) = self.lights.get_mut(raw.light_index) else {
+                continue;
+            };
+            use LightTrackType as L;
+            match raw.track_type {
+                L::AmbientColor => convert_block_raw!(raw, light.ambient_color_animation, 12),
+                L::AmbientIntensity => {
+                    convert_block_raw!(raw, light.ambient_intensity_animation, 4)
+                }
+                L::DiffuseColor => convert_block_raw!(raw, light.diffuse_color_animation, 12),
+                L::DiffuseIntensity => {
+                    convert_block_raw!(raw, light.diffuse_intensity_animation, 4)
+                }
+                L::AttenuationStart => {
+                    convert_block_raw!(raw, light.attenuation_start_animation, 4)
+                }
+                L::AttenuationEnd => convert_block_raw!(raw, light.attenuation_end_animation, 4),
+                L::Visibility => convert_block_raw!(raw, light.visibility_animation, 4),
+            }
+        }
+
+        // Events (timestamp-only tracks)
+        for raw in &mut raw_data.event_data {
+            let Some(event) = self.events.get_mut(raw.event_index) else {
+                continue;
+            };
+            let global = event.global_sequence;
+            let converted = convert_event_layout(
+                source_version,
+                target_version,
+                num_sequences,
+                num_global_sequences,
+                global,
+                &raw.ranges,
+                &raw.timestamps,
+                raw.nested_timestamps_outer_count,
+            );
+            let new_key =
+                if source_version >= 264 && target_version < 264 && converted.ranges_count > 0 {
+                    Some(alloc_synth())
+                } else {
+                    None
+                };
+            apply_event_layout(event, &converted, source_version, target_version, new_key);
+            raw.ranges = converted.ranges.unwrap_or_default();
+            raw.timestamps = converted.timestamps;
+            raw.nested_timestamps_outer_count = converted.nested_outer;
+            if source_version >= 264 && target_version < 264 {
+                raw.original_ranges_offset = new_key.unwrap_or(0);
+            }
+        }
+
+        self.raw_data = raw_data;
+        Ok(())
     }
 
     /// Calculate the size of the header for this model version
@@ -5365,8 +7092,12 @@ impl M2Model {
             return Err(M2Error::UnsupportedVersion(self.header.version.to_string()));
         }
 
-        // Validate vertices
-        if self.vertices.is_empty() {
+        // Validate vertices. Particle/ribbon-only effect models can legitimately
+        // have no geometry vertices.
+        if self.vertices.is_empty()
+            && self.particle_emitters.is_empty()
+            && self.ribbon_emitters.is_empty()
+        {
             return Err(M2Error::ValidationError(
                 "Model has no vertices".to_string(),
             ));
@@ -6845,5 +8576,16 @@ mod tests {
         // Note: tex_coords2 is present in ALL versions (48-byte vertex format)
         // The secondary texture coords are preserved during conversion
         assert!(read_model.vertices[0].tex_coords2.is_some());
+    }
+
+    #[test]
+    fn test_validate_allows_particle_only_model_without_vertices() {
+        let mut model = M2Model::default();
+        model.header.version = 272;
+        assert!(model.validate().is_err());
+        model
+            .particle_emitters
+            .push(crate::chunks::particle_emitter::M2ParticleEmitter::default());
+        assert!(model.validate().is_ok());
     }
 }

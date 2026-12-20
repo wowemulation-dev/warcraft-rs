@@ -75,18 +75,19 @@ impl WdlVersion {
 
     /// Returns true if this version supports MWMO, MWID, and MODF chunks
     pub fn has_wmo_chunks(&self) -> bool {
+        // MWMO/MWID/MODF exist before Legion (removed in Legion).
         match self {
-            WdlVersion::Vanilla => false,
-            WdlVersion::Tbc => false,
-            WdlVersion::Wotlk => true,
-            WdlVersion::Cataclysm => true,
-            WdlVersion::Mop => true,
-            WdlVersion::Wod => true,
-            WdlVersion::Legion => false, // Legion removed these chunks
-            WdlVersion::Bfa => false,
-            WdlVersion::Shadowlands => false,
-            WdlVersion::Dragonflight => false,
-            WdlVersion::Latest => false,
+            WdlVersion::Vanilla
+            | WdlVersion::Tbc
+            | WdlVersion::Wotlk
+            | WdlVersion::Cataclysm
+            | WdlVersion::Mop
+            | WdlVersion::Wod => true,
+            WdlVersion::Legion
+            | WdlVersion::Bfa
+            | WdlVersion::Shadowlands
+            | WdlVersion::Dragonflight
+            | WdlVersion::Latest => false,
         }
     }
 
@@ -168,7 +169,8 @@ mod tests {
 
     #[test]
     fn test_wmo_chunks_support() {
-        assert!(!WdlVersion::Vanilla.has_wmo_chunks());
+        assert!(WdlVersion::Vanilla.has_wmo_chunks());
+        assert!(WdlVersion::Cataclysm.has_wmo_chunks());
         assert!(WdlVersion::Wotlk.has_wmo_chunks());
         assert!(!WdlVersion::Legion.has_wmo_chunks());
     }

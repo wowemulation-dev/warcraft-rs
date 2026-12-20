@@ -249,17 +249,13 @@ impl M2Version {
 
     /// Returns true if this version uses the new skin format (with version field)
     ///
-    /// WotLK introduced external .skin files but used the old format (no version field).
-    /// Cataclysm introduced the new skin format with a version field.
-    ///
-    /// - Old format: magic + arrays (no version field) - used by WotLK and earlier
-    /// - New format: magic + version + name + vertex_count + arrays - used by Cataclysm+
+    /// All pre-WoD clients (Vanilla through MoP) use the legacy SKIN
+    /// profile layout (magic + arrays + bone_count_max, with an optional
+    /// shadow-batch array added in Cataclysm).
     pub fn uses_new_skin_format(&self) -> bool {
         match self {
-            Self::Vanilla | Self::TBC | Self::WotLK => false,
-            Self::Cataclysm
-            | Self::MoP
-            | Self::WoD
+            Self::Vanilla | Self::TBC | Self::WotLK | Self::Cataclysm | Self::MoP => false,
+            Self::WoD
             | Self::Legion
             | Self::BfA
             | Self::Shadowlands

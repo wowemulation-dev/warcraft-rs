@@ -1,10 +1,10 @@
 use crate::{
     Result,
     chunks::m2_track::{M2CompQuat, M2Track, M2TrackQuat, M2TrackVec3},
-    common::{C3Vector, read_array},
+    common::{C3Vector, M2Array, M2Parse, read_array},
     io_ext::ReadExt,
 };
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 /// Resolver for M2Track animation data
 /// This loads the actual keyframe data from M2Array offsets
@@ -65,6 +65,118 @@ impl M2TrackResolver {
         } else {
             Ok(None)
         }
+    }
+
+    /// Read the outer M2Array-of-M2Array headers used by WotLK+ tracks.
+    fn read_nested_headers<T, R: Read + Seek>(
+        reader: &mut R,
+        outer: &M2Array<T>,
+    ) -> Result<Vec<M2Array<T>>> {
+        if outer.is_empty() {
+            return Ok(Vec::new());
+        }
+        reader.seek(SeekFrom::Start(outer.offset as u64))?;
+        let mut headers = Vec::with_capacity(outer.count as usize);
+        for _ in 0..outer.count {
+            headers.push(M2Array::<T>::parse(reader)?);
+        }
+        Ok(headers)
+    }
+
+    /// Resolve per-sequence timestamp arrays from a nested `M2Array<M2Array<u32>>`.
+    pub fn resolve_nested_timestamps_array<R: Read + Seek>(
+        reader: &mut R,
+        timestamps: &M2Array<u32>,
+    ) -> Result<Vec<Vec<u32>>> {
+        let headers = Self::read_nested_headers(reader, timestamps)?;
+        let mut result = Vec::with_capacity(headers.len());
+        for header in headers {
+            if header.is_empty() || header.offset == 0 {
+                result.push(Vec::new());
+                continue;
+            }
+            reader.seek(SeekFrom::Start(header.offset as u64))?;
+            let mut values = Vec::with_capacity(header.count as usize);
+            for _ in 0..header.count {
+                values.push(reader.read_u32_le()?);
+            }
+            result.push(values);
+        }
+        Ok(result)
+    }
+
+    /// Resolve per-sequence value arrays from a nested `M2Array<M2Array<T>>`.
+    pub fn resolve_nested_values<T: M2Parse, R: Read + Seek>(
+        reader: &mut R,
+        outer: &M2Array<T>,
+    ) -> Result<Vec<Vec<T>>> {
+        let headers = Self::read_nested_headers(reader, outer)?;
+        let mut result = Vec::with_capacity(headers.len());
+        for header in headers {
+            if header.is_empty() || header.offset == 0 {
+                result.push(Vec::new());
+                continue;
+            }
+            reader.seek(SeekFrom::Start(header.offset as u64))?;
+            let mut values = Vec::with_capacity(header.count as usize);
+            for _ in 0..header.count {
+                values.push(T::parse(reader)?);
+            }
+            result.push(values);
+        }
+        Ok(result)
+    }
+
+    /// Resolve per-sequence timestamp arrays for a WotLK+ nested track.
+    pub fn resolve_nested_timestamps<R: Read + Seek>(
+        reader: &mut R,
+        track: &M2Track<impl Clone>,
+    ) -> Result<Vec<Vec<u32>>> {
+        Self::resolve_nested_timestamps_array(reader, &track.timestamps)
+    }
+
+    /// Resolve per-sequence Vec3 value arrays for a WotLK+ nested track.
+    pub fn resolve_nested_vec3_values<R: Read + Seek>(
+        reader: &mut R,
+        track: &M2TrackVec3,
+    ) -> Result<Vec<Vec<C3Vector>>> {
+        let headers = Self::read_nested_headers(reader, &track.values)?;
+        let mut result = Vec::with_capacity(headers.len());
+        for header in headers {
+            if header.is_empty() || header.offset == 0 {
+                result.push(Vec::new());
+                continue;
+            }
+            reader.seek(SeekFrom::Start(header.offset as u64))?;
+            let mut values = Vec::with_capacity(header.count as usize);
+            for _ in 0..header.count {
+                values.push(C3Vector::parse(reader)?);
+            }
+            result.push(values);
+        }
+        Ok(result)
+    }
+
+    /// Resolve per-sequence quaternion value arrays for a WotLK+ nested track.
+    pub fn resolve_nested_quat_values<R: Read + Seek>(
+        reader: &mut R,
+        track: &M2TrackQuat,
+    ) -> Result<Vec<Vec<M2CompQuat>>> {
+        let headers = Self::read_nested_headers(reader, &track.values)?;
+        let mut result = Vec::with_capacity(headers.len());
+        for header in headers {
+            if header.is_empty() || header.offset == 0 {
+                result.push(Vec::new());
+                continue;
+            }
+            reader.seek(SeekFrom::Start(header.offset as u64))?;
+            let mut values = Vec::with_capacity(header.count as usize);
+            for _ in 0..header.count {
+                values.push(M2CompQuat::parse(reader)?);
+            }
+            result.push(values);
+        }
+        Ok(result)
     }
 }
 
@@ -128,6 +240,62 @@ mod tests {
         assert!(timestamps.is_empty());
         assert!(values.is_empty());
         assert_eq!(ranges, None);
+    }
+
+    #[test]
+    fn test_resolve_nested_wotlk_track() {
+        let mut data = vec![0u8; 0x500];
+        let put_u32 = |data: &mut Vec<u8>, offset: usize, value: u32| {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let put_f32 = |data: &mut Vec<u8>, offset: usize, value: f32| {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+
+        // Track header points at outer array of two M2Array headers each.
+        let track = M2TrackVec3 {
+            base: M2TrackBase {
+                interpolation_type: crate::chunks::animation::M2InterpolationType::Linear,
+                global_sequence: 0xFFFF,
+            },
+            ranges: None,
+            timestamps: M2Array::new(2, 0x100),
+            values: M2Array::new(2, 0x140),
+        };
+
+        // Outer timestamp headers: seq0 -> 2 timestamps at 0x180, seq1 -> 1 at 0x1A0
+        put_u32(&mut data, 0x100, 2);
+        put_u32(&mut data, 0x104, 0x180);
+        put_u32(&mut data, 0x108, 1);
+        put_u32(&mut data, 0x10C, 0x1A0);
+        put_u32(&mut data, 0x180, 10);
+        put_u32(&mut data, 0x184, 20);
+        put_u32(&mut data, 0x1A0, 30);
+
+        // Outer value headers: seq0 -> 2 vectors at 0x1C0, seq1 -> 1 at 0x200
+        put_u32(&mut data, 0x140, 2);
+        put_u32(&mut data, 0x144, 0x1C0);
+        put_u32(&mut data, 0x148, 1);
+        put_u32(&mut data, 0x14C, 0x200);
+        put_f32(&mut data, 0x1C0, 1.0);
+        put_f32(&mut data, 0x1C4, 2.0);
+        put_f32(&mut data, 0x1C8, 3.0);
+        put_f32(&mut data, 0x1CC, 4.0);
+        put_f32(&mut data, 0x1D0, 5.0);
+        put_f32(&mut data, 0x1D4, 6.0);
+        put_f32(&mut data, 0x200, 7.0);
+        put_f32(&mut data, 0x204, 8.0);
+        put_f32(&mut data, 0x208, 9.0);
+
+        let mut cursor = Cursor::new(data);
+        let timestamps = M2TrackResolver::resolve_nested_timestamps(&mut cursor, &track).unwrap();
+        assert_eq!(timestamps, vec![vec![10, 20], vec![30]]);
+
+        let values = M2TrackResolver::resolve_nested_vec3_values(&mut cursor, &track).unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].len(), 2);
+        assert_eq!(values[0][1].x, 4.0);
+        assert_eq!(values[1][0].z, 9.0);
     }
 
     #[test]

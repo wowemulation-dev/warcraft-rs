@@ -176,19 +176,24 @@ pub fn compare_archives<P: AsRef<Path>>(
         filter,
     )?;
 
+    // A file can be reported in more than one difference category. Count each
+    // distinct differing file once.
+    let differing: std::collections::HashSet<&str> = files
+        .size_differences
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(files.content_differences.iter().map(|s| s.as_str()))
+        .chain(files.metadata_differences.iter().map(|d| d.name.as_str()))
+        .collect();
+
     // Generate summary
     let summary = ComparisonSummary {
         source_files: metadata.file_count.0,
         target_files: metadata.file_count.1,
         source_only_count: files.source_only.len(),
         target_only_count: files.target_only.len(),
-        different_files: files.size_differences.len()
-            + files.content_differences.len()
-            + files.metadata_differences.len(),
-        identical_files: files.common_files.len()
-            - files.size_differences.len()
-            - files.content_differences.len()
-            - files.metadata_differences.len(),
+        different_files: differing.len(),
+        identical_files: files.common_files.len().saturating_sub(differing.len()),
     };
 
     // Determine if archives are identical

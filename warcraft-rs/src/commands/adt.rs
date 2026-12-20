@@ -6,6 +6,7 @@ use prettytable::{Cell, Row, Table, format};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use wow_adt::adt_set::AdtSet;
 use wow_adt::{AdtVersion, BuiltAdt, ParsedAdt, parse_adt_with_metadata};
 
 #[cfg(feature = "parallel")]
@@ -375,12 +376,29 @@ fn execute_info(file: &str, detailed: bool) -> Result<()> {
     Ok(())
 }
 
-fn execute_validate(file: &str, level: &str, warnings: bool) -> Result<()> {
+fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Level {
+        Basic,
+        Standard,
+        Strict,
+    }
+
+    let level = match level.to_lowercase().as_str() {
+        "basic" => Level::Basic,
+        "standard" => Level::Standard,
+        "strict" => Level::Strict,
+        other => anyhow::bail!(
+            "Invalid validation level '{}'. Valid levels: basic, standard, strict",
+            other
+        ),
+    };
+
     println!("Validating ADT File");
     println!("===================");
     println!();
     println!("File: {file}");
-    println!("Level: {level}");
+    println!("Level: {level:?}");
     println!();
 
     let file_handle =
@@ -389,44 +407,126 @@ fn execute_validate(file: &str, level: &str, warnings: bool) -> Result<()> {
     let (adt, metadata) = parse_adt_with_metadata(&mut reader)
         .with_context(|| format!("Failed to parse ADT file: {file}"))?;
 
-    // Basic validation is built into the parser
-    println!("Validation passed!");
-    println!();
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = metadata.warnings.clone();
+
     println!("File Type: {:?}", metadata.file_type);
     println!("Version: {}", format_version(&metadata.version));
     println!("Chunks: {}", metadata.chunk_count);
 
-    // Display warnings if requested
-    if warnings && !metadata.warnings.is_empty() {
-        println!("\nWarnings ({}):", metadata.warnings.len());
-        for (i, warning) in metadata.warnings.iter().enumerate() {
-            println!("  {}. {}", i + 1, warning);
+    if level != Level::Basic {
+        match adt {
+            ParsedAdt::Root(root) => {
+                let mut root_for_checks = *root;
+                let split_set = wow_adt::split_set::SplitFileSet::discover(file);
+                let presence = split_set.verify_existence();
+                let has_split_companions = presence.has_tex0 || presence.has_obj0;
+                let is_split_root = root_for_checks.mcin.entries.is_empty();
+
+                if is_split_root || has_split_companions {
+                    match AdtSet::load_from_path(file) {
+                        Ok(set) => {
+                            if set.texture.is_none() {
+                                let msg = "split root is missing _tex0.adt companion".to_string();
+                                if level == Level::Strict {
+                                    errors.push(msg);
+                                } else {
+                                    warnings.push(msg);
+                                }
+                            }
+                            if set.object.is_none() {
+                                let msg = "split root is missing _obj0.adt companion".to_string();
+                                if level == Level::Strict {
+                                    errors.push(msg);
+                                } else {
+                                    warnings.push(msg);
+                                }
+                            }
+                            if let Some(tex) = &set.texture
+                                && tex.version != set.root.version
+                            {
+                                errors.push(format!(
+                                    "root version {:?} does not match _tex0 version {:?}",
+                                    set.root.version, tex.version
+                                ));
+                            }
+                            if let Some(obj) = &set.object
+                                && obj.version != set.root.version
+                            {
+                                errors.push(format!(
+                                    "root version {:?} does not match _obj0 version {:?}",
+                                    set.root.version, obj.version
+                                ));
+                            }
+                            match set.merge() {
+                                Ok(merged) => {
+                                    println!(
+                                        "Split set: root + {} companion(s)",
+                                        usize::from(presence.has_tex0)
+                                            + usize::from(presence.has_obj0)
+                                    );
+                                    root_for_checks = merged;
+                                }
+                                Err(e) => {
+                                    errors.push(format!("failed to merge split ADT set: {e}"));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            errors.push(format!("failed to load split ADT set: {e}"));
+                        }
+                    }
+                }
+
+                if root_for_checks.mcnk_chunks.is_empty() {
+                    errors.push("no MCNK terrain chunks found".to_string());
+                }
+                if root_for_checks.mcnk_chunks.len() > 256 {
+                    errors.push(format!(
+                        "too many MCNK chunks ({})",
+                        root_for_checks.mcnk_chunks.len()
+                    ));
+                }
+            }
+            ParsedAdt::Tex0(_) | ParsedAdt::Tex1(_) => {}
+            ParsedAdt::Obj0(_) | ParsedAdt::Obj1(_) => {}
+            ParsedAdt::Lod(_) => {}
         }
     }
 
-    // Additional validation based on file type
-    match adt {
-        ParsedAdt::Root(root) => {
-            if root.mcnk_chunks.is_empty() {
-                println!("\nWarning: No MCNK terrain chunks found");
-            }
-            if root.mcnk_chunks.len() > 256 {
-                println!("\nError: Too many MCNK chunks ({})", root.mcnk_chunks.len());
-            }
-        }
-        ParsedAdt::Tex0(tex) | ParsedAdt::Tex1(tex) => {
-            if tex.textures.is_empty() {
-                println!("\nWarning: No textures found in texture file");
-            }
-        }
-        ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => {
-            if obj.models.is_empty() && obj.wmos.is_empty() {
-                println!("\nWarning: No objects found in object file");
-            }
-        }
-        ParsedAdt::Lod(_) => {}
+    if level == Level::Strict && !warnings.is_empty() {
+        errors.push(format!(
+            "strict validation failed: {} warning(s) present",
+            warnings.len()
+        ));
     }
 
+    if !errors.is_empty() {
+        println!("\nErrors ({}):", errors.len());
+        for error in &errors {
+            println!("  ✗ {error}");
+        }
+    }
+    if !warnings.is_empty() {
+        if show_warnings {
+            println!("\nWarnings ({}):", warnings.len());
+            for warning in &warnings {
+                println!("  ⚠ {warning}");
+            }
+        } else {
+            println!("\n{} warning(s) (use --warnings to show)", warnings.len());
+        }
+    }
+
+    if !errors.is_empty() {
+        anyhow::bail!("ADT validation failed with {} error(s)", errors.len());
+    }
+
+    if warnings.is_empty() {
+        println!("Validation passed!");
+    } else {
+        println!("Validation passed with warnings");
+    }
     Ok(())
 }
 
@@ -478,6 +578,18 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
     };
 
     println!("Source version: {}", metadata.version.expansion_name());
+
+    // Cataclysm+ split roots store textures and objects in companion files.
+    // Merge them before converting so no data is lost.
+    let root = if root.mcin.entries.is_empty() {
+        let set = AdtSet::load_from_path(input)
+            .with_context(|| format!("Failed to load split ADT set: {}", input))?;
+        set.merge()
+            .with_context(|| format!("Failed to merge split ADT set: {}", input))?
+    } else {
+        *root
+    };
+
     println!("MCNK chunks:    {}/256", root.mcnk_chunks.len());
     println!("Textures:       {}", root.textures.len());
     println!("M2 models:      {}", root.models.len());
@@ -485,19 +597,43 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
     println!();
 
     // Convert RootAdt to BuiltAdt with target version
-    let built = BuiltAdt::from_root_adt(*root, Some(target_version));
+    let built = BuiltAdt::from_root_adt(root, Some(target_version));
 
-    // Write to output file
-    built
-        .write_to_file(output)
-        .with_context(|| format!("Failed to write output ADT file: {}", output))?;
+    if target_version >= AdtVersion::Cataclysm {
+        let files = built
+            .to_split_files()
+            .with_context(|| "Failed to serialize split ADT files")?;
 
-    // Verify output file exists
-    let output_meta = std::fs::metadata(output)
-        .with_context(|| format!("Failed to verify output file: {}", output))?;
+        std::fs::write(output, &files.root)
+            .with_context(|| format!("Failed to write output ADT file: {}", output))?;
 
-    println!("Conversion complete!");
-    println!("Output file size: {} bytes", output_meta.len());
+        let output_path = Path::new(output);
+        let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("terrain");
+        let tex_path = parent.join(format!("{stem}_tex0.adt"));
+        let obj_path = parent.join(format!("{stem}_obj0.adt"));
+        std::fs::write(&tex_path, &files.texture)
+            .with_context(|| format!("Failed to write texture ADT: {}", tex_path.display()))?;
+        std::fs::write(&obj_path, &files.object)
+            .with_context(|| format!("Failed to write object ADT: {}", obj_path.display()))?;
+
+        println!("Conversion complete!");
+        println!("Output file size: {} bytes", files.root.len());
+        println!("Texture file: {}", tex_path.display());
+        println!("Object file:  {}", obj_path.display());
+    } else {
+        built
+            .write_to_file(output)
+            .with_context(|| format!("Failed to write output ADT file: {}", output))?;
+
+        let output_meta = std::fs::metadata(output)
+            .with_context(|| format!("Failed to verify output file: {}", output))?;
+        println!("Conversion complete!");
+        println!("Output file size: {} bytes", output_meta.len());
+    }
 
     Ok(())
 }

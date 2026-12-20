@@ -1,51 +1,69 @@
-use std::io::{Seek, SeekFrom, Write};
+use std::collections::HashMap;
+use std::io::{Seek, Write};
 
 use crate::chunk::ChunkHeader;
 use crate::error::Result;
 use crate::parser::chunks;
 use crate::types::{Color, Vec3};
-use crate::version::{WmoFeature, WmoVersion};
-use crate::wmo_group_types::{TexCoord, WmoBatch, WmoBspNode, WmoGroup, WmoLiquid};
+use crate::version::WmoVersion;
+use crate::wmo_group_types::{WmoBspNode, WmoGroup, WmoLiquid};
 use crate::wmo_types::{
-    WmoDoodadDef, WmoDoodadSet, WmoFlags, WmoGroupInfo, WmoLight, WmoMaterial, WmoPortal,
-    WmoPortalReference, WmoRoot,
+    WmoConvexVolumePlane, WmoConvexVolumePlanes, WmoDoodadSet, WmoFlags, WmoFog, WmoGroupInfo,
+    WmoLight, WmoMaterial, WmoPortal, WmoPortalReference, WmoRoot,
 };
 
-/// Helper trait for writing little-endian values
-#[allow(dead_code)]
-trait WriteLittleEndian: Write {
-    fn write_u8(&mut self, val: u8) -> Result<()> {
-        self.write_all(&[val])?;
-        Ok(())
-    }
-
-    fn write_u16_le(&mut self, val: u16) -> Result<()> {
-        self.write_all(&val.to_le_bytes())?;
-        Ok(())
-    }
-
-    fn write_u32_le(&mut self, val: u32) -> Result<()> {
-        self.write_all(&val.to_le_bytes())?;
-        Ok(())
-    }
-
-    fn write_i16_le(&mut self, val: i16) -> Result<()> {
-        self.write_all(&val.to_le_bytes())?;
-        Ok(())
-    }
-
-    fn write_i32_le(&mut self, val: i32) -> Result<()> {
-        self.write_all(&val.to_le_bytes())?;
-        Ok(())
-    }
-
-    fn write_f32_le(&mut self, val: f32) -> Result<()> {
-        self.write_all(&val.to_le_bytes())?;
-        Ok(())
-    }
+fn push_u16(data: &mut Vec<u8>, value: u16) {
+    data.extend_from_slice(&value.to_le_bytes());
 }
 
-impl<W: Write> WriteLittleEndian for W {}
+fn push_i16(data: &mut Vec<u8>, value: i16) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(data: &mut Vec<u8>, value: u32) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f32(data: &mut Vec<u8>, value: f32) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_vec3(data: &mut Vec<u8>, value: &Vec3) {
+    push_f32(data, value.x);
+    push_f32(data, value.y);
+    push_f32(data, value.z);
+}
+
+fn push_color_argb(data: &mut Vec<u8>, color: &Color) {
+    let value =
+        (color.r as u32) << 16 | (color.g as u32) << 8 | (color.b as u32) | (color.a as u32) << 24;
+    push_u32(data, value);
+}
+
+fn build_string_chunk(names: &[String], offsets: &[u32]) -> Vec<u8> {
+    if !offsets.is_empty() && names.len() == offsets.len() {
+        let mut size = 0usize;
+        for (name, offset) in names.iter().zip(offsets) {
+            size = size.max(*offset as usize + name.len() + 1);
+        }
+        let mut data = vec![0u8; size];
+        for (name, offset) in names.iter().zip(offsets) {
+            let start = *offset as usize;
+            data[start..start + name.len()].copy_from_slice(name.as_bytes());
+            if start + name.len() < data.len() {
+                data[start + name.len()] = 0;
+            }
+        }
+        data
+    } else {
+        let mut data = Vec::new();
+        for name in names {
+            data.extend_from_slice(name.as_bytes());
+            data.push(0);
+        }
+        data
+    }
+}
 
 /// Writer for WMO files
 pub struct WmoWriter;
@@ -62,6 +80,38 @@ impl WmoWriter {
         Self
     }
 
+    fn write_chunk<W: Write>(
+        &self,
+        writer: &mut W,
+        id: crate::types::ChunkId,
+        data: &[u8],
+    ) -> Result<()> {
+        let header = ChunkHeader {
+            id,
+            size: data.len() as u32,
+        };
+        header.write(writer)?;
+        writer.write_all(data)?;
+        Ok(())
+    }
+
+    fn write_chunk_with_header<W: Write>(
+        &self,
+        writer: &mut W,
+        id: crate::types::ChunkId,
+        header: &[u8],
+        nested: &[u8],
+    ) -> Result<()> {
+        let header_chunk = ChunkHeader {
+            id,
+            size: (header.len() + nested.len()) as u32,
+        };
+        header_chunk.write(writer)?;
+        writer.write_all(header)?;
+        writer.write_all(nested)?;
+        Ok(())
+    }
+
     /// Write a WMO root file
     pub fn write_root<W: Write + Seek>(
         &self,
@@ -69,44 +119,35 @@ impl WmoWriter {
         wmo: &WmoRoot,
         target_version: WmoVersion,
     ) -> Result<()> {
-        // Write version chunk
         self.write_version(writer, target_version)?;
+        self.write_header(writer, wmo)?;
+        self.write_textures(writer, wmo)?;
+        self.write_materials(writer, &wmo.materials)?;
 
-        // Write header chunk
-        self.write_header(writer, wmo, target_version)?;
+        let (group_name_data, group_name_offsets) = build_group_names(&wmo.groups);
+        if !group_name_data.is_empty() {
+            self.write_chunk(writer, chunks::MOGN, &group_name_data)?;
+        }
+        self.write_group_info(writer, &wmo.groups, &group_name_offsets)?;
 
-        // Write textures
-        self.write_textures(writer, &wmo.textures)?;
-
-        // Write materials
-        self.write_materials(writer, &wmo.materials, target_version)?;
-
-        // Write group names
-        self.write_group_names(writer, &wmo.groups)?;
-
-        // Write group info
-        self.write_group_info(writer, &wmo.groups, target_version)?;
-
-        // Write skybox if applicable
-        if target_version.supports_feature(WmoFeature::SkyboxReferences) && wmo.skybox.is_some() {
-            self.write_skybox(writer, wmo.skybox.as_deref())?;
+        if let Some(skybox) = wmo.skybox.as_deref() {
+            self.write_skybox(writer, skybox)?;
         }
 
-        // Write portals
         self.write_portals(writer, &wmo.portals)?;
-
-        // Write portal references
         self.write_portal_references(writer, &wmo.portal_references)?;
-
-        // Write visible block lists
-        self.write_visible_block_lists(writer, &wmo.visible_block_lists)?;
-
-        // Write lights
-        self.write_lights(writer, &wmo.lights, target_version)?;
-
-        // Write doodad definitions and sets
-        self.write_doodad_definitions(writer, &wmo.doodad_defs, target_version)?;
+        self.write_visible_blocks(
+            writer,
+            &wmo.visible_block_vertices,
+            &wmo.visible_block_blocks,
+        )?;
+        self.write_lights(writer, &wmo.lights)?;
+        self.write_doodad_definitions(writer, wmo)?;
         self.write_doodad_sets(writer, &wmo.doodad_sets)?;
+        self.write_fogs(writer, &wmo.fogs)?;
+        if let Some(ref convex) = wmo.convex_volume_planes {
+            self.write_convex_volume_planes(writer, convex)?;
+        }
 
         Ok(())
     }
@@ -118,402 +159,297 @@ impl WmoWriter {
         group: &WmoGroup,
         target_version: WmoVersion,
     ) -> Result<()> {
-        // Write version chunk
         self.write_version(writer, target_version)?;
 
-        // Start MOGP chunk (we'll need to update its size at the end)
-        let mogp_pos = writer.stream_position()?;
-        let mogp_header = ChunkHeader {
-            id: chunks::MOGP,
-            size: 0, // Placeholder, will update later
-        };
-        mogp_header.write(writer)?;
+        let mut nested = Vec::new();
 
-        // Write group header fields
-        writer.write_u32_le(group.header.name_offset)?;
-        writer.write_u32_le(group.header.flags.bits())?;
-
-        // Write bounding box
-        writer.write_f32_le(group.header.bounding_box.min.x)?;
-        writer.write_f32_le(group.header.bounding_box.min.y)?;
-        writer.write_f32_le(group.header.bounding_box.min.z)?;
-
-        writer.write_f32_le(group.header.bounding_box.max.x)?;
-        writer.write_f32_le(group.header.bounding_box.max.y)?;
-        writer.write_f32_le(group.header.bounding_box.max.z)?;
-
-        // Write flags and index
-        writer.write_u16_le(0)?; // Flags2, only used in later versions
-        writer.write_u16_le(group.header.group_index as u16)?;
-
-        // Mark the start of subchunks
-        let _subchunks_start = writer.stream_position()?;
-
-        // Write vertices
-        if !group.vertices.is_empty() {
-            self.write_vertices(writer, &group.vertices)?;
+        let face_count = group.indices.len() / 3;
+        if face_count > 0 {
+            let mut mopy = Vec::with_capacity(face_count * 2);
+            for face in 0..face_count {
+                let index_pos = face * 3;
+                let material_id = group
+                    .batches
+                    .iter()
+                    .find(|batch| {
+                        let start = batch.start_index as usize;
+                        let end = start + batch.count as usize;
+                        index_pos >= start && index_pos < end
+                    })
+                    .map(|batch| batch.material_id)
+                    .or_else(|| {
+                        if group.materials.len() == face_count {
+                            group.materials.get(face).copied()
+                        } else {
+                            group.materials.first().copied()
+                        }
+                    })
+                    .unwrap_or(0);
+                mopy.push(0u8);
+                mopy.push(material_id.min(u8::MAX as u16) as u8);
+            }
+            self.write_nested(&mut nested, chunks::MOPY, &mopy);
         }
 
-        // Write indices
         if !group.indices.is_empty() {
-            self.write_indices(writer, &group.indices)?;
+            let mut data = Vec::with_capacity(group.indices.len() * 2);
+            for &index in &group.indices {
+                push_u16(&mut data, index);
+            }
+            self.write_nested(&mut nested, chunks::MOVI, &data);
         }
 
-        // Write normals if available
+        if !group.vertices.is_empty() {
+            let mut data = Vec::with_capacity(group.vertices.len() * 12);
+            for vertex in &group.vertices {
+                push_vec3(&mut data, vertex);
+            }
+            self.write_nested(&mut nested, chunks::MOVT, &data);
+        }
+
         if !group.normals.is_empty() {
-            self.write_normals(writer, &group.normals)?;
+            let mut data = Vec::with_capacity(group.normals.len() * 12);
+            for normal in &group.normals {
+                push_vec3(&mut data, normal);
+            }
+            self.write_nested(&mut nested, chunks::MONR, &data);
         }
 
-        // Write texture coordinates
         if !group.tex_coords.is_empty() {
-            self.write_texture_coords(writer, &group.tex_coords)?;
+            let mut data = Vec::with_capacity(group.tex_coords.len() * 8);
+            for tex_coord in &group.tex_coords {
+                push_f32(&mut data, tex_coord.u);
+                push_f32(&mut data, tex_coord.v);
+            }
+            self.write_nested(&mut nested, chunks::MOTV, &data);
         }
 
-        // Write vertex colors if available
+        if !group.batches.is_empty() {
+            let mut data = Vec::with_capacity(group.batches.len() * 24);
+            for batch in &group.batches {
+                data.extend_from_slice(&batch.flags);
+                push_u16(&mut data, batch.material_id);
+                push_u32(&mut data, batch.start_index);
+                push_u16(&mut data, batch.count);
+                push_u16(&mut data, batch.start_vertex);
+                push_u16(&mut data, batch.end_vertex);
+                data.push(if batch.use_large_material_id { 2 } else { 0 });
+                data.push(batch.material_id as u8);
+            }
+            self.write_nested(&mut nested, chunks::MOBA, &data);
+        }
+
         if let Some(colors) = &group.vertex_colors
             && !colors.is_empty()
         {
-            self.write_vertex_colors(writer, colors)?;
+            let mut data = Vec::with_capacity(colors.len() * 4);
+            for color in colors {
+                data.extend_from_slice(&[color.b, color.g, color.r, color.a]);
+            }
+            self.write_nested(&mut nested, chunks::MOCV, &data);
         }
 
-        // Write batches
-        if !group.batches.is_empty() {
-            self.write_batches(writer, &group.batches)?;
-        }
-
-        // Write BSP nodes if available
-        if let Some(nodes) = &group.bsp_nodes
-            && !nodes.is_empty()
-        {
-            self.write_bsp_nodes(writer, nodes)?;
-        }
-
-        // Write liquid data if available
-        if let Some(liquid) = &group.liquid {
-            self.write_liquid(writer, liquid, target_version)?;
-        }
-
-        // Write doodad references if available
         if let Some(refs) = &group.doodad_refs
             && !refs.is_empty()
         {
-            self.write_doodad_refs(writer, refs)?;
+            let mut data = Vec::with_capacity(refs.len() * 2);
+            for &reference in refs {
+                push_u16(&mut data, reference);
+            }
+            self.write_nested(&mut nested, chunks::MODR, &data);
         }
 
-        // Update MOGP chunk size
-        let end_pos = writer.stream_position()?;
-        let mogp_size = end_pos - mogp_pos - 8; // Subtract header size
+        if let Some(nodes) = &group.bsp_nodes
+            && !nodes.is_empty()
+        {
+            self.write_bsp_nodes(&mut nested, nodes);
+        }
 
-        writer.seek(SeekFrom::Start(mogp_pos + 4))?; // Position at size field
-        writer.write_u32_le(mogp_size as u32)?;
+        if let Some(liquid) = &group.liquid {
+            self.write_liquid(&mut nested, liquid);
+        }
 
-        // Return to end
-        writer.seek(SeekFrom::Start(end_pos))?;
+        // MOGP header (68 bytes).
+        let mut header = Vec::with_capacity(68);
+        push_u32(&mut header, group.header.name_offset);
+        push_u32(&mut header, group.header.name_offset);
+        push_u32(&mut header, group.header.flags.bits());
+        push_vec3(&mut header, &group.header.bounding_box.min);
+        push_vec3(&mut header, &group.header.bounding_box.max);
+        push_u16(&mut header, 0); // portal start
+        push_u16(&mut header, 0); // portal count
+        push_u16(
+            &mut header,
+            group.batches.len().min(u16::MAX as usize) as u16,
+        );
+        push_u16(&mut header, 0);
+        push_u16(&mut header, 0);
+        push_u16(&mut header, 0);
+        header.extend_from_slice(&[0u8; 4]); // fog ids
+        push_u32(
+            &mut header,
+            group.liquid.as_ref().map(|l| l.liquid_type).unwrap_or(0),
+        );
+        push_u32(&mut header, 0); // area table / unique id
+        push_u32(&mut header, 0); // flags2
+        push_i16(&mut header, 0);
+        push_i16(&mut header, 0);
+        debug_assert_eq!(header.len(), 68);
+
+        self.write_chunk_with_header(writer, chunks::MOGP, &header, &nested)?;
 
         Ok(())
+    }
+
+    fn write_nested(&self, nested: &mut Vec<u8>, id: crate::types::ChunkId, data: &[u8]) {
+        let header = ChunkHeader {
+            id,
+            size: data.len() as u32,
+        };
+        let mut header_bytes = Vec::new();
+        header
+            .write(&mut header_bytes)
+            .expect("write to Vec cannot fail");
+        nested.extend_from_slice(&header_bytes);
+        nested.extend_from_slice(data);
     }
 
     /// Write version chunk
     fn write_version<W: Write>(&self, writer: &mut W, version: WmoVersion) -> Result<()> {
-        let header = ChunkHeader {
-            id: chunks::MVER,
-            size: 4,
-        };
-
-        header.write(writer)?;
-        writer.write_u32_le(version.to_raw())?;
-
-        Ok(())
+        self.write_chunk(writer, chunks::MVER, &version.to_raw().to_le_bytes())
     }
 
-    /// Write header chunk
-    fn write_header<W: Write>(
-        &self,
-        writer: &mut W,
-        wmo: &WmoRoot,
-        target_version: WmoVersion,
-    ) -> Result<()> {
-        let header = ChunkHeader {
-            id: chunks::MOHD,
-            size: 60, // Fixed size for header (without padding)
-        };
+    /// Write header chunk (64 bytes)
+    fn write_header<W: Write>(&self, writer: &mut W, wmo: &WmoRoot) -> Result<()> {
+        let mut data = Vec::with_capacity(64);
+        push_u32(&mut data, wmo.materials.len() as u32);
+        push_u32(&mut data, wmo.groups.len() as u32);
+        push_u32(&mut data, wmo.portals.len() as u32);
+        push_u32(&mut data, wmo.lights.len() as u32);
+        push_u32(&mut data, wmo.doodad_names.len() as u32);
+        push_u32(&mut data, wmo.doodad_defs.len() as u32);
+        push_u32(&mut data, wmo.doodad_sets.len() as u32);
+        push_color_argb(&mut data, &wmo.header.ambient_color);
+        push_u32(&mut data, wmo.header.wmo_id);
+        push_vec3(&mut data, &wmo.bounding_box.min);
+        push_vec3(&mut data, &wmo.bounding_box.max);
 
-        header.write(writer)?;
-
-        // Basic counts
-        writer.write_u32_le(wmo.materials.len() as u32)?;
-        writer.write_u32_le(wmo.groups.len() as u32)?;
-        writer.write_u32_le(wmo.portals.len() as u32)?;
-        writer.write_u32_le(wmo.lights.len() as u32)?;
-        writer.write_u32_le(wmo.doodad_defs.len() as u32)?;
-        writer.write_u32_le(wmo.doodad_defs.len() as u32)?; // n_doodad_names is same as defs
-        writer.write_u32_le(wmo.doodad_sets.len() as u32)?;
-
-        // Ambient color
-        let color_bytes = (wmo.header.ambient_color.r as u32) << 16
-            | (wmo.header.ambient_color.g as u32) << 8
-            | (wmo.header.ambient_color.b as u32)
-            | (wmo.header.ambient_color.a as u32) << 24;
-
-        writer.write_u32_le(color_bytes)?;
-
-        // Flags - adjust for version differences
         let mut flags = wmo.header.flags;
-
-        // Add/remove flags based on version requirements
-        if target_version.supports_feature(WmoFeature::SkyboxReferences) && wmo.skybox.is_some() {
+        if wmo.skybox.is_some() {
             flags |= WmoFlags::HAS_SKYBOX;
         } else {
             flags &= !WmoFlags::HAS_SKYBOX;
         }
-
-        writer.write_u32_le(flags.bits())?;
-
-        // Bounding box
-        writer.write_f32_le(wmo.bounding_box.min.x)?;
-        writer.write_f32_le(wmo.bounding_box.min.y)?;
-        writer.write_f32_le(wmo.bounding_box.min.z)?;
-
-        writer.write_f32_le(wmo.bounding_box.max.x)?;
-        writer.write_f32_le(wmo.bounding_box.max.y)?;
-        writer.write_f32_le(wmo.bounding_box.max.z)?;
-
-        Ok(())
+        push_u16(&mut data, flags.bits() as u16);
+        push_u16(&mut data, wmo.header.num_lod);
+        debug_assert_eq!(data.len(), 64);
+        self.write_chunk(writer, chunks::MOHD, &data)
     }
 
-    /// Write textures
-    fn write_textures<W: Write>(&self, writer: &mut W, textures: &[String]) -> Result<()> {
-        if textures.is_empty() {
+    /// Write textures, preserving recorded MOTX offsets when available.
+    fn write_textures<W: Write>(&self, writer: &mut W, wmo: &WmoRoot) -> Result<()> {
+        if wmo.textures.is_empty() && wmo.texture_offset_index_map.is_empty() {
             return Ok(());
         }
-
-        // Calculate the size of the MOTX chunk
-        let mut total_size = 0;
-        for texture in textures {
-            total_size += texture.len() + 1; // +1 for null terminator
-        }
-
-        let header = ChunkHeader {
-            id: chunks::MOTX,
-            size: total_size as u32,
-        };
-
-        header.write(writer)?;
-
-        // Write null-terminated strings
-        for texture in textures {
-            writer.write_all(texture.as_bytes())?;
-            writer.write_u8(0)?; // Null terminator
-        }
-
-        Ok(())
+        let offsets = offsets_from_index_map(&wmo.textures, &wmo.texture_offset_index_map);
+        let data = build_string_chunk(&wmo.textures, &offsets);
+        self.write_chunk(writer, chunks::MOTX, &data)
     }
 
-    /// Write materials
-    fn write_materials<W: Write>(
-        &self,
-        writer: &mut W,
-        materials: &[WmoMaterial],
-        target_version: WmoVersion,
-    ) -> Result<()> {
+    /// Write materials, 64 bytes each.
+    fn write_materials<W: Write>(&self, writer: &mut W, materials: &[WmoMaterial]) -> Result<()> {
         if materials.is_empty() {
             return Ok(());
         }
-
-        // Determine material size based on version
-        let material_size = if target_version >= WmoVersion::Mop {
-            64
-        } else {
-            40
-        };
-
-        let header = ChunkHeader {
-            id: chunks::MOMT,
-            size: (materials.len() * material_size) as u32,
-        };
-
-        header.write(writer)?;
-
+        let mut data = Vec::with_capacity(materials.len() * 64);
         for material in materials {
-            writer.write_u32_le(material.flags.bits())?;
-            writer.write_u32_le(material.shader)?;
-            writer.write_u32_le(material.blend_mode)?;
-            writer.write_u32_le(material.texture1)?;
-
-            writer.write_u8(material.emissive_color.r)?;
-            writer.write_u8(material.emissive_color.g)?;
-            writer.write_u8(material.emissive_color.b)?;
-            writer.write_u8(material.emissive_color.a)?;
-
-            writer.write_u8(material.sidn_color.r)?;
-            writer.write_u8(material.sidn_color.g)?;
-            writer.write_u8(material.sidn_color.b)?;
-            writer.write_u8(material.sidn_color.a)?;
-
-            writer.write_u32_le(material.texture2)?;
-
-            writer.write_u8(material.diffuse_color.r)?;
-            writer.write_u8(material.diffuse_color.g)?;
-            writer.write_u8(material.diffuse_color.b)?;
-            writer.write_u8(material.diffuse_color.a)?;
-
-            writer.write_u32_le(material.ground_type)?;
-
-            // Write 28 bytes of padding
-            for _ in 0..28 {
-                writer.write_u8(0)?;
-            }
+            push_u32(&mut data, material.flags.bits());
+            push_u32(&mut data, material.shader);
+            push_u32(&mut data, material.blend_mode);
+            push_u32(&mut data, material.texture1);
+            data.extend_from_slice(&[
+                material.emissive_color.r,
+                material.emissive_color.g,
+                material.emissive_color.b,
+                material.emissive_color.a,
+            ]);
+            data.extend_from_slice(&[
+                material.sidn_color.r,
+                material.sidn_color.g,
+                material.sidn_color.b,
+                material.sidn_color.a,
+            ]);
+            push_u32(&mut data, material.texture2);
+            data.extend_from_slice(&[
+                material.diffuse_color.r,
+                material.diffuse_color.g,
+                material.diffuse_color.b,
+                material.diffuse_color.a,
+            ]);
+            push_u32(&mut data, material.ground_type);
+            push_u32(&mut data, material.texture3);
+            push_u32(&mut data, material.color2);
+            push_u32(&mut data, material.flags2);
+            data.extend_from_slice(&material.runtime_data);
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MOMT, &data)
     }
 
-    /// Write group names
-    fn write_group_names<W: Write>(&self, writer: &mut W, groups: &[WmoGroupInfo]) -> Result<()> {
-        if groups.is_empty() {
-            return Ok(());
-        }
-
-        // Calculate the size of the MOGN chunk
-        let mut total_size = 0;
-        for group in groups {
-            total_size += group.name.len() + 1; // +1 for null terminator
-        }
-
-        let header = ChunkHeader {
-            id: chunks::MOGN,
-            size: total_size as u32,
-        };
-
-        header.write(writer)?;
-
-        // Write null-terminated strings
-        for group in groups {
-            writer.write_all(group.name.as_bytes())?;
-            writer.write_u8(0)?; // Null terminator
-        }
-
-        Ok(())
-    }
-
-    /// Write group info
+    /// Write group info (32 bytes each), using offsets into MOGN.
     fn write_group_info<W: Write>(
         &self,
         writer: &mut W,
         groups: &[WmoGroupInfo],
-        _target_version: WmoVersion,
+        name_offsets: &[u32],
     ) -> Result<()> {
         if groups.is_empty() {
             return Ok(());
         }
-
-        let header = ChunkHeader {
-            id: chunks::MOGI,
-            size: (groups.len() * 32) as u32, // 32 bytes per group
-        };
-
-        header.write(writer)?;
-
-        for group in groups {
-            writer.write_u32_le(group.flags.bits())?;
-
-            writer.write_f32_le(group.bounding_box.min.x)?;
-            writer.write_f32_le(group.bounding_box.min.y)?;
-            writer.write_f32_le(group.bounding_box.min.z)?;
-
-            writer.write_f32_le(group.bounding_box.max.x)?;
-            writer.write_f32_le(group.bounding_box.max.y)?;
-            writer.write_f32_le(group.bounding_box.max.z)?;
-
-            // Write name offset in MOGN chunk
-            // This is a simplification - in a real implementation, you'd need to calculate actual offsets
-            writer.write_u32_le(0)?; // Placeholder
+        let mut data = Vec::with_capacity(groups.len() * 32);
+        for (i, group) in groups.iter().enumerate() {
+            push_u32(&mut data, group.flags.bits());
+            push_vec3(&mut data, &group.bounding_box.min);
+            push_vec3(&mut data, &group.bounding_box.max);
+            push_u32(&mut data, name_offsets.get(i).copied().unwrap_or(0));
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MOGI, &data)
     }
 
     /// Write skybox
-    fn write_skybox<W: Write>(&self, writer: &mut W, skybox: Option<&str>) -> Result<()> {
-        if let Some(skybox) = skybox {
-            let size = skybox.len() + 1; // +1 for null terminator
-
-            let header = ChunkHeader {
-                id: chunks::MOSB,
-                size: size as u32,
-            };
-
-            header.write(writer)?;
-
-            writer.write_all(skybox.as_bytes())?;
-            writer.write_u8(0)?; // Null terminator
-        }
-
-        Ok(())
+    fn write_skybox<W: Write>(&self, writer: &mut W, skybox: &str) -> Result<()> {
+        let mut data = skybox.as_bytes().to_vec();
+        data.push(0);
+        self.write_chunk(writer, chunks::MOSB, &data)
     }
 
-    /// Write portals
+    /// Write portals (MOPV + MOPT)
     fn write_portals<W: Write>(&self, writer: &mut W, portals: &[WmoPortal]) -> Result<()> {
         if portals.is_empty() {
             return Ok(());
         }
-
-        // First write portal vertices (MOPV)
-        let mut all_vertices = Vec::new();
-
+        let mut vertices_data = Vec::new();
+        let mut info_data = Vec::with_capacity(portals.len() * 20);
+        let mut vertex_index = 0usize;
         for portal in portals {
-            all_vertices.extend_from_slice(&portal.vertices);
-        }
-
-        let mopv_header = ChunkHeader {
-            id: chunks::MOPV,
-            size: (all_vertices.len() * 12) as u32, // 12 bytes per vertex (3 floats)
-        };
-
-        mopv_header.write(writer)?;
-
-        for vertex in &all_vertices {
-            writer.write_f32_le(vertex.x)?;
-            writer.write_f32_le(vertex.y)?;
-            writer.write_f32_le(vertex.z)?;
-        }
-
-        // Now write portal info (MOPT)
-        let mopt_header = ChunkHeader {
-            id: chunks::MOPT,
-            size: (portals.len() * 20) as u32, // 20 bytes per portal
-        };
-
-        mopt_header.write(writer)?;
-
-        let mut vertex_index = 0;
-
-        for portal in portals {
-            writer.write_u16_le(vertex_index as u16)?;
-            writer.write_u16_le(portal.vertices.len() as u16)?;
-
-            writer.write_f32_le(portal.normal.x)?;
-            writer.write_f32_le(portal.normal.y)?;
-            writer.write_f32_le(portal.normal.z)?;
-
-            // Plane distance (dot product of normal and any vertex on the plane)
-            let distance = if !portal.vertices.is_empty() {
-                portal.normal.x * portal.vertices[0].x
-                    + portal.normal.y * portal.vertices[0].y
-                    + portal.normal.z * portal.vertices[0].z
-            } else {
-                0.0
-            };
-
-            writer.write_f32_le(distance)?;
-
+            for vertex in &portal.vertices {
+                push_vec3(&mut vertices_data, vertex);
+            }
+            let distance = portal
+                .vertices
+                .first()
+                .map(|v| portal.normal.x * v.x + portal.normal.y * v.y + portal.normal.z * v.z)
+                .unwrap_or(0.0);
+            push_u16(&mut info_data, vertex_index as u16);
+            push_u16(&mut info_data, portal.vertices.len() as u16);
+            push_vec3(&mut info_data, &portal.normal);
+            push_f32(&mut info_data, distance);
             vertex_index += portal.vertices.len();
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MOPV, &vertices_data)?;
+        self.write_chunk(writer, chunks::MOPT, &info_data)
     }
 
-    /// Write portal references
+    /// Write portal references (8 bytes each)
     fn write_portal_references<W: Write>(
         &self,
         writer: &mut W,
@@ -522,546 +458,246 @@ impl WmoWriter {
         if refs.is_empty() {
             return Ok(());
         }
-
-        let header = ChunkHeader {
-            id: chunks::MOPR,
-            size: (refs.len() * 8) as u32, // 8 bytes per reference
-        };
-
-        header.write(writer)?;
-
+        let mut data = Vec::with_capacity(refs.len() * 8);
         for r in refs {
-            writer.write_u16_le(r.portal_index)?;
-            writer.write_u16_le(r.group_index)?;
-            writer.write_u16_le(r.side)?;
-            writer.write_u16_le(0)?; // Padding
+            push_u16(&mut data, r.portal_index);
+            push_u16(&mut data, r.group_index);
+            push_u16(&mut data, r.side);
+            push_u16(&mut data, 0);
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MOPR, &data)
     }
 
-    /// Write visible block lists
-    fn write_visible_block_lists<W: Write>(
+    /// Write visible block vertices (MOVV) and blocks (MOVB)
+    fn write_visible_blocks<W: Write>(
         &self,
         writer: &mut W,
-        lists: &[Vec<u16>],
+        vertices: &[Vec3],
+        blocks: &[(u16, u16)],
     ) -> Result<()> {
-        if lists.is_empty() {
-            return Ok(());
-        }
-
-        // First calculate the offset table (MOVV)
-        let mut offsets = Vec::with_capacity(lists.len());
-        let mut current_offset = 0;
-
-        for list in lists {
-            offsets.push(current_offset);
-            current_offset += (list.len() + 1) * 2; // +1 for the 0xFFFF terminator, *2 for u16 size
-        }
-
-        // Write offset table (MOVV)
-        let movv_header = ChunkHeader {
-            id: chunks::MOVV,
-            size: (offsets.len() * 4) as u32, // 4 bytes per offset (u32)
-        };
-
-        movv_header.write(writer)?;
-
-        for offset in &offsets {
-            writer.write_u32_le(*offset as u32)?;
-        }
-
-        // Calculate the total size of visible blocks data
-        let total_block_size = lists.iter().map(|list| (list.len() + 1) * 2).sum::<usize>();
-
-        // Write visible blocks (MOVB)
-        let movb_header = ChunkHeader {
-            id: chunks::MOVB,
-            size: total_block_size as u32,
-        };
-
-        movb_header.write(writer)?;
-
-        for list in lists {
-            for &index in list {
-                writer.write_u16_le(index)?;
+        if !vertices.is_empty() {
+            let mut data = Vec::with_capacity(vertices.len() * 12);
+            for vertex in vertices {
+                push_vec3(&mut data, vertex);
             }
-
-            writer.write_u16_le(0xFFFF)?; // End of list marker
+            self.write_chunk(writer, chunks::MOVV, &data)?;
         }
-
+        if !blocks.is_empty() {
+            let mut data = Vec::with_capacity(blocks.len() * 4);
+            for &(start, count) in blocks {
+                push_u16(&mut data, start);
+                push_u16(&mut data, count);
+            }
+            self.write_chunk(writer, chunks::MOVB, &data)?;
+        }
         Ok(())
     }
 
-    /// Write lights
-    fn write_lights<W: Write>(
-        &self,
-        writer: &mut W,
-        lights: &[WmoLight],
-        _target_version: WmoVersion,
-    ) -> Result<()> {
+    /// Write lights, 48 bytes each.
+    fn write_lights<W: Write>(&self, writer: &mut W, lights: &[WmoLight]) -> Result<()> {
         if lights.is_empty() {
             return Ok(());
         }
-
-        let header = ChunkHeader {
-            id: chunks::MOLT,
-            size: (lights.len() * 48) as u32, // 48 bytes per light
-        };
-
-        header.write(writer)?;
-
+        let mut data = Vec::with_capacity(lights.len() * 48);
         for light in lights {
-            // +0x00: type (u8)
-            writer.write_u8(light.light_type as u8)?;
-            // +0x01: use_attenuation (u8)
-            writer.write_u8(if light.use_attenuation { 1 } else { 0 })?;
-            // +0x02: padding (u8[2])
-            writer.write_u8(0)?;
-            writer.write_u8(0)?;
-
-            // +0x04: color (CImVector, BGRA)
+            data.push(light.light_type as u8);
+            data.push(if light.use_attenuation { 1 } else { 0 });
+            data.push(0);
+            data.push(0);
             let color_bytes = (light.color.b as u32)
                 | (light.color.g as u32) << 8
                 | (light.color.r as u32) << 16
                 | (light.color.a as u32) << 24;
-            writer.write_u32_le(color_bytes)?;
-
-            // +0x08: position (C3Vector)
-            writer.write_f32_le(light.position.x)?;
-            writer.write_f32_le(light.position.y)?;
-            writer.write_f32_le(light.position.z)?;
-
-            // +0x14: intensity
-            writer.write_f32_le(light.intensity)?;
-
-            // +0x18: rotation (C4Quaternion)
-            for &r in &light.rotation {
-                writer.write_f32_le(r)?;
+            push_u32(&mut data, color_bytes);
+            push_vec3(&mut data, &light.position);
+            push_f32(&mut data, light.intensity);
+            for &rotation in &light.rotation {
+                push_f32(&mut data, rotation);
             }
-
-            // +0x28: attenuation start
-            writer.write_f32_le(light.attenuation_start)?;
-            // +0x2C: attenuation end
-            writer.write_f32_le(light.attenuation_end)?;
+            push_f32(&mut data, light.attenuation_start);
+            push_f32(&mut data, light.attenuation_end);
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MOLT, &data)
     }
 
-    /// Write doodad definitions
-    fn write_doodad_definitions<W: Write>(
-        &self,
-        writer: &mut W,
-        doodads: &[WmoDoodadDef],
-        _target_version: WmoVersion,
-    ) -> Result<()> {
-        if doodads.is_empty() {
+    /// Write doodad names (MODN) and definitions (MODD).
+    fn write_doodad_definitions<W: Write>(&self, writer: &mut W, wmo: &WmoRoot) -> Result<()> {
+        if !wmo.doodad_names.is_empty() || !wmo.doodad_name_offsets.is_empty() {
+            let modn = build_string_chunk(&wmo.doodad_names, &wmo.doodad_name_offsets);
+            self.write_chunk(writer, chunks::MODN, &modn)?;
+        }
+        if wmo.doodad_defs.is_empty() {
             return Ok(());
         }
-
-        // Calculate the size of the MODN chunk (doodad names)
-        let mut doodad_names = Vec::new();
-        let mut name_offsets = Vec::new();
-        let mut current_offset = 0;
-
-        for doodad in doodads {
-            // This is a simplification - in a real implementation, you'd need to extract names from doodad_names
-            let name = format!("doodad_{}", doodad.name_offset);
-            name_offsets.push(current_offset);
-
-            current_offset += name.len() + 1; // +1 for null terminator
-            doodad_names.push(name);
+        let mut data = Vec::with_capacity(wmo.doodad_defs.len() * 40);
+        for doodad in &wmo.doodad_defs {
+            let name_field = (doodad.name_offset & 0x00FF_FFFF) | ((doodad.flags as u32) << 24);
+            push_u32(&mut data, name_field);
+            push_vec3(&mut data, &doodad.position);
+            for &component in &doodad.orientation {
+                push_f32(&mut data, component);
+            }
+            push_f32(&mut data, doodad.scale);
+            push_color_argb(&mut data, &doodad.color);
         }
-
-        // Write doodad names (MODN)
-        let modn_header = ChunkHeader {
-            id: chunks::MODN,
-            size: current_offset as u32,
-        };
-
-        modn_header.write(writer)?;
-
-        for name in &doodad_names {
-            writer.write_all(name.as_bytes())?;
-            writer.write_u8(0)?; // Null terminator
-        }
-
-        // All versions use 40 bytes for doodad definitions
-        let doodad_size = 40;
-
-        // Write doodad definitions (MODD)
-        let modd_header = ChunkHeader {
-            id: chunks::MODD,
-            size: (doodads.len() * doodad_size) as u32,
-        };
-
-        modd_header.write(writer)?;
-
-        for (i, doodad) in doodads.iter().enumerate() {
-            writer.write_u32_le(name_offsets[i] as u32)?;
-
-            writer.write_f32_le(doodad.position.x)?;
-            writer.write_f32_le(doodad.position.y)?;
-            writer.write_f32_le(doodad.position.z)?;
-
-            writer.write_f32_le(doodad.orientation[0])?;
-            writer.write_f32_le(doodad.orientation[1])?;
-            writer.write_f32_le(doodad.orientation[2])?;
-            writer.write_f32_le(doodad.orientation[3])?;
-
-            writer.write_f32_le(doodad.scale)?;
-
-            // Color
-            let color_bytes = (doodad.color.r as u32) << 16
-                | (doodad.color.g as u32) << 8
-                | (doodad.color.b as u32)
-                | (doodad.color.a as u32) << 24;
-
-            writer.write_u32_le(color_bytes)?;
-        }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MODD, &data)
     }
 
-    /// Write doodad sets
+    /// Write doodad sets (32 bytes each)
     fn write_doodad_sets<W: Write>(&self, writer: &mut W, sets: &[WmoDoodadSet]) -> Result<()> {
         if sets.is_empty() {
             return Ok(());
         }
-
-        let header = ChunkHeader {
-            id: chunks::MODS,
-            size: (sets.len() * 32) as u32, // 32 bytes per set
-        };
-
-        header.write(writer)?;
-
+        let mut data = Vec::with_capacity(sets.len() * 32);
         for set in sets {
-            // Write name (20 bytes, null padded)
             let mut name_bytes = [0u8; 20];
-            for (i, &b) in set.name.as_bytes().iter().enumerate() {
-                if i < 19 {
-                    // Ensure space for null terminator
-                    name_bytes[i] = b;
-                }
+            for (i, &b) in set.name.as_bytes().iter().take(19).enumerate() {
+                name_bytes[i] = b;
             }
-
-            writer.write_all(&name_bytes)?;
-
-            writer.write_u32_le(set.start_doodad)?;
-            writer.write_u32_le(set.n_doodads)?;
-            writer.write_u32_le(0)?; // Unused
+            data.extend_from_slice(&name_bytes);
+            push_u32(&mut data, set.start_doodad);
+            push_u32(&mut data, set.n_doodads);
+            push_u32(&mut data, 0);
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MODS, &data)
     }
 
-    // Group file writing methods
-
-    /// Write vertices
-    fn write_vertices<W: Write>(&self, writer: &mut W, vertices: &[Vec3]) -> Result<()> {
-        if vertices.is_empty() {
+    /// Write fog definitions (48 bytes each)
+    fn write_fogs<W: Write>(&self, writer: &mut W, fogs: &[WmoFog]) -> Result<()> {
+        if fogs.is_empty() {
             return Ok(());
         }
-
-        let header = ChunkHeader {
-            id: chunks::MOVT,
-            size: (vertices.len() * 12) as u32, // 12 bytes per vertex (3 floats)
-        };
-
-        header.write(writer)?;
-
-        for vertex in vertices {
-            writer.write_f32_le(vertex.x)?;
-            writer.write_f32_le(vertex.y)?;
-            writer.write_f32_le(vertex.z)?;
+        let mut data = Vec::with_capacity(fogs.len() * 48);
+        for fog in fogs {
+            push_u32(&mut data, fog.flags);
+            push_vec3(&mut data, &fog.position);
+            push_f32(&mut data, fog.smaller_radius);
+            push_f32(&mut data, fog.larger_radius);
+            push_f32(&mut data, fog.fog_end);
+            push_f32(&mut data, fog.fog_start_scalar);
+            data.extend_from_slice(&fog.fog_color);
+            push_f32(&mut data, fog.uw_fog_end);
+            push_f32(&mut data, fog.uw_fog_start_scalar);
+            data.extend_from_slice(&fog.uw_fog_color);
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MFOG, &data)
     }
 
-    /// Write indices
-    fn write_indices<W: Write>(&self, writer: &mut W, indices: &[u16]) -> Result<()> {
-        if indices.is_empty() {
-            return Ok(());
-        }
-
-        let header = ChunkHeader {
-            id: chunks::MOVI,
-            size: (indices.len() * 2) as u32, // 2 bytes per index (u16)
-        };
-
-        header.write(writer)?;
-
-        for &index in indices {
-            writer.write_u16_le(index)?;
-        }
-
-        Ok(())
-    }
-
-    /// Write normals
-    fn write_normals<W: Write>(&self, writer: &mut W, normals: &[Vec3]) -> Result<()> {
-        if normals.is_empty() {
-            return Ok(());
-        }
-
-        let header = ChunkHeader {
-            id: chunks::MONR,
-            size: (normals.len() * 12) as u32, // 12 bytes per normal (3 floats)
-        };
-
-        header.write(writer)?;
-
-        for normal in normals {
-            writer.write_f32_le(normal.x)?;
-            writer.write_f32_le(normal.y)?;
-            writer.write_f32_le(normal.z)?;
-        }
-
-        Ok(())
-    }
-
-    /// Write texture coordinates
-    fn write_texture_coords<W: Write>(
+    /// Write convex volume planes (16 bytes each)
+    fn write_convex_volume_planes<W: Write>(
         &self,
         writer: &mut W,
-        tex_coords: &[TexCoord],
+        convex: &WmoConvexVolumePlanes,
     ) -> Result<()> {
-        if tex_coords.is_empty() {
+        if convex.planes.is_empty() {
             return Ok(());
         }
-
-        let header = ChunkHeader {
-            id: chunks::MOTV,
-            size: (tex_coords.len() * 8) as u32, // 8 bytes per tex coord (2 floats)
-        };
-
-        header.write(writer)?;
-
-        for tex_coord in tex_coords {
-            writer.write_f32_le(tex_coord.u)?;
-            writer.write_f32_le(tex_coord.v)?;
+        let mut data = Vec::with_capacity(convex.planes.len() * 16);
+        for plane in &convex.planes {
+            self.push_convex_plane(&mut data, plane);
         }
-
-        Ok(())
+        self.write_chunk(writer, chunks::MCVP, &data)
     }
 
-    /// Write vertex colors
-    fn write_vertex_colors<W: Write>(&self, writer: &mut W, colors: &[Color]) -> Result<()> {
-        if colors.is_empty() {
-            return Ok(());
-        }
-
-        let header = ChunkHeader {
-            id: chunks::MOCV,
-            size: (colors.len() * 4) as u32, // 4 bytes per color (BGRA)
-        };
-
-        header.write(writer)?;
-
-        for color in colors {
-            writer.write_u8(color.b)?;
-            writer.write_u8(color.g)?;
-            writer.write_u8(color.r)?;
-            writer.write_u8(color.a)?;
-        }
-
-        Ok(())
+    fn push_convex_plane(&self, data: &mut Vec<u8>, plane: &WmoConvexVolumePlane) {
+        push_vec3(data, &plane.normal);
+        push_f32(data, plane.distance);
     }
 
-    /// Write batches
-    fn write_batches<W: Write>(&self, writer: &mut W, batches: &[WmoBatch]) -> Result<()> {
-        if batches.is_empty() {
-            return Ok(());
-        }
+    // Group file writing helpers
 
-        let header = ChunkHeader {
-            id: chunks::MOBA,
-            size: (batches.len() * 24) as u32, // 24 bytes per batch
-        };
-
-        header.write(writer)?;
-
-        for batch in batches {
-            writer.write_all(&batch.flags)?;
-
-            writer.write_u16_le(batch.material_id)?;
-            writer.write_u32_le(batch.start_index)?;
-            writer.write_u16_le(batch.count)?;
-
-            writer.write_u16_le(batch.start_vertex)?;
-            writer.write_u16_le(batch.end_vertex)?;
-
-            writer.write_u8(batch.use_large_material_id as u8)?;
-            writer.write_u8(batch.material_id as u8)?;
-        }
-
-        Ok(())
-    }
-
-    /// Write BSP nodes
-    fn write_bsp_nodes<W: Write>(&self, writer: &mut W, nodes: &[WmoBspNode]) -> Result<()> {
-        if nodes.is_empty() {
-            return Ok(());
-        }
-
-        let header = ChunkHeader {
-            id: chunks::MOBN,
-            size: (nodes.len() * 16) as u32, // 16 bytes per node
-        };
-
-        header.write(writer)?;
-
+    fn write_bsp_nodes(&self, nested: &mut Vec<u8>, nodes: &[WmoBspNode]) {
+        let mut data = Vec::with_capacity(nodes.len() * 16);
         for node in nodes {
-            // Write plane normal and flags packed into first float
-            let plane_flags;
-
-            // Encode the normal into the first float and flags
-            let plane_normal_x = if node.plane.normal.x.abs() > 0.999 {
-                plane_flags = 0; // X axis
-                f32::from_bits(plane_flags)
+            let flags = if node.plane.normal.x.abs() > 0.999 {
+                0u16
             } else if node.plane.normal.y.abs() > 0.999 {
-                plane_flags = 1; // Y axis
-                f32::from_bits(plane_flags)
+                1u16
             } else if node.plane.normal.z.abs() > 0.999 {
-                plane_flags = 2; // Z axis
-                f32::from_bits(plane_flags)
+                2u16
             } else {
-                plane_flags = 3; // Custom normal
-
-                // Encode x component into the upper 30 bits
-                let x_encoded = (node.plane.normal.x * 32767.0) as i32;
-                f32::from_bits((x_encoded << 2 | plane_flags as i32) as u32)
+                3u16
             };
-
-            if plane_flags < 3 {
-                writer.write_u32_le(plane_flags)?;
-            } else {
-                writer.write_f32_le(plane_normal_x)?;
-            }
-
-            writer.write_f32_le(node.plane.distance)?;
-
-            writer.write_i16_le(node.children[0])?;
-            writer.write_i16_le(node.children[1])?;
-
-            writer.write_u16_le(node.first_face)?;
-            writer.write_u16_le(node.num_faces)?;
+            push_u16(&mut data, flags);
+            push_i16(&mut data, node.children[0]);
+            push_i16(&mut data, node.children[1]);
+            push_u16(&mut data, node.num_faces);
+            push_u32(&mut data, node.first_face as u32);
+            push_f32(&mut data, node.plane.distance);
         }
-
-        Ok(())
+        self.write_nested(nested, chunks::MOBN, &data);
     }
 
-    /// Write liquid data
-    fn write_liquid<W: Write>(
-        &self,
-        writer: &mut W,
-        liquid: &WmoLiquid,
-        target_version: WmoVersion,
-    ) -> Result<()> {
-        // Calculate size based on version and content
-        let vertex_size = if target_version >= WmoVersion::Wod {
-            16
-        } else {
-            4
-        }; // 16 bytes for new format, 4 for old
-        let vertices_size = (liquid.width * liquid.height) as usize * vertex_size;
+    fn write_liquid(&self, nested: &mut Vec<u8>, liquid: &WmoLiquid) {
+        let x_verts = liquid.width;
+        let y_verts = liquid.height;
+        let x_tiles = x_verts.saturating_sub(1);
+        let y_tiles = y_verts.saturating_sub(1);
+        let corner = liquid.vertices.first().map(|v| v.position).unwrap_or(Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        });
 
-        let has_tile_flags = liquid.tile_flags.is_some();
-        let tile_flags_size = if has_tile_flags {
-            ((liquid.width - 1) * (liquid.height - 1)) as usize
-        } else {
-            0
-        };
+        let mut data = Vec::new();
+        push_u32(&mut data, x_verts);
+        push_u32(&mut data, y_verts);
+        push_u32(&mut data, x_tiles);
+        push_u32(&mut data, y_tiles);
+        push_vec3(&mut data, &corner);
+        push_u16(&mut data, 0); // material id (legacy high-level type has no field)
 
-        let total_size = 32 + vertices_size + tile_flags_size; // 32 bytes for header
-
-        let header = ChunkHeader {
-            id: chunks::MLIQ,
-            size: total_size as u32,
-        };
-
-        header.write(writer)?;
-
-        // Write liquid header
-        writer.write_u32_le(liquid.liquid_type)?;
-        writer.write_u32_le(liquid.flags)?;
-
-        // Width/height are stored as width-1 and height-1
-        writer.write_u32_le(liquid.width - 1)?;
-        writer.write_u32_le(liquid.height - 1)?;
-
-        // Write bounding box (calculated from vertices)
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut min_z = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        let mut max_z = f32::MIN;
-
-        for vertex in &liquid.vertices {
-            min_x = min_x.min(vertex.position.x);
-            min_y = min_y.min(vertex.position.y);
-            min_z = min_z.min(vertex.position.z);
-
-            max_x = max_x.max(vertex.position.x);
-            max_y = max_y.max(vertex.position.y);
-            max_z = max_z.max(vertex.position.z + vertex.height);
+        let vertex_count = (x_verts as usize).saturating_mul(y_verts as usize);
+        for i in 0..vertex_count {
+            // Legacy MLIQ vertex: 4 bytes of attributes/coordinates + height.
+            data.extend_from_slice(&[0u8; 4]);
+            let height = liquid.vertices.get(i).map(|v| v.height).unwrap_or(0.0);
+            push_f32(&mut data, height);
         }
 
-        writer.write_f32_le(min_x)?;
-        writer.write_f32_le(min_y)?;
-        writer.write_f32_le(min_z)?;
-
-        writer.write_f32_le(max_x)?;
-        writer.write_f32_le(max_y)?;
-        writer.write_f32_le(max_z)?;
-
-        // Write vertices based on format
-        if target_version >= WmoVersion::Wod {
-            // New format in WoD+ with base position and height
-            for vertex in &liquid.vertices {
-                writer.write_f32_le(vertex.position.x)?;
-                writer.write_f32_le(vertex.position.y)?;
-                writer.write_f32_le(vertex.position.z)?;
-                writer.write_f32_le(vertex.height)?;
-            }
-        } else {
-            // Old format with just heights
-            for vertex in &liquid.vertices {
-                writer.write_f32_le(vertex.height)?;
-            }
-        }
-
-        // Write tile flags if present
+        let tile_count = (x_tiles as usize).saturating_mul(y_tiles as usize);
         if let Some(flags) = &liquid.tile_flags {
-            for &flag in flags {
-                writer.write_u8(flag)?;
+            let copy_len = flags.len().min(tile_count);
+            data.extend_from_slice(&flags[..copy_len]);
+            if copy_len < tile_count {
+                data.extend(std::iter::repeat_n(0u8, tile_count - copy_len));
             }
+        } else {
+            data.extend(std::iter::repeat_n(0u8, tile_count));
         }
 
-        Ok(())
+        self.write_nested(nested, chunks::MLIQ, &data);
     }
+}
 
-    /// Write doodad references
-    fn write_doodad_refs<W: Write>(&self, writer: &mut W, doodad_refs: &[u16]) -> Result<()> {
-        if doodad_refs.is_empty() {
-            return Ok(());
+fn build_group_names(groups: &[WmoGroupInfo]) -> (Vec<u8>, Vec<u32>) {
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(groups.len());
+    for group in groups {
+        offsets.push(data.len() as u32);
+        data.extend_from_slice(group.name.as_bytes());
+        data.push(0);
+    }
+    (data, offsets)
+}
+
+fn offsets_from_index_map(names: &[String], map: &HashMap<u32, u32>) -> Vec<u32> {
+    if names.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let mut offsets = vec![u32::MAX; names.len()];
+    let mut seen = 0usize;
+    for (&offset, &index) in map {
+        let idx = index as usize;
+        if idx >= offsets.len() || offsets[idx] != u32::MAX {
+            return Vec::new();
         }
-
-        let header = ChunkHeader {
-            id: chunks::MODR,
-            size: (doodad_refs.len() * 2) as u32, // 2 bytes per reference (u16)
-        };
-
-        header.write(writer)?;
-
-        for &doodad_ref in doodad_refs {
-            writer.write_u16_le(doodad_ref)?;
-        }
-
-        Ok(())
+        offsets[idx] = offset;
+        seen += 1;
+    }
+    if seen == names.len() && offsets.iter().all(|&offset| offset != u32::MAX) {
+        offsets
+    } else {
+        Vec::new()
     }
 }

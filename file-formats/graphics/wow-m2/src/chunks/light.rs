@@ -55,76 +55,83 @@ pub struct M2Light {
     pub position: C3Vector,
     /// Ambient color animation
     pub ambient_color_animation: M2AnimationBlock<M2Color>,
+    /// Ambient intensity animation
+    pub ambient_intensity_animation: M2AnimationBlock<f32>,
     /// Diffuse color animation
     pub diffuse_color_animation: M2AnimationBlock<M2Color>,
+    /// Diffuse intensity animation
+    pub diffuse_intensity_animation: M2AnimationBlock<f32>,
     /// Attenuation start animation (where light begins to fade)
     pub attenuation_start_animation: M2AnimationBlock<f32>,
     /// Attenuation end animation (where light fully fades)
     pub attenuation_end_animation: M2AnimationBlock<f32>,
     /// Visibility animation
     pub visibility_animation: M2AnimationBlock<f32>,
-    /// Light ID
+    /// Legacy light ID field (not stored on disk)
     pub id: u32,
-    /// Light flags
+    /// Legacy light flags field (not stored on disk)
     pub flags: M2LightFlags,
 }
 
 impl M2Light {
     /// Parse a light from a reader based on the M2 version
-    pub fn parse<R: Read + Seek>(reader: &mut R, _version: u32) -> Result<Self> {
-        let light_type_raw = reader.read_u8()?;
-        let light_type = M2LightType::from_u8(light_type_raw).unwrap_or(M2LightType::Point);
+    pub fn parse<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
+        let light_type_raw = reader.read_u16_le()?;
+        let light_type = M2LightType::from_u8(light_type_raw as u8).unwrap_or(M2LightType::Point);
 
-        let bone_index = reader.read_u16_le()?;
-        reader.read_u8()?; // Skip padding
-
+        let bone_index = reader.read_i16_le()? as u16;
         let position = C3Vector::parse(reader)?;
 
-        let ambient_color_animation = M2AnimationBlock::parse(reader)?;
-        let diffuse_color_animation = M2AnimationBlock::parse(reader)?;
-        let attenuation_start_animation = M2AnimationBlock::parse(reader)?;
-        let attenuation_end_animation = M2AnimationBlock::parse(reader)?;
-        let visibility_animation = M2AnimationBlock::parse(reader)?;
+        let ambient_color_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let ambient_intensity_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let diffuse_color_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let diffuse_intensity_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let attenuation_start_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let attenuation_end_animation = M2AnimationBlock::parse_versioned(reader, version)?;
+        let visibility_animation = M2AnimationBlock::parse_versioned(reader, version)?;
 
-        let id = reader.read_u32_le()?;
-
-        // 2 bytes for flags, 2 bytes of padding
-        let flags = M2LightFlags::from_bits_retain(reader.read_u16_le()?);
-        reader.read_u16_le()?; // Skip padding
+        let flags = if light_type == M2LightType::Directional {
+            M2LightFlags::DIRECTIONAL
+        } else {
+            M2LightFlags::empty()
+        };
 
         Ok(Self {
             light_type,
             bone_index,
             position,
             ambient_color_animation,
+            ambient_intensity_animation,
             diffuse_color_animation,
+            diffuse_intensity_animation,
             attenuation_start_animation,
             attenuation_end_animation,
             visibility_animation,
-            id,
+            id: 0,
             flags,
         })
     }
 
     /// Write a light to a writer based on the M2 version
-    pub fn write<W: Write>(&self, writer: &mut W, _version: u32) -> Result<()> {
-        writer.write_u8(self.light_type as u8)?;
-        writer.write_u16_le(self.bone_index)?;
-        writer.write_u8(0)?; // Write padding
+    pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
+        writer.write_u16_le(self.light_type as u16)?;
+        writer.write_i16_le(self.bone_index as i16)?;
 
         self.position.write(writer)?;
 
-        self.ambient_color_animation.write(writer)?;
-        self.diffuse_color_animation.write(writer)?;
-        self.attenuation_start_animation.write(writer)?;
-        self.attenuation_end_animation.write(writer)?;
-        self.visibility_animation.write(writer)?;
-
-        writer.write_u32_le(self.id)?;
-
-        // 2 bytes for flags, 2 bytes of padding
-        writer.write_u16_le(self.flags.bits())?;
-        writer.write_u16_le(0)?; // Write padding
+        self.ambient_color_animation
+            .write_versioned(writer, version)?;
+        self.ambient_intensity_animation
+            .write_versioned(writer, version)?;
+        self.diffuse_color_animation
+            .write_versioned(writer, version)?;
+        self.diffuse_intensity_animation
+            .write_versioned(writer, version)?;
+        self.attenuation_start_animation
+            .write_versioned(writer, version)?;
+        self.attenuation_end_animation
+            .write_versioned(writer, version)?;
+        self.visibility_animation.write_versioned(writer, version)?;
 
         Ok(())
     }
@@ -145,7 +152,9 @@ impl M2Light {
                 z: 0.0,
             },
             ambient_color_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            ambient_intensity_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
             diffuse_color_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
+            diffuse_intensity_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
             attenuation_start_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
             attenuation_end_animation: M2AnimationBlock::new(M2AnimationTrack::default()),
             visibility_animation: M2AnimationBlock::new(M2AnimationTrack::default()),

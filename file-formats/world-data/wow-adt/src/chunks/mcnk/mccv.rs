@@ -126,7 +126,8 @@ impl MccvChunk {
         if x >= 9 || y >= 9 {
             return None;
         }
-        let index = y * 9 + x;
+        let logical_row = y * 2;
+        let index = logical_row.div_ceil(2) * 9 + (logical_row / 2) * 8 + x;
         self.colors.get(index).copied()
     }
 
@@ -140,7 +141,8 @@ impl MccvChunk {
         if x >= 8 || y >= 8 {
             return None;
         }
-        let index = 81 + (y * 8 + x);
+        let logical_row = y * 2 + 1;
+        let index = logical_row.div_ceil(2) * 9 + (logical_row / 2) * 8 + x;
         self.colors.get(index).copied()
     }
 
@@ -303,13 +305,13 @@ mod tests {
 
         assert_eq!(chunk.get_outer_color(0, 0).unwrap(), chunk.colors[0]);
         assert_eq!(chunk.get_outer_color(8, 0).unwrap(), chunk.colors[8]);
-        assert_eq!(chunk.get_outer_color(0, 8).unwrap(), chunk.colors[72]);
-        assert_eq!(chunk.get_outer_color(8, 8).unwrap(), chunk.colors[80]);
+        assert_eq!(chunk.get_outer_color(0, 8).unwrap(), chunk.colors[136]);
+        assert_eq!(chunk.get_outer_color(8, 8).unwrap(), chunk.colors[144]);
 
-        assert_eq!(chunk.get_inner_color(0, 0).unwrap(), chunk.colors[81]);
-        assert_eq!(chunk.get_inner_color(7, 0).unwrap(), chunk.colors[88]);
-        assert_eq!(chunk.get_inner_color(0, 7).unwrap(), chunk.colors[137]);
-        assert_eq!(chunk.get_inner_color(7, 7).unwrap(), chunk.colors[144]);
+        assert_eq!(chunk.get_inner_color(0, 0).unwrap(), chunk.colors[9]);
+        assert_eq!(chunk.get_inner_color(7, 0).unwrap(), chunk.colors[16]);
+        assert_eq!(chunk.get_inner_color(0, 7).unwrap(), chunk.colors[128]);
+        assert_eq!(chunk.get_inner_color(7, 7).unwrap(), chunk.colors[135]);
     }
 
     #[test]

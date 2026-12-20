@@ -61,36 +61,29 @@ impl MaidSection {
     }
 }
 
-/// MAID chunk - Contains FileDataIDs for all map files
+/// MAID chunk - Contains FileDataIDs for all map files.
+///
+/// On disk this is `MapFileDataIDs[64*64]`: 4096 tile entries of 32 bytes,
+/// each entry holding 8 `u32` FileDataIDs (one per section) in tile-major order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaidChunk {
-    /// FileDataIDs for each section
-    /// Each section contains 64x64 entries stored in \[Y\]\[X\] order
-    sections: Vec<Vec<Vec<u32>>>,
+    /// 4096 tile entries in `[Y][X]` order; each entry has one u32 per section.
+    entries: Vec<Vec<u32>>,
 }
 
 impl MaidChunk {
     pub fn new() -> Self {
-        let mut sections = Vec::new();
-
-        // Initialize all sections with zeros
-        for _ in MaidSection::all() {
-            let mut section = Vec::with_capacity(WDT_MAP_SIZE);
-            for _ in 0..WDT_MAP_SIZE {
-                section.push(vec![0u32; WDT_MAP_SIZE]);
-            }
-            sections.push(section);
-        }
-
-        Self { sections }
+        Self::with_section_count(MaidSection::all().len())
     }
 
     /// Get FileDataID for a specific section and tile
     pub fn get(&self, section: MaidSection, x: usize, y: usize) -> Option<u32> {
-        self.sections
-            .get(section.index())
-            .and_then(|s| s.get(y))
-            .and_then(|row| row.get(x))
+        if x >= WDT_MAP_SIZE || y >= WDT_MAP_SIZE {
+            return None;
+        }
+        self.entries
+            .get(y * WDT_MAP_SIZE + x)
+            .and_then(|entry| entry.get(section.index()))
             .copied()
     }
 
@@ -102,33 +95,41 @@ impl MaidChunk {
         y: usize,
         file_data_id: u32,
     ) -> Result<()> {
-        let section_data =
-            self.sections
-                .get_mut(section.index())
+        if x >= WDT_MAP_SIZE || y >= WDT_MAP_SIZE {
+            return Err(Error::InvalidChunkData {
+                chunk: "MAID".to_string(),
+                message: format!("Invalid tile coordinates: ({x}, {y})"),
+            });
+        }
+
+        let entry =
+            self.entries
+                .get_mut(y * WDT_MAP_SIZE + x)
                 .ok_or_else(|| Error::InvalidChunkData {
                     chunk: "MAID".to_string(),
-                    message: format!("Invalid section index: {}", section.index()),
+                    message: format!("Invalid tile index: ({x}, {y})"),
                 })?;
 
-        let row = section_data
-            .get_mut(y)
+        let cell = entry
+            .get_mut(section.index())
             .ok_or_else(|| Error::InvalidChunkData {
                 chunk: "MAID".to_string(),
-                message: format!("Invalid Y coordinate: {y}"),
+                message: format!("Invalid section index: {}", section.index()),
             })?;
-
-        let cell = row.get_mut(x).ok_or_else(|| Error::InvalidChunkData {
-            chunk: "MAID".to_string(),
-            message: format!("Invalid X coordinate: {x}"),
-        })?;
 
         *cell = file_data_id;
         Ok(())
     }
 
-    /// Get all FileDataIDs for root ADT files
-    pub fn get_root_adt_ids(&self) -> &Vec<Vec<u32>> {
-        &self.sections[MaidSection::RootAdt.index()]
+    /// Get all FileDataIDs for root ADT files as \[Y\]\[X\] rows.
+    pub fn get_root_adt_ids(&self) -> Vec<Vec<u32>> {
+        let mut rows = vec![vec![0u32; WDT_MAP_SIZE]; WDT_MAP_SIZE];
+        for (y, row) in rows.iter_mut().enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
+                *cell = self.get(MaidSection::RootAdt, x, y).unwrap_or(0);
+            }
+        }
+        rows
     }
 
     /// Check if a tile has any files
@@ -141,31 +142,22 @@ impl MaidChunk {
 
     /// Count tiles with ADT data
     pub fn count_existing_tiles(&self) -> usize {
-        self.sections[MaidSection::RootAdt.index()]
+        self.entries
             .iter()
-            .flat_map(|row| row.iter())
-            .filter(|&&id| id != 0)
+            .filter(|entry| entry.first().copied().unwrap_or(0) != 0)
             .count()
     }
 
     /// Get the number of sections in this MAID chunk
     pub fn section_count(&self) -> usize {
-        self.sections.len()
+        self.entries.first().map_or(0, Vec::len)
     }
 
     /// Create from a specific number of sections (for version compatibility)
     pub fn with_section_count(section_count: usize) -> Self {
-        let mut sections = Vec::new();
-
-        for _ in 0..section_count {
-            let mut section = Vec::with_capacity(WDT_MAP_SIZE);
-            for _ in 0..WDT_MAP_SIZE {
-                section.push(vec![0u32; WDT_MAP_SIZE]);
-            }
-            sections.push(section);
+        Self {
+            entries: vec![vec![0u32; section_count]; WDT_MAP_SIZE * WDT_MAP_SIZE],
         }
-
-        Self { sections }
     }
 }
 
@@ -181,59 +173,46 @@ impl super::Chunk for MaidChunk {
     }
 
     fn read(reader: &mut impl Read, size: usize) -> Result<Self> {
-        const ENTRIES_PER_SECTION: usize = WDT_MAP_SIZE * WDT_MAP_SIZE;
-        const BYTES_PER_SECTION: usize = ENTRIES_PER_SECTION * 4;
+        const TILE_COUNT: usize = WDT_MAP_SIZE * WDT_MAP_SIZE;
+        const BYTES_PER_TILE_SECTION: usize = TILE_COUNT * 4;
 
-        if !size.is_multiple_of(BYTES_PER_SECTION) {
+        if !size.is_multiple_of(BYTES_PER_TILE_SECTION) {
             return Err(Error::InvalidChunkData {
                 chunk: "MAID".to_string(),
                 message: format!(
-                    "Size {size} is not a multiple of section size {BYTES_PER_SECTION}"
+                    "Size {size} is not a multiple of tile-table size {BYTES_PER_TILE_SECTION}"
                 ),
             });
         }
 
-        let section_count = size / BYTES_PER_SECTION;
-        let mut sections = Vec::with_capacity(section_count);
+        let section_count = size / BYTES_PER_TILE_SECTION;
+        let mut entries = Vec::with_capacity(TILE_COUNT);
 
-        for _section_idx in 0..section_count {
-            let mut section = Vec::with_capacity(WDT_MAP_SIZE);
-
-            for _y in 0..WDT_MAP_SIZE {
-                let mut row = Vec::with_capacity(WDT_MAP_SIZE);
-
-                for _x in 0..WDT_MAP_SIZE {
-                    let mut buf = [0u8; 4];
-                    reader.read_exact(&mut buf)?;
-                    let file_data_id = u32::from_le_bytes(buf);
-                    row.push(file_data_id);
-                }
-
-                section.push(row);
+        // Tile-major: each tile stores section_count consecutive u32 FileDataIDs.
+        for _ in 0..TILE_COUNT {
+            let mut entry = Vec::with_capacity(section_count);
+            for _ in 0..section_count {
+                let mut buf = [0u8; 4];
+                reader.read_exact(&mut buf)?;
+                entry.push(u32::from_le_bytes(buf));
             }
-
-            sections.push(section);
+            entries.push(entry);
         }
 
-        Ok(Self { sections })
+        Ok(Self { entries })
     }
 
     fn write(&self, writer: &mut impl Write) -> Result<()> {
-        for section in &self.sections {
-            for row in section {
-                for &file_data_id in row {
-                    writer.write_all(&file_data_id.to_le_bytes())?;
-                }
+        for entry in &self.entries {
+            for &file_data_id in entry {
+                writer.write_all(&file_data_id.to_le_bytes())?;
             }
         }
         Ok(())
     }
 
     fn size(&self) -> usize {
-        const ENTRIES_PER_SECTION: usize = WDT_MAP_SIZE * WDT_MAP_SIZE;
-        const BYTES_PER_SECTION: usize = ENTRIES_PER_SECTION * 4;
-
-        self.sections.len() * BYTES_PER_SECTION
+        self.entries.iter().map(|entry| entry.len() * 4).sum()
     }
 }
 
@@ -300,5 +279,24 @@ mod tests {
         // Test with more sections (e.g., later versions)
         let maid = MaidChunk::with_section_count(10);
         assert_eq!(maid.section_count(), 10);
+    }
+
+    #[test]
+    fn test_maid_tile_major_layout() {
+        // Real MAID: 4096 tiles * 8 u32, tile-major.
+        let mut data = vec![0u8; 4096 * 8 * 4];
+        // Tile (x=3, y=2): triangle index = 2*64+3 = 131
+        let base = 131 * 8 * 4;
+        data[base..base + 4].copy_from_slice(&111u32.to_le_bytes());
+        data[base + 4..base + 8].copy_from_slice(&222u32.to_le_bytes());
+        // Tile (x=63, y=63): root section value
+        let last = (63 * 64 + 63) * 8 * 4;
+        data[last..last + 4].copy_from_slice(&999u32.to_le_bytes());
+
+        let mut reader = std::io::Cursor::new(data);
+        let maid = MaidChunk::read(&mut reader, 4096 * 8 * 4).unwrap();
+        assert_eq!(maid.get(MaidSection::RootAdt, 3, 2), Some(111));
+        assert_eq!(maid.get(MaidSection::Obj0Adt, 3, 2), Some(222));
+        assert_eq!(maid.get(MaidSection::RootAdt, 63, 63), Some(999));
     }
 }

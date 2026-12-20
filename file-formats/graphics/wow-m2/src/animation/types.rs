@@ -189,6 +189,32 @@ impl Lerp for Quat {
     }
 }
 
+impl Lerp for crate::chunks::color_animation::M2Color {
+    fn lerp(&self, other: &Self, t: f32) -> Self {
+        Self {
+            r: self.r.lerp(&other.r, t),
+            g: self.g.lerp(&other.g, t),
+            b: self.b.lerp(&other.b, t),
+        }
+    }
+}
+
+impl Lerp for u8 {
+    fn lerp(&self, other: &Self, t: f32) -> Self {
+        ((*self as f32).lerp(&(*other as f32), t))
+            .round()
+            .clamp(0.0, u8::MAX as f32) as u8
+    }
+}
+
+impl Lerp for u16 {
+    fn lerp(&self, other: &Self, t: f32) -> Self {
+        ((*self as f32).lerp(&(*other as f32), t))
+            .round()
+            .clamp(0.0, u16::MAX as f32) as u16
+    }
+}
+
 /// Fixed-point 16-bit integer scaled to [0.0, 1.0] range
 /// Used for texture weights and alpha values
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

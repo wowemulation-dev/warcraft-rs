@@ -1,6 +1,6 @@
 //! MCNK chunk header structure.
 //!
-//! The MCNK header is 136 bytes and contains metadata for a single terrain chunk
+//! The MCNK header is 128 bytes and contains metadata for a single terrain chunk
 //! (16×16 yards) including tile position, texture layer count, and offsets to subchunks.
 //!
 //! **Critical:** Subchunk offsets are relative to the beginning of the MCNK chunk
@@ -65,11 +65,11 @@ impl McnkFlags {
 
     /// High-resolution holes (64-bit hole map, ~MoP 5.3+)
     pub fn high_res_holes(&self) -> bool {
-        self.value & 0x200 != 0
+        self.value & 0x10000 != 0
     }
 }
 
-/// MCNK chunk header - 136 bytes of terrain metadata.
+/// MCNK chunk header - 128 bytes of terrain metadata.
 ///
 /// Contains tile coordinates, texture layer info, and offsets to subchunks.
 /// Each MCNK represents a 16×16 yard terrain tile within the 533.33333 yard ADT.
@@ -97,23 +97,23 @@ impl McnkFlags {
 /// 0x38   |  4   | n_map_obj_refs     | WMO reference count
 /// 0x3C   |  2   | holes_low_res      | Low-res hole map (16-bit)
 /// 0x3E   |  2   | unknown_but_used   | Unknown (set to 1)
-/// 0x40   |  8   | predTex[8][8]      | Texture minimap (2-bit/cell)
-/// 0x48   |  8   | noEffectDoodad     | Effect flag (1-bit/cell)
-/// 0x50   |  4   | ofs_snd_emitters   | MCSE offset
-/// 0x54   |  4   | n_snd_emitters     | MCSE entry count
-/// 0x58   |  4   | ofs_liquid         | MCLQ offset (legacy)
-/// 0x5C   |  4   | size_liquid        | MCLQ size in bytes
-/// 0x60   | 12   | position           | World position [X, Y, Z]
-/// 0x6C   |  4   | ofs_mccv           | MCCV offset (WotLK+)
-/// 0x70   |  4   | ofs_mclv           | MCLV offset (Cata+)
-/// 0x74   |  4   | unused             | Padding
+/// 0x40   | 16   | pred_tex           | Predominant texture per cell (2-bit/cell, 8x8)
+/// 0x50   |  8   | no_effect_doodad   | Effect flag (1-bit/cell, 8x8)
+/// 0x58   |  4   | ofs_snd_emitters   | MCSE offset
+/// 0x5C   |  4   | n_snd_emitters     | MCSE entry count
+/// 0x60   |  4   | ofs_liquid         | MCLQ offset (legacy)
+/// 0x64   |  4   | size_liquid        | MCLQ size in bytes
+/// 0x68   | 12   | position           | World position [X, Y, Z]
+/// 0x74   |  4   | ofs_mccv           | MCCV offset (WotLK+)
+/// 0x78   |  4   | ofs_mclv           | MCLV offset (Cata+)
+/// 0x7C   |  4   | unused             | Padding
 /// ```
 ///
 /// **MoP 5.3+ (with high_res_holes flag):**
 /// Same as above, but offsets 0x14-0x1B contain `holes_high_res: u64` instead,
 /// shifting subsequent fields by 8 bytes.
 ///
-/// **Total:** 0x88 (136) bytes
+/// **Total:** 0x80 (128) bytes
 ///
 /// # Offset Interpretation
 ///
@@ -195,22 +195,16 @@ pub struct McnkHeader {
 
     /// Predominant texture per cell (2 bits per cell, 8×8 grid)
     ///
-    /// Packed into 8 bytes (64 bits total). Used for minimap rendering.
-    /// Access: `(pred_tex[row] >> (col * 2)) & 0x3`
-    pub pred_tex: [u8; 8],
+    /// Packed into 16 bytes (128 bits total). Used for minimap rendering and
+    /// detail-doodad selection.
+    /// Access: `(pred_tex[row * 2 + col / 4] >> ((col % 4) * 2)) & 0x3`
+    pub pred_tex: [u8; 16],
 
     /// No-effect doodad flag (1 bit per cell, 8×8 grid)
     ///
     /// Packed into 8 bytes (64 bits total). Controls doodad ground effects.
     /// Access: `(no_effect_doodad[row] >> col) & 0x1`
     pub no_effect_doodad: [u8; 8],
-
-    /// Unknown 8-byte field (empirically discovered)
-    ///
-    /// These 8 bytes appear between no_effect_doodad and ofs_snd_emitters
-    /// in actual game files. Purpose unknown. May be related to sound or liquid.
-    /// Without this field, ofs_liquid and size_liquid are misaligned by 8 bytes.
-    pub unknown_8bytes: [u8; 8],
 
     /// Offset to MCSE chunk (sound emitters)
     ///
@@ -235,16 +229,9 @@ pub struct McnkHeader {
     #[br(map = |x: u32| if x >= 0x100000 { 0 } else { x })]
     pub size_liquid: u32,
 
-    /// World position of chunk stored as [Z, X, Y] in file
+    /// World position of chunk [X, Y, Z]
     ///
-    /// **IMPORTANT:** The file format stores this as [Z, X, Y] (verified against noggit-red).
-    /// Use the `world_position()` helper method to get [X, Y, Z] coordinates.
-    /// Vertex heights are relative to this position.
-    ///
-    /// Raw field access:
-    /// - `position[0]` = Z (vertical height)
-    /// - `position[1]` = X (north/south)
-    /// - `position[2]` = Y (west/east)
+    /// Vertex heights are relative to `position[2]` (Z).
     pub position: [f32; 3],
 
     /// Offset to MCCV chunk (vertex colors, WotLK 3.x+)
@@ -272,13 +259,6 @@ pub struct McnkHeader {
     /// **Version:** This field only exists in Cataclysm 4.x+ files.
     #[br(map = |x: u32| if x >= 0x1000000 { 0 } else { x })]
     pub unused: u32,
-
-    /// Padding to reach 128-byte alignment
-    ///
-    /// The MCNK header is specified as 136 bytes (0x88) in wowdev.wiki.
-    /// These 8 bytes of padding ensure the header matches the expected size.
-    #[br(pad_before = 0)]
-    pub _padding: [u8; 8],
 }
 
 impl McnkHeader {
@@ -389,22 +369,9 @@ impl McnkHeader {
         self.ofs_shadow != 0 && self.size_shadow > 0
     }
 
-    /// Get the world position in correct [X, Y, Z] order.
-    ///
-    /// The file stores position as [Z, X, Y], but this method returns [X, Y, Z]
-    /// for correct world-space coordinates.
-    ///
-    /// # Returns
-    ///
-    /// - `[0]` = X (north/south)
-    /// - `[1]` = Y (west/east)
-    /// - `[2]` = Z (vertical height)
+    /// Get the world position in [X, Y, Z] order.
     pub fn world_position(&self) -> [f32; 3] {
-        [
-            self.position[1], // X from file position[1]
-            self.position[2], // Y from file position[2]
-            self.position[0], // Z from file position[0]
-        ]
+        self.position
     }
 
     /// Check if MCRF (refs) subchunk is present.
@@ -492,8 +459,8 @@ impl McnkHeader {
         if x >= 8 || y >= 8 {
             return 0;
         }
-        let byte = self.pred_tex[y];
-        (byte >> (x * 2)) & 0x3
+        let byte = self.pred_tex[y * 2 + (x / 4)];
+        (byte >> ((x % 4) * 2)) & 0x3
     }
 
     /// Check if doodad effects are disabled at grid position (8×8 grid).
@@ -518,6 +485,7 @@ impl McnkHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use binrw::BinWriterExt;
     use std::io::Cursor;
 
     #[test]
@@ -538,7 +506,6 @@ mod tests {
 
     #[test]
     fn test_mcnk_header_serialized_size() {
-        use binrw::BinWriterExt;
         use std::io::Cursor;
 
         // Test Vanilla/TBC/WotLK header (no high_res_holes)
@@ -559,9 +526,8 @@ mod tests {
             n_map_obj_refs: 0,
             holes_low_res: 0,
             unknown_but_used: 1,
-            pred_tex: [0; 8],
+            pred_tex: [0; 16],
             no_effect_doodad: [0; 8],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0,
             n_snd_emitters: 0,
             ofs_liquid: 0,
@@ -570,7 +536,6 @@ mod tests {
             ofs_mccv: 0,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         eprintln!(
@@ -583,13 +548,13 @@ mod tests {
         eprintln!("All bytes: {:02x?}", buffer.get_ref());
         assert_eq!(
             buffer.get_ref().len(),
-            136,
-            "McnkHeader serializes to 136 bytes (including _padding)"
+            128,
+            "McnkHeader serializes to 128 bytes"
         );
 
         // Test MoP 5.3+ header (with high_res_holes)
         let mop_header = McnkHeader {
-            flags: McnkFlags { value: 0x200 }, // high_res_holes flag
+            flags: McnkFlags { value: 0x10000 }, // high_res_holes flag
             index_x: 0,
             index_y: 0,
             n_layers: 0,
@@ -605,9 +570,8 @@ mod tests {
             n_map_obj_refs: 0,
             holes_low_res: 0,
             unknown_but_used: 1,
-            pred_tex: [0; 8],
+            pred_tex: [0; 16],
             no_effect_doodad: [0; 8],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0,
             n_snd_emitters: 0,
             ofs_liquid: 0,
@@ -616,21 +580,20 @@ mod tests {
             ofs_mccv: 0,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         let mut buffer = Cursor::new(Vec::new());
         buffer.write_le(&mop_header).unwrap();
         assert_eq!(
             buffer.get_ref().len(),
-            136,
-            "McnkHeader serializes to 136 bytes (including _padding)"
+            128,
+            "McnkHeader serializes to 128 bytes"
         );
     }
 
     #[test]
     fn test_mcnk_header_parse() {
-        let mut data = vec![0u8; 136];
+        let mut data = vec![0u8; 128];
 
         // flags: 0x41 (has_mcsh | has_mccv)
         data[0] = 0x41;
@@ -701,9 +664,8 @@ mod tests {
             n_map_obj_refs: 3,
             holes_low_res: 0,
             unknown_but_used: 1,
-            pred_tex: [0; 8],
+            pred_tex: [0; 16],
             no_effect_doodad: [0; 8],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0x700,
             n_snd_emitters: 2,
             ofs_liquid: 0,
@@ -712,7 +674,6 @@ mod tests {
             ofs_mccv: 0x800,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         assert!(header.has_height());
@@ -746,9 +707,8 @@ mod tests {
             n_map_obj_refs: 0,
             holes_low_res: 0b1000_0100_0010_0001, // Diagonal holes
             unknown_but_used: 1,
-            pred_tex: [0; 8],
+            pred_tex: [0; 16],
             no_effect_doodad: [0; 8],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0,
             n_snd_emitters: 0,
             ofs_liquid: 0,
@@ -757,7 +717,6 @@ mod tests {
             ofs_mccv: 0,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         assert!(header.is_hole_low_res(0, 0)); // bit 0
@@ -770,7 +729,7 @@ mod tests {
     #[test]
     fn test_hole_high_res() {
         let header = McnkHeader {
-            flags: McnkFlags { value: 0x200 }, // high_res_holes
+            flags: McnkFlags { value: 0x10000 }, // high_res_holes
             index_x: 0,
             index_y: 0,
             n_layers: 0,
@@ -786,9 +745,8 @@ mod tests {
             n_map_obj_refs: 0,
             holes_low_res: 0,
             unknown_but_used: 1,
-            pred_tex: [0; 8],
+            pred_tex: [0; 16],
             no_effect_doodad: [0; 8],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0,
             n_snd_emitters: 0,
             ofs_liquid: 0,
@@ -797,7 +755,6 @@ mod tests {
             ofs_mccv: 0,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         // Row 0: byte 0x08 = 0b00001000
@@ -832,7 +789,15 @@ mod tests {
             holes_low_res: 0,
             unknown_but_used: 1,
             pred_tex: [
-                0b11_10_01_00, // Row 0: tex 0,1,2,3 in cols 0-3
+                0b11_10_01_00, // Row 0, cols 0-3: tex 0,1,2,3
+                0x00,          // Row 0, cols 4-7
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
                 0x00,
                 0x00,
                 0x00,
@@ -842,7 +807,6 @@ mod tests {
                 0x00,
             ],
             no_effect_doodad: [0; 8],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0,
             n_snd_emitters: 0,
             ofs_liquid: 0,
@@ -851,7 +815,6 @@ mod tests {
             ofs_mccv: 0,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         assert_eq!(header.get_pred_texture(0, 0), 0);
@@ -879,12 +842,11 @@ mod tests {
             n_map_obj_refs: 0,
             holes_low_res: 0,
             unknown_but_used: 1,
-            pred_tex: [0; 8],
+            pred_tex: [0; 16],
             no_effect_doodad: [
                 0b10101010, // Row 0: alternating pattern
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             ],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0,
             n_snd_emitters: 0,
             ofs_liquid: 0,
@@ -893,7 +855,6 @@ mod tests {
             ofs_mccv: 0,
             ofs_mclv: 0,
             unused: 0,
-            _padding: [0; 8],
         };
 
         assert!(!header.is_no_effect_doodad(0, 0));
@@ -905,7 +866,7 @@ mod tests {
     #[test]
     fn test_mcnk_header_round_trip() {
         let original = McnkHeader {
-            flags: McnkFlags { value: 0x341 }, // Set high_res_holes flag (0x200) + original flags
+            flags: McnkFlags { value: 0x10341 }, // Set high_res_holes flag (0x10000) + original flags
             index_x: 12,
             index_y: 8,
             n_layers: 4,
@@ -921,9 +882,8 @@ mod tests {
             n_map_obj_refs: 8,
             holes_low_res: 0xF0F0,
             unknown_but_used: 1,
-            pred_tex: [1, 2, 3, 4, 5, 6, 7, 8],
+            pred_tex: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             no_effect_doodad: [0xFF, 0, 0, 0, 0, 0, 0, 0],
-            unknown_8bytes: [0; 8],
             ofs_snd_emitters: 0xA00,
             n_snd_emitters: 3,
             ofs_liquid: 0xB00,
@@ -932,14 +892,13 @@ mod tests {
             ofs_mccv: 0xC00,
             ofs_mclv: 0xD00,
             unused: 0,
-            _padding: [0; 8],
         };
 
         let mut buffer = Cursor::new(Vec::new());
         original.write_le(&mut buffer).unwrap();
 
         let data = buffer.into_inner();
-        assert_eq!(data.len(), 136);
+        assert_eq!(data.len(), 128);
 
         let mut cursor = Cursor::new(data);
         let parsed = McnkHeader::read_le(&mut cursor).unwrap();
@@ -949,5 +908,99 @@ mod tests {
         assert_eq!(original.index_y, parsed.index_y);
         assert_eq!(original.n_layers, parsed.n_layers);
         assert_eq!(original.position, parsed.position);
+    }
+
+    #[test]
+    fn test_mcnk_header_offsets_match_wowdev() {
+        use std::io::Cursor;
+
+        let header = McnkHeader {
+            flags: McnkFlags { value: 0x10000 },
+            index_x: 1,
+            index_y: 2,
+            n_layers: 1,
+            n_doodad_refs: 2,
+            multipurpose_field: McnkHeader::multipurpose_from_offsets(0x88, 0x200),
+            ofs_layer: 0x300,
+            ofs_refs: 0x400,
+            ofs_alpha: 0x500,
+            size_alpha: 1024,
+            ofs_shadow: 0x600,
+            size_shadow: 512,
+            area_id: 7,
+            n_map_obj_refs: 3,
+            holes_low_res: 0x1234,
+            unknown_but_used: 1,
+            pred_tex: [0xA5; 16],
+            no_effect_doodad: [0x5A; 8],
+            ofs_snd_emitters: 0x700,
+            n_snd_emitters: 4,
+            ofs_liquid: 0x800,
+            size_liquid: 0x900,
+            position: [11.0, 22.0, 33.0],
+            ofs_mccv: 0xA00,
+            ofs_mclv: 0xB00,
+            unused: 0,
+        };
+        let mut buffer = Cursor::new(Vec::new());
+        header.write_le(&mut buffer).unwrap();
+        let bytes = buffer.into_inner();
+        assert_eq!(bytes.len(), 128);
+        assert_eq!(&bytes[0x40..0x50], &[0xA5; 16]);
+        assert_eq!(&bytes[0x50..0x58], &[0x5A; 8]);
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x58..0x5c].try_into().unwrap()),
+            0x700
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x60..0x64].try_into().unwrap()),
+            0x800
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x64..0x68].try_into().unwrap()),
+            0x900
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x68..0x6c].try_into().unwrap()),
+            11.0f32.to_bits()
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x74..0x78].try_into().unwrap()),
+            0xA00
+        );
+        assert!(header.flags.high_res_holes());
+    }
+
+    #[test]
+    fn test_world_position_is_xyz() {
+        let header = McnkHeader {
+            flags: McnkFlags::default(),
+            index_x: 0,
+            index_y: 0,
+            n_layers: 0,
+            n_doodad_refs: 0,
+            multipurpose_field: [0; 8],
+            ofs_layer: 0,
+            ofs_refs: 0,
+            ofs_alpha: 0,
+            size_alpha: 0,
+            ofs_shadow: 0,
+            size_shadow: 0,
+            area_id: 0,
+            n_map_obj_refs: 0,
+            holes_low_res: 0,
+            unknown_but_used: 1,
+            pred_tex: [0; 16],
+            no_effect_doodad: [0; 8],
+            ofs_snd_emitters: 0,
+            n_snd_emitters: 0,
+            ofs_liquid: 0,
+            size_liquid: 0,
+            position: [533.0, 533.0, -652.0],
+            ofs_mccv: 0,
+            ofs_mclv: 0,
+            unused: 0,
+        };
+        assert_eq!(header.world_position(), [533.0, 533.0, -652.0]);
     }
 }

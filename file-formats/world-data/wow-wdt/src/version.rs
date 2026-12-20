@@ -101,12 +101,18 @@ impl WowVersion {
         *self >= WowVersion::Legion
     }
 
-    /// Get the expected MODF scale value for this version
+    /// Get the expected MODF scale value for this version.
+    ///
+    /// The WDT global MODF last u16 is padding until Legion, where it becomes
+    /// a scale field (1024 = 1.0) controlled by flag 0x4.
     pub fn expected_modf_scale(&self) -> u16 {
         match self {
-            // Vanilla through WotLK use 0
-            WowVersion::Classic | WowVersion::TBC | WowVersion::WotLK => 0,
-            // Later versions typically use 1024 (1.0)
+            WowVersion::Classic
+            | WowVersion::TBC
+            | WowVersion::WotLK
+            | WowVersion::Cataclysm
+            | WowVersion::MoP
+            | WowVersion::WoD => 0,
             _ => 1024,
         }
     }

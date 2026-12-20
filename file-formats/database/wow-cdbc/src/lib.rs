@@ -119,7 +119,7 @@ pub use mmap::MmapDbcFile;
 pub use parallel::parse_records_parallel;
 
 pub use versions::{DbcVersion, Wdb2Header, Wdb5Header};
-pub use writer::DbcWriter;
+pub use writer::{DbcWriter, Wdb2WriteOptions, Wdb5WriteOptions};
 
 /// Result type used throughout the library
 pub type Result<T> = std::result::Result<T, Error>;

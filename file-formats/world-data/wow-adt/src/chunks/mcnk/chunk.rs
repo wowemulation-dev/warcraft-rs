@@ -244,47 +244,32 @@ impl McnkChunk {
             None
         };
 
-        // MCMT has no dedicated offset in MCNK header
-        // Found via chunk discovery in _tex.adt files (Cataclysm+)
-        // TODO: Add split file support with chunk discovery
-        let materials = None;
-
-        let refs = if header.has_refs() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_refs, "MCRF")?;
+        // MCMT has no dedicated offset in MCNK header; scan the chunk bounds.
+        let materials = {
+            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCMT)?;
             if !data.is_empty() {
-                Some(McrfChunk::read_le(&mut std::io::Cursor::new(data))?)
+                Some(McmtChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
                 None
             }
-        } else {
-            None
         };
 
-        // MCRD shares ofs_refs with MCRF (Cataclysm+ split files)
-        // TODO: Add version/file-type detection to distinguish MCRF vs MCRD
-        let doodad_refs = if header.has_refs() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_refs, "MCRF")?;
-            if !data.is_empty() {
-                Some(McrdChunk::read_le(&mut std::io::Cursor::new(data))?)
-            } else {
-                None
+        let mut refs = None;
+        let mut doodad_refs = None;
+        let mut wmo_refs = None;
+        if header.has_refs()
+            && let Some((id, data)) =
+                read_subchunk_with_id(reader, mcnk_start_offset, header.ofs_refs)?
+            && !data.is_empty()
+        {
+            let mut cursor = std::io::Cursor::new(data);
+            match id {
+                ChunkId::MCRF => refs = Some(McrfChunk::read_le(&mut cursor)?),
+                ChunkId::MCRD => doodad_refs = Some(McrdChunk::read_le(&mut cursor)?),
+                ChunkId::MCRW => wmo_refs = Some(McrwChunk::read_le(&mut cursor)?),
+                _ => log::warn!("MCNK ofs_refs points to unexpected chunk '{}'", id.as_str()),
             }
-        } else {
-            None
-        };
-
-        // MCRW shares ofs_refs with MCRF (Cataclysm+ split files)
-        // TODO: Add version/file-type detection to distinguish MCRF vs MCRD/MCRW
-        let wmo_refs = if header.has_refs() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_refs, "MCRF")?;
-            if !data.is_empty() {
-                Some(McrwChunk::read_le(&mut std::io::Cursor::new(data))?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        }
 
         // MCAL and MCSH use size from MCNK header, not from subchunk header
         // Some early Vanilla files have corrupted size values in subchunk headers
@@ -347,7 +332,15 @@ impl McnkChunk {
         let sound_emitters = if header.has_sound_emitters() {
             let data = read_subchunk(reader, mcnk_start_offset, header.ofs_snd_emitters, "MCSE")?;
             if !data.is_empty() {
-                Some(McseChunk::read_le(&mut std::io::Cursor::new(data))?)
+                let mut cursor = std::io::Cursor::new(data);
+                let is_legacy = header.n_snd_emitters > 0
+                    && cursor.get_ref().len()
+                        == (header.n_snd_emitters as usize) * McseChunk::LEGACY_ENTRY_SIZE;
+                if is_legacy {
+                    Some(McseChunk::read_legacy(&mut cursor)?)
+                } else {
+                    Some(McseChunk::read_le(&mut cursor)?)
+                }
             } else {
                 None
             }
@@ -389,10 +382,23 @@ impl McnkChunk {
             None
         };
 
-        // MCDD has no dedicated offset in MCNK header
-        // Found via chunk discovery in root ADT files (WoD+)
-        // TODO: Add chunk discovery support for MCDD
-        let doodad_disable = None;
+        // MCDD and MCBB have no dedicated offsets in MCNK header; scan the chunk bounds.
+        let doodad_disable = {
+            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCDD)?;
+            if !data.is_empty() {
+                Some(McddChunk::read_le(&mut std::io::Cursor::new(data))?)
+            } else {
+                None
+            }
+        };
+        let blend_batches = {
+            let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCBB)?;
+            if !data.is_empty() {
+                Some(McbbChunk::read_le(&mut std::io::Cursor::new(data))?)
+            } else {
+                None
+            }
+        };
 
         Ok(Self {
             header,
@@ -410,7 +416,7 @@ impl McnkChunk {
             sound_emitters,
             liquid,
             doodad_disable,
-            blend_batches: None, // TODO: Parse MCBB from chunk discovery
+            blend_batches,
         })
     }
 
@@ -469,6 +475,31 @@ impl McnkChunk {
             && (self.header.has_vertex_colors() == self.has_vertex_colors())
             && (self.header.has_legacy_liquid() == self.has_liquid())
     }
+}
+
+/// Read a subchunk and return its actual chunk ID together with its data.
+fn read_subchunk_with_id<R: Read + Seek>(
+    reader: &mut R,
+    mcnk_start_offset: u64,
+    offset: u32,
+) -> BinResult<Option<(ChunkId, Vec<u8>)>> {
+    if offset == 0 {
+        return Ok(None);
+    }
+    let subchunk_pos = mcnk_start_offset + u64::from(offset);
+    reader
+        .seek(SeekFrom::Start(subchunk_pos))
+        .map_err(|e| binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "Failed to seek to subchunk at offset {}: {}",
+                offset, e
+            )),
+        })?;
+    let subchunk_header = ChunkHeader::read_le(reader)?;
+    let mut data = vec![0u8; subchunk_header.size as usize];
+    reader.read_exact(&mut data)?;
+    Ok(Some((subchunk_header.id, data)))
 }
 
 /// Read a subchunk from within an MCNK chunk.
@@ -607,24 +638,24 @@ fn scan_for_subchunk<R: Read + Seek>(
                 err: Box::new(format!("Failed to seek during subchunk scan: {}", e)),
             })?;
 
-        // Read potential chunk header
+        // Read potential chunk header; stop at EOF or invalid boundary.
         let subchunk_header = match ChunkHeader::read_le(reader) {
             Ok(h) => h,
-            Err(_) => {
-                pos += 1;
-                continue;
-            }
+            Err(_) => break,
         };
 
         if subchunk_header.id == target_id {
-            // Found it! Read the data
             let mut data = vec![0u8; subchunk_header.size as usize];
             reader.read_exact(&mut data)?;
             return Ok(data);
         }
 
-        // Move to next potential chunk (header + data)
-        pos += 8 + u64::from(subchunk_header.size);
+        // Move to next chunk header (skip header + data).
+        let next = pos + 8 + u64::from(subchunk_header.size);
+        if next <= pos || next > scan_end {
+            break;
+        }
+        pos = next;
     }
 
     Ok(Vec::new()) // Not found
@@ -691,8 +722,9 @@ mod tests {
         data.extend_from_slice(&0u16.to_le_bytes());
         data.extend_from_slice(&1u16.to_le_bytes());
 
-        // pred_tex (8 bytes), no_effect_doodad (8 bytes)
+        // pred_tex (16 bytes), no_effect_doodad (8 bytes)
         data.extend_from_slice(&[0u8; 16]);
+        data.extend_from_slice(&[0u8; 8]);
 
         // ofs_snd_emitters, n_snd_emitters
         data.extend_from_slice(&0u32.to_le_bytes());
@@ -711,9 +743,6 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
-
-        // _padding (8 bytes) - added to reach 128-byte header size
-        data.extend_from_slice(&[0u8; 8]);
 
         assert_eq!(
             data.len() - header_start,
@@ -810,5 +839,47 @@ mod tests {
         } else {
             panic!("Heights should be present");
         }
+    }
+
+    #[test]
+    fn test_mcnk_refs_are_not_duplicated() {
+        let mut data = create_test_mcnk_data();
+        // Header starts at file offset 8. n_doodad_refs @ +0x10, n_map_obj_refs @ +0x38,
+        // ofs_refs @ +0x20.
+        data[8 + 0x10..8 + 0x14].copy_from_slice(&1u32.to_le_bytes());
+        data[8 + 0x38..8 + 0x3c].copy_from_slice(&1u32.to_le_bytes());
+        let refs_offset = data.len() as u32;
+        data[8 + 0x20..8 + 0x24].copy_from_slice(&refs_offset.to_le_bytes());
+        // Append MCRF (reversed magic FRCM) with two u32 refs.
+        data.extend_from_slice(b"FRCM");
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&7u32.to_le_bytes());
+        let size = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+
+        let mut cursor = Cursor::new(data);
+        cursor.set_position(8);
+        let mcnk = McnkChunk::parse_with_offset(&mut cursor, 0).unwrap();
+        assert!(mcnk.refs.is_some());
+        assert!(mcnk.doodad_refs.is_none());
+        assert!(mcnk.wmo_refs.is_none());
+    }
+
+    #[test]
+    fn test_mcnk_scans_mcdd_without_offset() {
+        let mut data = create_test_mcnk_data();
+        data.extend_from_slice(b"DDCM");
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&[0b1010_0101, 0, 0, 0, 0, 0, 0, 0x80]);
+        let size = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+
+        let mut cursor = Cursor::new(data);
+        cursor.set_position(8);
+        let mcnk = McnkChunk::parse_with_offset(&mut cursor, 0).unwrap();
+        let mcdd = mcnk.doodad_disable.expect("MCDD should be found by scan");
+        assert!(mcdd.is_disabled(0, 0));
+        assert!(mcdd.is_disabled(7, 7));
     }
 }

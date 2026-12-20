@@ -66,6 +66,7 @@ fn test_multi_version_compatibility() {
     wdb2_data.extend_from_slice(&16u32.to_le_bytes()); // string_block_size
     wdb2_data.extend_from_slice(&0x12345678u32.to_le_bytes()); // table_hash
     wdb2_data.extend_from_slice(&8125u32.to_le_bytes()); // build
+    wdb2_data.extend_from_slice(&0u32.to_le_bytes()); // timestamp
 
     let mut cursor = Cursor::new(&wdb2_data);
     let version = DbcVersion::detect(&mut cursor).unwrap();

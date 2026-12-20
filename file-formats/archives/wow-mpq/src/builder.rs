@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     compression::{compress, flags as compression_flags},
-    crypto::{encrypt_block, hash_string, hash_type, het_hash, jenkins_hash},
+    crypto::{encrypt_block, hash_string, hash_type, het_hash},
     header::{FormatVersion, MpqHeaderV4Data},
     special_files::{AttributeFlags, Attributes, FileAttributes},
     tables::{BetHeader, BlockEntry, BlockTable, HashEntry, HashTable, HetHeader, HiBlockTable},
@@ -1613,8 +1613,8 @@ impl ArchiveBuilder {
 
                 // V3 fields
                 writer.write_u64_le(params.archive_size)?; // archive_size_64
-                writer.write_u64_le(params.het_table_pos.unwrap_or(0))?; // het_table_pos
                 writer.write_u64_le(params.bet_table_pos.unwrap_or(0))?; // bet_table_pos
+                writer.write_u64_le(params.het_table_pos.unwrap_or(0))?; // het_table_pos
             }
             FormatVersion::V4 => {
                 // V2 fields
@@ -1624,8 +1624,8 @@ impl ArchiveBuilder {
 
                 // V3 fields
                 writer.write_u64_le(params.archive_size)?; // archive_size_64
-                writer.write_u64_le(params.het_table_pos.unwrap_or(0))?; // het_table_pos
                 writer.write_u64_le(params.bet_table_pos.unwrap_or(0))?; // bet_table_pos
+                writer.write_u64_le(params.het_table_pos.unwrap_or(0))?; // het_table_pos
 
                 // V4 fields
                 if let Some(v4_data) = &params.v4_data {
@@ -1738,39 +1738,49 @@ impl ArchiveBuilder {
             }
         }
 
-        // For simplicity, let's use the same logic as create_het_table but with proper file count
+        // StormLib defaults to ~4/3 entries per file; a power of two >= 2x
+        // keeps linear probing below 50% load and is accepted by StormLib.
         let hash_table_entries = (file_count * 2).next_power_of_two();
+        let index_size = Self::calculate_bits_needed(file_count as u64).max(1);
+        let file_indices_size =
+            ((hash_table_entries as usize * index_size as usize).div_ceil(8)) as u32;
+        let name_hash_bits = 64u32;
 
         log::debug!(
-            "Creating HET table from hash_table: {file_count} files, {hash_table_entries} hash entries"
+            "Creating HET table from hash_table: {file_count} files, {hash_table_entries} hash entries, {index_size}-bit indices"
         );
 
         // Create header
         let header = HetHeader {
             table_size: 0, // Will be calculated later
             max_file_count: file_count,
-            hash_table_size: hash_table_entries, // Number of hash entries (in bytes)
-            hash_entry_size: 8,                  // Always 8 bits for the name hash
-            total_index_size: hash_table_entries * Self::calculate_bits_needed(file_count as u64),
+            hash_table_size: hash_table_entries,
+            hash_entry_size: name_hash_bits,
+            total_index_size: index_size,
             index_size_extra: 0,
-            index_size: Self::calculate_bits_needed(file_count as u64),
-            block_table_size: 0, // Not used
+            index_size,
+            block_table_size: file_indices_size,
         };
 
-        // Copy values from packed struct to avoid alignment issues
-        let index_size = header.index_size;
-
-        // Create hash table (8-bit name hashes)
-        let mut het_hash_table = vec![0xFFu8; hash_table_entries as usize]; // Initialize with 0xFF (empty)
+        // Create hash table (8-bit name hashes; 0x00 = free entry)
+        let mut het_hash_table = vec![0x00u8; hash_table_entries as usize];
 
         // Create file indices array
-        let file_indices_size = (header.total_index_size as usize).div_ceil(8);
-        let mut file_indices = vec![0u8; file_indices_size]; // Initialize with 0
+        let mut file_indices = vec![0u8; file_indices_size as usize];
 
-        // Pre-fill with invalid indices (all bits set)
-        let invalid_index = (1u64 << index_size) - 1; // e.g., 0b111 for 3 bits = 7
+        // Pre-fill with invalid indices (all bits set for used index bits)
+        let invalid_index = if index_size >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << index_size) - 1
+        };
         for i in 0..hash_table_entries {
-            self.write_bit_entry(&mut file_indices, i as usize, invalid_index, index_size)?;
+            self.write_bit_entry_offset(
+                &mut file_indices,
+                i as usize * header.total_index_size as usize,
+                invalid_index,
+                index_size,
+            )?;
         }
 
         // Process files from the original pending_files plus attributes if present
@@ -1788,8 +1798,7 @@ impl ArchiveBuilder {
                 continue;
             }
 
-            let hash_bits = 8;
-            let (hash, name_hash1) = het_hash(&pending_file.archive_name, hash_bits);
+            let (hash, name_hash1) = het_hash(&pending_file.archive_name, name_hash_bits);
 
             // Calculate starting position for linear probing
             let start_index = (hash % hash_table_entries as u64) as usize;
@@ -1797,15 +1806,15 @@ impl ArchiveBuilder {
             // Linear probing for collision resolution
             let mut current_index = start_index;
             loop {
-                // Check if slot is empty (0xFF)
-                if het_hash_table[current_index] == 0xFF {
+                // Check if slot is empty (0x00)
+                if het_hash_table[current_index] == 0x00 {
                     // Store the 8-bit name hash
                     het_hash_table[current_index] = name_hash1;
 
                     // Store the file index in the bit-packed array
-                    self.write_bit_entry(
+                    self.write_bit_entry_offset(
                         &mut file_indices,
-                        current_index,
+                        current_index * header.total_index_size as usize,
                         file_index as u64,
                         index_size,
                     )?;
@@ -1823,17 +1832,16 @@ impl ArchiveBuilder {
 
         // Add attributes file if it was generated (use the same file_index that write_attributes_file used)
         if collect_attributes {
-            let hash_bits = 8;
-            let (hash, name_hash1) = het_hash("(attributes)", hash_bits);
+            let (hash, name_hash1) = het_hash("(attributes)", name_hash_bits);
             let start_index = (hash % hash_table_entries as u64) as usize;
 
             let mut current_index = start_index;
             loop {
-                if het_hash_table[current_index] == 0xFF {
+                if het_hash_table[current_index] == 0x00 {
                     het_hash_table[current_index] = name_hash1;
-                    self.write_bit_entry(
+                    self.write_bit_entry_offset(
                         &mut file_indices,
-                        current_index,
+                        current_index * header.total_index_size as usize,
                         file_index as u64,
                         index_size,
                     )?;
@@ -1847,14 +1855,14 @@ impl ArchiveBuilder {
             }
         }
 
-        // Calculate sizes
+        // Calculate sizes. StormLib's dwTableSize/dwDataSize count the
+        // HET header + hash table + indices, excluding the 12-byte ext header.
         let het_header_size = std::mem::size_of::<HetHeader>();
-        let data_size = het_header_size as u32 + hash_table_entries + file_indices_size as u32;
-        let table_size = 12 + data_size; // Extended header (12 bytes) + data
+        let data_size = het_header_size as u32 + hash_table_entries + file_indices_size;
 
         // Update header with final size
         let mut final_header = header;
-        final_header.table_size = table_size;
+        final_header.table_size = data_size;
 
         // Build the final result
         let mut result = Vec::with_capacity((12 + data_size) as usize);
@@ -1884,14 +1892,14 @@ impl ArchiveBuilder {
     }
 
     /// Write a bit-packed entry to a byte array
-    fn write_bit_entry(
+    /// Write a bit-packed entry at an arbitrary bit offset
+    fn write_bit_entry_offset(
         &self,
         data: &mut [u8],
-        index: usize,
+        bit_offset: usize,
         value: u64,
         bit_size: u32,
     ) -> Result<()> {
-        let bit_offset = index * bit_size as usize;
         let byte_offset = bit_offset / 8;
         let bit_shift = bit_offset % 8;
 
@@ -1901,8 +1909,7 @@ impl ArchiveBuilder {
 
         if byte_offset + bytes_needed > data.len() {
             log::error!(
-                "Bit entry out of bounds: index={}, bit_size={}, bit_offset={}, byte_offset={}, bytes_needed={}, data.len()={}",
-                index,
+                "Bit entry out of bounds: bit_size={}, bit_offset={}, byte_offset={}, bytes_needed={}, data.len()={}",
                 bit_size,
                 bit_offset,
                 byte_offset,
@@ -2087,11 +2094,11 @@ impl ArchiveBuilder {
         let file_table_bits = file_count * table_entry_size;
         let file_table_size = file_table_bits.div_ceil(8); // Round up to bytes
 
-        // BET hash information (simplified - we'll use 64-bit hashes)
-        let bet_hash_size = 64;
-        let total_bet_hash_size = file_count * bet_hash_size;
+        // HET uses 64-bit name hashes; BET stores the lower 56 bits.
+        let bet_hash_size = 56;
+        let total_bet_hash_size = bet_hash_size;
         let bet_hash_size_extra = 0;
-        let bet_hash_array_size = total_bet_hash_size.div_ceil(8);
+        let bet_hash_array_size = (file_count * total_bet_hash_size).div_ceil(8);
 
         // Create header (without extended header fields)
         let header = BetHeader {
@@ -2128,39 +2135,57 @@ impl ArchiveBuilder {
                 // Get flag index
                 let flag_index = flag_index_map.get(&entry.flags).unwrap();
 
-                // Pack entry data
-                let mut entry_bits = 0u64;
-                entry_bits |= (entry.file_pos as u64) << bit_index_file_pos;
-                entry_bits |= (entry.file_size as u64) << bit_index_file_size;
-                entry_bits |= (entry.compressed_size as u64) << bit_index_cmp_size;
-                entry_bits |= (*flag_index as u64) << bit_index_flag_index;
+                // Pack each field at its own bit offset. Entries can exceed
+                // 64 bits because positions and sizes use independent widths.
+                let entry_offset = i * table_entry_size as usize;
+                self.write_bit_entry_offset(
+                    &mut file_table,
+                    entry_offset + bit_index_file_pos as usize,
+                    entry.file_pos as u64,
+                    bit_count_file_pos,
+                )?;
+                self.write_bit_entry_offset(
+                    &mut file_table,
+                    entry_offset + bit_index_file_size as usize,
+                    entry.file_size as u64,
+                    bit_count_file_size,
+                )?;
+                self.write_bit_entry_offset(
+                    &mut file_table,
+                    entry_offset + bit_index_cmp_size as usize,
+                    entry.compressed_size as u64,
+                    bit_count_cmp_size,
+                )?;
+                self.write_bit_entry_offset(
+                    &mut file_table,
+                    entry_offset + bit_index_flag_index as usize,
+                    *flag_index as u64,
+                    bit_count_flag_index,
+                )?;
 
-                // Write to file table
-                self.write_bit_entry(&mut file_table, i, entry_bits, table_entry_size)?;
-
-                // Generate BET hash (Jenkins one-at-a-time hash of filename)
-                // Note: BET uses Jenkins one-at-a-time, not hashlittle2 like HET
+                // BET stores the lower 56 bits of the 64-bit Jenkins
+                // hashlittle2 filename hash (the upper 8 bits are NameHash1).
                 let filename = if i < self.pending_files.len() {
                     &self.pending_files[i].archive_name
                 } else {
                     // This must be the attributes file
                     "(attributes)"
                 };
-                let hash = jenkins_hash(filename);
+                let hash = crate::crypto::jenkins_hashlittle2_raw(filename);
                 bet_hashes.push(hash);
             }
         }
 
-        // Calculate final sizes
+        // Calculate final sizes. StormLib's dwTableSize/dwDataSize count the
+        // BET header + flags + file table + hashes, excluding the 12-byte ext header.
         let bet_header_size = std::mem::size_of::<BetHeader>();
         let flag_array_size = flag_count * 4;
         let data_size =
             bet_header_size as u32 + flag_array_size + file_table_size + bet_hash_array_size;
-        let table_size = 12 + data_size; // Extended header (12 bytes) + data
 
         // Update header with final size
         let mut final_header = header;
-        final_header.table_size = table_size;
+        final_header.table_size = data_size;
 
         // Serialize everything
         let mut result = Vec::with_capacity((12 + data_size) as usize);
@@ -2202,7 +2227,12 @@ impl ArchiveBuilder {
         // Write BET hashes (bit-packed)
         let mut hash_bytes = vec![0u8; bet_hash_array_size as usize];
         for (i, &hash) in bet_hashes.iter().enumerate() {
-            self.write_bit_entry(&mut hash_bytes, i, hash, bet_hash_size)?;
+            self.write_bit_entry_offset(
+                &mut hash_bytes,
+                i * total_bet_hash_size as usize,
+                hash,
+                bet_hash_size,
+            )?;
         }
         result.extend_from_slice(&hash_bytes);
 

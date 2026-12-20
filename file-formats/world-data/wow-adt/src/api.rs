@@ -48,7 +48,7 @@ use crate::chunk_discovery::{ChunkDiscovery, discover_chunks};
 use crate::chunks::mh2o::Mh2oChunk;
 use crate::chunks::{
     DoodadPlacement, MampChunk, MbbbChunk, MbmhChunk, MbmiChunk, MbnvChunk, McalChunk, McinChunk,
-    MclyChunk, McnkChunk, MfboChunk, MhdrChunk, MtxfChunk, MtxpChunk, WmoPlacement,
+    MclyChunk, McnkChunk, McshChunk, MfboChunk, MhdrChunk, MtxfChunk, MtxpChunk, WmoPlacement,
 };
 use crate::error::Result;
 use crate::file_type::AdtFileType;
@@ -361,6 +361,12 @@ pub struct McnkChunkTexture {
 
     /// MCAL - Alpha maps for texture blending
     pub alpha_maps: Option<McalChunk>,
+
+    /// MCMT - Terrain material IDs (Cataclysm+)
+    pub materials: Option<crate::chunks::mcnk::McmtChunk>,
+
+    /// MCSH - Shadow map (512-byte 64x64 bit map)
+    pub shadow: Option<McshChunk>,
 }
 
 /// MCNK object data container for split object files.
@@ -430,11 +436,28 @@ pub struct Tex0Adt {
     /// Texture filenames from MTEX chunk
     pub textures: Vec<String>,
 
+    /// MAMP - Texture amplifier (Cataclysm+)
+    pub texture_amplifier: Option<MampChunk>,
+
     /// MTXP - Texture parameters (MoP+)
     pub texture_params: Option<MtxpChunk>,
 
     /// Per-chunk texture data (256 chunks in 16x16 grid)
     pub mcnk_textures: Vec<McnkChunkTexture>,
+}
+
+impl Tex0Adt {
+    /// Serialize this split texture file to bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut output = std::io::Cursor::new(Vec::new());
+        crate::split_serializer::write_tex_adt(&mut output, self)?;
+        Ok(output.into_inner())
+    }
+
+    /// Write this split texture file to a writer.
+    pub fn write<W: std::io::Write + Seek>(&self, writer: &mut W) -> Result<()> {
+        crate::split_serializer::write_tex_adt(writer, self)
+    }
 }
 
 /// Parsed object file (Cataclysm+ `_obj0.adt`).
@@ -494,14 +517,62 @@ pub struct Obj0Adt {
     pub mcnk_objects: Vec<McnkChunkObject>,
 }
 
+impl Obj0Adt {
+    /// Serialize this split object file to bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut output = std::io::Cursor::new(Vec::new());
+        crate::split_serializer::write_obj_adt(&mut output, self)?;
+        Ok(output.into_inner())
+    }
+
+    /// Write this split object file to a writer.
+    pub fn write<W: std::io::Write + Seek>(&self, writer: &mut W) -> Result<()> {
+        crate::split_serializer::write_obj_adt(writer, self)
+    }
+}
+
+/// A raw chunk preserved from an `_lod.adt` file.
+#[derive(Debug, Clone)]
+pub struct LodChunk {
+    /// Chunk identifier (stored form)
+    pub id: crate::chunk_id::ChunkId,
+    /// Chunk payload bytes
+    pub data: Vec<u8>,
+}
+
 /// Parsed LOD file (Cataclysm+ `_lod.adt`).
 ///
-/// Contains level-of-detail data for distant terrain rendering.
-/// This format is minimally documented and currently a stub implementation.
+/// Contains low-resolution terrain, liquid, and object-LOD data. The LOD
+/// chunk set is preserved as an ordered chunk list so callers can inspect or
+/// round-trip all Legion+ LOD chunks without losing unknown data.
 #[derive(Debug, Clone)]
 pub struct LodAdt {
     /// Detected ADT version
     pub version: AdtVersion,
+    /// All chunks in file order, including MVER.
+    pub chunks: Vec<LodChunk>,
+}
+
+impl LodAdt {
+    /// Serialize this LOD file to bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut output = std::io::Cursor::new(Vec::new());
+        crate::split_serializer::write_lod_adt(&mut output, self)?;
+        Ok(output.into_inner())
+    }
+
+    /// Write this LOD file to a writer.
+    pub fn write<W: std::io::Write + Seek>(&self, writer: &mut W) -> Result<()> {
+        crate::split_serializer::write_lod_adt(writer, self)
+    }
+
+    /// Return the payload of the first chunk with the given identifier.
+    pub fn chunk_data(&self, id: crate::chunk_id::ChunkId) -> Option<&[u8]> {
+        self.chunks
+            .iter()
+            .find(|chunk| chunk.id == id)
+            .map(|chunk| chunk.data.as_slice())
+    }
 }
 
 // ============================================================================
@@ -890,6 +961,7 @@ mod tests {
         let tex = Tex0Adt {
             version: AdtVersion::Cataclysm,
             textures: vec![],
+            texture_amplifier: None,
             texture_params: None,
             mcnk_textures: vec![],
         };

@@ -44,6 +44,21 @@ pub struct WmoRoot {
     /// Map of texture offsets to indices in the textures vector
     pub texture_offset_index_map: HashMap<u32, u32>,
 
+    /// Doodad filenames from MODN
+    pub doodad_names: Vec<String>,
+
+    /// Byte offsets of the strings in MODN, aligned with `doodad_names`
+    pub doodad_name_offsets: Vec<u32>,
+
+    /// Visible block vertices from MOVV
+    pub visible_block_vertices: Vec<Vec3>,
+
+    /// Visible block entries from MOVB
+    pub visible_block_blocks: Vec<(u16, u16)>,
+
+    /// FOG definitions from MFOG
+    pub fogs: Vec<WmoFog>,
+
     /// Model header info
     pub header: WmoHeader,
 
@@ -84,6 +99,12 @@ pub struct WmoHeader {
 
     /// Ambient color
     pub ambient_color: Color,
+
+    /// WMO area table ID
+    pub wmo_id: u32,
+
+    /// Number of LOD levels
+    pub num_lod: u16,
 }
 
 bitflags! {
@@ -145,6 +166,18 @@ pub struct WmoMaterial {
 
     /// Ground type
     pub ground_type: u32,
+
+    /// Texture 3 offset in MOTX chunk
+    pub texture3: u32,
+
+    /// Additional color field
+    pub color2: u32,
+
+    /// Additional material flags
+    pub flags2: u32,
+
+    /// Runtime data (16 bytes on disk)
+    pub runtime_data: [u8; 16],
 }
 
 bitflags! {
@@ -344,6 +377,9 @@ pub struct WmoDoodadDef {
 
     /// Doodad set index
     pub set_index: u16,
+
+    /// Upper 8 bits of the MODD name-index field
+    pub flags: u8,
 }
 
 /// Represents a WMO doodad set
@@ -357,6 +393,31 @@ pub struct WmoDoodadSet {
 
     /// Number of doodads in this set
     pub n_doodads: u32,
+}
+
+/// Represents a fog definition from MFOG (48 bytes on disk).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoFog {
+    /// Fog flags
+    pub flags: u32,
+    /// Fog position
+    pub position: Vec3,
+    /// Smaller radius
+    pub smaller_radius: f32,
+    /// Larger radius
+    pub larger_radius: f32,
+    /// Fog end
+    pub fog_end: f32,
+    /// Fog start scalar
+    pub fog_start_scalar: f32,
+    /// Primary fog color
+    pub fog_color: [u8; 4],
+    /// Underwater fog end
+    pub uw_fog_end: f32,
+    /// Underwater fog start scalar
+    pub uw_fog_start_scalar: f32,
+    /// Underwater fog color
+    pub uw_fog_color: [u8; 4],
 }
 
 /// Represents a convex volume plane (MCVP chunk)

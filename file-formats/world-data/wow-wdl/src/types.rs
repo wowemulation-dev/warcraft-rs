@@ -235,42 +235,46 @@ impl ModelPlacement {
     }
 }
 
-/// M2 Model placement information (MLDD chunk data in Legion+)
-#[derive(Debug, Clone)]
+/// M2 model placement (MLDD, 36 bytes, same as ADT MDDF).
+#[derive(Debug, Clone, PartialEq)]
 pub struct M2Placement {
+    /// Referenced M2 file data ID / nameId
+    pub m2_id: u32,
     /// Unique ID for this instance
     pub id: u32,
-    /// Referenced M2 file data ID
-    pub m2_id: u32,
     /// Position in world
     pub position: Vec3d,
-    /// Rotation vector (radians)
+    /// Rotation vector (degrees)
     pub rotation: Vec3d,
-    /// Scale factor
-    pub scale: f32,
+    /// Scale factor (1024 = 1.0)
+    pub scale: u16,
     /// Flags
-    pub flags: u32,
+    pub flags: u16,
 }
 
 impl M2Placement {
-    /// Reads an M2Placement from a reader
-    pub fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
-        let mut buf = [0u8; 4];
+    /// Size in bytes.
+    pub const SIZE: usize = 36;
 
-        reader.read_exact(&mut buf)?;
-        let id = u32::from_le_bytes(buf);
-        reader.read_exact(&mut buf)?;
-        let m2_id = u32::from_le_bytes(buf);
+    /// Reads an M2Placement (MLDD) from a reader.
+    pub fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
+        let mut buf4 = [0u8; 4];
+        let mut buf2 = [0u8; 2];
+
+        reader.read_exact(&mut buf4)?;
+        let m2_id = u32::from_le_bytes(buf4);
+        reader.read_exact(&mut buf4)?;
+        let id = u32::from_le_bytes(buf4);
         let position = Vec3d::read(reader)?;
         let rotation = Vec3d::read(reader)?;
-        reader.read_exact(&mut buf)?;
-        let scale = f32::from_le_bytes(buf);
-        reader.read_exact(&mut buf)?;
-        let flags = u32::from_le_bytes(buf);
+        reader.read_exact(&mut buf2)?;
+        let scale = u16::from_le_bytes(buf2);
+        reader.read_exact(&mut buf2)?;
+        let flags = u16::from_le_bytes(buf2);
 
         Ok(Self {
-            id,
             m2_id,
+            id,
             position,
             rotation,
             scale,
@@ -278,15 +282,99 @@ impl M2Placement {
         })
     }
 
-    /// Writes an M2Placement to a writer
+    /// Writes an M2Placement (MLDD) to a writer.
     pub fn write<W: Write>(&self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(&self.id.to_le_bytes())?;
         writer.write_all(&self.m2_id.to_le_bytes())?;
+        writer.write_all(&self.id.to_le_bytes())?;
         self.position.write(writer)?;
         self.rotation.write(writer)?;
         writer.write_all(&self.scale.to_le_bytes())?;
         writer.write_all(&self.flags.to_le_bytes())?;
+        Ok(())
+    }
 
+    /// Convert to an MLMD WMO placement.
+    pub fn to_wmo_placement(&self) -> M2WmoPlacement {
+        M2WmoPlacement {
+            wmo_id: self.m2_id,
+            id: self.id,
+            position: self.position.clone(),
+            rotation: self.rotation.clone(),
+            flags: self.flags,
+            doodad_set: 0,
+            name_set: 0,
+            scale: self.scale,
+        }
+    }
+}
+
+/// WMO model placement (MLMD, 40 bytes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct M2WmoPlacement {
+    /// Referenced WMO file data ID / nameId
+    pub wmo_id: u32,
+    /// Unique ID for this instance
+    pub id: u32,
+    /// Position in world
+    pub position: Vec3d,
+    /// Rotation vector (degrees)
+    pub rotation: Vec3d,
+    /// Flags
+    pub flags: u16,
+    /// Doodad set index
+    pub doodad_set: u16,
+    /// Name set index
+    pub name_set: u16,
+    /// Scale factor (1024 = 1.0)
+    pub scale: u16,
+}
+
+impl M2WmoPlacement {
+    /// Size in bytes.
+    pub const SIZE: usize = 40;
+
+    /// Reads an M2WmoPlacement (MLMD) from a reader.
+    pub fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
+        let mut buf4 = [0u8; 4];
+        let mut buf2 = [0u8; 2];
+
+        reader.read_exact(&mut buf4)?;
+        let wmo_id = u32::from_le_bytes(buf4);
+        reader.read_exact(&mut buf4)?;
+        let id = u32::from_le_bytes(buf4);
+        let position = Vec3d::read(reader)?;
+        let rotation = Vec3d::read(reader)?;
+        reader.read_exact(&mut buf2)?;
+        let flags = u16::from_le_bytes(buf2);
+        reader.read_exact(&mut buf2)?;
+        let doodad_set = u16::from_le_bytes(buf2);
+        reader.read_exact(&mut buf2)?;
+        let name_set = u16::from_le_bytes(buf2);
+        reader.read_exact(&mut buf2)?;
+        let scale = u16::from_le_bytes(buf2);
+
+        Ok(Self {
+            wmo_id,
+            id,
+            position,
+            rotation,
+            flags,
+            doodad_set,
+            name_set,
+            scale,
+        })
+    }
+
+    /// Writes an M2WmoPlacement (MLMD) to a writer.
+    pub fn write<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(&self.wmo_id.to_le_bytes())?;
+        writer.write_all(&self.id.to_le_bytes())?;
+        self.position.write(writer)?;
+        self.rotation.write(writer)?;
+        writer.write_all(&self.flags.to_le_bytes())?;
+        writer.write_all(&self.doodad_set.to_le_bytes())?;
+        writer.write_all(&self.name_set.to_le_bytes())?;
+        writer.write_all(&self.scale.to_le_bytes())?;
         Ok(())
     }
 }
@@ -399,8 +487,8 @@ impl HeightMapTile {
 ///
 /// Represents terrain holes in a 16x16 chunk grid for an ADT tile.
 /// Each bit in the bitmask represents whether a chunk has a hole:
-/// - 0 = hole present
-/// - 1 = no hole (solid terrain)
+/// - 1 = hole present
+/// - 0 = no hole (solid terrain)
 #[derive(Debug, Clone)]
 pub struct HolesData {
     /// Bitmasks for holes (16 uint16 values, one per row)
@@ -418,17 +506,17 @@ impl HolesData {
     /// Number of hole mask values
     pub const MASK_COUNT: usize = 16;
 
-    /// Creates a new HolesData with no holes (all 1s)
+    /// Creates a new HolesData with no holes (all 0s)
     pub fn new() -> Self {
         Self {
-            hole_masks: [0xFFFF; Self::MASK_COUNT],
+            hole_masks: [0; Self::MASK_COUNT],
         }
     }
 
-    /// Creates a new HolesData with all holes (all 0s)
+    /// Creates a new HolesData with all holes (all 1s)
     pub fn all_holes() -> Self {
         Self {
-            hole_masks: [0; Self::MASK_COUNT],
+            hole_masks: [0xFFFF; Self::MASK_COUNT],
         }
     }
 
@@ -469,7 +557,7 @@ impl HolesData {
         }
 
         let mask = self.hole_masks[y];
-        (mask & (1 << x)) == 0
+        (mask & (1 << x)) != 0
     }
 
     /// Sets whether a specific chunk has a hole
@@ -485,11 +573,11 @@ impl HolesData {
         }
 
         if has_hole {
-            // Clear the bit to create a hole
-            self.hole_masks[y] &= !(1 << x);
-        } else {
-            // Set the bit to remove a hole
+            // Set the bit to create a hole
             self.hole_masks[y] |= 1 << x;
+        } else {
+            // Clear the bit to remove a hole
+            self.hole_masks[y] &= !(1 << x);
         }
     }
 }
@@ -520,7 +608,7 @@ pub struct WdlFile {
     /// M2 visibility info (MLDX chunk, Legion+)
     pub m2_visibility: Vec<M2VisibilityInfo>,
     /// WMO placements (MLMD chunk, Legion+)
-    pub wmo_legion_placements: Vec<M2Placement>,
+    pub wmo_legion_placements: Vec<M2WmoPlacement>,
     /// WMO visibility info (MLMX chunk, Legion+)
     pub wmo_legion_visibility: Vec<M2VisibilityInfo>,
     /// All chunks in the file, in order
@@ -576,35 +664,7 @@ impl WdlFile {
 
     /// Converts the WDL file to another version
     pub fn convert_to(&self, target_version: WdlVersion) -> Result<Self> {
-        // Create a new file with the target version
-        let mut new_file = WdlFile::with_version(target_version);
-
-        // Copy basic data
-        new_file.map_tile_offsets = self.map_tile_offsets;
-        new_file.heightmap_tiles = self.heightmap_tiles.clone();
-        new_file.holes_data = self.holes_data.clone();
-
-        // Handle version-specific chunks
-        if target_version.has_wmo_chunks() {
-            new_file.wmo_filenames = self.wmo_filenames.clone();
-            new_file.wmo_indices = self.wmo_indices.clone();
-            new_file.wmo_placements = self.wmo_placements.clone();
-        }
-
-        if target_version.has_ml_chunks() {
-            new_file.m2_placements = self.m2_placements.clone();
-            new_file.m2_visibility = self.m2_visibility.clone();
-            new_file.wmo_legion_placements = self.wmo_legion_placements.clone();
-            new_file.wmo_legion_visibility = self.wmo_legion_visibility.clone();
-
-            // If we're converting from a pre-Legion format to Legion+,
-            // we need to convert the WMO data to Legion format
-            if !self.version.has_ml_chunks() && self.version.has_wmo_chunks() {
-                // TODO: Implement conversion from WMO to Legion format
-            }
-        }
-
-        Ok(new_file)
+        crate::conversion::convert_wdl_file(self, target_version)
     }
 }
 

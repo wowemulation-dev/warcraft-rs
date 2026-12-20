@@ -6,6 +6,14 @@
 use super::interpolation::interpolate_with_blend;
 use super::state::{AnimationState, LcgRng};
 use super::types::{Lerp, Quat, ResolvedTrack, Vec3};
+use crate::chunks::animation::M2AnimationBlock;
+use crate::chunks::color_animation::M2Color;
+use crate::chunks::light::M2LightType;
+use crate::chunks::m2_track_resolver::M2TrackResolver;
+use crate::chunks::texture_transform::C4Quaternion;
+use crate::common::M2Parse;
+use crate::io_ext::ReadExt;
+use std::io::{Read, Seek, SeekFrom};
 
 /// Animation sequence data (resolved from M2Sequence)
 #[derive(Debug, Clone)]
@@ -69,6 +77,91 @@ pub struct ResolvedBone {
     pub pivot: Vec3,
 }
 
+/// Resolved UV texture animation tracks
+#[derive(Debug, Clone)]
+pub struct ResolvedTextureAnimation {
+    /// UV translation keyframes
+    pub translation: ResolvedTrack<Vec3>,
+    /// UV rotation keyframes
+    pub rotation: ResolvedTrack<Quat>,
+    /// UV scaling keyframes
+    pub scaling: ResolvedTrack<Vec3>,
+}
+
+/// Resolved color animation tracks
+#[derive(Debug, Clone)]
+pub struct ResolvedColorAnimation {
+    /// RGB color keyframes
+    pub color: ResolvedTrack<M2Color>,
+    /// Alpha keyframes normalized to 0..1
+    pub alpha: ResolvedTrack<f32>,
+}
+
+/// Resolved texture transparency animation
+#[derive(Debug, Clone)]
+pub struct ResolvedTransparencyAnimation {
+    /// Alpha keyframes normalized to 0..1
+    pub alpha: ResolvedTrack<f32>,
+}
+
+/// Resolved ribbon emitter animation tracks
+#[derive(Debug, Clone)]
+pub struct ResolvedRibbon {
+    /// Ribbon emitter ID
+    pub ribbon_id: u32,
+    /// Attached bone index
+    pub bone_index: u32,
+    /// Emitter position relative to the bone
+    pub position: Vec3,
+    /// Ribbon color keyframes
+    pub color: ResolvedTrack<M2Color>,
+    /// Ribbon alpha keyframes
+    pub alpha: ResolvedTrack<f32>,
+    /// Height above keyframes
+    pub height_above: ResolvedTrack<f32>,
+    /// Height below keyframes
+    pub height_below: ResolvedTrack<f32>,
+    /// Flipbook texture slot keyframes
+    pub texture_slot: ResolvedTrack<u16>,
+    /// Visibility keyframes normalized to 0..1
+    pub visibility: ResolvedTrack<f32>,
+    /// Edges per second
+    pub edges_per_second: f32,
+    /// Edge lifetime in seconds
+    pub edge_lifetime: f32,
+    /// Gravity
+    pub gravity: f32,
+    /// Texture rows
+    pub texture_rows: u16,
+    /// Texture columns
+    pub texture_cols: u16,
+}
+
+/// Resolved light animation tracks
+#[derive(Debug, Clone)]
+pub struct ResolvedLight {
+    /// Light type
+    pub light_type: M2LightType,
+    /// Attached bone index
+    pub bone_index: u16,
+    /// Light position
+    pub position: Vec3,
+    /// Ambient color keyframes
+    pub ambient_color: ResolvedTrack<M2Color>,
+    /// Ambient intensity keyframes
+    pub ambient_intensity: ResolvedTrack<f32>,
+    /// Diffuse color keyframes
+    pub diffuse_color: ResolvedTrack<M2Color>,
+    /// Diffuse intensity keyframes
+    pub diffuse_intensity: ResolvedTrack<f32>,
+    /// Attenuation start keyframes
+    pub attenuation_start: ResolvedTrack<f32>,
+    /// Attenuation end keyframes
+    pub attenuation_end: ResolvedTrack<f32>,
+    /// Visibility keyframes
+    pub visibility: ResolvedTrack<f32>,
+}
+
 /// M2 Animation Manager
 ///
 /// Manages animation state and provides interpolated values for animated properties.
@@ -83,6 +176,16 @@ pub struct AnimationManager {
     sequences: Vec<AnimSequence>,
     /// Resolved bone data with animation tracks
     bones: Vec<ResolvedBone>,
+    /// Resolved texture UV animation tracks
+    texture_animations: Vec<ResolvedTextureAnimation>,
+    /// Resolved color animation tracks
+    color_animations: Vec<ResolvedColorAnimation>,
+    /// Resolved transparency animation tracks
+    transparency_animations: Vec<ResolvedTransparencyAnimation>,
+    /// Resolved ribbon emitter animation tracks
+    ribbons: Vec<ResolvedRibbon>,
+    /// Resolved light animation tracks
+    lights: Vec<ResolvedLight>,
     /// Current animation state
     current_animation: AnimationState,
     /// Next animation state (for blending)
@@ -123,6 +226,11 @@ impl AnimationManager {
             global_sequence_times,
             sequences,
             bones,
+            texture_animations: Vec::new(),
+            color_animations: Vec::new(),
+            transparency_animations: Vec::new(),
+            ribbons: Vec::new(),
+            lights: Vec::new(),
             current_animation,
             next_animation: AnimationState::none(),
             blend_factor: 1.0,
@@ -137,6 +245,11 @@ impl AnimationManager {
             global_sequence_times: Vec::new(),
             sequences: Vec::new(),
             bones: Vec::new(),
+            texture_animations: Vec::new(),
+            color_animations: Vec::new(),
+            transparency_animations: Vec::new(),
+            ribbons: Vec::new(),
+            lights: Vec::new(),
             current_animation: AnimationState::none(),
             next_animation: AnimationState::none(),
             blend_factor: 1.0,
@@ -400,6 +513,212 @@ impl AnimationManager {
     pub fn blend_factor(&self) -> f32 {
         self.blend_factor
     }
+
+    /// Number of resolved texture animations
+    pub fn texture_animation_count(&self) -> usize {
+        self.texture_animations.len()
+    }
+
+    /// Number of resolved color animations
+    pub fn color_animation_count(&self) -> usize {
+        self.color_animations.len()
+    }
+
+    /// Number of resolved transparency animations
+    pub fn transparency_animation_count(&self) -> usize {
+        self.transparency_animations.len()
+    }
+
+    /// Number of resolved ribbons
+    pub fn ribbon_count(&self) -> usize {
+        self.ribbons.len()
+    }
+
+    /// Number of resolved lights
+    pub fn light_count(&self) -> usize {
+        self.lights.len()
+    }
+
+    /// Resolved texture animations
+    pub fn texture_animations(&self) -> &[ResolvedTextureAnimation] {
+        &self.texture_animations
+    }
+
+    /// Resolved color animations
+    pub fn color_animations(&self) -> &[ResolvedColorAnimation] {
+        &self.color_animations
+    }
+
+    /// Resolved transparency animations
+    pub fn transparency_animations(&self) -> &[ResolvedTransparencyAnimation] {
+        &self.transparency_animations
+    }
+
+    /// Resolved ribbons
+    pub fn ribbons(&self) -> &[ResolvedRibbon] {
+        &self.ribbons
+    }
+
+    /// Resolved lights
+    pub fn lights(&self) -> &[ResolvedLight] {
+        &self.lights
+    }
+
+    /// Get interpolated texture UV translation
+    pub fn get_texture_translation(&self, index: usize) -> Vec3 {
+        self.texture_animations
+            .get(index)
+            .map(|anim| self.get_current_value_with_default(&anim.translation, Vec3::ZERO))
+            .unwrap_or(Vec3::ZERO)
+    }
+
+    /// Get interpolated texture UV rotation
+    pub fn get_texture_rotation(&self, index: usize) -> Quat {
+        self.texture_animations
+            .get(index)
+            .map(|anim| self.get_current_value_with_default(&anim.rotation, Quat::IDENTITY))
+            .unwrap_or(Quat::IDENTITY)
+    }
+
+    /// Get interpolated texture UV scaling
+    pub fn get_texture_scaling(&self, index: usize) -> Vec3 {
+        self.texture_animations
+            .get(index)
+            .map(|anim| self.get_current_value_with_default(&anim.scaling, Vec3::ONE))
+            .unwrap_or(Vec3::ONE)
+    }
+
+    /// Get interpolated color animation RGB
+    pub fn get_color(&self, index: usize) -> M2Color {
+        self.color_animations
+            .get(index)
+            .map(|anim| self.get_current_value_with_default(&anim.color, M2Color::white()))
+            .unwrap_or_default()
+    }
+
+    /// Get interpolated color animation alpha (0..1)
+    pub fn get_color_alpha(&self, index: usize) -> f32 {
+        self.color_animations
+            .get(index)
+            .map(|anim| self.get_current_value_with_default(&anim.alpha, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Get interpolated transparency alpha
+    pub fn get_transparency_alpha(&self, index: usize) -> f32 {
+        self.transparency_animations
+            .get(index)
+            .map(|anim| self.get_current_value_with_default(&anim.alpha, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Get interpolated ribbon color
+    pub fn get_ribbon_color(&self, index: usize) -> M2Color {
+        self.ribbons
+            .get(index)
+            .map(|ribbon| self.get_current_value_with_default(&ribbon.color, M2Color::white()))
+            .unwrap_or_default()
+    }
+
+    /// Get interpolated ribbon alpha
+    pub fn get_ribbon_alpha(&self, index: usize) -> f32 {
+        self.ribbons
+            .get(index)
+            .map(|ribbon| self.get_current_value_with_default(&ribbon.alpha, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Get interpolated ribbon height above
+    pub fn get_ribbon_height_above(&self, index: usize) -> f32 {
+        self.ribbons
+            .get(index)
+            .map(|ribbon| self.get_current_value_with_default(&ribbon.height_above, 0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Get interpolated ribbon height below
+    pub fn get_ribbon_height_below(&self, index: usize) -> f32 {
+        self.ribbons
+            .get(index)
+            .map(|ribbon| self.get_current_value_with_default(&ribbon.height_below, 0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Get interpolated ribbon texture slot
+    pub fn get_ribbon_texture_slot(&self, index: usize) -> u16 {
+        self.ribbons
+            .get(index)
+            .map(|ribbon| self.get_current_value_with_default(&ribbon.texture_slot, 0))
+            .unwrap_or(0)
+    }
+
+    /// Get interpolated ribbon visibility
+    pub fn get_ribbon_visibility(&self, index: usize) -> f32 {
+        self.ribbons
+            .get(index)
+            .map(|ribbon| self.get_current_value_with_default(&ribbon.visibility, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Get interpolated light ambient color
+    pub fn get_light_ambient_color(&self, index: usize) -> M2Color {
+        self.lights
+            .get(index)
+            .map(|light| {
+                self.get_current_value_with_default(&light.ambient_color, M2Color::white())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Get interpolated light ambient intensity
+    pub fn get_light_ambient_intensity(&self, index: usize) -> f32 {
+        self.lights
+            .get(index)
+            .map(|light| self.get_current_value_with_default(&light.ambient_intensity, 0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Get interpolated light diffuse color
+    pub fn get_light_diffuse_color(&self, index: usize) -> M2Color {
+        self.lights
+            .get(index)
+            .map(|light| {
+                self.get_current_value_with_default(&light.diffuse_color, M2Color::white())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Get interpolated light diffuse intensity
+    pub fn get_light_diffuse_intensity(&self, index: usize) -> f32 {
+        self.lights
+            .get(index)
+            .map(|light| self.get_current_value_with_default(&light.diffuse_intensity, 0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Get interpolated light attenuation start
+    pub fn get_light_attenuation_start(&self, index: usize) -> f32 {
+        self.lights
+            .get(index)
+            .map(|light| self.get_current_value_with_default(&light.attenuation_start, 0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Get interpolated light attenuation end
+    pub fn get_light_attenuation_end(&self, index: usize) -> f32 {
+        self.lights
+            .get(index)
+            .map(|light| self.get_current_value_with_default(&light.attenuation_end, 0.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Get interpolated light visibility
+    pub fn get_light_visibility(&self, index: usize) -> f32 {
+        self.lights
+            .get(index)
+            .map(|light| self.get_current_value_with_default(&light.visibility, 1.0))
+            .unwrap_or(1.0)
+    }
 }
 
 /// Builder for creating AnimationManager from M2Model data
@@ -449,11 +768,9 @@ impl AnimationManagerBuilder {
                     .map(|end| end.saturating_sub(seq.start_timestamp))
                     .unwrap_or(seq.start_timestamp);
 
-                // Replay range (Classic only, defaults for BC+)
-                let (replay_min, replay_max) = seq
-                    .replay
-                    .map(|r| (r.minimum as u32, r.maximum as u32))
-                    .unwrap_or((0, 0));
+                // Replay range (u32 repeat bounds)
+                let (replay_min, replay_max) =
+                    seq.replay.map(|r| (r.minimum, r.maximum)).unwrap_or((0, 0));
 
                 AnimSequence {
                     id: seq.animation_id,
@@ -464,7 +781,7 @@ impl AnimationManagerBuilder {
                     frequency: seq.frequency as u16,
                     replay_min,
                     replay_max,
-                    blend_time: 150, // Default blend time (milliseconds)
+                    blend_time: seq.blend_time,
                     variation_next: seq.next_animation.unwrap_or(-1),
                     alias_next: seq.aliasing.unwrap_or(0),
                 }
@@ -479,14 +796,28 @@ impl AnimationManagerBuilder {
 
         for bone in &model.bones {
             // Resolve translation track
-            let translation =
-                Self::resolve_vec3_track(&bone.translation, &mut cursor, num_sequences)?;
+            let translation = Self::resolve_vec3_track(
+                &bone.translation,
+                &mut cursor,
+                num_sequences,
+                model.header.version,
+            )?;
 
             // Resolve rotation track (quaternion)
-            let rotation = Self::resolve_quat_track(&bone.rotation, &mut cursor, num_sequences)?;
+            let rotation = Self::resolve_quat_track(
+                &bone.rotation,
+                &mut cursor,
+                num_sequences,
+                model.header.version,
+            )?;
 
             // Resolve scale track
-            let scale = Self::resolve_vec3_track(&bone.scale, &mut cursor, num_sequences)?;
+            let scale = Self::resolve_vec3_track(
+                &bone.scale,
+                &mut cursor,
+                num_sequences,
+                model.header.version,
+            )?;
 
             bones.push(ResolvedBone {
                 bone_id: bone.bone_id,
@@ -499,11 +830,277 @@ impl AnimationManagerBuilder {
             });
         }
 
-        Ok(AnimationManager::new(
-            global_sequence_durations,
-            sequences,
-            bones,
-        ))
+        let mut texture_animations = Vec::with_capacity(model.texture_animations.len());
+        for anim in &model.texture_animations {
+            texture_animations.push(ResolvedTextureAnimation {
+                translation: Self::resolve_animation_track(
+                    &anim.translation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |v| Vec3::new(v.x, v.y, v.z),
+                )?,
+                rotation: Self::resolve_animation_track(
+                    &anim.rotation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |q: C4Quaternion| Quat::new(q.x, q.y, q.z, q.w).normalize(),
+                )?,
+                scaling: Self::resolve_animation_track(
+                    &anim.scaling,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |v| Vec3::new(v.x, v.y, v.z),
+                )?,
+            });
+        }
+
+        let mut color_animations = Vec::with_capacity(model.color_animations.len());
+        for anim in &model.color_animations {
+            color_animations.push(ResolvedColorAnimation {
+                color: Self::resolve_animation_track(
+                    &anim.color,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |color: M2Color| color,
+                )?,
+                alpha: Self::resolve_animation_track(
+                    &anim.alpha,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |alpha: u16| alpha as f32 / 32767.0,
+                )?,
+            });
+        }
+
+        let mut transparency_animations = Vec::with_capacity(model.transparency_animations.len());
+        for anim in &model.transparency_animations {
+            transparency_animations.push(ResolvedTransparencyAnimation {
+                alpha: Self::resolve_animation_track(
+                    &anim.alpha,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |alpha: f32| alpha,
+                )?,
+            });
+        }
+
+        let mut ribbons = Vec::with_capacity(model.ribbon_emitters.len());
+        for ribbon in &model.ribbon_emitters {
+            ribbons.push(ResolvedRibbon {
+                ribbon_id: ribbon.ribbon_id,
+                bone_index: ribbon.bone_index,
+                position: Vec3::new(ribbon.position.x, ribbon.position.y, ribbon.position.z),
+                color: Self::resolve_animation_track(
+                    &ribbon.color_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |color: M2Color| color,
+                )?,
+                alpha: Self::resolve_animation_track(
+                    &ribbon.alpha_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |alpha: f32| alpha,
+                )?,
+                height_above: Self::resolve_animation_track(
+                    &ribbon.height_above_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |height: f32| height,
+                )?,
+                height_below: Self::resolve_animation_track(
+                    &ribbon.height_below_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |height: f32| height,
+                )?,
+                texture_slot: Self::resolve_animation_track(
+                    &ribbon.texture_slot_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |slot: u16| slot,
+                )?,
+                visibility: Self::resolve_animation_track(
+                    &ribbon.visibility_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |visibility: u8| visibility as f32 / 255.0,
+                )?,
+                edges_per_second: ribbon.edges_per_second,
+                edge_lifetime: ribbon.edge_lifetime,
+                gravity: ribbon.gravity,
+                texture_rows: ribbon.texture_rows,
+                texture_cols: ribbon.texture_cols,
+            });
+        }
+
+        let mut lights = Vec::with_capacity(model.lights.len());
+        for light in &model.lights {
+            lights.push(ResolvedLight {
+                light_type: light.light_type,
+                bone_index: light.bone_index,
+                position: Vec3::new(light.position.x, light.position.y, light.position.z),
+                ambient_color: Self::resolve_animation_track(
+                    &light.ambient_color_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |color: M2Color| color,
+                )?,
+                ambient_intensity: Self::resolve_animation_track(
+                    &light.ambient_intensity_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |value: f32| value,
+                )?,
+                diffuse_color: Self::resolve_animation_track(
+                    &light.diffuse_color_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |color: M2Color| color,
+                )?,
+                diffuse_intensity: Self::resolve_animation_track(
+                    &light.diffuse_intensity_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |value: f32| value,
+                )?,
+                attenuation_start: Self::resolve_animation_track(
+                    &light.attenuation_start_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |value: f32| value,
+                )?,
+                attenuation_end: Self::resolve_animation_track(
+                    &light.attenuation_end_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |value: f32| value,
+                )?,
+                visibility: Self::resolve_animation_track(
+                    &light.visibility_animation,
+                    &mut cursor,
+                    num_sequences,
+                    model.header.version,
+                    |value: f32| value,
+                )?,
+            });
+        }
+
+        let mut manager = AnimationManager::new(global_sequence_durations, sequences, bones);
+        manager.texture_animations = texture_animations;
+        manager.color_animations = color_animations;
+        manager.transparency_animations = transparency_animations;
+        manager.ribbons = ribbons;
+        manager.lights = lights;
+        Ok(manager)
+    }
+
+    /// Resolve an M2AnimationBlock track into per-sequence keyframes.
+    fn resolve_animation_track<T, U, R, F>(
+        block: &M2AnimationBlock<T>,
+        reader: &mut R,
+        num_sequences: usize,
+        version: u32,
+        map: F,
+    ) -> crate::Result<ResolvedTrack<U>>
+    where
+        T: M2Parse,
+        U: Lerp + Clone + Default,
+        R: Read + Seek,
+        F: Fn(T) -> U,
+    {
+        let track = &block.track;
+        if track.timestamps.is_empty() || track.values.array.is_empty() {
+            return Ok(ResolvedTrack::empty());
+        }
+
+        let global_sequence = track.global_sequence;
+        let interpolation_type = track.interpolation_type as u16;
+
+        if version >= 264 {
+            let timestamps_nested =
+                M2TrackResolver::resolve_nested_timestamps_array(reader, &track.timestamps)?;
+            let values_nested =
+                M2TrackResolver::resolve_nested_values(reader, &track.values.array)?;
+            let values_nested: Vec<Vec<U>> = values_nested
+                .into_iter()
+                .map(|seq| seq.into_iter().map(&map).collect())
+                .collect();
+
+            if global_sequence >= 0 {
+                return Ok(ResolvedTrack {
+                    interpolation_type,
+                    global_sequence,
+                    timestamps: vec![timestamps_nested.into_iter().flatten().collect()],
+                    values: vec![values_nested.into_iter().flatten().collect()],
+                });
+            }
+
+            let mut timestamps = timestamps_nested;
+            let mut values = values_nested;
+            timestamps.resize_with(num_sequences, Vec::new);
+            values.resize_with(num_sequences, Vec::new);
+            return Ok(ResolvedTrack {
+                interpolation_type,
+                global_sequence,
+                timestamps,
+                values,
+            });
+        }
+
+        let timestamps_flat =
+            crate::common::read_array(reader, &track.timestamps, |r| <u32 as M2Parse>::parse(r))?;
+        let values_flat = crate::common::read_array(reader, &track.values.array, |r| T::parse(r))?;
+        let values_flat: Vec<U> = values_flat.into_iter().map(&map).collect();
+
+        if global_sequence >= 0 {
+            return Ok(ResolvedTrack {
+                interpolation_type,
+                global_sequence,
+                timestamps: vec![timestamps_flat],
+                values: vec![values_flat],
+            });
+        }
+
+        let mut ranges = Vec::new();
+        if !track.interpolation_ranges.is_empty() {
+            reader.seek(SeekFrom::Start(track.interpolation_ranges.offset as u64))?;
+            for _ in 0..track.interpolation_ranges.count {
+                ranges.push(reader.read_u32_le()?);
+                ranges.push(reader.read_u32_le()?);
+            }
+        }
+        let ranges = if track.interpolation_ranges.is_empty() {
+            None
+        } else {
+            Some(ranges.as_slice())
+        };
+        let (timestamps, values) =
+            Self::split_by_ranges(timestamps_flat, values_flat, ranges, num_sequences);
+        Ok(ResolvedTrack {
+            interpolation_type,
+            global_sequence,
+            timestamps,
+            values,
+        })
     }
 
     /// Resolve a Vec3 animation track from M2 data
@@ -511,29 +1108,56 @@ impl AnimationManagerBuilder {
         track: &crate::chunks::m2_track::M2TrackVec3,
         reader: &mut R,
         num_sequences: usize,
+        version: u32,
     ) -> crate::Result<ResolvedTrack<Vec3>> {
-        use crate::chunks::m2_track_resolver::M2TrackVec3Ext;
+        use crate::chunks::m2_track_resolver::{M2TrackResolver, M2TrackVec3Ext};
 
         if !track.has_data() {
             return Ok(ResolvedTrack::empty());
         }
 
-        let (timestamps_flat, values_flat, ranges) = track.resolve_data(reader)?;
-
-        // Convert C3Vector to Vec3
-        let values_vec3: Vec<Vec3> = values_flat
-            .into_iter()
-            .map(|v| Vec3::new(v.x, v.y, v.z))
-            .collect();
-
-        // Convert global_sequence: 0xFFFF means no global sequence, map to -1
         let global_sequence = if track.base.global_sequence == 0xFFFF {
             -1i16
         } else {
             track.base.global_sequence as i16
         };
 
-        // If using global sequence, put all data in one sequence slot
+        if version >= 264 {
+            let timestamps_nested = M2TrackResolver::resolve_nested_timestamps(reader, track)?;
+            let values_nested = M2TrackResolver::resolve_nested_vec3_values(reader, track)?;
+            let values_nested: Vec<Vec<Vec3>> = values_nested
+                .into_iter()
+                .map(|seq| seq.into_iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect())
+                .collect();
+
+            if global_sequence >= 0 {
+                return Ok(ResolvedTrack {
+                    interpolation_type: track.base.interpolation_type as u16,
+                    global_sequence,
+                    timestamps: vec![timestamps_nested.into_iter().flatten().collect()],
+                    values: vec![values_nested.into_iter().flatten().collect()],
+                });
+            }
+
+            let mut timestamps = timestamps_nested;
+            let mut values = values_nested;
+            timestamps.resize_with(num_sequences, Vec::new);
+            values.resize_with(num_sequences, Vec::new);
+            return Ok(ResolvedTrack {
+                interpolation_type: track.base.interpolation_type as u16,
+                global_sequence,
+                timestamps,
+                values,
+            });
+        }
+
+        let (timestamps_flat, values_flat, ranges) = track.resolve_data(reader)?;
+
+        let values_vec3: Vec<Vec3> = values_flat
+            .into_iter()
+            .map(|v| Vec3::new(v.x, v.y, v.z))
+            .collect();
+
         if global_sequence >= 0 {
             return Ok(ResolvedTrack {
                 interpolation_type: track.base.interpolation_type as u16,
@@ -543,7 +1167,6 @@ impl AnimationManagerBuilder {
             });
         }
 
-        // Split by animation sequence using ranges
         let (timestamps, values) = Self::split_by_ranges(
             timestamps_flat,
             values_vec3,
@@ -564,32 +1187,86 @@ impl AnimationManagerBuilder {
         track: &crate::chunks::m2_track::M2TrackQuat,
         reader: &mut R,
         num_sequences: usize,
+        version: u32,
     ) -> crate::Result<ResolvedTrack<Quat>> {
-        use crate::chunks::m2_track_resolver::M2TrackQuatExt;
+        use crate::chunks::m2_track_resolver::{M2TrackQuatExt, M2TrackResolver};
 
         if !track.has_data() {
             return Ok(ResolvedTrack::empty());
         }
 
-        let (timestamps_flat, values_flat, ranges) = track.resolve_data(reader)?;
-
-        // Convert M2CompQuat to Quat
-        let values_quat: Vec<Quat> = values_flat
-            .into_iter()
-            .map(|q| {
-                let (x, y, z, w) = q.to_float_quaternion();
-                Quat::new(x, y, z, w).normalize()
-            })
-            .collect();
-
-        // Convert global_sequence
         let global_sequence = if track.base.global_sequence == 0xFFFF {
             -1i16
         } else {
             track.base.global_sequence as i16
         };
 
-        // If using global sequence, put all data in one sequence slot
+        if version >= 264 {
+            let timestamps_nested = M2TrackResolver::resolve_nested_timestamps(reader, track)?;
+            let values_nested = M2TrackResolver::resolve_nested_quat_values(reader, track)?;
+            let values_nested: Vec<Vec<Quat>> = values_nested
+                .into_iter()
+                .map(|seq| {
+                    seq.into_iter()
+                        .map(|q| {
+                            let (x, y, z, w) = q.to_float_quaternion();
+                            Quat::new(x, y, z, w).normalize()
+                        })
+                        .collect()
+                })
+                .collect();
+
+            if global_sequence >= 0 {
+                return Ok(ResolvedTrack {
+                    interpolation_type: track.base.interpolation_type as u16,
+                    global_sequence,
+                    timestamps: vec![timestamps_nested.into_iter().flatten().collect()],
+                    values: vec![values_nested.into_iter().flatten().collect()],
+                });
+            }
+
+            let mut timestamps = timestamps_nested;
+            let mut values = values_nested;
+            timestamps.resize_with(num_sequences, Vec::new);
+            values.resize_with(num_sequences, Vec::new);
+            return Ok(ResolvedTrack {
+                interpolation_type: track.base.interpolation_type as u16,
+                global_sequence,
+                timestamps,
+                values,
+            });
+        }
+
+        let timestamps_flat = M2TrackResolver::resolve_timestamps(reader, track)?;
+        let ranges = M2TrackResolver::resolve_ranges(reader, track)?;
+        let values_quat: Vec<Quat> = if version < 260 {
+            if track.values.is_empty() {
+                Vec::new()
+            } else {
+                let saved_pos = reader.stream_position()?;
+                reader.seek(SeekFrom::Start(track.values.offset as u64))?;
+                let mut values = Vec::with_capacity(track.values.count as usize);
+                for _ in 0..track.values.count {
+                    let x = reader.read_f32_le()?;
+                    let y = reader.read_f32_le()?;
+                    let z = reader.read_f32_le()?;
+                    let w = reader.read_f32_le()?;
+                    values.push(Quat::new(x, y, z, w).normalize());
+                }
+                reader.seek(SeekFrom::Start(saved_pos))?;
+                values
+            }
+        } else {
+            let (_, values_flat, _) = track.resolve_data(reader)?;
+            values_flat
+                .into_iter()
+                .map(|q| {
+                    let (x, y, z, w) = q.to_float_quaternion();
+                    Quat::new(x, y, z, w).normalize()
+                })
+                .collect()
+        };
+
         if global_sequence >= 0 {
             return Ok(ResolvedTrack {
                 interpolation_type: track.base.interpolation_type as u16,
@@ -599,7 +1276,6 @@ impl AnimationManagerBuilder {
             });
         }
 
-        // Split by animation sequence using ranges
         let (timestamps, values) = Self::split_by_ranges(
             timestamps_flat,
             values_quat,
@@ -625,7 +1301,7 @@ impl AnimationManagerBuilder {
         ranges: Option<&[u32]>,
         num_sequences: usize,
     ) -> (Vec<Vec<u32>>, Vec<Vec<T>>) {
-        if let Some(ranges) = ranges {
+        if let Some(ranges) = ranges.filter(|ranges| !ranges.is_empty()) {
             // Pre-WotLK: use ranges to split data
             let mut timestamps = Vec::with_capacity(num_sequences);
             let mut values = Vec::with_capacity(num_sequences);
@@ -651,24 +1327,21 @@ impl AnimationManagerBuilder {
 
             (timestamps, values)
         } else {
-            // WotLK+: timestamps/values are stored per-sequence in order
-            // This is a simplified view - in practice WotLK+ uses external .anim files
-            // For embedded data, we assume it's for all sequences
+            // A pre-WotLK track without interpolation ranges is a static
+            // track shared by every animation sequence.
             let mut timestamps = Vec::with_capacity(num_sequences);
             let mut values = Vec::with_capacity(num_sequences);
-
-            // Put all data in first sequence, empty for rest
             if !timestamps_flat.is_empty() {
-                timestamps.push(timestamps_flat);
-                values.push(values_flat);
+                for _ in 0..num_sequences {
+                    timestamps.push(timestamps_flat.clone());
+                    values.push(values_flat.clone());
+                }
+            } else {
+                for _ in 0..num_sequences {
+                    timestamps.push(Vec::new());
+                    values.push(Vec::new());
+                }
             }
-
-            // Pad with empty vectors for remaining sequences
-            while timestamps.len() < num_sequences {
-                timestamps.push(Vec::new());
-                values.push(Vec::new());
-            }
-
             (timestamps, values)
         }
     }
@@ -677,6 +1350,7 @@ impl AnimationManagerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn create_test_sequence(id: u16, duration: u32) -> AnimSequence {
         AnimSequence {
@@ -794,5 +1468,132 @@ mod tests {
         manager.update(50.0);
         let trans = manager.get_bone_translation(0);
         assert!((trans.x - 10.0).abs() < 0.001);
+    }
+
+    fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_f32(data: &mut [u8], offset: usize, value: f32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn texture_translation_block(
+        timestamps: crate::common::M2Array<u32>,
+        values: crate::common::M2Array<crate::common::C3Vector>,
+    ) -> M2AnimationBlock<crate::common::C3Vector> {
+        use crate::chunks::animation::{M2AnimationTrack, M2InterpolationType};
+        use crate::common::M2Vec;
+
+        M2AnimationBlock::new(M2AnimationTrack {
+            interpolation_type: M2InterpolationType::Linear,
+            global_sequence: -1,
+            interpolation_ranges: crate::common::M2Array::new(0, 0),
+            timestamps,
+            values: M2Vec {
+                array: values,
+                data: Vec::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn test_resolve_texture_animation_track_pre_wotlk() {
+        let mut data = vec![0u8; 0x40];
+        put_u32(&mut data, 0, 0);
+        put_u32(&mut data, 4, 100);
+        for (index, (x, y, z)) in [(0.0, 0.0, 0.0), (2.0, 4.0, 6.0)].into_iter().enumerate() {
+            let base = 8 + index * 12;
+            put_f32(&mut data, base, x);
+            put_f32(&mut data, base + 4, y);
+            put_f32(&mut data, base + 8, z);
+        }
+
+        let block = texture_translation_block(
+            crate::common::M2Array::new(2, 0),
+            crate::common::M2Array::new(2, 8),
+        );
+        let track = AnimationManagerBuilder::resolve_animation_track(
+            &block,
+            &mut Cursor::new(data),
+            1,
+            256,
+            |v| Vec3::new(v.x, v.y, v.z),
+        )
+        .unwrap();
+        assert_eq!(track.timestamps, vec![vec![0, 100]]);
+        assert_eq!(track.values.len(), 1);
+        assert_eq!(track.values[0].len(), 2);
+        assert_eq!(track.values[0][1], Vec3::new(2.0, 4.0, 6.0));
+    }
+
+    #[test]
+    fn test_resolve_texture_animation_track_wotlk_nested() {
+        let mut data = vec![0u8; 0x80];
+        // Sequence-0 nested array headers.
+        put_u32(&mut data, 0x20, 2);
+        put_u32(&mut data, 0x24, 0x40);
+        put_u32(&mut data, 0x28, 2);
+        put_u32(&mut data, 0x2C, 0x48);
+        // Timestamps.
+        put_u32(&mut data, 0x40, 0);
+        put_u32(&mut data, 0x44, 100);
+        // Values: two C3Vector entries.
+        for (index, (x, y, z)) in [(0.0, 0.0, 0.0), (2.0, 4.0, 6.0)].into_iter().enumerate() {
+            let base = 0x48 + index * 12;
+            put_f32(&mut data, base, x);
+            put_f32(&mut data, base + 4, y);
+            put_f32(&mut data, base + 8, z);
+        }
+
+        let block = texture_translation_block(
+            crate::common::M2Array::new(1, 0x20),
+            crate::common::M2Array::new(1, 0x28),
+        );
+        let track = AnimationManagerBuilder::resolve_animation_track(
+            &block,
+            &mut Cursor::new(data),
+            1,
+            264,
+            |v| Vec3::new(v.x, v.y, v.z),
+        )
+        .unwrap();
+        assert_eq!(track.timestamps, vec![vec![0, 100]]);
+        assert_eq!(track.values[0][1], Vec3::new(2.0, 4.0, 6.0));
+    }
+
+    #[test]
+    fn test_resolved_texture_animation_getters() {
+        let sequences = vec![create_test_sequence(0, 1000)];
+        let mut manager = AnimationManager::new(vec![], sequences, vec![]);
+        manager.texture_animations.push(ResolvedTextureAnimation {
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![0, 100]],
+                values: vec![vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)]],
+            },
+            rotation: ResolvedTrack {
+                interpolation_type: 0,
+                global_sequence: -1,
+                timestamps: vec![vec![0]],
+                values: vec![vec![Quat::new(0.0, 0.0, 0.0, 1.0)]],
+            },
+            scaling: ResolvedTrack {
+                interpolation_type: 0,
+                global_sequence: -1,
+                timestamps: vec![vec![0]],
+                values: vec![vec![Vec3::new(1.0, 1.0, 1.0)]],
+            },
+        });
+        assert_eq!(manager.texture_animation_count(), 1);
+        manager.update(50.0);
+        assert_eq!(
+            manager.get_texture_translation(0),
+            Vec3::new(5.0, 10.0, 15.0)
+        );
+        let rotation = manager.get_texture_rotation(0);
+        assert!((rotation.w - 1.0).abs() < 1e-4);
+        assert_eq!(manager.get_texture_scaling(0), Vec3::new(1.0, 1.0, 1.0));
     }
 }

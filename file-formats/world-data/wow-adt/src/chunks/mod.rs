@@ -35,7 +35,7 @@ pub use placement::{DoodadPlacement, MddfChunk, ModfChunk, WmoPlacement};
 pub use mcnk::{
     AlphaFormat, AlphaMap, LiquidType, McalChunk, MccvChunk, MclqChunk, MclyChunk, MclyFlags,
     MclyLayer, McnkChunk, McnkFlags, McnkHeader, McnrChunk, McrfChunk, McseChunk, McshChunk,
-    McvtChunk, SoundEmitter, VertexColor, VertexNormal,
+    LegacySoundEmitter, McvtChunk, SoundEmitter, VertexColor, VertexNormal,
 };
 
 // Re-export MH2O chunk structures

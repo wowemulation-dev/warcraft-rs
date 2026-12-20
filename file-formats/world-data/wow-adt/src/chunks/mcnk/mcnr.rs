@@ -100,7 +100,8 @@ impl McnrChunk {
         if x >= 9 || y >= 9 {
             return None;
         }
-        let index = y * 9 + x;
+        let logical_row = y * 2;
+        let index = logical_row.div_ceil(2) * 9 + (logical_row / 2) * 8 + x;
         self.normals.get(index).copied()
     }
 
@@ -114,7 +115,8 @@ impl McnrChunk {
         if x >= 8 || y >= 8 {
             return None;
         }
-        let index = 81 + (y * 8 + x);
+        let logical_row = y * 2 + 1;
+        let index = logical_row.div_ceil(2) * 9 + (logical_row / 2) * 8 + x;
         self.normals.get(index).copied()
     }
 }
@@ -224,8 +226,8 @@ mod tests {
         let normal = chunk.get_inner_normal(0, 0);
         assert!(normal.is_some());
 
-        // Verify correct offset (should access index 81)
-        let first_inner = chunk.normals[81];
+        // Verify correct offset (first inner row starts at index 9)
+        let first_inner = chunk.normals[9];
         let accessed = chunk.get_inner_normal(0, 0).unwrap();
         assert_eq!(accessed.x, first_inner.x);
         assert_eq!(accessed.y, first_inner.y);
@@ -241,23 +243,26 @@ mod tests {
     fn outer_grid_indexing() {
         let chunk = McnrChunk::default();
 
-        // Verify 9×9 grid indexing
+        // Verify interleaved 9/8 grid indexing (same order as MCVT)
         assert_eq!(chunk.normals[0].x, chunk.get_outer_normal(0, 0).unwrap().x);
         assert_eq!(chunk.normals[8].x, chunk.get_outer_normal(8, 0).unwrap().x);
-        assert_eq!(chunk.normals[9].x, chunk.get_outer_normal(0, 1).unwrap().x);
-        assert_eq!(chunk.normals[80].x, chunk.get_outer_normal(8, 8).unwrap().x);
+        assert_eq!(chunk.normals[17].x, chunk.get_outer_normal(0, 1).unwrap().x);
+        assert_eq!(
+            chunk.normals[144].x,
+            chunk.get_outer_normal(8, 8).unwrap().x
+        );
     }
 
     #[test]
     fn inner_grid_indexing() {
         let chunk = McnrChunk::default();
 
-        // Verify 8×8 grid indexing starting at offset 81
-        assert_eq!(chunk.normals[81].x, chunk.get_inner_normal(0, 0).unwrap().x);
-        assert_eq!(chunk.normals[88].x, chunk.get_inner_normal(7, 0).unwrap().x);
-        assert_eq!(chunk.normals[89].x, chunk.get_inner_normal(0, 1).unwrap().x);
+        // Verify interleaved 8/8 grid indexing
+        assert_eq!(chunk.normals[9].x, chunk.get_inner_normal(0, 0).unwrap().x);
+        assert_eq!(chunk.normals[16].x, chunk.get_inner_normal(7, 0).unwrap().x);
+        assert_eq!(chunk.normals[26].x, chunk.get_inner_normal(0, 1).unwrap().x);
         assert_eq!(
-            chunk.normals[144].x,
+            chunk.normals[135].x,
             chunk.get_inner_normal(7, 7).unwrap().x
         );
     }

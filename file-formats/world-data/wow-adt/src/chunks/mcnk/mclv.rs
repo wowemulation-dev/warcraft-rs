@@ -95,7 +95,8 @@ impl MclvChunk {
         if x >= 9 || y >= 9 {
             return None;
         }
-        let index = y * 9 + x;
+        let logical_row = y * 2;
+        let index = logical_row.div_ceil(2) * 9 + (logical_row / 2) * 8 + x;
         self.colors.get(index).copied()
     }
 
@@ -113,7 +114,8 @@ impl MclvChunk {
         if x >= 8 || y >= 8 {
             return None;
         }
-        let index = 81 + (y * 8 + x);
+        let logical_row = y * 2 + 1;
+        let index = logical_row.div_ceil(2) * 9 + (logical_row / 2) * 8 + x;
         self.colors.get(index).copied()
     }
 
@@ -207,7 +209,7 @@ mod tests {
     fn test_mclv_get_outer_color() {
         let mut colors = vec![0u32; 145];
         colors[0] = 0xFF112233; // Top-left
-        colors[80] = 0xFF445566; // Bottom-right of outer grid
+        colors[144] = 0xFF445566; // Bottom-right of outer grid
         let mclv = MclvChunk { colors };
 
         assert_eq!(mclv.get_outer_color(0, 0), Some(0xFF112233));
@@ -218,8 +220,8 @@ mod tests {
     #[test]
     fn test_mclv_get_inner_color() {
         let mut colors = vec![0u32; 145];
-        colors[81] = 0xFF778899; // First inner vertex
-        colors[144] = 0xFFAABBCC; // Last inner vertex
+        colors[9] = 0xFF778899; // First inner vertex
+        colors[135] = 0xFFAABBCC; // Last inner vertex
         let mclv = MclvChunk { colors };
 
         assert_eq!(mclv.get_inner_color(0, 0), Some(0xFF778899));

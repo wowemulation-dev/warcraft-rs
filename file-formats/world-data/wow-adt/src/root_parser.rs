@@ -216,8 +216,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     ) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MFBO) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MfboChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MfboChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MFBO,
+                )?)
             } else {
                 None
             }
@@ -253,8 +256,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     ) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXF) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MtxfChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MtxfChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MTXF,
+                )?)
             } else {
                 None
             }
@@ -269,8 +275,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     let texture_amplifier = if matches!(version, AdtVersion::Cataclysm | AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MAMP) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MampChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MampChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MAMP,
+                )?)
             } else {
                 None
             }
@@ -285,8 +294,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     let texture_params = if matches!(version, AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXP) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MtxpChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MtxpChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MTXP,
+                )?)
             } else {
                 None
             }
@@ -301,8 +313,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     let blend_mesh_headers = if matches!(version, AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBMH) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MbmhChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MbmhChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MBMH,
+                )?)
             } else {
                 None
             }
@@ -317,8 +332,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     let blend_mesh_bounds = if matches!(version, AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBBB) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MbbbChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MbbbChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MBBB,
+                )?)
             } else {
                 None
             }
@@ -333,8 +351,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     let blend_mesh_vertices = if matches!(version, AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBNV) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MbnvChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MbnvChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MBNV,
+                )?)
             } else {
                 None
             }
@@ -349,8 +370,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     let blend_mesh_indices = if matches!(version, AdtVersion::MoP) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBMI) {
             if let Some(chunk_info) = chunks.first() {
-                reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
-                Some(MbmiChunk::read_le(reader)?)
+                Some(parse_bounded_chunk::<MbmiChunk, _>(
+                    reader,
+                    chunk_info,
+                    ChunkId::MBMI,
+                )?)
             } else {
                 None
             }
@@ -407,43 +431,70 @@ fn parse_mh2o_chunk<R: Read + Seek>(
     chunk_offset: u64,
     chunk_size: u32,
 ) -> Result<Option<Mh2oChunk>> {
-    // Seek to chunk data (skip 8-byte header)
+    use crate::chunks::mh2o::{
+        DepthOnlyVertex, HeightDepthVertex, HeightUvDepthVertex, HeightUvVertex, VertexDataArray,
+    };
+
     let data_start = chunk_offset + 8;
     reader.seek(SeekFrom::Start(data_start))?;
 
-    // Parse all 256 headers (12 bytes each = 3072 bytes total)
     let mut headers = Vec::with_capacity(Mh2oChunk::ENTRY_COUNT);
     for _ in 0..Mh2oChunk::ENTRY_COUNT {
-        let header = Mh2oHeader::read_le(reader)?;
-        headers.push(header);
+        headers.push(Mh2oHeader::read_le(reader)?);
     }
 
-    // Parse instances and attributes for each header
-    let mut entries = Vec::with_capacity(Mh2oChunk::ENTRY_COUNT);
+    // First pass: read instance arrays and collect all data offsets so vertex
+    // data length can be inferred when liquid_object_or_lvf requires DB lookup.
+    struct PendingEntry {
+        header: Mh2oHeader,
+        instances: Vec<Mh2oInstance>,
+    }
+
+    let mut pending = Vec::with_capacity(Mh2oChunk::ENTRY_COUNT);
+    let mut data_offsets = vec![u64::from(chunk_size)];
 
     for header in headers {
         let mut instances = Vec::new();
-        let mut attributes = None;
-
-        // Parse instances if present
-        if header.has_liquid() {
-            // Validate offset is within chunk bounds
-            if header.offset_instances < chunk_size {
-                reader.seek(SeekFrom::Start(
-                    data_start + u64::from(header.offset_instances),
-                ))?;
-
-                // Parse each instance
-                for _ in 0..header.layer_count {
-                    match Mh2oInstance::read_le(reader) {
-                        Ok(instance) => instances.push(instance),
-                        Err(_) => break, // Stop on parse error
+        if header.has_liquid() && header.offset_instances < chunk_size {
+            data_offsets.push(u64::from(header.offset_instances));
+            reader.seek(SeekFrom::Start(
+                data_start + u64::from(header.offset_instances),
+            ))?;
+            for _ in 0..header.layer_count {
+                match Mh2oInstance::read_le(reader) {
+                    Ok(instance) => {
+                        if instance.offset_exists_bitmap != 0
+                            && instance.offset_exists_bitmap < chunk_size
+                        {
+                            data_offsets.push(u64::from(instance.offset_exists_bitmap));
+                        }
+                        if instance.offset_vertex_data != 0
+                            && instance.offset_vertex_data < chunk_size
+                        {
+                            data_offsets.push(u64::from(instance.offset_vertex_data));
+                        }
+                        instances.push(instance);
                     }
+                    Err(_) => break,
                 }
             }
         }
+        if header.has_attributes() && header.offset_attributes < chunk_size {
+            data_offsets.push(u64::from(header.offset_attributes));
+        }
+        pending.push(PendingEntry { header, instances });
+    }
+    data_offsets.sort_unstable();
+    data_offsets.dedup();
 
-        // Parse attributes if present
+    let mut entries = Vec::with_capacity(Mh2oChunk::ENTRY_COUNT);
+
+    for PendingEntry { header, instances } in pending {
+        let mut vertex_data = Vec::with_capacity(instances.len());
+        let mut exists_bitmaps = Vec::with_capacity(instances.len());
+        let mut attributes = None;
+
+        // Parse attributes if present.
         if header.has_attributes() && header.offset_attributes < chunk_size {
             reader.seek(SeekFrom::Start(
                 data_start + u64::from(header.offset_attributes),
@@ -453,37 +504,22 @@ fn parse_mh2o_chunk<R: Read + Seek>(
             }
         }
 
-        // Parse vertex data and exists bitmaps for each instance
-        let mut vertex_data = Vec::with_capacity(instances.len());
-        let mut exists_bitmaps = Vec::with_capacity(instances.len());
-
         for instance in &instances {
-            // Parse exists bitmap if present
-            // CRITICAL: According to wowdev.wiki, bitmap size is (width * height + 7) / 8 bytes
-            // NOT always 8 bytes! Smaller instances (like 3x3 = 9 bits = 2 bytes) should only
-            // read the correct number of bytes to avoid reading into vertex data.
+            // Exists bitmap: (width * height + 7) / 8 bytes, packed row-major.
             let exists_bitmap = if instance.offset_exists_bitmap != 0
-                && u64::from(instance.offset_exists_bitmap) < u64::from(chunk_size)
+                && instance.offset_exists_bitmap < chunk_size
             {
                 reader.seek(SeekFrom::Start(
                     data_start + u64::from(instance.offset_exists_bitmap),
                 ))?;
-
-                // Calculate exact byte count needed for bitmap
-                let tile_count = (instance.width as usize) * (instance.height as usize);
-                let byte_count = tile_count.div_ceil(8);
-
-                // Read only the exact bytes needed (not padded to 8)
+                let byte_count = instance.bitmap_size();
                 let mut bitmap_bytes = vec![0u8; byte_count];
                 match reader.read_exact(&mut bitmap_bytes) {
                     Ok(_) => {
-                        // Convert to u64 by padding with zeros
                         let mut padded = [0u8; 8];
-                        for (i, &byte) in bitmap_bytes.iter().enumerate() {
-                            padded[i] = byte;
-                        }
-                        let bitmap = u64::from_le_bytes(padded);
-                        Some(bitmap)
+                        let copy_len = byte_count.min(8);
+                        padded[..copy_len].copy_from_slice(&bitmap_bytes[..copy_len]);
+                        Some(u64::from_le_bytes(padded))
                     }
                     Err(_) => return Ok(None),
                 }
@@ -492,107 +528,83 @@ fn parse_mh2o_chunk<R: Read + Seek>(
             };
             exists_bitmaps.push(exists_bitmap);
 
-            // Parse vertex data if present
-            let vdata = if instance.offset_vertex_data != 0
-                && u64::from(instance.offset_vertex_data) < u64::from(chunk_size)
-            {
-                reader.seek(SeekFrom::Start(
-                    data_start + u64::from(instance.offset_vertex_data),
-                ))?;
+            let vdata =
+                if instance.offset_vertex_data != 0 && instance.offset_vertex_data < chunk_size {
+                    let vertex_offset = u64::from(instance.offset_vertex_data);
+                    reader.seek(SeekFrom::Start(data_start + vertex_offset))?;
 
-                use crate::chunks::mh2o::{
-                    DepthOnlyVertex, HeightDepthVertex, HeightUvDepthVertex, HeightUvVertex,
-                    VertexDataArray,
+                    let vertex_count = instance.vertex_count();
+                    let next_offset = data_offsets
+                        .iter()
+                        .copied()
+                        .find(|&offset| offset > vertex_offset)
+                        .unwrap_or(u64::from(chunk_size));
+                    let available = next_offset.saturating_sub(vertex_offset) as usize;
+                    let bytes_per_vertex =
+                        if vertex_count > 0 && available.is_multiple_of(vertex_count) {
+                            Some(available / vertex_count)
+                        } else {
+                            None
+                        };
+                    let lvf = instance.resolve_lvf(bytes_per_vertex);
+                    let (x_offset, y_offset, width, height) = instance.effective_dimensions();
+                    let x_end = ((x_offset + width) as usize).min(8);
+                    let y_end = ((y_offset + height) as usize).min(8);
+
+                    match lvf {
+                        Some(crate::chunks::mh2o::LiquidVertexFormat::HeightDepth) => {
+                            let mut grid: [Option<HeightDepthVertex>; 81] = [None; 81];
+                            for z in y_offset as usize..=y_end {
+                                for x in x_offset as usize..=x_end {
+                                    match HeightDepthVertex::read_le(reader) {
+                                        Ok(v) => grid[z * 9 + x] = Some(v),
+                                        Err(_) => return Ok(None),
+                                    }
+                                }
+                            }
+                            Some(VertexDataArray::HeightDepth(Box::new(grid)))
+                        }
+                        Some(crate::chunks::mh2o::LiquidVertexFormat::HeightUv) => {
+                            let mut grid: [Option<HeightUvVertex>; 81] = [None; 81];
+                            for z in y_offset as usize..=y_end {
+                                for x in x_offset as usize..=x_end {
+                                    match HeightUvVertex::read_le(reader) {
+                                        Ok(v) => grid[z * 9 + x] = Some(v),
+                                        Err(_) => return Ok(None),
+                                    }
+                                }
+                            }
+                            Some(VertexDataArray::HeightUv(Box::new(grid)))
+                        }
+                        Some(crate::chunks::mh2o::LiquidVertexFormat::DepthOnly) => {
+                            let mut grid: [Option<DepthOnlyVertex>; 81] = [None; 81];
+                            for z in y_offset as usize..=y_end {
+                                for x in x_offset as usize..=x_end {
+                                    match DepthOnlyVertex::read_le(reader) {
+                                        Ok(v) => grid[z * 9 + x] = Some(v),
+                                        Err(_) => return Ok(None),
+                                    }
+                                }
+                            }
+                            Some(VertexDataArray::DepthOnly(Box::new(grid)))
+                        }
+                        Some(crate::chunks::mh2o::LiquidVertexFormat::HeightUvDepth) => {
+                            let mut grid: [Option<HeightUvDepthVertex>; 81] = [None; 81];
+                            for z in y_offset as usize..=y_end {
+                                for x in x_offset as usize..=x_end {
+                                    match HeightUvDepthVertex::read_le(reader) {
+                                        Ok(v) => grid[z * 9 + x] = Some(v),
+                                        Err(_) => return Ok(None),
+                                    }
+                                }
+                            }
+                            Some(VertexDataArray::HeightUvDepth(Box::new(grid)))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
                 };
-
-                // Determine LVF format from instance (WotLK mode)
-                let lvf_opt = instance.get_lvf_wotlk();
-
-                // Parse vertices based on format (if format is known)
-                // CRITICAL: Store in 9×9 sparse array matching chunk grid (noggit-red approach)
-                match lvf_opt {
-                    Some(crate::chunks::mh2o::LiquidVertexFormat::HeightDepth) => {
-                        // Create 9×9 sparse grid (81 vertices, initially None)
-                        let mut grid: [Option<HeightDepthVertex>; 81] = [None; 81];
-
-                        // Read vertices and place them at correct grid positions
-                        // Vertices are stored in row-major order: z * 9 + x
-                        // CRITICAL: Clamp coordinates to [0, 8] - some WoW files have invalid ranges
-                        let z_end = ((instance.y_offset + instance.height) as usize).min(8);
-                        let x_end = ((instance.x_offset + instance.width) as usize).min(8);
-
-                        for z in instance.y_offset as usize..=z_end {
-                            for x in instance.x_offset as usize..=x_end {
-                                match HeightDepthVertex::read_le(reader) {
-                                    Ok(v) => {
-                                        let idx = z * 9 + x;
-                                        grid[idx] = Some(v);
-                                    }
-                                    Err(_) => return Ok(None), // Parsing error
-                                }
-                            }
-                        }
-                        Some(VertexDataArray::HeightDepth(Box::new(grid)))
-                    }
-                    Some(crate::chunks::mh2o::LiquidVertexFormat::HeightUv) => {
-                        let mut grid: [Option<HeightUvVertex>; 81] = [None; 81];
-                        let z_end = ((instance.y_offset + instance.height) as usize).min(8);
-                        let x_end = ((instance.x_offset + instance.width) as usize).min(8);
-
-                        for z in instance.y_offset as usize..=z_end {
-                            for x in instance.x_offset as usize..=x_end {
-                                match HeightUvVertex::read_le(reader) {
-                                    Ok(v) => {
-                                        let idx = z * 9 + x;
-                                        grid[idx] = Some(v);
-                                    }
-                                    Err(_) => return Ok(None),
-                                }
-                            }
-                        }
-                        Some(VertexDataArray::HeightUv(Box::new(grid)))
-                    }
-                    Some(crate::chunks::mh2o::LiquidVertexFormat::DepthOnly) => {
-                        let mut grid: [Option<DepthOnlyVertex>; 81] = [None; 81];
-                        let z_end = ((instance.y_offset + instance.height) as usize).min(8);
-                        let x_end = ((instance.x_offset + instance.width) as usize).min(8);
-
-                        for z in instance.y_offset as usize..=z_end {
-                            for x in instance.x_offset as usize..=x_end {
-                                match DepthOnlyVertex::read_le(reader) {
-                                    Ok(v) => {
-                                        let idx = z * 9 + x;
-                                        grid[idx] = Some(v);
-                                    }
-                                    Err(_) => return Ok(None),
-                                }
-                            }
-                        }
-                        Some(VertexDataArray::DepthOnly(Box::new(grid)))
-                    }
-                    Some(crate::chunks::mh2o::LiquidVertexFormat::HeightUvDepth) => {
-                        let mut grid: [Option<HeightUvDepthVertex>; 81] = [None; 81];
-                        let z_end = ((instance.y_offset + instance.height) as usize).min(8);
-                        let x_end = ((instance.x_offset + instance.width) as usize).min(8);
-
-                        for z in instance.y_offset as usize..=z_end {
-                            for x in instance.x_offset as usize..=x_end {
-                                match HeightUvDepthVertex::read_le(reader) {
-                                    Ok(v) => {
-                                        let idx = z * 9 + x;
-                                        grid[idx] = Some(v);
-                                    }
-                                    Err(_) => return Ok(None),
-                                }
-                            }
-                        }
-                        Some(VertexDataArray::HeightUvDepth(Box::new(grid)))
-                    }
-                    None => None, // Unknown LVF format
-                }
-            } else {
-                None
-            };
             vertex_data.push(vdata);
         }
 
@@ -606,8 +618,6 @@ fn parse_mh2o_chunk<R: Read + Seek>(
     }
 
     let chunk = Mh2oChunk { entries };
-
-    // Return None if no water data exists
     if chunk.has_any_liquid() {
         Ok(Some(chunk))
     } else {
@@ -676,11 +686,28 @@ where
         .first()
         .ok_or(AdtError::MissingRequiredChunk(chunk_id))?;
 
-    // Seek to chunk data (skip 8-byte header)
-    reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+    parse_bounded_chunk(reader, chunk_info, chunk_id)
+}
 
-    // Parse chunk using binrw
-    T::read_le(reader).map_err(|e| AdtError::ChunkParseError {
+/// Parse a binrw chunk from a bounded slice of chunk data.
+///
+/// Variable-length chunks (MTXF, MTXP, MBMH, ...) use `until_eof` parsers.
+/// Those must receive a cursor limited to the chunk payload, or they consume
+/// the rest of the file.
+fn parse_bounded_chunk<T, R>(
+    reader: &mut R,
+    chunk_info: &crate::chunk_discovery::ChunkLocation,
+    chunk_id: ChunkId,
+) -> Result<T>
+where
+    T: for<'a> BinRead<Args<'a> = ()>,
+    R: Read + Seek,
+{
+    reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+    let mut data = vec![0u8; chunk_info.size as usize];
+    reader.read_exact(&mut data)?;
+    let mut cursor = std::io::Cursor::new(data);
+    T::read_le(&mut cursor).map_err(|e| AdtError::ChunkParseError {
         chunk: chunk_id,
         offset: chunk_info.offset,
         details: format!("{e}"),

@@ -241,56 +241,46 @@ fn hashlittle2(key: &[u8], pc: &mut u32, pb: &mut u32) {
     *pb = b;
 }
 
-/// Calculate HET table hash for a filename using Jenkins hashlittle2
+/// Calculate the raw 64-bit Jenkins hashlittle2 hash used by MPQ v3+.
 ///
-/// This function normalizes the filename and applies Jenkins hashlittle2
-/// to generate the hash value used in HET tables.
-///
-/// IMPORTANT: Uses UPPERCASE normalization to match MPQ convention and StormLib.
-/// This ensures consistency between HET (v3+) and classic hash/block table lookups.
-pub fn jenkins_hashlittle2(filename: &str, hash_bits: u32) -> (u64, u8) {
-    use crate::crypto::ASCII_TO_UPPER;
+/// StormLib's `HashStringJenkins` normalizes the filename to lowercase
+/// (and converts `/` to `\` through the lower-case table) before running
+/// hashlittle2 with seeds 1 and 2. The result is
+/// `((primary as u64) << 32) | secondary as u64`.
+pub fn jenkins_hashlittle2_raw(filename: &str) -> u64 {
+    use crate::crypto::ASCII_TO_LOWER;
 
-    // Normalize filename: UPPERCASE and convert / to \
-    // CRITICAL: Must use uppercase to match classic MPQ hash_string() behavior
-    // and match what StormLib does. Files in WotLK archives are stored with
-    // uppercase paths (e.g., "TILESET\...").
     let normalized = filename
         .bytes()
-        .map(|b| {
-            let b = if b == b'/' { b'\\' } else { b };
-            // Use ASCII_TO_UPPER table for consistency with classic hash
-            ASCII_TO_UPPER[b as usize]
-        })
+        .map(|b| ASCII_TO_LOWER[b as usize])
         .collect::<Vec<u8>>();
 
-    // Initial seeds
     let mut primary = 1u32;
     let mut secondary = 2u32;
 
-    // Apply hashlittle2
     hashlittle2(&normalized, &mut secondary, &mut primary);
+    ((primary as u64) << 32) | (secondary as u64)
+}
 
-    // Combine into 64-bit hash
-    let full_hash = ((primary as u64) << 32) | (secondary as u64);
+/// Calculate HET table hash for a filename using Jenkins hashlittle2.
+///
+/// This applies StormLib's mask (`AndMask64`) and high-bit OR
+/// (`OrMask64`) on top of the raw 64-bit Jenkins hash, then extracts
+/// the 8-bit `NameHash1` used by the HET table.
+pub fn jenkins_hashlittle2(filename: &str, hash_bits: u32) -> (u64, u8) {
+    let full_hash = jenkins_hashlittle2_raw(filename);
 
-    // Calculate masks
     let (and_mask, or_mask) = if hash_bits < 64 {
-        let and_mask = (1u64 << hash_bits) - 1;
-        let or_mask = 1u64 << (hash_bits - 1);
-        (and_mask, or_mask)
+        ((1u64 << hash_bits) - 1, 1u64 << (hash_bits - 1))
     } else {
-        (0xFFFFFFFFFFFFFFFF, 0)
+        (u64::MAX, 1u64 << 63)
     };
 
-    // Apply masks
     let file_name_hash = (full_hash & and_mask) | or_mask;
-
-    // Extract NameHash1
-    let name_hash1 = if hash_bits < 64 {
-        ((file_name_hash >> (hash_bits - 8)) & 0xFF) as u8
+    let name_hash1 = if hash_bits <= 8 {
+        file_name_hash as u8
     } else {
-        ((file_name_hash >> 56) & 0xFF) as u8
+        ((file_name_hash >> (hash_bits - 8)) & 0xFF) as u8
     };
 
     (file_name_hash, name_hash1)
@@ -334,8 +324,8 @@ mod tests {
         println!("  NameHash1: 0x{name_hash1:02X}");
 
         assert_eq!(
-            name_hash1, 0xE2,
-            "NameHash1 for '(attributes)' with 48-bit hash should be 0xE2"
+            name_hash1, 0xE9,
+            "NameHash1 for '(attributes)' with 48-bit hash should be 0xE9"
         );
     }
 

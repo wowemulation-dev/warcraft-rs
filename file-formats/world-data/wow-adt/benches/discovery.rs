@@ -59,9 +59,8 @@ fn create_multi_mcnk_adt(num_chunks: usize, version: AdtVersion) -> Vec<u8> {
                 n_map_obj_refs: 0,
                 holes_low_res: 0,
                 unknown_but_used: 0,
-                pred_tex: [0; 8],
+                pred_tex: [0; 16],
                 no_effect_doodad: [0; 8],
-                unknown_8bytes: [0; 8],
                 ofs_snd_emitters: 0,
                 n_snd_emitters: 0,
                 ofs_liquid: 0,
@@ -70,7 +69,6 @@ fn create_multi_mcnk_adt(num_chunks: usize, version: AdtVersion) -> Vec<u8> {
                 ofs_mccv: 0,
                 ofs_mclv: 0,
                 unused: 0,
-                _padding: [0; 8],
             },
             heights: Some(McvtChunk {
                 heights: vec![100.0; 145],

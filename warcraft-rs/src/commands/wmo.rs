@@ -7,7 +7,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use wow_wmo::{
-    WmoConverter, WmoParser, WmoVersion, WmoWriter, discover_wmo_chunks, parse_wmo_with_metadata,
+    ParsedWmo, WmoVersion, WmoValidator, parse_wmo_with_metadata, write_parsed_group,
+    write_parsed_root,
 };
 
 #[derive(Subcommand)]
@@ -419,30 +420,96 @@ fn info(path: &str, detailed: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate(path: &str, _show_warnings: bool, _detailed: bool) -> Result<()> {
-    // TODO: Implement validation with new parser
+fn validate(path: &str, show_warnings: bool, detailed: bool) -> Result<()> {
     let path = Path::new(path);
-
     if !path.exists() {
         anyhow::bail!("File not found: {}", path.display());
     }
 
     let file =
         File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
-
     let mut reader = BufReader::new(file);
+    let parse_result = parse_wmo_with_metadata(&mut reader)
+        .with_context(|| format!("Failed to parse WMO file: {}", path.display()))?;
 
-    // For now, just check if it parses successfully
-    match parse_wmo_with_metadata(&mut reader) {
-        Ok(_) => {
-            println!("✓ WMO file is valid (can be parsed)");
-            Ok(())
-        }
-        Err(e) => {
-            println!("✗ WMO file is invalid: {}", e);
-            std::process::exit(1);
+    let discovery = &parse_result.discovery;
+    let validator = WmoValidator::new();
+    let mut report = match &parse_result.wmo {
+        ParsedWmo::Root(root) => validator.validate_parsed_root(root)?,
+        ParsedWmo::Group(group) => validator.validate_parsed_group(group)?,
+    };
+
+    if discovery.has_malformed_chunks() {
+        report.add_error(wow_wmo::ValidationError::InvalidValue {
+            field: "chunk_stream".to_string(),
+            value: discovery.malformed_count(),
+            explanation: "malformed chunks encountered during discovery".to_string(),
+        });
+    }
+    if discovery.is_truncated() {
+        report.add_error(wow_wmo::ValidationError::InvalidValue {
+            field: "chunk_stream".to_string(),
+            value: 0,
+            explanation: "file ends inside a chunk (truncated)".to_string(),
+        });
+    }
+    if discovery.has_unknown_chunks() {
+        report.add_warning(wow_wmo::ValidationWarning::UnusualStructure {
+            field: "chunk_stream".to_string(),
+            explanation: format!("{} unknown chunk(s) encountered", discovery.unknown_count()),
+        });
+    }
+
+    println!("WMO Validation");
+    println!("==============");
+    println!("File: {}", path.display());
+    println!("Type: {:?}", parse_result.wmo.file_type());
+    println!("Version: {}", parse_result.wmo.version());
+    println!("Chunks: {}", discovery.total_chunks());
+
+    if detailed {
+        println!("\nChunk Layout:");
+        for chunk in &discovery.chunks {
+            println!(
+                "  {} offset=0x{:X} size={}",
+                chunk.id.as_str(),
+                chunk.offset,
+                chunk.size
+            );
         }
     }
+
+    if !report.errors.is_empty() {
+        println!("\nErrors ({}):", report.errors.len());
+        for error in &report.errors {
+            println!("  ✗ {error}");
+        }
+    }
+    if show_warnings && !report.warnings.is_empty() {
+        println!("\nWarnings ({}):", report.warnings.len());
+        for warning in &report.warnings {
+            println!("  ⚠ {warning}");
+        }
+    } else if !report.warnings.is_empty() {
+        println!(
+            "\n{} warning(s) (use --warnings to show)",
+            report.warnings.len()
+        );
+    }
+
+    if report.has_errors() {
+        anyhow::bail!(
+            "WMO validation failed with {} error(s)",
+            report.errors.len()
+        );
+    }
+
+    if report.has_warnings() {
+        println!("✓ WMO file is valid with warnings");
+    } else {
+        println!("✓ WMO file is valid");
+    }
+    Ok(())
 }
 
 fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()> {
@@ -457,62 +524,51 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
         target_version.to_raw()
     );
 
-    // First, discover chunks to determine file type
     let file = File::open(input_path)
         .with_context(|| format!("Failed to open input file: {}", input_path))?;
     let mut reader = BufReader::new(file);
-
-    let discovery = discover_wmo_chunks(&mut reader)
-        .with_context(|| format!("Failed to analyze WMO file: {}", input_path))?;
-
-    let is_root = discovery.chunks.iter().any(|c| c.id.as_str() == "MOHD");
-
-    if !is_root {
-        // Group file conversion is not yet supported due to type system mismatch
-        // between parser output and converter/writer input
-        anyhow::bail!(
-            "WMO group file conversion is not yet supported.\n\
-             The group file parser uses different internal types than the converter.\n\
-             Root files (*.wmo without _000 suffix) can be converted."
-        );
-    }
-
-    // Re-open the file for parsing
-    let file = File::open(input_path)
-        .with_context(|| format!("Failed to open input file: {}", input_path))?;
-    let mut reader = BufReader::new(file);
-
-    let parser = WmoParser::new();
-    let mut root = parser
-        .parse_root(&mut reader)
-        .with_context(|| format!("Failed to parse WMO root file: {}", input_path))?;
-
-    let source_version = root.version;
-    println!(
-        "Converting root WMO from {} to {}",
-        source_version.expansion_name(),
-        target_version.expansion_name()
-    );
-
-    // Convert the root file
-    let converter = WmoConverter::new();
-    converter
-        .convert_root(&mut root, target_version)
-        .with_context(|| "Failed to convert WMO root")?;
+    let parsed = parse_wmo_with_metadata(&mut reader)
+        .with_context(|| format!("Failed to parse WMO file: {}", input_path))?
+        .wmo;
 
     let output_file = File::create(output_path)
         .with_context(|| format!("Failed to create output file: {}", output_path))?;
     let mut output_writer = BufWriter::new(output_file);
 
-    let writer = WmoWriter::new();
-    writer
-        .write_root(&mut output_writer, &root, target_version)
-        .with_context(|| "Failed to write converted WMO root")?;
+    match parsed {
+        ParsedWmo::Root(mut root) => {
+            let source_version = root.version;
+            println!(
+                "Converting root WMO from raw version {} to {} ({})",
+                source_version,
+                target_version.expansion_name(),
+                target_version.to_raw()
+            );
+            root.version = target_version.to_raw();
+            write_parsed_root(&mut output_writer, &root)
+                .with_context(|| "Failed to write converted WMO root")?;
+            println!("Root WMO converted successfully!");
+            println!("  Groups: {}", root.group_info.len());
+            println!("  Materials: {}", root.materials.len());
+            println!("  Doodad sets: {}", root.doodad_sets.len());
+        }
+        ParsedWmo::Group(mut group) => {
+            let source_version = group.version;
+            println!(
+                "Converting group WMO from raw version {} to {} ({})",
+                source_version,
+                target_version.expansion_name(),
+                target_version.to_raw()
+            );
+            group.version = target_version.to_raw();
+            write_parsed_group(&mut output_writer, &group)
+                .with_context(|| "Failed to write converted WMO group")?;
+            println!("Group WMO converted successfully!");
+            println!("  Vertices: {}", group.vertex_positions.len());
+            println!("  Triangles: {}", group.n_triangles);
+        }
+    }
 
-    println!("Root WMO converted successfully!");
-    println!("  Groups: {}", root.groups.len());
-    println!("  Materials: {}", root.materials.len());
-    println!("  Doodad sets: {}", root.doodad_sets.len());
     println!("Output written to: {}", output_path);
 
     Ok(())

@@ -1,0 +1,547 @@
+//! Binary serialization for the parsed WMO root/group structs.
+//!
+//! The original `WmoWriter` targets the older high-level types. The active
+//! parser (`parse_wmo`) produces `root_parser::WmoRoot` and
+//! `group_parser::WmoGroup`; these functions serialize those structs back to
+//! WMO chunks while preserving the fields the parser collects.
+
+use std::io::{Seek, Write};
+
+use crate::error::Result;
+use crate::group_parser::WmoGroup;
+use crate::root_parser::WmoRoot;
+
+fn write_chunk<W: Write>(writer: &mut W, id: &[u8; 4], data: &[u8]) -> Result<()> {
+    let mut magic = *id;
+    magic.reverse();
+    writer.write_all(&magic)?;
+    writer.write_all(&(data.len() as u32).to_le_bytes())?;
+    writer.write_all(data)?;
+    Ok(())
+}
+
+fn push_u32(data: &mut Vec<u8>, value: u32) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u16(data: &mut Vec<u8>, value: u16) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_i16(data: &mut Vec<u8>, value: i16) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f32(data: &mut Vec<u8>, value: f32) {
+    data.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_vec3(data: &mut Vec<u8>, values: &[f32; 3]) {
+    for value in values {
+        push_f32(data, *value);
+    }
+}
+
+fn build_string_chunk(names: &[String], offsets: &[u32]) -> Vec<u8> {
+    if names.len() == offsets.len() {
+        let mut size = 0usize;
+        for (name, offset) in names.iter().zip(offsets) {
+            size = size.max(*offset as usize + name.len() + 1);
+        }
+        let mut data = vec![0u8; size];
+        for (name, offset) in names.iter().zip(offsets) {
+            let start = *offset as usize;
+            data[start..start + name.len()].copy_from_slice(name.as_bytes());
+        }
+        data
+    } else {
+        let mut data = Vec::new();
+        for name in names {
+            data.extend_from_slice(name.as_bytes());
+            data.push(0);
+        }
+        data
+    }
+}
+
+/// Serialize a parsed WMO root file.
+pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()> {
+    write_chunk(writer, b"MVER", &root.version.to_le_bytes())?;
+
+    // MOHD (64 bytes)
+    let mut mohd = Vec::with_capacity(64);
+    push_u32(&mut mohd, root.n_materials);
+    push_u32(&mut mohd, root.n_groups);
+    push_u32(&mut mohd, root.n_portals);
+    push_u32(&mut mohd, root.n_lights);
+    push_u32(&mut mohd, root.n_doodad_names);
+    push_u32(&mut mohd, root.n_doodad_defs);
+    push_u32(&mut mohd, root.n_doodad_sets);
+    mohd.extend_from_slice(&root.ambient_color);
+    push_u32(&mut mohd, root.wmo_id);
+    push_vec3(&mut mohd, &root.bounding_box_min);
+    push_vec3(&mut mohd, &root.bounding_box_max);
+    push_u16(&mut mohd, root.flags);
+    push_u16(&mut mohd, root.num_lod);
+    debug_assert_eq!(mohd.len(), 64);
+    write_chunk(writer, b"MOHD", &mohd)?;
+
+    if !root.textures.is_empty() || !root.texture_offsets.is_empty() {
+        let motx = build_string_chunk(&root.textures, &root.texture_offsets);
+        write_chunk(writer, b"MOTX", &motx)?;
+    }
+
+    if !root.materials.is_empty() {
+        let mut data = Vec::with_capacity(root.materials.len() * 64);
+        for material in &root.materials {
+            push_u32(&mut data, material.flags);
+            push_u32(&mut data, material.shader);
+            push_u32(&mut data, material.blend_mode);
+            push_u32(&mut data, material.texture_1);
+            data.extend_from_slice(&material.emissive_color);
+            data.extend_from_slice(&material.frame_emissive_color);
+            push_u32(&mut data, material.texture_2);
+            data.extend_from_slice(&material.diff_color);
+            push_u32(&mut data, material.ground_type);
+            push_u32(&mut data, material.texture_3);
+            push_u32(&mut data, material.color_2);
+            push_u32(&mut data, material.flags_2);
+            let mut runtime = [0u8; 16];
+            let copy_len = material.runtime_data.len().min(16);
+            runtime[..copy_len].copy_from_slice(&material.runtime_data[..copy_len]);
+            data.extend_from_slice(&runtime);
+        }
+        write_chunk(writer, b"MOMT", &data)?;
+    }
+
+    if !root.group_names.is_empty() || !root.group_name_offsets.is_empty() {
+        let mogn = build_string_chunk(&root.group_names, &root.group_name_offsets);
+        write_chunk(writer, b"MOGN", &mogn)?;
+    }
+
+    if !root.group_info.is_empty() {
+        let mut data = Vec::with_capacity(root.group_info.len() * 32);
+        for group in &root.group_info {
+            push_u32(&mut data, group.flags);
+            push_vec3(&mut data, &group.bounding_box_min);
+            push_vec3(&mut data, &group.bounding_box_max);
+            data.extend_from_slice(&group.name_offset.to_le_bytes());
+        }
+        write_chunk(writer, b"MOGI", &data)?;
+    }
+
+    if let Some(skybox) = &root.skybox {
+        let mut data = skybox.as_bytes().to_vec();
+        data.push(0);
+        write_chunk(writer, b"MOSB", &data)?;
+    }
+
+    if !root.portal_vertices.is_empty() {
+        let mut data = Vec::with_capacity(root.portal_vertices.len() * 12);
+        for vertex in &root.portal_vertices {
+            push_f32(&mut data, vertex.x);
+            push_f32(&mut data, vertex.y);
+            push_f32(&mut data, vertex.z);
+        }
+        write_chunk(writer, b"MOPV", &data)?;
+    }
+
+    if !root.portals.is_empty() {
+        let mut data = Vec::with_capacity(root.portals.len() * 20);
+        for portal in &root.portals {
+            push_u16(&mut data, portal.start_vertex);
+            push_u16(&mut data, portal.n_vertices);
+            push_f32(&mut data, portal.normal.x);
+            push_f32(&mut data, portal.normal.y);
+            push_f32(&mut data, portal.normal.z);
+            push_f32(&mut data, portal.distance);
+        }
+        write_chunk(writer, b"MOPT", &data)?;
+    }
+
+    if !root.portal_refs.is_empty() {
+        let mut data = Vec::with_capacity(root.portal_refs.len() * 8);
+        for reference in &root.portal_refs {
+            push_u16(&mut data, reference.portal_index);
+            push_u16(&mut data, reference.group_index);
+            push_i16(&mut data, reference.side);
+            push_u16(&mut data, reference.padding);
+        }
+        write_chunk(writer, b"MOPR", &data)?;
+    }
+
+    if !root.visible_vertices.is_empty() {
+        let mut data = Vec::with_capacity(root.visible_vertices.len() * 12);
+        for vertex in &root.visible_vertices {
+            push_f32(&mut data, vertex.x);
+            push_f32(&mut data, vertex.y);
+            push_f32(&mut data, vertex.z);
+        }
+        write_chunk(writer, b"MOVV", &data)?;
+    }
+
+    if !root.visible_blocks.is_empty() {
+        let mut data = Vec::with_capacity(root.visible_blocks.len() * 4);
+        for block in &root.visible_blocks {
+            push_u16(&mut data, block.start_vertex);
+            push_u16(&mut data, block.vertex_count);
+        }
+        write_chunk(writer, b"MOVB", &data)?;
+    }
+
+    if !root.lights.is_empty() {
+        let mut data = Vec::with_capacity(root.lights.len() * 48);
+        for light in &root.lights {
+            data.push(light.light_type);
+            data.push(light.use_attenuation);
+            data.extend_from_slice(&light.padding);
+            data.extend_from_slice(&light.color);
+            push_vec3(&mut data, &light.position);
+            push_f32(&mut data, light.intensity);
+            for value in &light.rotation {
+                push_f32(&mut data, *value);
+            }
+            push_f32(&mut data, light.attenuation_start);
+            push_f32(&mut data, light.attenuation_end);
+        }
+        write_chunk(writer, b"MOLT", &data)?;
+    }
+
+    if !root.doodad_sets.is_empty() {
+        let mut data = Vec::with_capacity(root.doodad_sets.len() * 32);
+        for set in &root.doodad_sets {
+            data.extend_from_slice(&set.name);
+            push_u32(&mut data, set.start_index);
+            push_u32(&mut data, set.count);
+            push_u32(&mut data, set.padding);
+        }
+        write_chunk(writer, b"MODS", &data)?;
+    }
+
+    if !root.doodad_names.is_empty() || !root.doodad_name_offsets.is_empty() {
+        let modn = build_string_chunk(&root.doodad_names, &root.doodad_name_offsets);
+        write_chunk(writer, b"MODN", &modn)?;
+    }
+
+    if !root.doodad_defs.is_empty() {
+        let mut data = Vec::with_capacity(root.doodad_defs.len() * 40);
+        for def in &root.doodad_defs {
+            push_u32(&mut data, def.name_index_and_flags);
+            push_vec3(&mut data, &def.position);
+            for value in &def.orientation {
+                push_f32(&mut data, *value);
+            }
+            push_f32(&mut data, def.scale);
+            data.extend_from_slice(&def.color);
+        }
+        write_chunk(writer, b"MODD", &data)?;
+    }
+
+    if !root.fogs.is_empty() {
+        let mut data = Vec::with_capacity(root.fogs.len() * 48);
+        for fog in &root.fogs {
+            push_u32(&mut data, fog.flags);
+            push_vec3(&mut data, &fog.position);
+            push_f32(&mut data, fog.smaller_radius);
+            push_f32(&mut data, fog.larger_radius);
+            push_f32(&mut data, fog.fog_end);
+            push_f32(&mut data, fog.fog_start_scalar);
+            data.extend_from_slice(&fog.fog_color);
+            push_f32(&mut data, fog.uw_fog_end);
+            push_f32(&mut data, fog.uw_fog_start_scalar);
+            data.extend_from_slice(&fog.uw_fog_color);
+        }
+        write_chunk(writer, b"MFOG", &data)?;
+    }
+
+    if !root.convex_volume_planes.is_empty() {
+        let mut data = Vec::with_capacity(root.convex_volume_planes.len() * 16);
+        for plane in &root.convex_volume_planes {
+            for value in &plane.plane {
+                push_f32(&mut data, *value);
+            }
+        }
+        write_chunk(writer, b"MCVP", &data)?;
+    }
+
+    if !root.uv_transforms.is_empty() {
+        let mut data = Vec::with_capacity(root.uv_transforms.len() * 16);
+        for transform in &root.uv_transforms {
+            for pair in &transform.translation_speed {
+                push_f32(&mut data, pair[0]);
+                push_f32(&mut data, pair[1]);
+            }
+        }
+        write_chunk(writer, b"MOUV", &data)?;
+    }
+
+    if !root.portal_extras.is_empty() {
+        let mut data = Vec::with_capacity(root.portal_extras.len() * 16);
+        for extra in &root.portal_extras {
+            push_u32(&mut data, extra.portal_index);
+            push_u32(&mut data, extra.unk1);
+            push_u32(&mut data, extra.unk2);
+            push_u32(&mut data, extra.unk3);
+        }
+        write_chunk(writer, b"MOPE", &data)?;
+    }
+
+    if !root.light_extensions.is_empty() {
+        let mut data = Vec::with_capacity(root.light_extensions.len() * 100);
+        for extension in &root.light_extensions {
+            for direction in &extension.directions {
+                for value in direction {
+                    push_f32(&mut data, *value);
+                }
+            }
+            data.extend_from_slice(&extension.unknown);
+            data.push(extension.molt_index);
+        }
+        write_chunk(writer, b"MOLV", &data)?;
+    }
+
+    if !root.doodad_ids.is_empty() {
+        let mut data = Vec::with_capacity(root.doodad_ids.len() * 4);
+        for id in &root.doodad_ids {
+            push_u32(&mut data, *id);
+        }
+        write_chunk(writer, b"MODI", &data)?;
+    }
+
+    for material in &root.new_materials {
+        write_chunk(writer, b"MOM3", &material.data)?;
+    }
+
+    if !root.group_file_ids.is_empty() {
+        let mut data = Vec::with_capacity(root.group_file_ids.len() * 4);
+        for id in &root.group_file_ids {
+            push_u32(&mut data, *id);
+        }
+        write_chunk(writer, b"GFID", &data)?;
+    }
+
+    Ok(())
+}
+
+fn push_mogn_name(data: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+    // Nested subchunks use the same reversed magic as top-level chunks.
+    let mut magic = *id;
+    magic.reverse();
+    data.extend_from_slice(&magic);
+    data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    data.extend_from_slice(payload);
+}
+
+/// Serialize a parsed WMO group file.
+pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<()> {
+    write_chunk(writer, b"MVER", &group.version.to_le_bytes())?;
+
+    let mut nested = Vec::new();
+
+    if !group.material_info.is_empty() {
+        let mut data = Vec::with_capacity(group.material_info.len() * 2);
+        for entry in &group.material_info {
+            data.push(entry.flags);
+            data.push(entry.material_id);
+        }
+        push_mogn_name(&mut nested, b"MOPY", &data);
+    }
+    if !group.vertex_indices.is_empty() {
+        let mut data = Vec::with_capacity(group.vertex_indices.len() * 2);
+        for index in &group.vertex_indices {
+            push_u16(&mut data, *index);
+        }
+        push_mogn_name(&mut nested, b"MOVI", &data);
+    }
+    if !group.vertex_positions.is_empty() {
+        let mut data = Vec::with_capacity(group.vertex_positions.len() * 12);
+        for vertex in &group.vertex_positions {
+            push_f32(&mut data, vertex.x);
+            push_f32(&mut data, vertex.y);
+            push_f32(&mut data, vertex.z);
+        }
+        push_mogn_name(&mut nested, b"MOVT", &data);
+    }
+    if !group.vertex_normals.is_empty() {
+        let mut data = Vec::with_capacity(group.vertex_normals.len() * 12);
+        for normal in &group.vertex_normals {
+            push_f32(&mut data, normal.x);
+            push_f32(&mut data, normal.y);
+            push_f32(&mut data, normal.z);
+        }
+        push_mogn_name(&mut nested, b"MONR", &data);
+    }
+    if !group.texture_coords.is_empty() {
+        let mut data = Vec::with_capacity(group.texture_coords.len() * 8);
+        for coord in &group.texture_coords {
+            push_f32(&mut data, coord.u);
+            push_f32(&mut data, coord.v);
+        }
+        push_mogn_name(&mut nested, b"MOTV", &data);
+    }
+    if !group.render_batches.is_empty() {
+        let mut data = Vec::with_capacity(group.render_batches.len() * 24);
+        for batch in &group.render_batches {
+            for value in batch.bounding_box_min {
+                push_i16(&mut data, value);
+            }
+            for value in batch.bounding_box_max {
+                push_i16(&mut data, value);
+            }
+            push_u32(&mut data, batch.start_index);
+            push_u16(&mut data, batch.count);
+            push_u16(&mut data, batch.min_index);
+            push_u16(&mut data, batch.max_index);
+            data.push(batch.flags);
+            data.push(batch.material_id);
+        }
+        push_mogn_name(&mut nested, b"MOBA", &data);
+    }
+    if !group.vertex_colors.is_empty() {
+        let mut data = Vec::with_capacity(group.vertex_colors.len() * 4);
+        for color in &group.vertex_colors {
+            data.push(color.b);
+            data.push(color.g);
+            data.push(color.r);
+            data.push(color.a);
+        }
+        push_mogn_name(&mut nested, b"MOCV", &data);
+    }
+    if !group.light_refs.is_empty() {
+        let mut data = Vec::with_capacity(group.light_refs.len() * 2);
+        for reference in &group.light_refs {
+            push_u16(&mut data, *reference);
+        }
+        push_mogn_name(&mut nested, b"MOLR", &data);
+    }
+    if !group.doodad_refs.is_empty() {
+        let mut data = Vec::with_capacity(group.doodad_refs.len() * 2);
+        for reference in &group.doodad_refs {
+            push_u16(&mut data, *reference);
+        }
+        push_mogn_name(&mut nested, b"MODR", &data);
+    }
+    if !group.bsp_nodes.is_empty() {
+        let mut data = Vec::with_capacity(group.bsp_nodes.len() * 16);
+        for node in &group.bsp_nodes {
+            push_u16(&mut data, node.flags);
+            push_i16(&mut data, node.neg_child);
+            push_i16(&mut data, node.pos_child);
+            push_u16(&mut data, node.n_faces);
+            push_u32(&mut data, node.face_start);
+            push_f32(&mut data, node.plane_distance);
+        }
+        push_mogn_name(&mut nested, b"MOBN", &data);
+    }
+    if !group.bsp_face_indices.is_empty() {
+        let mut data = Vec::with_capacity(group.bsp_face_indices.len() * 2);
+        for index in &group.bsp_face_indices {
+            push_u16(&mut data, *index);
+        }
+        push_mogn_name(&mut nested, b"MOBR", &data);
+    }
+    if let Some(liquid) = &group.liquid_data {
+        push_mogn_name(&mut nested, b"MLIQ", liquid);
+    } else if let Some(header) = &group.liquid_header {
+        let mut data = Vec::with_capacity(32);
+        push_u32(&mut data, header.x_tiles);
+        push_u32(&mut data, header.y_tiles);
+        push_f32(&mut data, header.x_corner);
+        push_f32(&mut data, header.y_corner);
+        push_u32(&mut data, header.liquid_type);
+        push_u32(&mut data, header.material_id);
+        push_mogn_name(&mut nested, b"MLIQ", &data);
+    }
+    if let Some(query_face_start) = group.query_face_start {
+        push_mogn_name(&mut nested, b"MOGX", &query_face_start.to_le_bytes());
+    }
+    if !group.extended_materials.is_empty() {
+        let mut data = Vec::with_capacity(group.extended_materials.len() * 4);
+        for entry in &group.extended_materials {
+            push_u16(&mut data, entry.flags);
+            push_u16(&mut data, entry.material_id);
+        }
+        push_mogn_name(&mut nested, b"MPY2", &data);
+    }
+    if !group.extended_vertex_indices.is_empty() {
+        let mut data = Vec::with_capacity(group.extended_vertex_indices.len() * 4);
+        for index in &group.extended_vertex_indices {
+            push_u32(&mut data, *index);
+        }
+        push_mogn_name(&mut nested, b"MOVX", &data);
+    }
+    if !group.query_faces.is_empty() {
+        let mut data = Vec::with_capacity(group.query_faces.len() * 4);
+        for face in &group.query_faces {
+            push_u32(&mut data, *face);
+        }
+        push_mogn_name(&mut nested, b"MOQG", &data);
+    }
+    if !group.triangle_strip_indices.is_empty() {
+        let mut data = Vec::with_capacity(group.triangle_strip_indices.len() * 2);
+        for index in &group.triangle_strip_indices {
+            push_u16(&mut data, *index);
+        }
+        push_mogn_name(&mut nested, b"MORI", &data);
+    }
+    if !group.additional_render_batches.is_empty() {
+        let mut data = Vec::with_capacity(group.additional_render_batches.len() * 10);
+        for batch in &group.additional_render_batches {
+            push_u16(&mut data, batch.start_index);
+            push_u16(&mut data, batch.index_count);
+            push_u16(&mut data, batch.min_index);
+            push_u16(&mut data, batch.max_index);
+            data.push(batch.flags);
+            data.push(batch.material_id);
+        }
+        push_mogn_name(&mut nested, b"MORB", &data);
+    }
+    if !group.tangent_arrays.is_empty() {
+        let mut data = Vec::with_capacity(group.tangent_arrays.len() * 8);
+        for tangent in &group.tangent_arrays {
+            for value in tangent.tangent {
+                push_i16(&mut data, value);
+            }
+        }
+        push_mogn_name(&mut nested, b"MOTA", &data);
+    }
+    if !group.shadow_batches.is_empty() {
+        let mut data = Vec::with_capacity(group.shadow_batches.len() * 10);
+        for batch in &group.shadow_batches {
+            push_u16(&mut data, batch.start_index);
+            push_i16(&mut data, batch.index_count);
+            push_u16(&mut data, batch.min_index);
+            push_u16(&mut data, batch.max_index);
+            data.push(batch.flags);
+            data.push(batch.material_id);
+        }
+        push_mogn_name(&mut nested, b"MOBS", &data);
+    }
+
+    // MOGP header (68 bytes) followed by nested chunks.
+    let mut mogp = Vec::with_capacity(68 + nested.len());
+    push_u32(&mut mogp, group.group_name_index);
+    push_u32(&mut mogp, group.descriptive_name_index);
+    push_u32(&mut mogp, group.flags);
+    for i in 0..6 {
+        push_f32(&mut mogp, *group.bounding_box.get(i).unwrap_or(&0.0));
+    }
+    push_u16(&mut mogp, group.portal_start);
+    push_u16(&mut mogp, group.portal_count);
+    push_u16(&mut mogp, group.trans_batch_count);
+    push_u16(&mut mogp, group.int_batch_count);
+    push_u16(&mut mogp, group.ext_batch_count);
+    push_u16(&mut mogp, group.batch_type_d);
+    for i in 0..4 {
+        mogp.push(*group.fog_ids.get(i).unwrap_or(&0));
+    }
+    push_u32(&mut mogp, group.group_liquid);
+    push_u32(&mut mogp, group.area_table_id);
+    push_u32(&mut mogp, group.flags2);
+    push_i16(&mut mogp, group.parent_split_group);
+    push_i16(&mut mogp, group.next_split_child);
+    mogp.extend_from_slice(&nested);
+    write_chunk(writer, b"MOGP", &mogp)?;
+
+    Ok(())
+}

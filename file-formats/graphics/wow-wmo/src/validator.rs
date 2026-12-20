@@ -1,5 +1,7 @@
 use crate::error::Result;
 use crate::version::WmoVersion;
+use crate::group_parser::WmoGroup as ParsedWmoGroup;
+use crate::root_parser::WmoRoot as ParsedWmoRoot;
 use crate::wmo_group_types::WmoGroup;
 use crate::wmo_types::{WmoFlags, WmoRoot};
 
@@ -441,6 +443,343 @@ impl WmoValidator {
                     ),
                 });
             }
+        }
+
+        Ok(report)
+    }
+
+    /// Validate a parsed root WMO (`root_parser::WmoRoot`).
+    ///
+    /// This is the representation returned by `parse_wmo` and the parsed
+    /// writer. It checks header counts, reference tables, bounding boxes, and
+    /// chunk-local ranges without needing additional files.
+    pub fn validate_parsed_root(&self, wmo: &ParsedWmoRoot) -> Result<ValidationReport> {
+        let mut report = ValidationReport::new();
+
+        if wmo.version != 17 {
+            report.add_error(ValidationError::UnsupportedVersion(wmo.version));
+        }
+
+        let count_checks: [(&str, usize, u32, bool); 7] = [
+            ("materials", wmo.materials.len(), wmo.n_materials, true),
+            ("groups", wmo.group_info.len(), wmo.n_groups, true),
+            ("portals", wmo.portals.len(), wmo.n_portals, true),
+            ("lights", wmo.lights.len(), wmo.n_lights, true),
+            (
+                "doodad_names",
+                wmo.doodad_names.len(),
+                wmo.n_doodad_names,
+                true,
+            ),
+            // Real Vanilla/WotLK roots often carry a stale MODD count in MOHD.
+            (
+                "doodad_defs",
+                wmo.doodad_defs.len(),
+                wmo.n_doodad_defs,
+                false,
+            ),
+            (
+                "doodad_sets",
+                wmo.doodad_sets.len(),
+                wmo.n_doodad_sets,
+                true,
+            ),
+        ];
+        for (field, actual, expected, is_error) in count_checks {
+            if actual != expected as usize {
+                if is_error {
+                    report.add_error(ValidationError::CountMismatch {
+                        field: field.to_string(),
+                        expected,
+                        actual: actual as u32,
+                    });
+                } else {
+                    report.add_warning(ValidationWarning::UnusualStructure {
+                        field: field.to_string(),
+                        explanation: format!(
+                            "header count {expected} does not match parsed count {actual}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        for (axis, (min, max)) in wmo
+            .bounding_box_min
+            .iter()
+            .zip(wmo.bounding_box_max.iter())
+            .enumerate()
+        {
+            if !min.is_finite() || !max.is_finite() || min > max {
+                report.add_error(ValidationError::InvalidBoundingBox {
+                    min: format!("{:?}", wmo.bounding_box_min),
+                    max: format!("{:?}", wmo.bounding_box_max),
+                });
+                report.add_warning(ValidationWarning::UnusualValue {
+                    field: format!("bounding_box_axis[{axis}]"),
+                    value: 0,
+                    explanation: "invalid or inverted bounding box bounds".to_string(),
+                });
+                break;
+            }
+        }
+
+        // Primary material textures must point into MOTX. Secondary offsets in
+        // older client files sometimes point at padding, so only check the
+        // primary texture offset.
+        const SPECIAL_OFFSET: u32 = 0xFFFF_FFFF;
+        for (i, material) in wmo.materials.iter().enumerate() {
+            let offset = material.texture_1;
+            if offset != 0
+                && offset != SPECIAL_OFFSET
+                && !wmo.texture_offset_index_map.contains_key(&offset)
+            {
+                report.add_warning(ValidationWarning::MissingData {
+                    field: format!("material[{i}].texture_1"),
+                    explanation: format!("offset {offset} does not point into MOTX"),
+                });
+            }
+        }
+
+        // Portal vertices and groups must be in range.
+        for (i, portal) in wmo.portals.iter().enumerate() {
+            let end = portal.start_vertex as usize + portal.n_vertices as usize;
+            if end > wmo.portal_vertices.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("portal[{i}].vertex_range"),
+                    value: end as u32,
+                    max: wmo.portal_vertices.len().saturating_sub(1) as u32,
+                });
+            }
+        }
+
+        for (i, portal_ref) in wmo.portal_refs.iter().enumerate() {
+            if portal_ref.portal_index as usize >= wmo.portals.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("portal_ref[{i}].portal_index"),
+                    value: portal_ref.portal_index as u32,
+                    max: wmo.portals.len().saturating_sub(1) as u32,
+                });
+            }
+            if portal_ref.group_index as usize >= wmo.group_info.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("portal_ref[{i}].group_index"),
+                    value: portal_ref.group_index as u32,
+                    max: wmo.group_info.len().saturating_sub(1) as u32,
+                });
+            }
+            if !(-1..=1).contains(&portal_ref.side) {
+                report.add_warning(ValidationWarning::UnusualValue {
+                    field: format!("portal_ref[{i}].side"),
+                    value: portal_ref.side as u32,
+                    explanation: "portal side is normally -1, 0, or 1".to_string(),
+                });
+            }
+        }
+
+        for (i, visible) in wmo.visible_blocks.iter().enumerate() {
+            let end = visible.start_vertex as usize + visible.vertex_count as usize;
+            if end > wmo.visible_vertices.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("visible_block[{i}].vertex_range"),
+                    value: end as u32,
+                    max: wmo.visible_vertices.len().saturating_sub(1) as u32,
+                });
+            }
+        }
+
+        for (i, set) in wmo.doodad_sets.iter().enumerate() {
+            let end = set.start_index as usize + set.count as usize;
+            if end > wmo.doodad_defs.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("doodad_set[{i}]"),
+                    value: end as u32,
+                    max: wmo.doodad_defs.len().saturating_sub(1) as u32,
+                });
+            }
+        }
+
+        for (i, doodad) in wmo.doodad_defs.iter().enumerate() {
+            let name_index = doodad.name_index();
+            let valid = name_index == 0x00FF_FFFF
+                || (name_index as usize) < wmo.doodad_names.len()
+                || wmo.doodad_name_offsets.contains(&name_index);
+            if !valid {
+                report.add_warning(ValidationWarning::MissingData {
+                    field: format!("doodad_def[{i}].name_index"),
+                    explanation: format!(
+                        "name reference {name_index} out of range ({} names)",
+                        wmo.doodad_names.len()
+                    ),
+                });
+            }
+        }
+
+        for (i, info) in wmo.group_info.iter().enumerate() {
+            for axis in 0..3 {
+                if !info.bounding_box_min[axis].is_finite()
+                    || !info.bounding_box_max[axis].is_finite()
+                    || info.bounding_box_min[axis] > info.bounding_box_max[axis]
+                {
+                    report.add_warning(ValidationWarning::UnusualStructure {
+                        field: format!("group_info[{i}]"),
+                        explanation: "group bounding box is inverted or non-finite".to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Validate a parsed WMO group (`group_parser::WmoGroup`).
+    ///
+    /// Checks geometry array consistency, index and batch ranges, BSP
+    /// references, and the group bounding box.
+    pub fn validate_parsed_group(&self, group: &ParsedWmoGroup) -> Result<ValidationReport> {
+        let mut report = ValidationReport::new();
+
+        if group.version != 17 {
+            report.add_error(ValidationError::UnsupportedVersion(group.version));
+        }
+
+        let vertex_count = group.vertex_positions.len();
+        if vertex_count == 0 {
+            report.add_error(ValidationError::EmptyData {
+                field: "MOVT".to_string(),
+                explanation: "group has no vertex positions".to_string(),
+            });
+        }
+        if group.vertex_indices.is_empty() {
+            report.add_warning(ValidationWarning::EmptyData {
+                field: "MOVI".to_string(),
+                explanation: "group has no vertex indices".to_string(),
+            });
+        }
+        if !group.vertex_indices.len().is_multiple_of(3) {
+            report.add_error(ValidationError::InvalidValue {
+                field: "MOVI".to_string(),
+                value: group.vertex_indices.len() as u32,
+                explanation: "vertex index count is not a multiple of 3".to_string(),
+            });
+        }
+        let triangle_count = group.vertex_indices.len() / 3;
+        if !group.material_info.is_empty() && group.material_info.len() != triangle_count {
+            report.add_error(ValidationError::CountMismatch {
+                field: "MOPY".to_string(),
+                expected: triangle_count as u32,
+                actual: group.material_info.len() as u32,
+            });
+        }
+        for (i, &index) in group.vertex_indices.iter().enumerate() {
+            if index as usize >= vertex_count {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("MOVI[{i}]"),
+                    value: index as u32,
+                    max: vertex_count.saturating_sub(1) as u32,
+                });
+                break;
+            }
+        }
+
+        if !group.vertex_normals.is_empty() && group.vertex_normals.len() != vertex_count {
+            report.add_warning(ValidationWarning::UnusualStructure {
+                field: "MONR".to_string(),
+                explanation: format!(
+                    "normal count {} does not match vertex count {vertex_count}",
+                    group.vertex_normals.len()
+                ),
+            });
+        }
+        if !group.vertex_colors.is_empty() && group.vertex_colors.len() != vertex_count {
+            report.add_warning(ValidationWarning::UnusualStructure {
+                field: "MOCV".to_string(),
+                explanation: format!(
+                    "vertex color count {} does not match vertex count {vertex_count}",
+                    group.vertex_colors.len()
+                ),
+            });
+        }
+
+        if group.bounding_box.len() >= 6 {
+            for axis in 0..3 {
+                if !group.bounding_box[axis].is_finite()
+                    || !group.bounding_box[axis + 3].is_finite()
+                    || group.bounding_box[axis] > group.bounding_box[axis + 3]
+                {
+                    report.add_error(ValidationError::InvalidBoundingBox {
+                        min: format!("{:?}", &group.bounding_box[0..3]),
+                        max: format!("{:?}", &group.bounding_box[3..6]),
+                    });
+                    break;
+                }
+            }
+        } else {
+            report.add_warning(ValidationWarning::UnusualStructure {
+                field: "MOGP.bounding_box".to_string(),
+                explanation: "bounding box does not contain 6 floats".to_string(),
+            });
+        }
+
+        for (i, batch) in group.render_batches.iter().enumerate() {
+            let start = batch.start_index as usize;
+            let count = batch.count as usize;
+            if start + count > group.vertex_indices.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("render_batch[{i}].index_range"),
+                    value: batch.start_index,
+                    max: group.vertex_indices.len().saturating_sub(1) as u32,
+                });
+            }
+            if count > 0 && (batch.max_index as usize) >= vertex_count {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("render_batch[{i}].max_index"),
+                    value: batch.max_index as u32,
+                    max: vertex_count.saturating_sub(1) as u32,
+                });
+            }
+        }
+
+        for (i, batch) in group.additional_render_batches.iter().enumerate() {
+            let end = batch.start_index as usize + batch.index_count as usize;
+            if end > group.vertex_indices.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("additional_batch[{i}].index_range"),
+                    value: end as u32,
+                    max: group.vertex_indices.len().saturating_sub(1) as u32,
+                });
+            }
+        }
+
+        for (i, node) in group.bsp_nodes.iter().enumerate() {
+            for (field, child) in [("neg_child", node.neg_child), ("pos_child", node.pos_child)] {
+                if child >= 0 && child as usize >= group.bsp_nodes.len() {
+                    report.add_error(ValidationError::InvalidReference {
+                        field: format!("bsp_node[{i}].{field}"),
+                        value: child as u32,
+                        max: group.bsp_nodes.len().saturating_sub(1) as u32,
+                    });
+                }
+            }
+            let face_end = node.face_start as usize + node.n_faces as usize;
+            if face_end > group.bsp_face_indices.len() {
+                report.add_error(ValidationError::InvalidReference {
+                    field: format!("bsp_node[{i}].face_range"),
+                    value: face_end as u32,
+                    max: group.bsp_face_indices.len().saturating_sub(1) as u32,
+                });
+            }
+        }
+
+        if let Some(liquid) = &group.liquid_header
+            && (liquid.x_tiles == 0 || liquid.y_tiles == 0)
+        {
+            report.add_warning(ValidationWarning::UnusualValue {
+                field: "MLIQ.tiles".to_string(),
+                value: liquid.x_tiles.max(liquid.y_tiles),
+                explanation: "liquid grid has a zero dimension".to_string(),
+            });
         }
 
         Ok(report)

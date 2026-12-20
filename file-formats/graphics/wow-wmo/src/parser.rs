@@ -5,7 +5,7 @@ use tracing::{debug, trace, warn};
 use crate::chunk::{Chunk, ChunkHeader};
 use crate::error::{Result, WmoError};
 use crate::types::{BoundingBox, ChunkId, Color, Vec3};
-use crate::version::{WmoFeature, WmoVersion};
+use crate::version::WmoVersion;
 use crate::wmo_group_types::WmoGroupFlags;
 use crate::wmo_types::*;
 
@@ -141,16 +141,21 @@ impl WmoParser {
         let portal_references = self.parse_portal_references(&chunks, reader)?;
         debug!("Found {} portal references", portal_references.len());
 
-        // Parse visible block lists
-        let visible_block_lists = self.parse_visible_block_lists(&chunks, reader)?;
-        debug!("Found {} visible block lists", visible_block_lists.len());
+        // Parse visible block vertices and blocks (MOVV/MOVB)
+        let (visible_block_vertices, visible_block_blocks) =
+            self.parse_visible_blocks(&chunks, reader)?;
+        let visible_block_lists = Vec::new();
+        debug!(
+            "Found {} visible block vertices",
+            visible_block_vertices.len()
+        );
 
         // Parse lights
         let lights = self.parse_lights(&chunks, reader, version, header.n_lights)?;
         debug!("Found {} lights", lights.len());
 
         // Parse doodad names
-        let doodad_names = self.parse_doodad_names(&chunks, reader)?;
+        let (doodad_names, doodad_name_offsets) = self.parse_doodad_names(&chunks, reader)?;
         debug!("Found {} doodad names", doodad_names.len());
 
         // Parse doodad definitions
@@ -159,15 +164,18 @@ impl WmoParser {
 
         // Parse doodad sets
         let doodad_sets =
-            self.parse_doodad_sets(&chunks, reader, doodad_names, header.n_doodad_sets)?;
+            self.parse_doodad_sets(&chunks, reader, &doodad_names, header.n_doodad_sets)?;
         debug!("Found {} doodad sets", doodad_sets.len());
 
         // Parse skybox
-        let skybox = self.parse_skybox(&chunks, reader, version, &header)?;
+        let skybox = self.parse_skybox(&chunks, reader)?;
         debug!("Skybox: {:?}", skybox);
 
-        // Parse convex volume planes (Cataclysm+)
-        let convex_volume_planes = self.parse_convex_volume_planes(&chunks, reader, version)?;
+        // Parse fog definitions
+        let fogs = self.parse_fogs(&chunks, reader)?;
+
+        // Parse convex volume planes (MCVP chunk)
+        let convex_volume_planes = self.parse_convex_volume_planes(&chunks, reader)?;
         if let Some(ref cvp) = convex_volume_planes {
             debug!("Found {} convex volume planes", cvp.planes.len());
         }
@@ -188,6 +196,11 @@ impl WmoParser {
             bounding_box,
             textures,
             texture_offset_index_map,
+            doodad_names,
+            doodad_name_offsets,
+            visible_block_vertices,
+            visible_block_blocks,
+            fogs,
             header,
             skybox,
             convex_volume_planes,
@@ -269,10 +282,12 @@ impl WmoParser {
         let n_doodad_defs = reader.read_u32_le()?;
         let n_doodad_sets = reader.read_u32_le()?;
         let color_bytes = reader.read_u32_le()?;
-        let flags = WmoFlags::from_bits_truncate(reader.read_u32_le()?);
-
-        // Skip some fields (depending on version)
-        reader.seek(SeekFrom::Current(8))?; // Skip bounding box - we'll calculate this from groups
+        let wmo_id = reader.read_u32_le()?;
+        // Skip bounding box (calculated from groups by the high-level parser).
+        reader.seek(SeekFrom::Current(24))?;
+        let flags_raw = reader.read_u16_le()?;
+        let flags = WmoFlags::from_bits_truncate(flags_raw as u32);
+        let num_lod = reader.read_u16_le()?;
 
         // Create color from bytes
         let ambient_color = Color {
@@ -292,6 +307,8 @@ impl WmoParser {
             n_doodad_sets,
             flags,
             ambient_color,
+            wmo_id,
+            num_lod,
         })
     }
 
@@ -383,6 +400,12 @@ impl WmoParser {
             };
 
             let ground_type = reader.read_u32_le()?;
+            let texture3 = reader.read_u32_le()?;
+            let color2 = reader.read_u32_le()?;
+            let flags2 = reader.read_u32_le()?;
+            let mut runtime_data = [0u8; 16];
+            reader.read_exact(&mut runtime_data)?;
+            let _ = MATERIAL_SIZE;
 
             let ret = WmoMaterial {
                 flags,
@@ -395,12 +418,11 @@ impl WmoParser {
                 texture2,
                 diffuse_color,
                 ground_type,
+                texture3,
+                color2,
+                flags2,
+                runtime_data,
             };
-
-            let remaining_size = MATERIAL_SIZE - 36;
-            if remaining_size > 0 {
-                reader.seek(SeekFrom::Current(remaining_size as i64))?;
-            }
 
             materials.push(ret);
         }
@@ -603,63 +625,37 @@ impl WmoParser {
         Ok(refs)
     }
 
-    /// Parse visible block lists
-    fn parse_visible_block_lists<R: Read + Seek>(
+    /// Parse visible block vertices (MOVV) and block references (MOVB)
+    #[allow(clippy::type_complexity)]
+    fn parse_visible_blocks<R: Read + Seek>(
         &self,
         chunks: &HashMap<ChunkId, Chunk>,
         reader: &mut R,
-    ) -> Result<Vec<Vec<u16>>> {
-        // First get the visible block offsets
-        let movv_chunk = match chunks.get(&chunks::MOVV) {
-            Some(chunk) => chunk,
-            None => return Ok(Vec::new()), // No visible blocks
-        };
-
-        let movv_data = movv_chunk.read_data(reader)?;
-        let n_entries = movv_data.len() / 4; // u32 offset per entry
-        let mut offsets = Vec::with_capacity(n_entries);
-
-        for i in 0..n_entries {
-            let offset = u32::from_le_bytes([
-                movv_data[i * 4],
-                movv_data[i * 4 + 1],
-                movv_data[i * 4 + 2],
-                movv_data[i * 4 + 3],
-            ]);
-
-            offsets.push(offset);
-        }
-
-        // Now get the visible block data
-        let movb_chunk = match chunks.get(&chunks::MOVB) {
-            Some(chunk) => chunk,
-            None => return Ok(Vec::new()), // No visible block data
-        };
-
-        let movb_data = movb_chunk.read_data(reader)?;
-        let mut visible_lists = Vec::with_capacity(offsets.len());
-
-        for &offset in &offsets {
-            let mut index = offset as usize;
-            let mut list = Vec::new();
-
-            // Read until we hit a 0xFFFF marker or end of data
-            while index + 1 < movb_data.len() {
-                let value = u16::from_le_bytes([movb_data[index], movb_data[index + 1]]);
-
-                if value == 0xFFFF {
-                    // End of list marker
-                    break;
-                }
-
-                list.push(value);
-                index += 2;
+    ) -> Result<(Vec<Vec3>, Vec<(u16, u16)>)> {
+        let mut vertices = Vec::new();
+        if let Some(movv_chunk) = chunks.get(&chunks::MOVV) {
+            let data = movv_chunk.read_data(reader)?;
+            let (chunks, _) = data.as_chunks::<12>();
+            for chunk in chunks {
+                vertices.push(Vec3 {
+                    x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                    y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                    z: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                });
             }
-
-            visible_lists.push(list);
         }
-
-        Ok(visible_lists)
+        let mut blocks = Vec::new();
+        if let Some(movb_chunk) = chunks.get(&chunks::MOVB) {
+            let data = movb_chunk.read_data(reader)?;
+            let (chunks, _) = data.as_chunks::<4>();
+            for chunk in chunks {
+                blocks.push((
+                    u16::from_le_bytes(chunk[0..2].try_into().unwrap()),
+                    u16::from_le_bytes(chunk[2..4].try_into().unwrap()),
+                ));
+            }
+        }
+        Ok((vertices, blocks))
     }
 
     /// Parse lights
@@ -763,14 +759,28 @@ impl WmoParser {
         &self,
         chunks: &HashMap<ChunkId, Chunk>,
         reader: &mut R,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, Vec<u32>)> {
         let modn_chunk = match chunks.get(&chunks::MODN) {
             Some(chunk) => chunk,
-            None => return Ok(Vec::new()), // No doodad names
+            None => return Ok((Vec::new(), Vec::new())), // No doodad names
         };
 
         let modn_data = modn_chunk.read_data(reader)?;
-        Ok(self.parse_string_list(&modn_data))
+        let mut names = Vec::new();
+        let mut offsets = Vec::new();
+        let mut start = 0usize;
+        for (i, &byte) in modn_data.iter().enumerate() {
+            if byte == 0 {
+                if i > start
+                    && let Ok(name) = std::str::from_utf8(&modn_data[start..i])
+                {
+                    names.push(name.to_string());
+                    offsets.push(start as u32);
+                }
+                start = i + 1;
+            }
+        }
+        Ok((names, offsets))
     }
 
     /// Parse doodad definitions
@@ -827,6 +837,7 @@ impl WmoParser {
             // The set_index field doesn't exist in Classic/TBC/WotLK
             // It might be part of the upper bits of name_index_raw or added in later versions
             let set_index = 0; // Default to 0 for now
+            let flags = (name_index_raw >> 24) as u8;
 
             doodads.push(WmoDoodadDef {
                 name_offset,
@@ -839,6 +850,7 @@ impl WmoParser {
                 scale,
                 color,
                 set_index,
+                flags,
             });
         }
 
@@ -850,7 +862,7 @@ impl WmoParser {
         &self,
         chunks: &HashMap<ChunkId, Chunk>,
         reader: &mut R,
-        _doodad_names: Vec<String>,
+        _doodad_names: &[String],
         n_doodad_sets: u32,
     ) -> Result<Vec<WmoDoodadSet>> {
         let mods_chunk = match chunks.get(&chunks::MODS) {
@@ -891,33 +903,17 @@ impl WmoParser {
         &self,
         chunks: &HashMap<ChunkId, Chunk>,
         reader: &mut R,
-        version: WmoVersion,
-        header: &WmoHeader,
     ) -> Result<Option<String>> {
-        // Skybox was introduced in WotLK
-        if !version.supports_feature(WmoFeature::SkyboxReferences) {
-            return Ok(None);
-        }
-
-        // Check if this WMO has a skybox
-        if !header.flags.contains(WmoFlags::HAS_SKYBOX) {
-            return Ok(None);
-        }
-
         let mosb_chunk = match chunks.get(&chunks::MOSB) {
             Some(chunk) => chunk,
-            None => return Ok(None), // No skybox
+            None => return Ok(None),
         };
-
         let mosb_data = mosb_chunk.read_data(reader)?;
-
-        // Find null terminator position
         let null_pos = mosb_data
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(mosb_data.len());
         let skybox_path = String::from_utf8_lossy(&mosb_data[0..null_pos]).to_string();
-
         if skybox_path.is_empty() {
             Ok(None)
         } else {
@@ -925,78 +921,86 @@ impl WmoParser {
         }
     }
 
-    /// Parse convex volume planes (MCVP chunk) - Cataclysm+ transport WMOs
+    /// Parse fog definitions (MFOG, 48 bytes per entry).
+    fn parse_fogs<R: Read + Seek>(
+        &self,
+        chunks: &HashMap<ChunkId, Chunk>,
+        reader: &mut R,
+    ) -> Result<Vec<crate::wmo_types::WmoFog>> {
+        let chunk = match chunks.get(&chunks::MFOG) {
+            Some(chunk) => chunk,
+            None => return Ok(Vec::new()),
+        };
+        let data = chunk.read_data(reader)?;
+        let mut cursor = std::io::Cursor::new(data);
+        let mut fogs = Vec::new();
+        while (cursor.position() as usize) + 48 <= cursor.get_ref().len() {
+            let flags = cursor.read_u32_le()?;
+            let position = Vec3 {
+                x: cursor.read_f32_le()?,
+                y: cursor.read_f32_le()?,
+                z: cursor.read_f32_le()?,
+            };
+            let smaller_radius = cursor.read_f32_le()?;
+            let larger_radius = cursor.read_f32_le()?;
+            let fog_end = cursor.read_f32_le()?;
+            let fog_start_scalar = cursor.read_f32_le()?;
+            let mut fog_color = [0u8; 4];
+            cursor.read_exact(&mut fog_color)?;
+            let uw_fog_end = cursor.read_f32_le()?;
+            let uw_fog_start_scalar = cursor.read_f32_le()?;
+            let mut uw_fog_color = [0u8; 4];
+            cursor.read_exact(&mut uw_fog_color)?;
+            fogs.push(crate::wmo_types::WmoFog {
+                flags,
+                position,
+                smaller_radius,
+                larger_radius,
+                fog_end,
+                fog_start_scalar,
+                fog_color,
+                uw_fog_end,
+                uw_fog_start_scalar,
+                uw_fog_color,
+            });
+        }
+        Ok(fogs)
+    }
+
+    /// Parse convex volume planes (MCVP chunk) - 16-byte C4Plane entries.
     fn parse_convex_volume_planes<R: Read + Seek>(
         &self,
         chunks: &HashMap<ChunkId, Chunk>,
         reader: &mut R,
-        version: WmoVersion,
     ) -> Result<Option<WmoConvexVolumePlanes>> {
-        // MCVP was introduced in Cataclysm for transport WMOs
-        if !version.supports_feature(WmoFeature::ConvexVolumePlanes) {
-            return Ok(None);
-        }
-
         let mcvp_chunk = match chunks.get(&chunks::MCVP) {
             Some(chunk) => chunk,
-            None => return Ok(None), // No MCVP chunk
+            None => return Ok(None),
         };
-
         let mcvp_data = mcvp_chunk.read_data(reader)?;
-
-        // Each convex volume plane is 20 bytes: Vec3 normal (12) + f32 distance (4) + u32 flags (4)
-        const PLANE_SIZE: usize = 20;
-
-        if mcvp_data.len() % PLANE_SIZE != 0 {
+        if mcvp_data.len() % 16 != 0 {
             warn!(
-                "MCVP chunk size {} is not a multiple of plane size {}",
-                mcvp_data.len(),
-                PLANE_SIZE
+                "MCVP chunk size {} is not a multiple of 16",
+                mcvp_data.len()
             );
             return Ok(None);
         }
-
-        let plane_count = mcvp_data.len() / PLANE_SIZE;
-        let mut planes = Vec::with_capacity(plane_count);
-
         let mut cursor = std::io::Cursor::new(&mcvp_data);
-
-        for _ in 0..plane_count {
+        let mut planes = Vec::with_capacity(mcvp_data.len() / 16);
+        for _ in 0..mcvp_data.len() / 16 {
             let normal = Vec3 {
                 x: cursor.read_f32_le()?,
                 y: cursor.read_f32_le()?,
                 z: cursor.read_f32_le()?,
             };
             let distance = cursor.read_f32_le()?;
-            let flags = cursor.read_u32_le()?;
-
             planes.push(WmoConvexVolumePlane {
                 normal,
                 distance,
-                flags,
+                flags: 0,
             });
         }
-
         Ok(Some(WmoConvexVolumePlanes { planes }))
-    }
-
-    /// Parse a list of null-terminated strings from a buffer
-    fn parse_string_list(&self, buffer: &[u8]) -> Vec<String> {
-        let mut strings = Vec::new();
-        let mut start = 0;
-
-        for i in 0..buffer.len() {
-            if buffer[i] == 0 {
-                if i > start
-                    && let Ok(s) = std::str::from_utf8(&buffer[start..i])
-                {
-                    strings.push(s.to_string());
-                }
-                start = i + 1;
-            }
-        }
-
-        strings
     }
 
     /// Get string at specific offset from buffer

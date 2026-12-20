@@ -79,7 +79,9 @@ mod types;
 pub use decryption::{decrypt_block, decrypt_dword};
 pub use encryption::encrypt_block;
 pub use hash::hash_string;
-pub use jenkins::{jenkins_hashlittle2 as het_hash, jenkins_one_at_a_time as jenkins_hash};
+pub use jenkins::{
+    jenkins_hashlittle2 as het_hash, jenkins_hashlittle2_raw, jenkins_one_at_a_time as jenkins_hash,
+};
 pub use signature::{
     DIGEST_UNIT_SIZE, STRONG_SIGNATURE_HEADER, STRONG_SIGNATURE_SIZE, SignatureInfo, SignatureType,
     StrongSignatureTailType, WEAK_SIGNATURE_FILE_SIZE, WEAK_SIGNATURE_SIZE, calculate_mpq_hash_md5,
@@ -109,10 +111,8 @@ pub fn calculate_mpq_hashes(filename: &str) -> (u32, u32, u32) {
 /// Calculate HET (Hash Extended Table) hash values for a filename.
 ///
 /// Returns `(file_hash, name_hash)` used by HET tables. The filename is
-/// normalized (converting `/` to `\`) but not uppercased, as HET hashes
-/// are case-sensitive.
+/// normalized to lowercase with `/` converted to `\`, matching StormLib.
 pub fn calculate_het_hashes(filename: &str, hash_bits: u8) -> (u64, u64) {
-    let normalized = filename.replace('/', "\\");
-    let (file_hash, name_hash_u8) = het_hash(&normalized, hash_bits as u32);
+    let (file_hash, name_hash_u8) = het_hash(filename, hash_bits as u32);
     (file_hash, name_hash_u8 as u64)
 }
