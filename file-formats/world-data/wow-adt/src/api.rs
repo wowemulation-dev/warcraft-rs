@@ -199,6 +199,162 @@ impl RootAdt {
         self.mcnk_chunks.len()
     }
 
+    /// Validate structural invariants and cross-references.
+    ///
+    /// Returns a list of human-readable errors. An empty list means the
+    /// parsed root passed all sanity checks.
+    #[must_use]
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let is_split_root = self.mcin.entries.is_empty();
+
+        if self.mcnk_chunks.is_empty() {
+            errors.push("No MCNK terrain chunks found".to_string());
+        }
+        if self.mcnk_chunks.len() > 256 {
+            errors.push(format!(
+                "Invalid MCNK chunk count: {} (maximum 256)",
+                self.mcnk_chunks.len()
+            ));
+        }
+
+        for (i, chunk) in self.mcnk_chunks.iter().enumerate() {
+            let header = &chunk.header;
+            if header.index_x >= 16 || header.index_y >= 16 {
+                errors.push(format!(
+                    "MCNK chunk {i} has out-of-range indices ({}, {})",
+                    header.index_x, header.index_y
+                ));
+            }
+            if let Some(heights) = &chunk.heights
+                && heights.heights.len() != 145
+            {
+                errors.push(format!(
+                    "MCNK chunk {i} has {} MCVT heights; expected 145",
+                    heights.heights.len()
+                ));
+            }
+            if let Some(normals) = &chunk.normals
+                && normals.normals.len() != 145
+            {
+                errors.push(format!(
+                    "MCNK chunk {i} has {} MCNR normals; expected 145",
+                    normals.normals.len()
+                ));
+            }
+            if let Some(layers) = &chunk.layers {
+                if layers.layers.len() > 4 {
+                    errors.push(format!(
+                        "MCNK chunk {i} has {} texture layers; maximum is 4",
+                        layers.layers.len()
+                    ));
+                }
+                if layers.layers.len() != header.n_layers as usize {
+                    errors.push(format!(
+                        "MCNK chunk {i} header n_layers {} does not match {} MCLY entries",
+                        header.n_layers,
+                        layers.layers.len()
+                    ));
+                }
+                if !is_split_root && !self.textures.is_empty() {
+                    for (j, layer) in layers.layers.iter().enumerate() {
+                        if layer.texture_id as usize >= self.textures.len() {
+                            errors.push(format!(
+                                "MCNK chunk {i}, layer {j} references invalid texture ID {} (count {})",
+                                layer.texture_id,
+                                self.textures.len()
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(refs) = &chunk.refs
+                && !refs.validate_counts(
+                    header.n_doodad_refs as usize,
+                    header.n_map_obj_refs as usize,
+                )
+            {
+                errors.push(format!(
+                    "MCNK chunk {i} MCRF reference count does not match header counts"
+                ));
+            }
+            if let Some(refs) = &chunk.doodad_refs {
+                for (j, &reference) in refs.doodad_refs.iter().enumerate() {
+                    if reference as usize >= self.doodad_placements.len() {
+                        errors.push(format!(
+                            "MCNK chunk {i}, MCRD ref {j} references invalid MDDF index {reference}"
+                        ));
+                    }
+                }
+            }
+            if let Some(refs) = &chunk.wmo_refs {
+                for (j, &reference) in refs.wmo_refs.iter().enumerate() {
+                    if reference as usize >= self.wmo_placements.len() {
+                        errors.push(format!(
+                            "MCNK chunk {i}, MCRW ref {j} references invalid MODF index {reference}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (i, placement) in self.doodad_placements.iter().enumerate() {
+            if placement.name_id as usize >= self.models.len() {
+                errors.push(format!(
+                    "MDDF entry {i} references invalid model index {} (count {})",
+                    placement.name_id,
+                    self.models.len()
+                ));
+            }
+        }
+        for (i, placement) in self.wmo_placements.iter().enumerate() {
+            if placement.name_id as usize >= self.wmos.len() {
+                errors.push(format!(
+                    "MODF entry {i} references invalid WMO index {} (count {})",
+                    placement.name_id,
+                    self.wmos.len()
+                ));
+            }
+        }
+        if let Some(water) = &self.water_data {
+            if water.entries.len() != 256 {
+                errors.push(format!(
+                    "Invalid MH2O entry count: {} (expected 256)",
+                    water.entries.len()
+                ));
+            }
+            for (i, entry) in water.entries.iter().enumerate() {
+                for (j, instance) in entry.instances.iter().enumerate() {
+                    if !instance.validate_dimensions() {
+                        errors.push(format!(
+                            "MH2O entry {i}, instance {j} has invalid dimensions/offsets"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(flags) = &self.texture_flags
+            && flags.flags.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MTXF flag count {} does not match texture count {}",
+                flags.flags.len(),
+                self.textures.len()
+            ));
+        }
+        if let Some(params) = &self.texture_params
+            && params.entries.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MTXP entry count {} does not match texture count {}",
+                params.entries.len(),
+                self.textures.len()
+            ));
+        }
+
+        errors
+    }
+
     /// Get number of textures.
     #[must_use]
     pub fn texture_count(&self) -> usize {
@@ -454,6 +610,40 @@ impl Tex0Adt {
         Ok(output.into_inner())
     }
 
+    /// Validate structural invariants and texture references.
+    #[must_use]
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.mcnk_textures.len() > 256 {
+            errors.push(format!(
+                "Invalid texture MCNK count: {} (maximum 256)",
+                self.mcnk_textures.len()
+            ));
+        }
+        for (i, chunk) in self.mcnk_textures.iter().enumerate() {
+            if let Some(layers) = &chunk.layers {
+                if layers.layers.len() > 4 {
+                    errors.push(format!(
+                        "Texture MCNK {i} has {} texture layers; maximum is 4",
+                        layers.layers.len()
+                    ));
+                }
+                if !self.textures.is_empty() {
+                    for (j, layer) in layers.layers.iter().enumerate() {
+                        if layer.texture_id as usize >= self.textures.len() {
+                            errors.push(format!(
+                                "Texture MCNK {i}, layer {j} references invalid texture ID {} (count {})",
+                                layer.texture_id,
+                                self.textures.len()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        errors
+    }
+
     /// Write this split texture file to a writer.
     pub fn write<W: std::io::Write + Seek>(&self, writer: &mut W) -> Result<()> {
         crate::split_serializer::write_tex_adt(writer, self)
@@ -523,6 +713,53 @@ impl Obj0Adt {
         let mut output = std::io::Cursor::new(Vec::new());
         crate::split_serializer::write_obj_adt(&mut output, self)?;
         Ok(output.into_inner())
+    }
+
+    /// Validate structural invariants and placement/reference indices.
+    #[must_use]
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.mcnk_objects.len() > 256 {
+            errors.push(format!(
+                "Invalid object MCNK count: {} (maximum 256)",
+                self.mcnk_objects.len()
+            ));
+        }
+        for (i, placement) in self.doodad_placements.iter().enumerate() {
+            if placement.name_id as usize >= self.models.len() {
+                errors.push(format!(
+                    "MDDF entry {i} references invalid model index {} (count {})",
+                    placement.name_id,
+                    self.models.len()
+                ));
+            }
+        }
+        for (i, placement) in self.wmo_placements.iter().enumerate() {
+            if placement.name_id as usize >= self.wmos.len() {
+                errors.push(format!(
+                    "MODF entry {i} references invalid WMO index {} (count {})",
+                    placement.name_id,
+                    self.wmos.len()
+                ));
+            }
+        }
+        for (i, chunk) in self.mcnk_objects.iter().enumerate() {
+            for (j, &reference) in chunk.doodad_refs.iter().enumerate() {
+                if reference as usize >= self.doodad_placements.len() {
+                    errors.push(format!(
+                        "Object MCNK {i}, MCRD ref {j} references invalid MDDF index {reference}"
+                    ));
+                }
+            }
+            for (j, &reference) in chunk.wmo_refs.iter().enumerate() {
+                if reference as usize >= self.wmo_placements.len() {
+                    errors.push(format!(
+                        "Object MCNK {i}, MCRW ref {j} references invalid MODF index {reference}"
+                    ));
+                }
+            }
+        }
+        errors
     }
 
     /// Write this split object file to a writer.

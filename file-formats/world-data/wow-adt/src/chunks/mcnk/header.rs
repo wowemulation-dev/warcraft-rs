@@ -261,6 +261,39 @@ pub struct McnkHeader {
     pub unused: u32,
 }
 
+impl Default for McnkHeader {
+    fn default() -> Self {
+        Self {
+            flags: McnkFlags::default(),
+            index_x: 0,
+            index_y: 0,
+            n_layers: 0,
+            n_doodad_refs: 0,
+            multipurpose_field: [0; 8],
+            ofs_layer: 0,
+            ofs_refs: 0,
+            ofs_alpha: 0,
+            size_alpha: 0,
+            ofs_shadow: 0,
+            size_shadow: 0,
+            area_id: 0,
+            n_map_obj_refs: 0,
+            holes_low_res: 0,
+            unknown_but_used: 0,
+            pred_tex: [0; 16],
+            no_effect_doodad: [0; 8],
+            ofs_snd_emitters: 0,
+            n_snd_emitters: 0,
+            ofs_liquid: 0,
+            size_liquid: 0,
+            position: [0.0; 3],
+            ofs_mccv: 0,
+            ofs_mclv: 0,
+            unused: 0,
+        }
+    }
+}
+
 impl McnkHeader {
     /// Create multipurpose_field from ofs_height and ofs_normal (Vanilla/TBC/WotLK/Cata).
     pub fn multipurpose_from_offsets(ofs_height: u32, ofs_normal: u32) -> [u8; 8] {

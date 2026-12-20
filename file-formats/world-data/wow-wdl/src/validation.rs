@@ -2,13 +2,62 @@
 
 use crate::error::{Result, WdlError};
 use crate::types::{
-    MLDD_MAGIC, MLDX_MAGIC, MLMD_MAGIC, MLMX_MAGIC, MODF_MAGIC, MWID_MAGIC, MWMO_MAGIC, WdlFile,
+    Chunk, HolesData, HeightMapTile, M2Placement, M2VisibilityInfo, M2WmoPlacement, MAHO_MAGIC,
+    MAOF_MAGIC, MARE_MAGIC, MLDD_MAGIC, MLDX_MAGIC, MLMD_MAGIC, MLMX_MAGIC, MODF_MAGIC, MVER_MAGIC,
+    MWID_MAGIC, MWMO_MAGIC, ModelPlacement, WdlFile,
 };
+
+/// Validate a single chunk's declared length and fixed-format payload shape.
+pub(crate) fn validate_chunk_shape(chunk: &Chunk) -> Result<()> {
+    let magic = String::from_utf8_lossy(&chunk.magic);
+    if chunk.size as usize != chunk.data.len() {
+        return Err(WdlError::ValidationError(format!(
+            "Chunk '{magic}' declares {} bytes but carries {}",
+            chunk.size,
+            chunk.data.len()
+        )));
+    }
+    let len = chunk.data.len();
+    let check_exact = |expected: usize, what: &str| -> Result<()> {
+        if len != expected {
+            return Err(WdlError::ValidationError(format!(
+                "Chunk '{magic}' has {len} bytes; expected {expected} for {what}"
+            )));
+        }
+        Ok(())
+    };
+    let check_multiple = |unit: usize, what: &str| -> Result<()> {
+        if !len.is_multiple_of(unit) {
+            return Err(WdlError::ValidationError(format!(
+                "Chunk '{magic}' has {len} bytes; expected a multiple of {unit} for {what}"
+            )));
+        }
+        Ok(())
+    };
+    match chunk.magic {
+        MVER_MAGIC => check_exact(4, "MVER version u32")?,
+        MWID_MAGIC => check_multiple(4, "MWID offsets")?,
+        MODF_MAGIC => check_multiple(ModelPlacement::SIZE, "MODF placements")?,
+        MAOF_MAGIC => check_exact(64 * 64 * 4, "MAOF tile offset table")?,
+        MARE_MAGIC => check_exact(HeightMapTile::TOTAL_COUNT * 2, "MARE heightmap")?,
+        MAHO_MAGIC => check_exact(HolesData::MASK_COUNT * 2, "MAHO hole masks")?,
+        MLDD_MAGIC => check_multiple(M2Placement::SIZE, "MLDD placements")?,
+        MLDX_MAGIC | MLMX_MAGIC => check_multiple(M2VisibilityInfo::SIZE, "ML visibility")?,
+        MLMD_MAGIC => check_multiple(M2WmoPlacement::SIZE, "MLMD placements")?,
+        _ => {}
+    }
+    Ok(())
+}
 
 /// Validates a WDL file for various constraints and correctness
 pub fn validate_wdl_file(file: &WdlFile) -> Result<()> {
     // Basic file validation
     file.validate()?;
+
+    // Validate declared chunk sizes and fixed-size chunk payloads
+    for chunk in &file.chunks {
+        validate_chunk_shape(chunk)?;
+    }
 
     // Validate map tile indices
     validate_map_tiles(file)?;
@@ -42,6 +91,20 @@ fn validate_map_tiles(file: &WdlFile) -> Result<()> {
         }
     }
 
+    for (&(x, y), tile) in &file.heightmap_tiles {
+        if tile.outer_values.len() != HeightMapTile::OUTER_COUNT
+            || tile.inner_values.len() != HeightMapTile::INNER_COUNT
+        {
+            return Err(WdlError::ValidationError(format!(
+                "Heightmap tile ({x}, {y}) has {} outer and {} inner values; expected {} and {}",
+                tile.outer_values.len(),
+                tile.inner_values.len(),
+                HeightMapTile::OUTER_COUNT,
+                HeightMapTile::INNER_COUNT
+            )));
+        }
+    }
+
     // Verify that the map_tile_offsets match with the heightmap_tiles
     for y in 0..64 {
         for x in 0..64 {
@@ -67,6 +130,13 @@ fn validate_model_references(file: &WdlFile) -> Result<()> {
 
     // MWID entries are byte offsets into the MWMO string block.
     if let Some(mwmo) = file.chunks.iter().find(|c| c.magic == MWMO_MAGIC) {
+        if file.wmo_indices.len() != file.wmo_filenames.len() {
+            return Err(WdlError::ValidationError(format!(
+                "MWID entry count ({}) does not match MWMO filename count ({})",
+                file.wmo_indices.len(),
+                file.wmo_filenames.len()
+            )));
+        }
         for (i, &offset) in file.wmo_indices.iter().enumerate() {
             if offset as usize >= mwmo.data.len() {
                 return Err(WdlError::ValidationError(format!(

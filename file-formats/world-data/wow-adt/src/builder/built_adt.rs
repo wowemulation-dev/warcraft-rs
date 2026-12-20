@@ -100,6 +100,9 @@ pub struct BuiltAdt {
 
     /// Serialize as a Cataclysm+ split root (no MCIN/MTEX/object chunks).
     split_root: bool,
+
+    /// Whether an MTXF chunk should be emitted (including an empty default).
+    emit_mtxf: bool,
 }
 
 impl BuiltAdt {
@@ -145,6 +148,7 @@ impl BuiltAdt {
             blend_mesh_vertices,
             blend_mesh_indices,
             split_root,
+            emit_mtxf: true,
         }
     }
 
@@ -182,6 +186,7 @@ impl BuiltAdt {
     /// ```
     #[must_use]
     pub fn from_root_adt(root: RootAdt, target_version: Option<AdtVersion>) -> Self {
+        let source_version = root.version;
         let version = target_version.unwrap_or(root.version);
         let split_root = version >= AdtVersion::Cataclysm;
 
@@ -229,11 +234,19 @@ impl BuiltAdt {
 
         // Handle version-specific chunks based on target version
         let flight_bounds = if version >= AdtVersion::TBC {
-            // Use existing flight bounds or create defaults for TBC+
-            root.flight_bounds.or(Some(MfboChunk {
-                max_plane: [0; 9],
-                min_plane: [0; 9],
-            }))
+            if root.flight_bounds.is_some() {
+                root.flight_bounds
+            } else if source_version < AdtVersion::TBC {
+                // Upgrading from pre-TBC: synthesize the required MFBO chunk.
+                Some(MfboChunk {
+                    max_plane: [0; 9],
+                    min_plane: [0; 9],
+                })
+            } else {
+                // Preserve absence for files that already support TBC+ and
+                // legitimately omit MFBO (seen in split Cataclysm roots).
+                None
+            }
         } else {
             None // Remove for pre-TBC
         };
@@ -249,6 +262,11 @@ impl BuiltAdt {
         } else {
             None // Remove for pre-WotLK
         };
+        // Pre-WotLK -> WotLK+ conversions need an MTXF marker for version
+        // detection; same/post-WotLK rebuilds preserve absence when the source
+        // had no MTXF chunk.
+        let emit_mtxf = version >= AdtVersion::WotLK
+            && (texture_flags.is_some() || source_version < AdtVersion::WotLK);
 
         let texture_amplifier = if version >= AdtVersion::Cataclysm {
             root.texture_amplifier
@@ -305,6 +323,7 @@ impl BuiltAdt {
             blend_mesh_vertices,
             blend_mesh_indices,
             split_root,
+            emit_mtxf,
         }
     }
 
@@ -372,6 +391,12 @@ impl BuiltAdt {
     #[must_use]
     pub fn texture_flags(&self) -> Option<&MtxfChunk> {
         self.texture_flags.as_ref()
+    }
+
+    /// Whether MTXF should be serialized for this ADT.
+    #[must_use]
+    pub(crate) fn emit_mtxf(&self) -> bool {
+        self.emit_mtxf
     }
 
     /// Get texture amplifier (if present).

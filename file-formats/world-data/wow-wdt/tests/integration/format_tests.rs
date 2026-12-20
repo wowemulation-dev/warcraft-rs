@@ -418,3 +418,45 @@ fn test_unknown_chunk_roundtrip_and_conversion() {
     let reparsed = reader.read().unwrap();
     assert_eq!(reparsed.unknown_chunks[0].data, b"hello");
 }
+
+#[test]
+fn test_wdt_reader_rejects_truncated_chunk() {
+    let mut data = create_minimal_wdt();
+    data.extend(b"TSET");
+    data.extend(&100u32.to_le_bytes());
+    data.extend(b"short");
+
+    let mut reader = WdtReader::new(Cursor::new(&data), WowVersion::Classic);
+    let err = reader.read().unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds remaining"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_wdt_validate_rejects_invalid_main_shape() {
+    let mut wdt = WdtFile::new(WowVersion::WotLK);
+    wdt.mwmo = Some(wow_wdt::chunks::MwmoChunk::new());
+    wdt.main.entries.pop();
+
+    let warnings = wdt.validate();
+    assert!(
+        warnings.iter().any(|w| w.contains("Invalid MAIN chunk")),
+        "warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn test_wdt_validate_wmo_only_reports_empty_mwmo() {
+    let mut wdt = WdtFile::new(WowVersion::Classic);
+    wdt.mphd.flags |= MphdFlags::WDT_USES_GLOBAL_MAP_OBJ;
+    wdt.mwmo = Some(wow_wdt::chunks::MwmoChunk::new());
+    wdt.modf = Some(wow_wdt::chunks::ModfChunk::new());
+
+    let warnings = wdt.validate();
+    assert!(
+        warnings.iter().any(|w| w.contains("empty MWMO chunk")),
+        "warnings: {warnings:?}"
+    );
+}

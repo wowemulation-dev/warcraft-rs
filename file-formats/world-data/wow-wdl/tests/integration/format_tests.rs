@@ -310,3 +310,38 @@ fn test_validate_rejects_mwid_offset_outside_mwmo() {
         .push(Chunk::new(MWMO_MAGIC, b"World/Test.wmo\0".to_vec()));
     assert!(validate_wdl_file(&file).is_err());
 }
+
+#[test]
+fn test_validate_rejects_malformed_fixed_chunk_sizes() {
+    use wow_wdl::types::{Chunk, MAOF_MAGIC, MVER_MAGIC};
+
+    let mut file = WdlFile::with_version(WdlVersion::Wotlk);
+    // A valid chunk shape passes the structural checks.
+    file.chunks
+        .push(Chunk::new(MVER_MAGIC, 18u32.to_le_bytes().to_vec()));
+    assert!(validate_wdl_file(&file).is_ok());
+
+    let mut bad_mver = WdlFile::with_version(WdlVersion::Wotlk);
+    bad_mver.chunks.push(Chunk::new(MVER_MAGIC, vec![18, 0, 0]));
+    assert!(validate_wdl_file(&bad_mver).is_err());
+
+    let mut bad_maof = WdlFile::with_version(WdlVersion::Wotlk);
+    bad_maof.chunks.push(Chunk::new(MAOF_MAGIC, vec![0; 12]));
+    assert!(validate_wdl_file(&bad_maof).is_err());
+}
+
+#[test]
+fn test_parse_rejects_malformed_mwid_chunk() {
+    // MVER + MWID whose payload is not a whole number of u32 offsets.
+    let mut data = Vec::new();
+    data.extend_from_slice(&MVER_MAGIC);
+    data.extend_from_slice(&4u32.to_le_bytes());
+    data.extend_from_slice(&18u32.to_le_bytes());
+    data.extend_from_slice(&MWID_MAGIC);
+    data.extend_from_slice(&3u32.to_le_bytes());
+    data.extend_from_slice(&[1, 2, 3]);
+
+    let parser = WdlParser::new();
+    let err = parser.parse(&mut Cursor::new(&data)).unwrap_err();
+    assert!(err.to_string().contains("MWID"), "unexpected error: {err}");
+}

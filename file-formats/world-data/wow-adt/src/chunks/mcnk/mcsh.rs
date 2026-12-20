@@ -13,6 +13,7 @@
 //! Reference: <https://wowdev.wiki/ADT/v18#MCSH_sub-chunk>
 
 use binrw::{BinRead, BinWrite};
+use std::io::{Read, Seek, Write};
 
 /// MCSH chunk - Shadow map (64×64 1-bit map, Vanilla+).
 ///
@@ -44,15 +45,49 @@ use binrw::{BinRead, BinWrite};
 /// ```
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCSH_sub-chunk>
-#[derive(Debug, Clone, BinRead, BinWrite)]
-#[brw(little)]
+#[derive(Debug, Clone)]
 pub struct McshChunk {
-    /// Shadow map data (512 bytes = 64 rows * 8 bytes/row)
-    ///
-    /// Each row is 8 bytes (64 bits) representing one row of the 64×64 map.
-    /// Bit ordering: LSB-first within each byte.
-    #[br(count = 512)]
+    /// Shadow map data. Root/tex0 files store 512 bytes (64×64 bits);
+    /// tex1 LOD files store 128 bytes (32×32 bits). The raw byte length is
+    /// preserved verbatim.
     pub shadow_map: Vec<u8>,
+}
+
+impl binrw::meta::ReadEndian for McshChunk {
+    const ENDIAN: binrw::meta::EndianKind = binrw::meta::EndianKind::Endian(binrw::Endian::Little);
+}
+
+impl binrw::meta::WriteEndian for McshChunk {
+    const ENDIAN: binrw::meta::EndianKind = binrw::meta::EndianKind::Endian(binrw::Endian::Little);
+}
+
+impl BinRead for McshChunk {
+    type Args<'a> = ();
+
+    fn read_options<R: Read + Seek>(
+        reader: &mut R,
+        _endian: binrw::Endian,
+        _args: Self::Args<'_>,
+    ) -> binrw::BinResult<Self> {
+        let mut shadow_map = Vec::new();
+        reader
+            .read_to_end(&mut shadow_map)
+            .map_err(binrw::Error::Io)?;
+        Ok(Self { shadow_map })
+    }
+}
+
+impl BinWrite for McshChunk {
+    type Args<'a> = ();
+
+    fn write_options<W: Write + Seek>(
+        &self,
+        writer: &mut W,
+        _endian: binrw::Endian,
+        _args: Self::Args<'_>,
+    ) -> binrw::BinResult<()> {
+        writer.write_all(&self.shadow_map).map_err(binrw::Error::Io)
+    }
 }
 
 impl Default for McshChunk {

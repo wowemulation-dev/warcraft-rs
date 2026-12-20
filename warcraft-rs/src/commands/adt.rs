@@ -426,6 +426,7 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                 if is_split_root || has_split_companions {
                     match AdtSet::load_from_path(file) {
                         Ok(set) => {
+                            let set_version = set.version();
                             if set.texture.is_none() {
                                 let msg = "split root is missing _tex0.adt companion".to_string();
                                 if level == Level::Strict {
@@ -442,20 +443,43 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                                     warnings.push(msg);
                                 }
                             }
+                            // Split roots and object files lack the MTXP marker
+                            // carried by MoP texture files, so Cataclysm is a
+                            // valid component detection for a MoP set.
                             if let Some(tex) = &set.texture
-                                && tex.version != set.root.version
+                                && tex.version != set_version
+                                && tex.version != AdtVersion::Cataclysm
                             {
                                 errors.push(format!(
-                                    "root version {:?} does not match _tex0 version {:?}",
-                                    set.root.version, tex.version
+                                    "set version {:?} does not match _tex0 version {:?}",
+                                    set_version, tex.version
+                                ));
+                            }
+                            if let Some(tex) = &set.texture_lod1
+                                && tex.version != set_version
+                                && tex.version != AdtVersion::Cataclysm
+                            {
+                                errors.push(format!(
+                                    "set version {:?} does not match _tex1 version {:?}",
+                                    set_version, tex.version
                                 ));
                             }
                             if let Some(obj) = &set.object
-                                && obj.version != set.root.version
+                                && obj.version != set_version
+                                && obj.version != AdtVersion::Cataclysm
                             {
                                 errors.push(format!(
-                                    "root version {:?} does not match _obj0 version {:?}",
-                                    set.root.version, obj.version
+                                    "set version {:?} does not match _obj0 version {:?}",
+                                    set_version, obj.version
+                                ));
+                            }
+                            if let Some(obj) = &set.object_lod1
+                                && obj.version != set_version
+                                && obj.version != AdtVersion::Cataclysm
+                            {
+                                errors.push(format!(
+                                    "set version {:?} does not match _obj1 version {:?}",
+                                    set_version, obj.version
                                 ));
                             }
                             match set.merge() {
@@ -463,7 +487,10 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                                     println!(
                                         "Split set: root + {} companion(s)",
                                         usize::from(presence.has_tex0)
+                                            + usize::from(presence.has_tex1)
                                             + usize::from(presence.has_obj0)
+                                            + usize::from(presence.has_obj1)
+                                            + usize::from(presence.has_lod)
                                     );
                                     root_for_checks = merged;
                                 }
@@ -487,9 +514,14 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                         root_for_checks.mcnk_chunks.len()
                     ));
                 }
+                errors.extend(root_for_checks.validate());
             }
-            ParsedAdt::Tex0(_) | ParsedAdt::Tex1(_) => {}
-            ParsedAdt::Obj0(_) | ParsedAdt::Obj1(_) => {}
+            ParsedAdt::Tex0(tex) | ParsedAdt::Tex1(tex) => {
+                errors.extend(tex.validate());
+            }
+            ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => {
+                errors.extend(obj.validate());
+            }
             ParsedAdt::Lod(_) => {}
         }
     }

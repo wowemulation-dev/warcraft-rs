@@ -183,6 +183,9 @@ pub struct ModelPlacement {
 }
 
 impl ModelPlacement {
+    /// Size in bytes.
+    pub const SIZE: usize = 64;
+
     /// Reads a ModelPlacement from a reader
     pub fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
         let mut buf4 = [0u8; 4];
@@ -389,6 +392,9 @@ pub struct M2VisibilityInfo {
 }
 
 impl M2VisibilityInfo {
+    /// Size in bytes.
+    pub const SIZE: usize = 28;
+
     /// Reads an M2VisibilityInfo from a reader
     pub fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
         let bounds = BoundingBox::read(reader)?;

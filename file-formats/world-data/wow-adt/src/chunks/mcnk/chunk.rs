@@ -98,7 +98,7 @@ use super::mcvt::McvtChunk;
 /// - **MoP (5.4.8)**: ✅ Present
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCNK_chunk>
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct McnkChunk {
     /// MCNK header (128 bytes)
     pub header: McnkHeader,
@@ -147,6 +147,9 @@ pub struct McnkChunk {
 
     /// MCBB: Blend batches (MoP+)
     pub blend_batches: Option<McbbChunk>,
+
+    /// Unknown/extra MCNK subchunks preserved verbatim in file order.
+    pub extra_subchunks: Vec<(ChunkId, Vec<u8>)>,
 }
 
 impl McnkChunk {
@@ -198,7 +201,13 @@ impl McnkChunk {
         // Parse subchunks based on header offsets
         // For Cata+ split files or MoP with high_res_holes, offsets may be 0 - fall back to scanning
         let heights = if header.has_height() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_height(), "MCVT")?;
+            let data = read_subchunk(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                header.ofs_height(),
+                "MCVT",
+            )?;
             if !data.is_empty() {
                 Some(McvtChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -216,7 +225,9 @@ impl McnkChunk {
         };
 
         let normals = if header.has_normal() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_normal(), "MCNR")?;
+            let rel = header.ofs_normal();
+            let data =
+                read_known_subchunk(reader, mcnk_start_offset, mcnk_size, rel, &header, "MCNR")?;
             if !data.is_empty() {
                 Some(McnrChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -234,11 +245,17 @@ impl McnkChunk {
         };
 
         let layers = if header.has_layer() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_layer, "MCLY")?;
+            let data = read_subchunk(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                header.ofs_layer,
+                "MCLY",
+            )?;
             if !data.is_empty() {
                 Some(MclyChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
-                None
+                Some(MclyChunk { layers: Vec::new() })
             }
         } else {
             None
@@ -257,10 +274,9 @@ impl McnkChunk {
         let mut refs = None;
         let mut doodad_refs = None;
         let mut wmo_refs = None;
-        if header.has_refs()
+        if header.ofs_refs != 0
             && let Some((id, data)) =
-                read_subchunk_with_id(reader, mcnk_start_offset, header.ofs_refs)?
-            && !data.is_empty()
+                read_subchunk_with_id(reader, mcnk_start_offset, mcnk_size, header.ofs_refs)?
         {
             let mut cursor = std::io::Cursor::new(data);
             match id {
@@ -274,41 +290,41 @@ impl McnkChunk {
         // MCAL and MCSH use size from MCNK header, not from subchunk header
         // Some early Vanilla files have corrupted size values in subchunk headers
         let alpha = if header.has_alpha() {
-            let data = read_subchunk_with_size(
+            let data = read_known_subchunk(
                 reader,
                 mcnk_start_offset,
+                mcnk_size,
                 header.ofs_alpha,
-                header.size_alpha,
+                &header,
                 "MCAL",
             )?;
-            if !data.is_empty() {
-                Some(McalChunk::read_le(&mut std::io::Cursor::new(data))?)
-            } else {
-                None
-            }
+            Some(McalChunk::read_le(&mut std::io::Cursor::new(data))?)
         } else {
             None
         };
 
         let shadow = if header.has_shadow() {
-            let data = read_subchunk_with_size(
+            let data = read_known_subchunk(
                 reader,
                 mcnk_start_offset,
+                mcnk_size,
                 header.ofs_shadow,
-                header.size_shadow,
+                &header,
                 "MCSH",
             )?;
-            if !data.is_empty() {
-                Some(McshChunk::read_le(&mut std::io::Cursor::new(data))?)
-            } else {
-                None
-            }
+            Some(McshChunk::read_le(&mut std::io::Cursor::new(data))?)
         } else {
             None
         };
 
         let vertex_colors = if header.has_vertex_colors() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_mccv, "MCCV")?;
+            let data = read_subchunk(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                header.ofs_mccv,
+                "MCCV",
+            )?;
             if !data.is_empty() {
                 Some(MccvChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -319,7 +335,13 @@ impl McnkChunk {
         };
 
         let vertex_lighting = if header.has_baked_lighting() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_mclv, "MCLV")?;
+            let data = read_subchunk(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                header.ofs_mclv,
+                "MCLV",
+            )?;
             if !data.is_empty() {
                 Some(MclvChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
@@ -330,7 +352,13 @@ impl McnkChunk {
         };
 
         let sound_emitters = if header.has_sound_emitters() {
-            let data = read_subchunk(reader, mcnk_start_offset, header.ofs_snd_emitters, "MCSE")?;
+            let data = read_subchunk(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                header.ofs_snd_emitters,
+                "MCSE",
+            )?;
             if !data.is_empty() {
                 let mut cursor = std::io::Cursor::new(data);
                 let is_legacy = header.n_snd_emitters > 0
@@ -342,39 +370,44 @@ impl McnkChunk {
                     Some(McseChunk::read_le(&mut cursor)?)
                 }
             } else {
-                None
+                Some(McseChunk {
+                    emitters: Vec::new(),
+                    legacy_emitters: Vec::new(),
+                })
+            }
+        } else if header.ofs_snd_emitters != 0 && header.ofs_snd_emitters <= mcnk_size {
+            // Real Cataclysm/MoP roots often carry a zero-length MCSE marker
+            // at the end of the chunk with n_snd_emitters == 0.
+            match read_subchunk_with_id(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                header.ofs_snd_emitters,
+            )? {
+                Some((ChunkId::MCSE, _)) => Some(McseChunk {
+                    emitters: Vec::new(),
+                    legacy_emitters: Vec::new(),
+                }),
+                _ => None,
             }
         } else {
             None
         };
 
-        // MCLQ is a special case: the size is stored in MCNK header (size_liquid),
-        // NOT in the MCLQ chunk header (which always has size=0).
-        let liquid = if header.has_legacy_liquid() {
-            // Seek to MCLQ chunk
-            let mclq_pos = mcnk_start_offset + u64::from(header.ofs_liquid);
-            reader
-                .seek(SeekFrom::Start(mclq_pos))
-                .map_err(|e| binrw::Error::Custom {
-                    pos: mclq_pos,
-                    err: Box::new(format!(
-                        "Failed to seek to MCLQ at offset {}: {}",
-                        header.ofs_liquid, e
-                    )),
-                })?;
-
-            // Read the 8-byte chunk header (magic + size, where size is always 0)
-            let _chunk_header = ChunkHeader::read_le(reader)?;
-
-            // Read the actual data using size_liquid from MCNK header
-            let mut data = vec![0u8; header.size_liquid as usize];
-            reader.read_exact(&mut data)?;
-
-            if !data.is_empty() {
-                // Pass MCNK flags to MCLQ parser for liquid type detection
-                // Note: Small MCLQ chunks (8 bytes) are often corrupted/empty placeholders
-                // We catch parsing errors and treat them as "no liquid"
-                MclqChunk::read_le_args(&mut std::io::Cursor::new(data), header.flags.value).ok() // Silently skip corrupted/placeholder chunks
+        // MCLQ is a special case: its subchunk header size is often zero and
+        // the authoritative size may live in `size_liquid` or the chunk boundary.
+        let liquid = if header.ofs_liquid != 0 {
+            let rel = header.ofs_liquid;
+            let (chunk_header, data) = read_known_subchunk_raw(
+                reader,
+                mcnk_start_offset,
+                mcnk_size,
+                rel,
+                &header,
+                "MCLQ",
+            )?;
+            if chunk_header.id == ChunkId::MCLQ && !data.is_empty() {
+                MclqChunk::read_le_args(&mut std::io::Cursor::new(data), header.flags.value).ok()
             } else {
                 None
             }
@@ -393,12 +426,22 @@ impl McnkChunk {
         };
         let blend_batches = {
             let data = scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, ChunkId::MCBB)?;
-            if !data.is_empty() {
+            if !data.is_empty() && data.len().is_multiple_of(20) {
                 Some(McbbChunk::read_le(&mut std::io::Cursor::new(data))?)
             } else {
+                // Cataclysm/Firelands MCBB payloads are 8-byte records in some
+                // chunks; preserve them as raw extra data instead of dropping.
                 None
             }
         };
+
+        let extra_subchunks = collect_extra_subchunks(
+            reader,
+            mcnk_start_offset,
+            mcnk_size,
+            &header,
+            liquid.is_none(),
+        )?;
 
         Ok(Self {
             header,
@@ -417,6 +460,7 @@ impl McnkChunk {
             liquid,
             doodad_disable,
             blend_batches,
+            extra_subchunks,
         })
     }
 
@@ -481,12 +525,23 @@ impl McnkChunk {
 fn read_subchunk_with_id<R: Read + Seek>(
     reader: &mut R,
     mcnk_start_offset: u64,
+    mcnk_size: u32,
     offset: u32,
 ) -> BinResult<Option<(ChunkId, Vec<u8>)>> {
     if offset == 0 {
         return Ok(None);
     }
+    let chunk_end = mcnk_start_offset + 8 + u64::from(mcnk_size);
     let subchunk_pos = mcnk_start_offset + u64::from(offset);
+    if subchunk_pos + 8 > chunk_end {
+        return Err(binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "Subchunk offset {} is outside MCNK bounds ({} bytes)",
+                offset, mcnk_size
+            )),
+        });
+    }
     reader
         .seek(SeekFrom::Start(subchunk_pos))
         .map_err(|e| binrw::Error::Custom {
@@ -497,6 +552,18 @@ fn read_subchunk_with_id<R: Read + Seek>(
             )),
         })?;
     let subchunk_header = ChunkHeader::read_le(reader)?;
+    let data_end = subchunk_pos + 8 + u64::from(subchunk_header.size);
+    if data_end > chunk_end {
+        return Err(binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "Subchunk '{}' at offset {} exceeds MCNK bounds ({} bytes)",
+                subchunk_header.id.as_str(),
+                offset,
+                mcnk_size
+            )),
+        });
+    }
     let mut data = vec![0u8; subchunk_header.size as usize];
     reader.read_exact(&mut data)?;
     Ok(Some((subchunk_header.id, data)))
@@ -509,6 +576,7 @@ fn read_subchunk_with_id<R: Read + Seek>(
 fn read_subchunk<R: Read + Seek>(
     reader: &mut R,
     mcnk_start_offset: u64,
+    mcnk_size: u32,
     offset: u32,
     name: &str,
 ) -> BinResult<Vec<u8>> {
@@ -516,8 +584,18 @@ fn read_subchunk<R: Read + Seek>(
         return Ok(Vec::new());
     }
 
+    let chunk_end = mcnk_start_offset + 8 + u64::from(mcnk_size);
     // Seek to subchunk (offset is relative to MCNK chunk start)
     let subchunk_pos = mcnk_start_offset + u64::from(offset);
+    if subchunk_pos + 8 > chunk_end {
+        return Err(binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "{} subchunk offset {} is outside MCNK bounds ({} bytes)",
+                name, offset, mcnk_size
+            )),
+        });
+    }
     reader
         .seek(SeekFrom::Start(subchunk_pos))
         .map_err(|e| binrw::Error::Custom {
@@ -536,6 +614,16 @@ fn read_subchunk<R: Read + Seek>(
             name, subchunk_pos, offset, e
         )),
     })?;
+    let data_end = subchunk_pos + 8 + u64::from(subchunk_header.size);
+    if data_end > chunk_end {
+        return Err(binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "{} subchunk at offset {} size {} exceeds MCNK bounds ({} bytes)",
+                name, offset, subchunk_header.size, mcnk_size
+            )),
+        });
+    }
 
     // Read subchunk data
     let mut data = vec![0u8; subchunk_header.size as usize];
@@ -544,27 +632,193 @@ fn read_subchunk<R: Read + Seek>(
     Ok(data)
 }
 
-/// Read a subchunk with a known expected size.
-///
-/// Similar to `read_subchunk`, but uses the provided expected_size instead of reading
-/// the size from the subchunk header. This is useful for chunks like MCAL and MCSH
-/// where the MCNK header provides the correct size, but the subchunk header may
-/// contain garbage values (especially in early Vanilla files).
-///
-/// The function still validates that the subchunk magic matches the expected name.
-fn read_subchunk_with_size<R: Read + Seek>(
+/// Return the next known subchunk boundary relative to the MCNK chunk start.
+fn next_subchunk_boundary(header: &McnkHeader, rel: u32, mcnk_size: u32) -> Option<u32> {
+    let end = mcnk_size.checked_add(8)?;
+    let offsets = [
+        header.ofs_height(),
+        header.ofs_normal(),
+        header.ofs_layer,
+        header.ofs_refs,
+        header.ofs_alpha,
+        header.ofs_shadow,
+        header.ofs_mccv,
+        header.ofs_mclv,
+        header.ofs_snd_emitters,
+        header.ofs_liquid,
+    ];
+    offsets
+        .into_iter()
+        .filter(|&offset| offset > rel && offset <= end)
+        .chain(std::iter::once(end))
+        .min()
+}
+
+/// Known MCNK subchunk IDs handled by the typed parser.
+fn is_known_mcnk_subchunk(id: ChunkId) -> bool {
+    matches!(
+        id,
+        ChunkId::MCVT
+            | ChunkId::MCNR
+            | ChunkId::MCLY
+            | ChunkId::MCAL
+            | ChunkId::MCSH
+            | ChunkId::MCRF
+            | ChunkId::MCRD
+            | ChunkId::MCRW
+            | ChunkId::MCLQ
+            | ChunkId::MCCV
+            | ChunkId::MCLV
+            | ChunkId::MCSE
+            | ChunkId::MCMT
+            | ChunkId::MCDD
+            | ChunkId::MCBB
+    )
+}
+
+/// Scan the MCNK subchunk stream and preserve unrecognized subchunks (for
+/// example Cataclysm Firelands MCBI/MCBV) verbatim for round-tripping.
+fn collect_extra_subchunks<R: Read + Seek>(
     reader: &mut R,
     mcnk_start_offset: u64,
-    offset: u32,
-    expected_size: u32,
-    name: &str,
-) -> BinResult<Vec<u8>> {
-    if offset == 0 || expected_size == 0 {
-        return Ok(Vec::new());
+    mcnk_size: u32,
+    header: &McnkHeader,
+    preserve_mclq: bool,
+) -> BinResult<Vec<(ChunkId, Vec<u8>)>> {
+    let mut extra = Vec::new();
+    let start = mcnk_start_offset + 8 + 128;
+    let end = mcnk_start_offset + 8 + u64::from(mcnk_size);
+    let mut pos = start;
+    let mut steps = 0usize;
+    while pos + 8 <= end && steps < 4096 {
+        steps += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(binrw::Error::Io)?;
+        let chunk_header = match ChunkHeader::read_le(reader) {
+            Ok(h) => h,
+            Err(_) => break,
+        };
+        let rel = (pos - mcnk_start_offset) as u32;
+        let Some(data_size) = subchunk_payload_size(header, &chunk_header, rel, mcnk_size) else {
+            break;
+        };
+        let data_start = pos + 8;
+        if data_start + data_size as u64 > end {
+            break;
+        }
+        let offset_matches = match chunk_header.id {
+            ChunkId::MCVT => header.ofs_height() == rel,
+            ChunkId::MCNR => header.ofs_normal() == rel,
+            ChunkId::MCLY => header.ofs_layer == rel,
+            ChunkId::MCAL => header.ofs_alpha == rel,
+            ChunkId::MCSH => header.ofs_shadow == rel,
+            ChunkId::MCRF | ChunkId::MCRD | ChunkId::MCRW => header.ofs_refs == rel,
+            ChunkId::MCCV => header.ofs_mccv == rel,
+            ChunkId::MCLV => header.ofs_mclv == rel,
+            ChunkId::MCSE => header.ofs_snd_emitters == rel,
+            ChunkId::MCLQ => header.ofs_liquid == rel,
+            _ => false,
+        };
+        let preserve_raw = !is_known_mcnk_subchunk(chunk_header.id)
+            || (chunk_header.id == ChunkId::MCBB
+                && (data_size == 0 || !data_size.is_multiple_of(20)))
+            || (chunk_header.id == ChunkId::MCLQ && offset_matches && preserve_mclq);
+        if preserve_raw {
+            let mut data = vec![0u8; data_size];
+            reader.read_exact(&mut data).map_err(binrw::Error::Io)?;
+            extra.push((chunk_header.id, data));
+        }
+        pos = data_start + data_size as u64;
     }
+    Ok(extra)
+}
 
-    // Seek to subchunk (offset is relative to MCNK chunk start)
+/// Compute the actual payload size for an MCNK subchunk from its header size
+/// and the MCNK header offsets.
+///
+/// Most subchunks trust their own chunk size. Known exceptions in client data:
+/// - MCAL/MCSH: subchunk sizes can be zero or corrupted while MCNK offsets
+///   bound the real payload.
+/// - MCNR: some files store a 435-byte chunk followed by 13 bytes of padding.
+/// - MCLQ: the subchunk size is often zero; `size_liquid` or the boundary wins.
+fn subchunk_payload_size(
+    header: &McnkHeader,
+    chunk_header: &ChunkHeader,
+    rel: u32,
+    mcnk_size: u32,
+) -> Option<usize> {
+    let end = mcnk_size.checked_add(8)?;
+    if rel.checked_add(8)? > end {
+        return None;
+    }
+    let remaining = (end - rel - 8) as usize;
+    let header_size = chunk_header.size as usize;
+    let boundary_payload = next_subchunk_boundary(header, rel, mcnk_size)
+        .and_then(|next| next.checked_sub(rel + 8))
+        .map(|size| size as usize)
+        .unwrap_or(remaining);
+    let size = match chunk_header.id {
+        // MCAL/MCSH subchunk sizes are unreliable in several client builds
+        // (zero, too small, or larger than the actual slice); the MCNK header
+        // offsets reliably bound their payloads.
+        ChunkId::MCAL | ChunkId::MCSH => boundary_payload,
+        ChunkId::MCNR => {
+            let candidate = header_size + usize::from(header_size == 435) * 13;
+            if boundary_payload < candidate && boundary_payload >= header_size {
+                boundary_payload
+            } else {
+                candidate
+            }
+        }
+        ChunkId::MCLQ => {
+            if header_size > 0 && header_size <= remaining {
+                header_size
+            } else if header.size_liquid >= 8 {
+                let payload = (header.size_liquid - 8) as usize;
+                if payload <= remaining {
+                    payload
+                } else {
+                    boundary_payload
+                }
+            } else {
+                boundary_payload
+            }
+        }
+        _ => header_size,
+    };
+    (size <= remaining).then_some(size)
+}
+
+/// Read a known MCNK subchunk using `subchunk_payload_size`.
+fn read_known_subchunk_raw<R: Read + Seek>(
+    reader: &mut R,
+    mcnk_start_offset: u64,
+    mcnk_size: u32,
+    offset: u32,
+    header: &McnkHeader,
+    name: &str,
+) -> BinResult<(ChunkHeader, Vec<u8>)> {
+    if offset == 0 {
+        return Ok((
+            ChunkHeader {
+                id: ChunkId::from_str(name).unwrap_or(ChunkId::MCNK),
+                size: 0,
+            },
+            Vec::new(),
+        ));
+    }
+    let chunk_end = mcnk_start_offset + 8 + u64::from(mcnk_size);
     let subchunk_pos = mcnk_start_offset + u64::from(offset);
+    if subchunk_pos + 8 > chunk_end {
+        return Err(binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "{} subchunk offset {} is outside MCNK bounds ({} bytes)",
+                name, offset, mcnk_size
+            )),
+        });
+    }
     reader
         .seek(SeekFrom::Start(subchunk_pos))
         .map_err(|e| binrw::Error::Custom {
@@ -574,44 +828,46 @@ fn read_subchunk_with_size<R: Read + Seek>(
                 name, offset, e
             )),
         })?;
-
-    // Read subchunk header (magic + size) but only validate magic
-    let subchunk_header = ChunkHeader::read_le(reader).map_err(|e| binrw::Error::Custom {
+    let chunk_header = ChunkHeader::read_le(reader).map_err(|e| binrw::Error::Custom {
         pos: subchunk_pos,
         err: Box::new(format!(
             "Failed to read {} subchunk header at file offset {} (MCNK+{}): {:?}",
             name, subchunk_pos, offset, e
         )),
     })?;
-
-    // Validate magic matches expected chunk name
-    // ChunkId::as_str() returns the normalized name (e.g., "MCAL"), not the reversed form
-    if subchunk_header.id.as_str() != name {
+    if chunk_header.id.as_str() != name {
         log::warn!(
             "{} subchunk at 0x{:x} has unexpected magic '{}' (expected '{}')",
             name,
             subchunk_pos,
-            subchunk_header.id.as_str(),
+            chunk_header.id.as_str(),
             name
         );
     }
-
-    // Use provided size (from MCNK header) instead of subchunk header size
-    // Log a warning if they differ significantly
-    if subchunk_header.size != expected_size && subchunk_header.size < 0x100000 {
-        log::debug!(
-            "{} subchunk size mismatch: header says 0x{:x}, MCNK header says 0x{:x}",
-            name,
-            subchunk_header.size,
-            expected_size
-        );
-    }
-
-    // Read subchunk data using the expected size
-    let mut data = vec![0u8; expected_size as usize];
+    let Some(data_size) = subchunk_payload_size(header, &chunk_header, offset, mcnk_size) else {
+        return Err(binrw::Error::Custom {
+            pos: subchunk_pos,
+            err: Box::new(format!(
+                "{} subchunk at offset {} has invalid bounds (MCNK size {})",
+                name, offset, mcnk_size
+            )),
+        });
+    };
+    let mut data = vec![0u8; data_size];
     reader.read_exact(&mut data)?;
+    Ok((chunk_header, data))
+}
 
-    Ok(data)
+/// Read a known MCNK subchunk payload using `subchunk_payload_size`.
+fn read_known_subchunk<R: Read + Seek>(
+    reader: &mut R,
+    mcnk_start_offset: u64,
+    mcnk_size: u32,
+    offset: u32,
+    header: &McnkHeader,
+    name: &str,
+) -> BinResult<Vec<u8>> {
+    Ok(read_known_subchunk_raw(reader, mcnk_start_offset, mcnk_size, offset, header, name)?.1)
 }
 
 /// Scan for a subchunk by chunk ID (used for MoP 5.3+ when offsets aren't in header).
@@ -645,6 +901,17 @@ fn scan_for_subchunk<R: Read + Seek>(
         };
 
         if subchunk_header.id == target_id {
+            let data_end = pos + 8 + u64::from(subchunk_header.size);
+            if data_end > scan_end {
+                return Err(binrw::Error::Custom {
+                    pos,
+                    err: Box::new(format!(
+                        "Subchunk '{}' at offset {} exceeds MCNK bounds",
+                        target_id.as_str(),
+                        pos
+                    )),
+                });
+            }
             let mut data = vec![0u8; subchunk_header.size as usize];
             reader.read_exact(&mut data)?;
             return Ok(data);

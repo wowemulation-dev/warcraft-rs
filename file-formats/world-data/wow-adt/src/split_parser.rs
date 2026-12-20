@@ -378,6 +378,16 @@ fn parse_mcnk_texture_chunks<R: Read + Seek>(
             };
 
             current_pos += 8; // Move past header
+            if current_pos + u64::from(subchunk_header.size) > mcnk_end {
+                return Err(crate::error::AdtError::ChunkParseError {
+                    chunk: ChunkId::MCNK,
+                    offset: current_pos,
+                    details: format!(
+                        "subchunk '{}' extends past MCNK boundary",
+                        subchunk_header.id.as_str()
+                    ),
+                });
+            }
 
             // Parse subchunk based on ID
             match subchunk_header.id {
@@ -486,6 +496,16 @@ fn parse_mcnk_object_chunks<R: Read + Seek>(
             };
 
             current_pos += 8; // Move past header
+            if current_pos + u64::from(subchunk_header.size) > mcnk_end {
+                return Err(crate::error::AdtError::ChunkParseError {
+                    chunk: ChunkId::MCNK,
+                    offset: current_pos,
+                    details: format!(
+                        "subchunk '{}' extends past MCNK boundary",
+                        subchunk_header.id.as_str()
+                    ),
+                });
+            }
 
             // Parse subchunk based on ID
             match subchunk_header.id {

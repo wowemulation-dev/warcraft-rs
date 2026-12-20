@@ -166,6 +166,9 @@ pub struct MclqChunk {
 
     /// Liquid type determined from MCNK flags
     pub liquid_type: LiquidType,
+
+    /// Trailing flow/extra data after the fixed tile flags, preserved verbatim.
+    pub extra: Vec<u8>,
 }
 
 impl MclqChunk {
@@ -269,8 +272,9 @@ impl BinRead for MclqChunk {
         let mut tile_flags = [0u8; 64];
         reader.read_exact(&mut tile_flags)?;
 
-        // Note: Remaining data (flow vectors, etc.) is ignored
-        // Most MCLQ chunks are exactly 720 bytes, but some have extra data
+        // Preserve any trailing flow vectors / extra bytes verbatim.
+        let mut extra = Vec::new();
+        reader.read_to_end(&mut extra)?;
 
         Ok(Self {
             min_height,
@@ -278,6 +282,7 @@ impl BinRead for MclqChunk {
             vertices,
             tile_flags,
             liquid_type,
+            extra,
         })
     }
 }
@@ -302,6 +307,8 @@ impl BinWrite for MclqChunk {
 
         // Write tile flags
         writer.write_all(&self.tile_flags)?;
+        // Write trailing extra bytes untouched
+        writer.write_all(&self.extra)?;
 
         Ok(())
     }
@@ -315,6 +322,7 @@ impl Default for MclqChunk {
             vertices: Vec::new(),
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
+            extra: Vec::new(),
         }
     }
 }
@@ -363,6 +371,7 @@ mod tests {
             vertices: Vec::new(),
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
+            extra: Vec::new(),
         };
 
         assert_eq!(chunk.base_height(), 20.0);
@@ -376,6 +385,7 @@ mod tests {
             vertices: Vec::new(),
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
+            extra: Vec::new(),
         };
         assert!(valid.has_valid_heights());
 
@@ -385,6 +395,7 @@ mod tests {
             vertices: Vec::new(),
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
+            extra: Vec::new(),
         };
         assert!(!invalid_nan.has_valid_heights());
 
@@ -394,6 +405,7 @@ mod tests {
             vertices: Vec::new(),
             tile_flags: [0; 64],
             liquid_type: LiquidType::Water,
+            extra: Vec::new(),
         };
         assert!(!invalid_range.has_valid_heights());
     }

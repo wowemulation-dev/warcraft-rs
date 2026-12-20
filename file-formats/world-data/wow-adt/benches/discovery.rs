@@ -87,6 +87,7 @@ fn create_multi_mcnk_adt(num_chunks: usize, version: AdtVersion) -> Vec<u8> {
             liquid: None,
             doodad_disable: None,
             blend_batches: None,
+            extra_subchunks: Vec::new(),
         };
 
         builder = builder.add_mcnk_chunk(chunk);

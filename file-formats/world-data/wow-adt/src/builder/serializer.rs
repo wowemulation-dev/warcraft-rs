@@ -20,7 +20,7 @@ use crate::chunks::{
     MverChunk, MwidChunk, MwmoChunk,
 };
 use crate::error::{AdtError, Result};
-use crate::{AdtVersion, BuiltAdt, ChunkId};
+use crate::{BuiltAdt, ChunkId};
 
 /// Serialize BuiltAdt to a writer with automatic offset calculation.
 ///
@@ -131,13 +131,13 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
         write_mh2o_chunk(writer, mh2o)?;
     }
 
-    // 13. Write MTXF chunk (WotLK+)
-    // Always write for WotLK+ to enable proper version detection
-    // MTXF is a root-level chunk, unlike MCCV which is a subchunk
+    // 13. Write MTXF chunk (WotLK+), preserving absence on same-version
+    // rebuilds where the source did not contain an MTXF chunk.
     if matches!(
         adt.version(),
         crate::AdtVersion::WotLK | crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
-    ) {
+    ) && adt.emit_mtxf()
+    {
         chunk_positions.mtxf = Some(writer.stream_position()?);
         let mtxf = adt.texture_flags().cloned().unwrap_or_else(|| {
             // Generate empty MTXF with zeros for all textures
@@ -485,7 +485,7 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
 fn write_mcnk_chunk<W: Write + Seek>(
     writer: &mut W,
     mcnk: &McnkChunk,
-    version: crate::AdtVersion,
+    _version: crate::AdtVersion,
     split_root: bool,
 ) -> Result<()> {
     let mcnk_start = writer.stream_position()?;
@@ -547,11 +547,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
         // Update last 4 bytes of multipurpose_field with ofs_normal
         header.multipurpose_field[4..8].copy_from_slice(&offset.to_le_bytes());
         // Write manually due to Vec serialization issues
-        let mcnr_padding: &[u8] = if version >= AdtVersion::Cataclysm {
-            &mcnr.padding
-        } else {
-            &[]
-        };
+        let mcnr_padding: &[u8] = &mcnr.padding;
         writer.write_all(&ChunkId::MCNR.0)?;
         let data_size = (mcnr.normals.len() * 3 + mcnr_padding.len()) as u32;
         writer.write_all(&data_size.to_le_bytes())?;
@@ -575,13 +571,14 @@ fn write_mcnk_chunk<W: Write + Seek>(
             write_chunk(writer, ChunkId::MCRF, mcrf)?;
         }
 
-        // Write MCAL (alpha maps) if present
+        // Write MCAL (alpha maps) if present. size_alpha includes the 8-byte
+        // MCAL chunk header in real files.
         if let Some(mcal) = &mcnk.alpha {
             header.ofs_alpha = (writer.stream_position()? - mcnk_start) as u32;
             let alpha_start = writer.stream_position()?;
             write_chunk(writer, ChunkId::MCAL, mcal)?;
             let alpha_end = writer.stream_position()?;
-            header.size_alpha = (alpha_end - alpha_start - 8) as u32;
+            header.size_alpha = (alpha_end - alpha_start) as u32;
         }
 
         // Write MCSH (shadow map) if present
@@ -595,13 +592,21 @@ fn write_mcnk_chunk<W: Write + Seek>(
         }
     }
 
-    // Write MCLQ (liquid) if present
+    // Write MCLQ (liquid) if present. Old files store size_liquid including
+    // the 8-byte MCLQ chunk header.
     if let Some(mclq) = &mcnk.liquid {
         header.ofs_liquid = (writer.stream_position()? - mcnk_start) as u32;
         let liquid_start = writer.stream_position()?;
-        write_chunk(writer, ChunkId::MCLQ, mclq)?;
+        // MCLQ subchunk header size is historically 0; emit magic + zero size
+        // and rely on MCNK size_liquid.
+        writer.write_all(&ChunkId::MCLQ.0)?;
+        writer.write_all(&0u32.to_le_bytes())?;
+        mclq.write_options(writer, binrw::Endian::Little, ())
+            .map_err(|e| {
+                crate::error::AdtError::BinrwError(format!("Failed to serialize MCLQ: {e}"))
+            })?;
         let liquid_end = writer.stream_position()?;
-        header.size_liquid = (liquid_end - liquid_start - 8) as u32;
+        header.size_liquid = (liquid_end - liquid_start) as u32;
     }
 
     // Write MCCV (vertex colors) if present
@@ -666,6 +671,22 @@ fn write_mcnk_chunk<W: Write + Seek>(
     if let Some(mcbb) = &mcnk.blend_batches {
         // MCBB has no dedicated header offset field (parsed via chunk discovery)
         write_chunk(writer, ChunkId::MCBB, mcbb)?;
+    }
+
+    // Write preserved unknown subchunks verbatim.
+    for (id, data) in &mcnk.extra_subchunks {
+        if *id == ChunkId::MCLQ {
+            header.ofs_liquid = (writer.stream_position()? - mcnk_start) as u32;
+            header.size_liquid = (8 + data.len()) as u32;
+            // Legacy MCLQ chunk header size is historically zero.
+            writer.write_all(&id.0)?;
+            writer.write_all(&0u32.to_le_bytes())?;
+            writer.write_all(data)?;
+            continue;
+        }
+        writer.write_all(&id.0)?;
+        writer.write_all(&(data.len() as u32).to_le_bytes())?;
+        writer.write_all(data)?;
     }
 
     // Calculate total MCNK size
@@ -772,11 +793,12 @@ fn calculate_mhdr_flags(positions: &ChunkPositions) -> u32 {
 fn calculate_mcin_entries(positions: &ChunkPositions) -> McinChunk {
     let mut entries = Vec::with_capacity(256);
 
-    // Add actual MCNK entries
+    // Add actual MCNK entries. Real files store the full MCNK chunk span
+    // (8-byte chunk header plus payload) in the MCIN size field.
     for &(offset, size) in &positions.mcnk_entries {
         entries.push(McinEntry {
             offset: offset as u32,
-            size,
+            size: size + 8,
             flags: 0,
             async_id: 0,
         });
@@ -874,9 +896,14 @@ fn write_mh2o_chunk<W: Write + Seek>(writer: &mut W, mh2o: &Mh2oChunk) -> Result
 
             for (idx, inst) in instances_with_offsets.iter_mut().enumerate() {
                 // Write exists bitmap if present
-                if let Some(_bitmap) = entry.exists_bitmaps.get(idx).and_then(|b| b.as_ref()) {
+                if entry
+                    .exists_bitmaps
+                    .get(idx)
+                    .and_then(|b| b.as_ref())
+                    .is_some()
+                {
                     inst.offset_exists_bitmap = vertex_data_offset as u32;
-                    vertex_data_offset += 8; // u64 bitmap = 8 bytes
+                    vertex_data_offset += inst.bitmap_size() as u64;
                 } else {
                     inst.offset_exists_bitmap = 0;
                 }
@@ -903,7 +930,9 @@ fn write_mh2o_chunk<W: Write + Seek>(writer: &mut W, mh2o: &Mh2oChunk) -> Result
             for idx in 0..entry.instances.len() {
                 // Write exists bitmap if present
                 if let Some(bitmap) = entry.exists_bitmaps.get(idx).and_then(|b| b.as_ref()) {
-                    writer.write_all(&bitmap.to_le_bytes())?;
+                    let bytes = bitmap.to_le_bytes();
+                    let byte_count = entry.instances[idx].bitmap_size().min(bytes.len());
+                    writer.write_all(&bytes[..byte_count])?;
                     current_pos = writer.stream_position()?;
                 }
 
@@ -1122,6 +1151,7 @@ mod tests {
             liquid: None,
             doodad_disable: None,
             blend_batches: None,
+            extra_subchunks: Vec::new(),
         }
     }
 

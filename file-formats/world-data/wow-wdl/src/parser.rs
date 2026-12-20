@@ -160,6 +160,8 @@ impl WdlParser {
                 Err(e) => return Err(WdlError::Io(e)),
             };
 
+            crate::validation::validate_chunk_shape(&chunk)?;
+
             // Check for specific chunks
             match chunk.magic {
                 MVER_MAGIC => {
@@ -372,31 +374,38 @@ impl WdlParser {
             .map_err(WdlError::Io)?;
         chunks.push(Chunk::new(MVER_MAGIC, mver_data));
 
-        // Write WMO chunks if supported
-        if file.version.has_wmo_chunks() && !file.wmo_filenames.is_empty() {
-            // Write MWMO chunk (WMO filenames)
-            let mut mwmo_data = Vec::new();
-            for name in &file.wmo_filenames {
-                mwmo_data.extend_from_slice(name.as_bytes());
-                mwmo_data.push(0); // Null terminator
+        // Write WMO chunks if supported. Preserve source chunk presence even
+        // when the chunk payload is empty (common in Cataclysm+ WDL files).
+        let source_has_chunk = |magic: [u8; 4]| {
+            !file.chunks.is_empty() && file.chunks.iter().any(|chunk| chunk.magic == magic)
+        };
+        if file.version.has_wmo_chunks() {
+            if source_has_chunk(MWMO_MAGIC) || !file.wmo_filenames.is_empty() {
+                let mut mwmo_data = Vec::new();
+                for name in &file.wmo_filenames {
+                    mwmo_data.extend_from_slice(name.as_bytes());
+                    mwmo_data.push(0); // Null terminator
+                }
+                chunks.push(Chunk::new(MWMO_MAGIC, mwmo_data));
             }
-            chunks.push(Chunk::new(MWMO_MAGIC, mwmo_data));
 
-            // Write MWID chunk (WMO indices)
-            let mut mwid_data = Vec::new();
-            for &idx in &file.wmo_indices {
-                mwid_data
-                    .write_all(&idx.to_le_bytes())
-                    .map_err(WdlError::Io)?;
+            if source_has_chunk(MWID_MAGIC) || !file.wmo_indices.is_empty() {
+                let mut mwid_data = Vec::new();
+                for &idx in &file.wmo_indices {
+                    mwid_data
+                        .write_all(&idx.to_le_bytes())
+                        .map_err(WdlError::Io)?;
+                }
+                chunks.push(Chunk::new(MWID_MAGIC, mwid_data));
             }
-            chunks.push(Chunk::new(MWID_MAGIC, mwid_data));
 
-            // Write MODF chunk (WMO placements)
-            let mut modf_data = Vec::new();
-            for placement in &file.wmo_placements {
-                placement.write(&mut modf_data).map_err(WdlError::Io)?;
+            if source_has_chunk(MODF_MAGIC) || !file.wmo_placements.is_empty() {
+                let mut modf_data = Vec::new();
+                for placement in &file.wmo_placements {
+                    placement.write(&mut modf_data).map_err(WdlError::Io)?;
+                }
+                chunks.push(Chunk::new(MODF_MAGIC, modf_data));
             }
-            chunks.push(Chunk::new(MODF_MAGIC, modf_data));
         }
 
         // Write Legion+ chunks if supported

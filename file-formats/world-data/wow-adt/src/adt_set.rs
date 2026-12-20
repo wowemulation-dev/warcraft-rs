@@ -36,7 +36,7 @@ use crate::api::{LodAdt, Obj0Adt, RootAdt, Tex0Adt};
 use crate::error::Result;
 use crate::merger::merge_split_files;
 use crate::split_set::SplitFileSet;
-use crate::{ParsedAdt, parse_adt};
+use crate::{BuiltAdt, ParsedAdt, parse_adt};
 
 /// Complete set of parsed ADT split files.
 ///
@@ -68,14 +68,37 @@ pub struct AdtSet {
     /// Root ADT with terrain geometry
     pub root: RootAdt,
 
-    /// Texture file (optional but expected for Cataclysm+)
+    /// Primary texture file `_tex0.adt` (optional but expected for Cataclysm+)
     pub texture: Option<Tex0Adt>,
 
-    /// Object file (optional but expected for Cataclysm+)
+    /// Secondary/LOD1 texture file `_tex1.adt` (optional, Cataclysm+)
+    pub texture_lod1: Option<Tex0Adt>,
+
+    /// Primary object file `_obj0.adt` (optional but expected for Cataclysm+)
     pub object: Option<Obj0Adt>,
+
+    /// Secondary/LOD1 object file `_obj1.adt` (optional, MoP+)
+    pub object_lod1: Option<Obj0Adt>,
 
     /// LOD file (optional, Legion+ only)
     pub lod: Option<LodAdt>,
+}
+
+/// Serialized bytes for all components loaded in an [`AdtSet`].
+#[derive(Debug, Clone)]
+pub struct AdtSetFiles {
+    /// Root terrain ADT bytes.
+    pub root: Vec<u8>,
+    /// `_tex0.adt` bytes, if loaded.
+    pub texture: Option<Vec<u8>>,
+    /// `_tex1.adt` bytes, if loaded.
+    pub texture_lod1: Option<Vec<u8>>,
+    /// `_obj0.adt` bytes, if loaded.
+    pub object: Option<Vec<u8>>,
+    /// `_obj1.adt` bytes, if loaded.
+    pub object_lod1: Option<Vec<u8>>,
+    /// `_lod.adt` bytes, if loaded.
+    pub lod: Option<Vec<u8>>,
 }
 
 impl AdtSet {
@@ -146,7 +169,18 @@ impl AdtSet {
             let tex_data = fs::read(tex_path)?;
             let mut cursor = Cursor::new(tex_data);
             match parse_adt(&mut cursor)? {
-                ParsedAdt::Tex0(t) => Some(t),
+                ParsedAdt::Tex0(t) | ParsedAdt::Tex1(t) => Some(t),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let texture_lod1 = if let Some(tex_path) = file_set.tex1.as_ref().filter(|p| p.exists()) {
+            let tex_data = fs::read(tex_path)?;
+            let mut cursor = Cursor::new(tex_data);
+            match parse_adt(&mut cursor)? {
+                ParsedAdt::Tex0(t) | ParsedAdt::Tex1(t) => Some(t),
                 _ => None,
             }
         } else {
@@ -158,7 +192,18 @@ impl AdtSet {
             let obj_data = fs::read(obj_path)?;
             let mut cursor = Cursor::new(obj_data);
             match parse_adt(&mut cursor)? {
-                ParsedAdt::Obj0(o) => Some(o),
+                ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => Some(o),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let object_lod1 = if let Some(obj_path) = file_set.obj1.as_ref().filter(|p| p.exists()) {
+            let obj_data = fs::read(obj_path)?;
+            let mut cursor = Cursor::new(obj_data);
+            match parse_adt(&mut cursor)? {
+                ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => Some(o),
                 _ => None,
             }
         } else {
@@ -180,7 +225,9 @@ impl AdtSet {
         Ok(AdtSet {
             root,
             texture,
+            texture_lod1,
             object,
+            object_lod1,
             lod,
         })
     }
@@ -218,6 +265,34 @@ impl AdtSet {
     /// ```
     pub fn merge(self) -> Result<RootAdt> {
         merge_split_files(self.root, self.texture, self.object)
+    }
+
+    /// Serialize every loaded component of this split set without dropping
+    /// secondary `_tex1.adt` / `_obj1.adt` companions or `_lod.adt` data.
+    pub fn to_files(&self) -> Result<AdtSetFiles> {
+        let version = self.version();
+        let root = BuiltAdt::from_root_adt(self.root.clone(), Some(version)).to_bytes()?;
+        let texture = self.texture.as_ref().map(Tex0Adt::to_bytes).transpose()?;
+        let texture_lod1 = self
+            .texture_lod1
+            .as_ref()
+            .map(Tex0Adt::to_bytes)
+            .transpose()?;
+        let object = self.object.as_ref().map(Obj0Adt::to_bytes).transpose()?;
+        let object_lod1 = self
+            .object_lod1
+            .as_ref()
+            .map(Obj0Adt::to_bytes)
+            .transpose()?;
+        let lod = self.lod.as_ref().map(LodAdt::to_bytes).transpose()?;
+        Ok(AdtSetFiles {
+            root,
+            texture,
+            texture_lod1,
+            object,
+            object_lod1,
+            lod,
+        })
     }
 
     /// Check if this represents a complete Cataclysm+ split file set.
@@ -266,7 +341,23 @@ impl AdtSet {
     /// # }
     /// ```
     pub fn version(&self) -> crate::version::AdtVersion {
-        self.root.version
+        let mut version = self.root.version;
+        if let Some(tex) = &self.texture {
+            version = version.max(tex.version);
+        }
+        if let Some(tex) = &self.texture_lod1 {
+            version = version.max(tex.version);
+        }
+        if let Some(obj) = &self.object {
+            version = version.max(obj.version);
+        }
+        if let Some(obj) = &self.object_lod1 {
+            version = version.max(obj.version);
+        }
+        if let Some(lod) = &self.lod {
+            version = version.max(lod.version);
+        }
+        version
     }
 }
 
@@ -277,8 +368,7 @@ mod tests {
     use crate::version::AdtVersion;
 
     fn create_test_mcnk() -> McnkChunk {
-        // Use unsafe zeroed for simplicity in tests
-        unsafe { std::mem::zeroed() }
+        McnkChunk::default()
     }
 
     fn create_test_root() -> RootAdt {
@@ -334,7 +424,9 @@ mod tests {
         let adt_set = AdtSet {
             root: create_test_root(),
             texture: Some(create_test_tex()),
+            texture_lod1: None,
             object: Some(create_test_obj()),
+            object_lod1: None,
             lod: None,
         };
 
@@ -347,7 +439,9 @@ mod tests {
         let adt_set = AdtSet {
             root: create_test_root(),
             texture: Some(create_test_tex()),
+            texture_lod1: None,
             object: None,
+            object_lod1: None,
             lod: None,
         };
 
@@ -359,7 +453,9 @@ mod tests {
         let adt_set = AdtSet {
             root: create_test_root(),
             texture: Some(create_test_tex()),
+            texture_lod1: None,
             object: Some(create_test_obj()),
+            object_lod1: None,
             lod: None,
         };
 
@@ -376,7 +472,9 @@ mod tests {
         let adt_set = AdtSet {
             root: create_test_root(),
             texture: None,
+            texture_lod1: None,
             object: None,
+            object_lod1: None,
             lod: None,
         };
 

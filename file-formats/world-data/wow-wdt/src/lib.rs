@@ -44,7 +44,7 @@ pub mod version;
 use crate::chunks::{Chunk, MaidChunk, MainChunk, ModfChunk, MphdChunk, MverChunk, MwmoChunk};
 use crate::error::{Error, Result};
 use crate::version::{VersionConfig, WowVersion};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 /// An unrecognized chunk preserved verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,10 +155,34 @@ impl WdtFile {
                 .validate_mphd_flags(self.mphd.flags.bits()),
         );
 
+        // MAIN table shape validation.
+        if self.main.entries.len() != chunks::WDT_MAP_SIZE
+            || self
+                .main
+                .entries
+                .iter()
+                .any(|row| row.len() != chunks::WDT_MAP_SIZE)
+        {
+            warnings.push(format!(
+                "Invalid MAIN chunk: expected {}x{} tile table, found {} row(s)",
+                chunks::WDT_MAP_SIZE,
+                chunks::WDT_MAP_SIZE,
+                self.main.entries.len()
+            ));
+        }
+
+        if let Some(maid) = &self.maid
+            && maid.section_count() == 0
+        {
+            warnings.push("Invalid MAID chunk: no FileDataID sections".to_string());
+        }
+
         // Structure validation
         if self.is_wmo_only() {
             if self.mwmo.is_none() {
                 warnings.push("WMO-only map missing MWMO chunk".to_string());
+            } else if self.mwmo.as_ref().is_some_and(|mwmo| mwmo.is_empty()) {
+                warnings.push("WMO-only map has empty MWMO chunk".to_string());
             }
             if self.modf.is_none() {
                 warnings.push("WMO-only map missing MODF chunk".to_string());
@@ -239,10 +263,25 @@ impl<R: Read + Seek> WdtReader<R> {
         let mut has_mphd = false;
         let mut has_main = false;
 
+        let stream_start = self.reader.stream_position()?;
+        let file_end = self.reader.seek(SeekFrom::End(0))?;
+        self.reader.seek(SeekFrom::Start(stream_start))?;
+
         // Read chunks until EOF
         loop {
             match self.read_chunk_header() {
                 Ok((magic, size)) => {
+                    let payload_pos = self.reader.stream_position()?;
+                    let remaining = file_end.saturating_sub(payload_pos);
+                    if size as u64 > remaining {
+                        let reversed = [magic[3], magic[2], magic[1], magic[0]];
+                        return Err(Error::InvalidChunkData {
+                            chunk: String::from_utf8_lossy(&reversed).into_owned(),
+                            message: format!(
+                                "declared size {size} exceeds remaining {remaining} bytes"
+                            ),
+                        });
+                    }
                     match &magic {
                         b"REVM" => {
                             wdt.mver = MverChunk::read(&mut self.reader, size)?;

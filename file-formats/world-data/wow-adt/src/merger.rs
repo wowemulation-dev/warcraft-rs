@@ -98,6 +98,16 @@ pub fn merge_split_files(
     texture: Option<Tex0Adt>,
     object: Option<Obj0Adt>,
 ) -> Result<RootAdt> {
+    // A split root has no MTXP/MAMP of its own, so the companion files carry
+    // the expansion markers. Use the highest detected version across the set.
+    let mut version = root.version;
+    if let Some(tex) = &texture {
+        version = version.max(tex.version);
+    }
+    if let Some(obj) = &object {
+        version = version.max(obj.version);
+    }
+
     // Merge texture data if present
     if let Some(tex) = texture {
         merge_texture_data(&mut root, tex)?;
@@ -108,6 +118,7 @@ pub fn merge_split_files(
         merge_object_data(&mut root, obj)?;
     }
 
+    root.version = version;
     Ok(root)
 }
 
@@ -235,8 +246,7 @@ mod tests {
     use crate::version::AdtVersion;
 
     fn create_minimal_mcnk() -> McnkChunk {
-        // Use unsafe zeroed for simplicity in tests
-        unsafe { std::mem::zeroed() }
+        McnkChunk::default()
     }
 
     fn create_minimal_root() -> RootAdt {
