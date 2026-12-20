@@ -430,6 +430,11 @@ fn read_chunk_data<R: Read>(
     Ok(data)
 }
 
+fn canonical_chunk_id(id: crate::chunk_id::ChunkId) -> String {
+    let [b0, b1, b2, b3] = id.bytes;
+    String::from_utf8_lossy(&[b3, b2, b1, b0]).into_owned()
+}
+
 /// Parse nested chunks within MOGP data
 fn parse_nested_chunks<R: Read + Seek>(
     reader: &mut R,
@@ -453,7 +458,8 @@ fn parse_nested_chunks<R: Read + Seek>(
             Err(_) => break, // Malformed chunk
         };
 
-        let chunk_id = header.id.as_str();
+        let chunk_id_owned = canonical_chunk_id(header.id);
+        let chunk_id = chunk_id_owned.as_str();
         let chunk_size = header.size;
         group.present_chunks.push(chunk_id.to_string());
         if !seen_chunks.insert(chunk_id.to_string()) {
@@ -628,8 +634,9 @@ fn parse_nested_chunks<R: Read + Seek>(
                 }
             }
             _ => {
-                // Skip unknown chunk
-                reader.seek(SeekFrom::Current(chunk_size as i64))?;
+                // Preserve unknown/unimplemented chunks verbatim.
+                let data = read_chunk_data(reader, chunk_size)?;
+                group.raw_extra_chunks.push((chunk_id.to_string(), data));
             }
         }
 

@@ -85,8 +85,61 @@ fn has_present(chunks: &[String], id: &str) -> bool {
     chunks.iter().any(|chunk| chunk == id)
 }
 
-/// Serialize a parsed WMO root file.
+/// Serialize a parsed WMO root file while preserving original chunk order,
+/// including verbatim unknown chunks.
 pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()> {
+    let mut canonical = std::io::Cursor::new(Vec::new());
+    write_root_canonical(&mut canonical, root)?;
+    let bytes = order_root_chunks(&canonical.into_inner(), root)?;
+    writer.write_all(&bytes)?;
+    Ok(())
+}
+
+fn order_root_chunks(data: &[u8], root: &WmoRoot) -> Result<Vec<u8>> {
+    let mut known: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= data.len() {
+        let id_bytes = [
+            data[offset + 3],
+            data[offset + 2],
+            data[offset + 1],
+            data[offset],
+        ];
+        let id = String::from_utf8_lossy(&id_bytes).into_owned();
+        let size =
+            u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+        let start = offset + 8;
+        let Some(end) = start.checked_add(size).filter(|&end| end <= data.len()) else {
+            break;
+        };
+        known.push((id, data[start..end].to_vec()));
+        offset = end;
+    }
+
+    let mut extras = root.raw_extra_chunks.clone();
+    let mut ordered_chunks: Vec<(String, Vec<u8>)> = Vec::new();
+    for id in &root.present_chunks {
+        if let Some(position) = known.iter().position(|(cid, _)| cid == id) {
+            ordered_chunks.push(known.remove(position));
+        } else if let Some(position) = extras.iter().position(|(cid, _)| cid == id) {
+            ordered_chunks.push(extras.remove(position));
+        }
+    }
+    ordered_chunks.extend(known);
+    ordered_chunks.extend(extras);
+
+    let mut out = Vec::with_capacity(data.len());
+    for (id, payload) in ordered_chunks {
+        let Some(id_bytes) = id.as_bytes().get(..4) else {
+            continue;
+        };
+        let id_bytes: [u8; 4] = id_bytes.try_into().unwrap_or(*b"????");
+        write_chunk(&mut out, &id_bytes, &payload)?;
+    }
+    Ok(out)
+}
+
+fn write_root_canonical<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()> {
     write_chunk(writer, b"MVER", &root.version.to_le_bytes())?;
 
     // MOHD (64 bytes)
@@ -593,31 +646,6 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
     let mut extras = group.raw_extra_chunks.clone();
     let mut emitted_first = std::collections::BTreeSet::new();
     for id in &group.present_chunks {
-        if !matches!(
-            id.as_str(),
-            "MOPY"
-                | "MOVI"
-                | "MOVT"
-                | "MONR"
-                | "MOTV"
-                | "MOBA"
-                | "MOCV"
-                | "MOLR"
-                | "MODR"
-                | "MOBN"
-                | "MOBR"
-                | "MLIQ"
-                | "MOGX"
-                | "MPY2"
-                | "MOVX"
-                | "MOQG"
-                | "MORI"
-                | "MORB"
-                | "MOTA"
-                | "MOBS"
-        ) {
-            continue;
-        }
         if emitted_first.insert(id.clone())
             && let Some(pos) = remaining.iter().position(|(cid, _)| cid == id)
         {

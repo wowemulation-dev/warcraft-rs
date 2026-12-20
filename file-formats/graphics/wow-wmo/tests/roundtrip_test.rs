@@ -71,6 +71,7 @@ fn assert_root_eq(a: &ParsedRoot, b: &ParsedRoot) {
         &a.raw_string_chunks,
         &b.raw_string_chunks,
     );
+    assert_eq!(a.raw_extra_chunks, b.raw_extra_chunks);
 }
 
 fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
@@ -662,6 +663,31 @@ fn test_root_preserves_legacy_encoding_and_empty_chunk_markers() {
 }
 
 #[test]
+fn test_root_preserves_unknown_chunks_in_order() {
+    let mut bytes = Vec::new();
+    push_chunk(&mut bytes, b"MVER", &17u32.to_le_bytes());
+    let mut mohd = vec![0u8; 64];
+    mohd[28..32].copy_from_slice(&[10, 20, 30, 255]);
+    push_chunk(&mut bytes, b"MOHD", &mohd);
+    // Unknown chunk between known chunks must survive with its exact payload
+    // and position.
+    push_chunk(&mut bytes, b"XYZW", &[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
+    push_chunk(&mut bytes, b"MOSB", b"skybox\0");
+
+    let ParsedWmo::Root(root) = parse_wmo(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(
+        root.raw_extra_chunks,
+        vec![("XYZW".to_string(), vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01])]
+    );
+
+    let mut written = Cursor::new(Vec::new());
+    write_parsed_root(&mut written, &root).unwrap();
+    assert_eq!(bytes, written.into_inner());
+}
+
+#[test]
 fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     let mut nested = Vec::new();
     let mut mopy = Vec::new();
@@ -683,6 +709,7 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     }
     push_chunk(&mut nested, b"MOTV", &motv1);
     push_chunk(&mut nested, b"MOBA", &[]);
+    push_chunk(&mut nested, b"XYZW", &[0xCA, 0xFE, 0xBA, 0xBE]);
     let mut mobs = Vec::new();
     for v in [-1i16, 0, 2] {
         push_i16(&mut mobs, v);
@@ -734,7 +761,11 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     assert_eq!(group.shadow_batches.len(), 1);
     assert_eq!(group.shadow_batches[0].count, 6);
     assert_eq!(group.mota_trailing_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-    assert_eq!(group.raw_extra_chunks.len(), 2);
+    assert_eq!(group.raw_extra_chunks.len(), 3);
+    assert_eq!(
+        group.raw_extra_chunks[0],
+        ("XYZW".to_string(), vec![0xCA, 0xFE, 0xBA, 0xBE])
+    );
 
     let report = wow_wmo::WmoValidator::new()
         .validate_parsed_group(&group)

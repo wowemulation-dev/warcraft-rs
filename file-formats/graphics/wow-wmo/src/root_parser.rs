@@ -142,6 +142,8 @@ pub struct WmoRoot {
     pub group_file_ids: Vec<GfidEntry>,
     /// Original string chunk payloads for lossless round-trip of legacy encodings.
     pub raw_string_chunks: Box<RawStringChunks>,
+    /// Unknown/unimplemented top-level chunks preserved verbatim in file order.
+    pub raw_extra_chunks: Vec<(String, Vec<u8>)>,
     /// Chunk identifiers present in the source file, including empty markers.
     pub present_chunks: Vec<String>,
 }
@@ -200,6 +202,11 @@ fn parse_names_with_offsets(
     Ok((names, offsets))
 }
 
+fn canonical_chunk_id(id: crate::chunk_id::ChunkId) -> String {
+    let [b0, b1, b2, b3] = id.bytes;
+    String::from_utf8_lossy(&[b3, b2, b1, b0]).into_owned()
+}
+
 /// Parse a WMO root file using discovered chunks
 pub fn parse_root_file<R: Read + Seek>(
     reader: &mut R,
@@ -247,10 +254,11 @@ pub fn parse_root_file<R: Read + Seek>(
         new_materials: Vec::new(),
         group_file_ids: Vec::new(),
         raw_string_chunks: Box::default(),
+        raw_extra_chunks: Vec::new(),
         present_chunks: discovery
             .chunks
             .iter()
-            .map(|chunk| chunk.id.as_str().to_string())
+            .map(|chunk| canonical_chunk_id(chunk.id))
             .collect(),
     };
 
@@ -470,7 +478,11 @@ pub fn parse_root_file<R: Read + Seek>(
                 }
             }
             _ => {
-                // Skip unknown/unimplemented chunks
+                // Preserve unknown/unimplemented chunks verbatim for lossless round-trips.
+                let mut data = vec![0u8; chunk_info.size as usize];
+                reader.read_exact(&mut data)?;
+                let id = canonical_chunk_id(chunk_info.id);
+                root.raw_extra_chunks.push((id, data));
             }
         }
     }
