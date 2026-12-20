@@ -20,7 +20,7 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-pyo3 = { version = "0.28.3", features = ["abi3-py39"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
 thiserror.workspace = true
 wow-adt = { path = "../../file-formats/world-data/wow-adt" }
 
