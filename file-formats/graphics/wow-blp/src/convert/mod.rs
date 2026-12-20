@@ -385,8 +385,8 @@ pub fn image_to_blp(
                         content: BlpContentTag::Direct,
                         flags: BlpFlags::Blp2 {
                             compression: Compression::Raw3,
-                            alpha_bits: 8,
-                            alpha_type: AlphaType::None,
+                            alpha_bits: 0,
+                            alpha_type: AlphaType::Argb8888,
                             has_mipmaps: if make_mipmaps { 1 } else { 0 },
                         },
                         width,

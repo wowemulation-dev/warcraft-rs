@@ -190,3 +190,90 @@ fn test_real_blp_conversions() {
         eprintln!("no real BLP fixtures present under {}", dir.display());
     }
 }
+
+#[test]
+fn test_dxt_palette_roundtrip_preserved() {
+    use image::{DynamicImage, RgbaImage};
+    use wow_blp::convert::{
+        Blp2Format, BlpTarget, DxtAlgorithm, FilterType, blp_to_image, image_to_blp,
+    };
+    use wow_blp::types::{BlpContent, BlpVersion};
+
+    let mut img = RgbaImage::new(4, 4);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgba([(x * 64) as u8, (y * 64) as u8, ((x + y) * 32) as u8, 255]);
+    }
+    let palette: Vec<u32> = (0..256)
+        .map(|i| {
+            let i = i as u32;
+            i | (i << 8) | (i << 16) | (i << 24)
+        })
+        .collect();
+    for format in [
+        Blp2Format::Dxt1 {
+            has_alpha: false,
+            compress_algorithm: DxtAlgorithm::RangeFit,
+        },
+        Blp2Format::Dxt3 {
+            has_alpha: true,
+            compress_algorithm: DxtAlgorithm::RangeFit,
+        },
+        Blp2Format::Dxt5 {
+            has_alpha: true,
+            compress_algorithm: DxtAlgorithm::RangeFit,
+        },
+    ] {
+        let mut blp = image_to_blp(
+            DynamicImage::ImageRgba8(img.clone()),
+            false,
+            BlpTarget::Blp2(format),
+            FilterType::Nearest,
+        )
+        .unwrap();
+        let original_pixels = blp_to_image(&blp, 0).unwrap().to_rgba8();
+        match &mut blp.content {
+            BlpContent::Dxt1(dxt) => dxt.cmap = palette.clone(),
+            BlpContent::Dxt3(dxt) => dxt.cmap = palette.clone(),
+            BlpContent::Dxt5(dxt) => dxt.cmap = palette.clone(),
+            _ => panic!("expected DXT content"),
+        }
+        let bytes = encode_blp(&blp).unwrap();
+        let reparsed = parse_blp(&bytes).unwrap();
+        assert_eq!(reparsed.header.version, BlpVersion::Blp2);
+        assert_eq!(reparsed, blp, "DXT palette must survive round-trip");
+        let decoded = blp_to_image(&reparsed, 0).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw(), original_pixels.as_raw());
+    }
+}
+
+#[test]
+fn test_blp2_raw3_argb8888_header_roundtrip() {
+    use image::{DynamicImage, RgbaImage};
+    use wow_blp::convert::{Blp2Format, BlpTarget, FilterType, image_to_blp};
+    use wow_blp::types::{AlphaType, BlpContent, BlpFlags, BlpVersion, Compression};
+
+    let mut img = RgbaImage::new(4, 4);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgba([x as u8 * 40, y as u8 * 40, 128, 255 - x as u8 * 20]);
+    }
+    let mut blp = image_to_blp(
+        DynamicImage::ImageRgba8(img),
+        false,
+        BlpTarget::Blp2(Blp2Format::Raw3),
+        FilterType::Nearest,
+    )
+    .unwrap();
+    blp.header.flags = BlpFlags::Blp2 {
+        compression: Compression::Raw3,
+        alpha_bits: 0,
+        alpha_type: AlphaType::Argb8888,
+        has_mipmaps: 0,
+    };
+    assert!(matches!(blp.content, BlpContent::Raw3(_)));
+    let bytes = encode_blp(&blp).unwrap();
+    let reparsed = parse_blp(&bytes).unwrap();
+    assert_eq!(reparsed.header.version, BlpVersion::Blp2);
+    assert_eq!(reparsed.header.alpha_type(), Some(AlphaType::Argb8888));
+    assert_eq!(reparsed, blp);
+    assert_eq!(AlphaType::try_from(2).unwrap(), AlphaType::Argb8888);
+}

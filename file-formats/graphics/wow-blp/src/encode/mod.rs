@@ -130,9 +130,15 @@ fn encode_content(
         BlpContent::Jpeg(jpeg_content) => encode_jpeg(header, jpeg_content, output, mipmaps),
         BlpContent::Raw1(raw1_content) => encode_raw1(header, raw1_content, output, mipmaps),
         BlpContent::Raw3(raw3_content) => encode_raw3(header, raw3_content, output, mipmaps),
-        BlpContent::Dxt1(dxt1_content) => encode_dxtn(header, &dxt1_content.images, output),
-        BlpContent::Dxt3(dxt3_content) => encode_dxtn(header, &dxt3_content.images, output),
-        BlpContent::Dxt5(dxt5_content) => encode_dxtn(header, &dxt5_content.images, output),
+        BlpContent::Dxt1(dxt1_content) => {
+            encode_dxtn(header, &dxt1_content.cmap, &dxt1_content.images, output)
+        }
+        BlpContent::Dxt3(dxt3_content) => {
+            encode_dxtn(header, &dxt3_content.cmap, &dxt3_content.images, output)
+        }
+        BlpContent::Dxt5(dxt5_content) => {
+            encode_dxtn(header, &dxt5_content.cmap, &dxt5_content.images, output)
+        }
     }
 }
 
@@ -316,10 +322,14 @@ fn encode_raw3_image(image: &Raw3Image, output: &mut Vec<u8>) {
 
 fn encode_dxtn(
     header: &BlpHeader,
+    cmap: &[u32],
     images: &[DxtnImage],
     output: &mut Vec<u8>,
 ) -> Result<(), Error> {
     trace!("Header: {header:?}");
+    for color in cmap.iter() {
+        push_le_u32(*color, output);
+    }
     let (offsets, sizes) = if let MipmapLocator::Internal { offsets, sizes } = header.mipmap_locator
     {
         (offsets, sizes)

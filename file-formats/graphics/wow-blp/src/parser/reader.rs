@@ -47,7 +47,11 @@ impl ByteReader for Cursor<'_> {
     }
 
     fn read_u32_le(&mut self) -> ParseResult<u32> {
-        if self.position + 4 > self.data.len() {
+        if self
+            .position
+            .checked_add(4)
+            .is_none_or(|end| end > self.data.len())
+        {
             return Err(Error::UnexpectedEof);
         }
         let bytes = [
@@ -61,7 +65,11 @@ impl ByteReader for Cursor<'_> {
     }
 
     fn read_bytes(&mut self, n: usize) -> ParseResult<Vec<u8>> {
-        if self.position + n > self.data.len() {
+        if self
+            .position
+            .checked_add(n)
+            .is_none_or(|end| end > self.data.len())
+        {
             return Err(Error::UnexpectedEof);
         }
         let bytes = self.data[self.position..self.position + n].to_vec();
@@ -71,7 +79,11 @@ impl ByteReader for Cursor<'_> {
 
     fn read_into(&mut self, buf: &mut [u8]) -> ParseResult<()> {
         let n = buf.len();
-        if self.position + n > self.data.len() {
+        if self
+            .position
+            .checked_add(n)
+            .is_none_or(|end| end > self.data.len())
+        {
             return Err(Error::UnexpectedEof);
         }
         buf.copy_from_slice(&self.data[self.position..self.position + n]);

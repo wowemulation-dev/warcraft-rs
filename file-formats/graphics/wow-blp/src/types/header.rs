@@ -156,13 +156,15 @@ impl Default for BlpHeader {
 /// Based on empirical analysis of WoW versions 1.12.1 through 5.4.8
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlphaType {
-    /// No alpha channel
+    /// No alpha channel / DXT1
     None = 0,
-    /// 1-bit alpha (binary transparency)
+    /// 1-bit alpha (binary transparency) / DXT3
     OneBit = 1,
-    /// Enhanced alpha blending (introduced in TBC 2.4.3)
+    /// Uncompressed ARGB8888 preferred format (`Raw3`)
+    Argb8888 = 2,
+    /// Enhanced alpha blending (introduced in TBC 2.4.3) / DXT5
     Enhanced = 7,
-    /// 8-bit alpha channel
+    /// 8-bit alpha channel / unspecified preferred format
     EightBit = 8,
 }
 
@@ -171,6 +173,7 @@ impl std::fmt::Display for AlphaType {
         match self {
             AlphaType::None => write!(f, "None (0)"),
             AlphaType::OneBit => write!(f, "1-bit (1)"),
+            AlphaType::Argb8888 => write!(f, "ARGB8888 (2)"),
             AlphaType::Enhanced => write!(f, "Enhanced (7)"),
             AlphaType::EightBit => write!(f, "8-bit (8)"),
         }
@@ -181,7 +184,7 @@ impl AlphaType {
     /// Returns true if this alpha type was available in the specified WoW version
     pub fn is_supported_in_version(self, wow_version: WowVersion) -> bool {
         match self {
-            AlphaType::None | AlphaType::OneBit | AlphaType::EightBit => true,
+            AlphaType::None | AlphaType::OneBit | AlphaType::Argb8888 | AlphaType::EightBit => true,
             AlphaType::Enhanced => wow_version >= WowVersion::TBC,
         }
     }
@@ -191,6 +194,7 @@ impl AlphaType {
         match self {
             AlphaType::None => 0,
             AlphaType::OneBit => 1,
+            AlphaType::Argb8888 => 8,
             AlphaType::Enhanced => 8, // Enhanced uses 8-bit precision
             AlphaType::EightBit => 8,
         }
@@ -214,6 +218,7 @@ impl TryFrom<u8> for AlphaType {
         match val {
             0 => Ok(AlphaType::None),
             1 => Ok(AlphaType::OneBit),
+            2 => Ok(AlphaType::Argb8888),
             7 => Ok(AlphaType::Enhanced),
             8 => Ok(AlphaType::EightBit),
             _ => Err(UnknownAlphaType(val)),
@@ -360,12 +365,14 @@ mod tests {
     fn test_alpha_type_conversion() {
         assert_eq!(AlphaType::None as u8, 0);
         assert_eq!(AlphaType::OneBit as u8, 1);
+        assert_eq!(AlphaType::Argb8888 as u8, 2);
         assert_eq!(AlphaType::Enhanced as u8, 7);
         assert_eq!(AlphaType::EightBit as u8, 8);
 
         // Test TryFrom conversions
         assert_eq!(AlphaType::try_from(0).unwrap(), AlphaType::None);
         assert_eq!(AlphaType::try_from(1).unwrap(), AlphaType::OneBit);
+        assert_eq!(AlphaType::try_from(2).unwrap(), AlphaType::Argb8888);
         assert_eq!(AlphaType::try_from(7).unwrap(), AlphaType::Enhanced);
         assert_eq!(AlphaType::try_from(8).unwrap(), AlphaType::EightBit);
 

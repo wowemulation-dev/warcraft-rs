@@ -9,8 +9,11 @@ use log::error;
 /// This helper function consolidates the bounds checking logic that was duplicated
 /// across multiple BLP parsing functions.
 pub fn check_bounds(input: &[u8], offset: u32, size: u32, mipmap_index: usize) -> ParseResult<()> {
+    let offset_usize = offset as usize;
+    let end = u64::from(offset) + u64::from(size);
+
     // Check if offset is within input bounds
-    if offset as usize >= input.len() {
+    if offset_usize >= input.len() {
         error!(
             "Offset of mipmap {} is out of bounds! {} >= {}",
             mipmap_index,
@@ -18,21 +21,21 @@ pub fn check_bounds(input: &[u8], offset: u32, size: u32, mipmap_index: usize) -
             input.len()
         );
         return Err(Error::OutOfBounds {
-            offset: offset as usize,
+            offset: offset_usize,
             size: 0,
         });
     }
 
     // Check if offset + size extends beyond input bounds
-    if (offset + size) as usize > input.len() {
+    if end > input.len() as u64 {
         error!(
             "Offset+size of mipmap {} is out of bounds! {} > {}",
             mipmap_index,
-            offset + size,
+            end,
             input.len()
         );
         return Err(Error::OutOfBounds {
-            offset: offset as usize,
+            offset: offset_usize,
             size: size as usize,
         });
     }
@@ -50,7 +53,9 @@ pub fn get_bounded_slice(
     mipmap_index: usize,
 ) -> ParseResult<&[u8]> {
     check_bounds(input, offset, size, mipmap_index)?;
-    Ok(&input[offset as usize..(offset + size) as usize])
+    let start = offset as usize;
+    let end = start + size as usize;
+    Ok(&input[start..end])
 }
 
 #[cfg(test)]
@@ -77,6 +82,13 @@ mod tests {
         let data = vec![1, 2, 3];
         assert!(check_bounds(&data, 1, 3, 0).is_err()); // 1 + 3 > 3
         assert!(check_bounds(&data, 0, 4, 0).is_err()); // 0 + 4 > 3
+    }
+
+    #[test]
+    fn test_overflowing_range_is_rejected() {
+        let data = vec![1, 2, 3, 4];
+        assert!(check_bounds(&data, u32::MAX, 1, 0).is_err());
+        assert!(get_bounded_slice(&data, 2, u32::MAX, 0).is_err());
     }
 
     #[test]
