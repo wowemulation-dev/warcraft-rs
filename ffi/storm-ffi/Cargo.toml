@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "StormLib-compatible C API for the World of Warcraft MPQ archive library"
+keywords = ["wow", "mpq", "stormlib", "ffi"]
+categories = ["game-development", "api-bindings"]
 
 [lib]
 # Output library will be named libstorm.{so,dylib,dll}
