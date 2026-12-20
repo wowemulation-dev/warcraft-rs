@@ -188,3 +188,30 @@ fn test_blp1_palette_color_channels_issue_54() {
         "expected yellow (R>=B) pixels to dominate, got {yellow_pixels} yellow vs {cyan_pixels} cyan"
     );
 }
+
+#[test]
+fn test_blp_checked_encode_gates_invalid_mutations() {
+    use image::DynamicImage;
+    use wow_blp::convert::{Blp2Format, BlpTarget, FilterType, image_to_blp};
+    use wow_blp::encode::encode_blp_checked;
+
+    let image = DynamicImage::new_rgba8(8, 8);
+    let valid = image_to_blp(
+        image,
+        false,
+        BlpTarget::Blp2(Blp2Format::Raw3),
+        FilterType::Nearest,
+    )
+    .unwrap();
+    let encoded = encode_blp_checked(&valid).unwrap();
+    let reparsed = wow_blp::parser::parse_blp(&encoded).unwrap();
+    assert_eq!(reparsed, valid);
+
+    let mut invalid = valid.clone();
+    invalid.header.width += 1;
+    let err = encode_blp_checked(&invalid).unwrap_err();
+    assert!(
+        matches!(err, wow_blp::encode::error::Error::ValidationFailed(_)),
+        "unexpected error: {err:?}"
+    );
+}

@@ -30,8 +30,9 @@
 //! - `SPLIT_FILE_ARCHITECTURE.md` - Detailed documentation
 
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Error, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::api::{LodAdt, Obj0Adt, RootAdt, Tex0Adt};
 use crate::error::{AdtError, Result};
@@ -100,6 +101,86 @@ pub struct AdtSetFiles {
     pub object_lod1: Option<Vec<u8>>,
     /// `_lod.adt` bytes, if loaded.
     pub lod: Option<Vec<u8>>,
+}
+
+static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn temporary_sibling(path: &Path, tag: &str, sequence: u64) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("adt");
+    parent.join(format!(".{name}.{}.{}.{tag}", std::process::id(), sequence))
+}
+
+fn parse_serialized_files(files: &AdtSetFiles) -> Result<AdtSet> {
+    let root = match parse_adt(&mut Cursor::new(&files.root))? {
+        ParsedAdt::Root(root) => *root,
+        other => {
+            return Err(AdtError::ValidationFailed(format!(
+                "serialized root ADT reparsed as {:?}",
+                other.file_type()
+            )));
+        }
+    };
+    let parse_tex = |bytes: &[u8], label: &str| -> Result<Tex0Adt> {
+        match parse_adt(&mut Cursor::new(bytes))? {
+            ParsedAdt::Tex0(tex) | ParsedAdt::Tex1(tex) => Ok(tex),
+            other => Err(AdtError::ValidationFailed(format!(
+                "serialized {label} reparsed as {:?}",
+                other.file_type()
+            ))),
+        }
+    };
+    let parse_obj = |bytes: &[u8], label: &str| -> Result<Obj0Adt> {
+        match parse_adt(&mut Cursor::new(bytes))? {
+            ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => Ok(obj),
+            other => Err(AdtError::ValidationFailed(format!(
+                "serialized {label} reparsed as {:?}",
+                other.file_type()
+            ))),
+        }
+    };
+    let texture = files
+        .texture
+        .as_deref()
+        .map(|bytes| parse_tex(bytes, "_tex0.adt"))
+        .transpose()?;
+    let texture_lod1 = files
+        .texture_lod1
+        .as_deref()
+        .map(|bytes| parse_tex(bytes, "_tex1.adt"))
+        .transpose()?;
+    let object = files
+        .object
+        .as_deref()
+        .map(|bytes| parse_obj(bytes, "_obj0.adt"))
+        .transpose()?;
+    let object_lod1 = files
+        .object_lod1
+        .as_deref()
+        .map(|bytes| parse_obj(bytes, "_obj1.adt"))
+        .transpose()?;
+    let lod = files
+        .lod
+        .as_deref()
+        .map(|bytes| match parse_adt(&mut Cursor::new(bytes))? {
+            ParsedAdt::Lod(lod) => Ok(lod),
+            other => Err(AdtError::ValidationFailed(format!(
+                "serialized _lod.adt reparsed as {:?}",
+                other.file_type()
+            ))),
+        })
+        .transpose()?;
+    Ok(AdtSet {
+        root,
+        texture,
+        texture_lod1,
+        object,
+        object_lod1,
+        lod,
+    })
 }
 
 impl AdtSet {
@@ -371,23 +452,36 @@ impl AdtSet {
         })
     }
 
-    /// Serialize all loaded components after validating the set.
+    /// Serialize all loaded components after validating the set and
+    /// reparsing the serialized output.
     ///
-    /// This is the write gate for editing workflows: validation errors refuse
-    /// serialization instead of silently writing a damaged or lossy set.
+    /// This is the write gate for editing workflows: validation errors or an
+    /// output that fails to reparse/validate refuse serialization instead of
+    /// silently writing a damaged or lossy set.
     pub fn to_files_checked(&self) -> Result<AdtSetFiles> {
         let errors = self.validate();
         if !errors.is_empty() {
             return Err(AdtError::ValidationFailed(errors.join("; ")));
         }
-        self.to_files()
+        let files = self.to_files()?;
+        let reparsed = parse_serialized_files(&files)?;
+        let errors = reparsed.validate();
+        if !errors.is_empty() {
+            return Err(AdtError::ValidationFailed(format!(
+                "serialized ADT set failed validation after reparse: {}",
+                errors.join("; ")
+            )));
+        }
+        Ok(files)
     }
 
     /// Validate and write the root ADT plus all loaded split companions.
     ///
     /// Companion filenames are derived from `root_path` (`_tex0.adt`,
-    /// `_tex1.adt`, `_obj0.adt`, `_obj1.adt`, `_lod.adt`). Files are written
-    /// through temporary siblings and renamed only after all writes succeed.
+    /// `_tex1.adt`, `_obj0.adt`, `_obj1.adt`, `_lod.adt`). The complete set is
+    /// staged to temporary siblings and swapped in with rollback on failure.
+    /// Stale companions that are no longer part of the set are removed as part
+    /// of the same transaction.
     pub fn write_to_dir(&self, root_path: impl AsRef<Path>) -> Result<()> {
         let root_path = root_path.as_ref();
         let files = self.to_files_checked()?;
@@ -400,30 +494,49 @@ impl AdtSet {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("terrain");
+
         let mut outputs: Vec<(PathBuf, &[u8])> = vec![(root_path.to_path_buf(), &files.root)];
-        if let Some(data) = &files.texture {
-            outputs.push((parent.join(format!("{stem}_tex0.adt")), data));
+        let companion_outputs = [
+            ("tex0", &files.texture),
+            ("tex1", &files.texture_lod1),
+            ("obj0", &files.object),
+            ("obj1", &files.object_lod1),
+            ("lod", &files.lod),
+        ];
+        for (suffix, data) in companion_outputs {
+            if let Some(data) = data {
+                outputs.push((parent.join(format!("{stem}_{suffix}.adt")), data));
+            }
         }
-        if let Some(data) = &files.texture_lod1 {
-            outputs.push((parent.join(format!("{stem}_tex1.adt")), data));
-        }
-        if let Some(data) = &files.object {
-            outputs.push((parent.join(format!("{stem}_obj0.adt")), data));
-        }
-        if let Some(data) = &files.object_lod1 {
-            outputs.push((parent.join(format!("{stem}_obj1.adt")), data));
-        }
-        if let Some(data) = &files.lod {
-            outputs.push((parent.join(format!("{stem}_lod.adt")), data));
+        let mut stale_paths = Vec::new();
+        for (suffix, data) in companion_outputs {
+            if data.is_none() {
+                let path = parent.join(format!("{stem}_{suffix}.adt"));
+                if path.is_file() {
+                    stale_paths.push(path);
+                }
+            }
         }
 
+        // Validate all destinations before touching existing files.
+        for (path, _) in &outputs {
+            if let Ok(metadata) = fs::symlink_metadata(path)
+                && !metadata.file_type().is_file()
+            {
+                return Err(AdtError::Io(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to replace non-file target with ADT write: {}",
+                        path.display()
+                    ),
+                )));
+            }
+        }
+
+        let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let mut temporary: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len());
         for (path, data) in &outputs {
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("adt");
-            let tmp = parent.join(format!(".{file_name}.tmp"));
+            let tmp = temporary_sibling(path, "tmp", sequence);
             if let Err(error) = fs::write(&tmp, data) {
                 let _ = fs::remove_file(&tmp);
                 for (tmp, _) in &temporary {
@@ -431,15 +544,74 @@ impl AdtSet {
                 }
                 return Err(error.into());
             }
-            temporary.push((tmp, path.clone()));
+            temporary.push((path.clone(), tmp));
         }
-        for index in 0..temporary.len() {
-            let (tmp, path) = &temporary[index];
-            if let Err(error) = fs::rename(tmp, path) {
-                for (tmp, _) in &temporary[index..] {
-                    let _ = fs::remove_file(tmp);
+
+        // Back up every existing destination, including stale companions.
+        let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        let mut backup_error = None;
+        for path in outputs
+            .iter()
+            .map(|(path, _)| path.clone())
+            .chain(stale_paths.iter().cloned())
+        {
+            if !path.exists() {
+                backups.push((path, None));
+                continue;
+            }
+            let backup = temporary_sibling(&path, "bak", sequence);
+            match fs::rename(&path, &backup) {
+                Ok(()) => backups.push((path, Some(backup))),
+                Err(error) => {
+                    backup_error = Some(error);
+                    break;
                 }
-                return Err(error.into());
+            }
+        }
+        if let Some(error) = backup_error {
+            for (path, backup) in backups.into_iter().rev() {
+                if let Some(backup) = backup {
+                    let _ = fs::rename(&backup, &path);
+                }
+            }
+            for (_, tmp) in &temporary {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(error.into());
+        }
+
+        let mut committed: Vec<(&PathBuf, bool)> = Vec::with_capacity(outputs.len());
+        let mut rename_error = None;
+        for (path, tmp) in &temporary {
+            match fs::rename(tmp, path) {
+                Ok(()) => committed.push((path, true)),
+                Err(error) => {
+                    rename_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = rename_error {
+            for (path, created) in committed.into_iter().rev() {
+                if created {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            for (path, backup) in backups.into_iter().rev() {
+                if let Some(backup) = backup {
+                    let _ = fs::rename(&backup, &path);
+                }
+            }
+            for (_, tmp) in &temporary {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(error.into());
+        }
+
+        // Success: drop backup files (this also completes stale companion removal).
+        for (_, backup) in backups {
+            if let Some(backup) = backup {
+                let _ = fs::remove_file(backup);
             }
         }
         Ok(())
@@ -573,6 +745,19 @@ mod tests {
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_parse_serialized_files_rejects_unparseable_output() {
+        let files = AdtSetFiles {
+            root: vec![0x00; 32],
+            texture: None,
+            texture_lod1: None,
+            object: None,
+            object_lod1: None,
+            lod: None,
+        };
+        assert!(parse_serialized_files(&files).is_err());
     }
 
     #[test]

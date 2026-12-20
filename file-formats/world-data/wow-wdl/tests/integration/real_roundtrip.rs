@@ -29,6 +29,8 @@ fn write(file: &WdlFile, version: WdlVersion) -> Vec<u8> {
     let mut output = Vec::new();
     let mut cursor = Cursor::new(&mut output);
     parser.write(&mut cursor, file).expect("write WDL");
+    let checked = parser.to_bytes_checked(file).expect("checked write WDL");
+    assert_eq!(checked, output, "checked WDL write changed bytes");
     output
 }
 

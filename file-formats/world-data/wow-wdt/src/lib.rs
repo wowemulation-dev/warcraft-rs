@@ -136,6 +136,31 @@ impl WdtFile {
         self.version_config.version
     }
 
+    /// Structural checks that must pass before writing an edited WDT.
+    pub fn validate_structure(&self) -> Result<()> {
+        if self.mver.version != chunks::WDT_VERSION {
+            return Err(Error::InvalidVersion(self.mver.version));
+        }
+        if self.main.entries.len() != chunks::WDT_MAP_SIZE
+            || self
+                .main
+                .entries
+                .iter()
+                .any(|row| row.len() != chunks::WDT_MAP_SIZE)
+        {
+            return Err(Error::invalid_data(
+                "MAIN",
+                format!(
+                    "expected {}x{} tile table, found {} row(s)",
+                    chunks::WDT_MAP_SIZE,
+                    chunks::WDT_MAP_SIZE,
+                    self.main.entries.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate the WDT file structure
     pub fn validate(&self) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -458,6 +483,32 @@ impl<W: Write> WdtWriter<W> {
             self.writer.write_all(&chunk.data)?;
         }
 
+        Ok(())
+    }
+
+    /// Validate, serialize, reparse, and compare a WDT before writing it.
+    ///
+    /// The underlying writer receives no bytes if validation or reparsing fails.
+    pub fn write_checked(&mut self, wdt: &WdtFile) -> Result<()> {
+        wdt.validate_structure()?;
+        let mut buffer = Vec::new();
+        WdtWriter::new(&mut buffer).write(wdt)?;
+        let mut reader = WdtReader::new(std::io::Cursor::new(&buffer), wdt.version());
+        let reparsed = reader.read()?;
+        let matches = wdt.mver == reparsed.mver
+            && wdt.mphd == reparsed.mphd
+            && wdt.main == reparsed.main
+            && wdt.maid == reparsed.maid
+            && wdt.mwmo == reparsed.mwmo
+            && wdt.modf == reparsed.modf
+            && wdt.unknown_chunks == reparsed.unknown_chunks;
+        if !matches {
+            return Err(Error::invalid_data(
+                "WDT",
+                "serialized WDT changed semantic fields after reparse",
+            ));
+        }
+        self.writer.write_all(&buffer)?;
         Ok(())
     }
 }

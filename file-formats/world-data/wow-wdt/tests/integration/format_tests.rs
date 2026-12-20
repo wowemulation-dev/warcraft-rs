@@ -460,3 +460,34 @@ fn test_wdt_validate_wmo_only_reports_empty_mwmo() {
         "warnings: {warnings:?}"
     );
 }
+
+#[test]
+fn test_wdt_write_checked_gates_invalid_mutations() {
+    let data = create_minimal_wdt();
+    let mut reader = WdtReader::new(Cursor::new(&data), WowVersion::Classic);
+    let wdt = reader.read().unwrap();
+    let mut output = Vec::new();
+    WdtWriter::new(&mut output).write_checked(&wdt).unwrap();
+    assert_eq!(output, data);
+
+    let mut bad = wdt.clone();
+    bad.mver.version = 17;
+    let mut rejected = Vec::new();
+    assert!(WdtWriter::new(&mut rejected).write_checked(&bad).is_err());
+    assert!(rejected.is_empty());
+
+    let mut bad_table = wdt.clone();
+    bad_table.main.entries.pop();
+    let mut rejected = Vec::new();
+    assert!(
+        WdtWriter::new(&mut rejected)
+            .write_checked(&bad_table)
+            .is_err()
+    );
+    assert!(rejected.is_empty());
+
+    // Confirm raw writer remains available for low-level/raw round-trip paths.
+    let mut raw = Vec::new();
+    WdtWriter::new(&mut raw).write(&wdt).unwrap();
+    assert_eq!(raw, data);
+}

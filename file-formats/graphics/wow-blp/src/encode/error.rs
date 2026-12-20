@@ -39,4 +39,7 @@ pub enum Error {
     /// Invalid or malformed file name for BLP file
     #[error("Name of root file is malformed: {0}")]
     FileNameInvalid(std::path::PathBuf),
+    /// Encoded output failed validation or reparsing
+    #[error("Validation failed: {0}")]
+    ValidationFailed(String),
 }

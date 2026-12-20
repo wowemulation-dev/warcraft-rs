@@ -792,10 +792,12 @@ fn write_mcnk_chunk<W: Write + Seek>(
         canonical.clone()
     };
     // Append any chunks present in typed/extra state but absent from the
-    // original order (new or edited data).
-    for id in canonical {
-        if !order.contains(&id) {
-            order.push(id);
+    // original order (new or edited data), including duplicate extra IDs.
+    for id in &canonical {
+        let needed = canonical.iter().filter(|&&entry| entry == *id).count();
+        let present = order.iter().filter(|&&entry| entry == *id).count();
+        for _ in present..needed {
+            order.push(*id);
         }
     }
 
@@ -901,12 +903,19 @@ fn write_mcnk_chunk<W: Write + Seek>(
                 {
                     header.ofs_alpha = (writer.stream_position()? - mcnk_start) as u32;
                     let alpha_start = writer.stream_position()?;
-                    let declared_size = if let Some(declared) = mcal.declared_size {
-                        declared
+                    let data_len = mcal.data.len() as u32;
+                    let declared_size = if preserve_layout {
+                        match mcal.declared_size {
+                            Some(0) => 0,
+                            Some(declared) if mcal.source_data_len == Some(data_len) => declared,
+                            Some(_) => data_len,
+                            None if version == crate::AdtVersion::WotLK => 0,
+                            None => data_len,
+                        }
                     } else if version == crate::AdtVersion::WotLK {
                         0
                     } else {
-                        mcal.data.len() as u32
+                        data_len
                     };
                     writer.write_all(&ChunkId::MCAL.0)?;
                     writer.write_all(&declared_size.to_le_bytes())?;
@@ -921,7 +930,20 @@ fn write_mcnk_chunk<W: Write + Seek>(
                 {
                     header.ofs_liquid = (writer.stream_position()? - mcnk_start) as u32;
                     let liquid_start = writer.stream_position()?;
-                    let declared_size = mclq.declared_size.unwrap_or(0);
+                    let payload_len =
+                        (8 + mclq.vertices.len() * 8 + mclq.tile_flags.len() + mclq.extra.len())
+                            as u32;
+                    let declared_size = if preserve_layout {
+                        match mclq.declared_size {
+                            Some(0) | None => 0,
+                            Some(declared) if mclq.source_payload_len == Some(payload_len) => {
+                                declared
+                            }
+                            Some(_) => payload_len,
+                        }
+                    } else {
+                        0
+                    };
                     writer.write_all(&ChunkId::MCLQ.0)?;
                     writer.write_all(&declared_size.to_le_bytes())?;
                     mclq.write_options(writer, binrw::Endian::Little, ())

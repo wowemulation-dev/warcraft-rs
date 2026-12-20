@@ -172,6 +172,9 @@ pub struct MclqChunk {
 
     /// Declared MCLQ subchunk size from the file header, preserved for round-trips.
     pub declared_size: Option<u32>,
+
+    /// Payload length observed when `declared_size` was captured.
+    pub source_payload_len: Option<u32>,
 }
 
 impl MclqChunk {
@@ -287,6 +290,7 @@ impl BinRead for MclqChunk {
             liquid_type,
             extra,
             declared_size: None,
+            source_payload_len: None,
         })
     }
 }
@@ -328,6 +332,7 @@ impl Default for MclqChunk {
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
             declared_size: None,
+            source_payload_len: None,
         }
     }
 }
@@ -378,6 +383,7 @@ mod tests {
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
             declared_size: None,
+            source_payload_len: None,
         };
 
         assert_eq!(chunk.base_height(), 20.0);
@@ -393,6 +399,7 @@ mod tests {
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
             declared_size: None,
+            source_payload_len: None,
         };
         assert!(valid.has_valid_heights());
 
@@ -404,6 +411,7 @@ mod tests {
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
             declared_size: None,
+            source_payload_len: None,
         };
         assert!(!invalid_nan.has_valid_heights());
 
@@ -415,6 +423,7 @@ mod tests {
             liquid_type: LiquidType::Water,
             extra: Vec::new(),
             declared_size: None,
+            source_payload_len: None,
         };
         assert!(!invalid_range.has_valid_heights());
     }

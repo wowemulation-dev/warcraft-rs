@@ -22,6 +22,9 @@ pub enum WmoError {
     #[error("Invalid format: {0}")]
     InvalidFormat(String),
 
+    #[error("Validation failed: {0}")]
+    ValidationError(String),
+
     #[error("Unsupported conversion: from version {from} to {to}")]
     UnsupportedConversion { from: u32, to: u32 },
 

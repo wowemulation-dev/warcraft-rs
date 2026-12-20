@@ -144,7 +144,12 @@ pub use converter::WmoConverter;
 pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
 pub use group_parser::WmoGroupParser;
-pub use parsed_writer::{write_group as write_parsed_group, write_root as write_parsed_root};
+pub use parsed_writer::{
+    to_bytes_group_checked as to_bytes_parsed_group_checked,
+    to_bytes_root_checked as to_bytes_parsed_root_checked, write_group as write_parsed_group,
+    write_group_checked as write_parsed_group_checked, write_root as write_parsed_root,
+    write_root_checked as write_parsed_root_checked,
+};
 pub use parser::WmoParser;
 pub use types::{BoundingBox, Color, Vec3};
 pub use validator::{ValidationError, ValidationReport, ValidationWarning, WmoValidator};

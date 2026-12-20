@@ -5,11 +5,13 @@
 //! `group_parser::WmoGroup`; these functions serialize those structs back to
 //! WMO chunks while preserving the fields the parser collects.
 
-use std::io::{Seek, Write};
+use std::io::{Cursor, Seek, Write};
 
-use crate::error::Result;
+use crate::api::{ParsedWmo, parse_wmo};
+use crate::error::{Result, WmoError};
 use crate::group_parser::WmoGroup;
 use crate::root_parser::WmoRoot;
+use crate::validator::WmoValidator;
 
 fn write_chunk<W: Write>(writer: &mut W, id: &[u8; 4], data: &[u8]) -> Result<()> {
     let mut magic = *id;
@@ -93,6 +95,51 @@ pub fn write_root<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()>
     let bytes = order_root_chunks(&canonical.into_inner(), root)?;
     writer.write_all(&bytes)?;
     Ok(())
+}
+
+fn validation_message(report: &crate::validator::ValidationReport) -> String {
+    report
+        .errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Validate, serialize, reparse, and revalidate a parsed WMO root before writing.
+///
+/// The writer is not modified if validation or reparsing fails.
+pub fn write_root_checked<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Result<()> {
+    let validator = WmoValidator::new();
+    let report = validator.validate_parsed_root(root)?;
+    if report.has_errors() {
+        return Err(WmoError::ValidationError(validation_message(&report)));
+    }
+    let mut buffer = Cursor::new(Vec::new());
+    write_root(&mut buffer, root)?;
+    let bytes = buffer.into_inner();
+    let reparsed = parse_wmo(&mut Cursor::new(&bytes))?;
+    let ParsedWmo::Root(reparsed_root) = reparsed else {
+        return Err(WmoError::InvalidFormat(
+            "serialized WMO root reparsed as a group".to_string(),
+        ));
+    };
+    let report = validator.validate_parsed_root(&reparsed_root)?;
+    if report.has_errors() {
+        return Err(WmoError::ValidationError(format!(
+            "serialized WMO root failed validation after reparse: {}",
+            validation_message(&report)
+        )));
+    }
+    writer.write_all(&bytes)?;
+    Ok(())
+}
+
+/// Validated in-memory WMO root serialization.
+pub fn to_bytes_root_checked(root: &WmoRoot) -> Result<Vec<u8>> {
+    let mut buffer = Cursor::new(Vec::new());
+    write_root_checked(&mut buffer, root)?;
+    Ok(buffer.into_inner())
 }
 
 fn order_root_chunks(data: &[u8], root: &WmoRoot) -> Result<Vec<u8>> {
@@ -695,4 +742,40 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
     write_chunk(writer, b"MOGP", &mogp)?;
 
     Ok(())
+}
+
+/// Validate, serialize, reparse, and revalidate a parsed WMO group before writing.
+///
+/// The writer is not modified if validation or reparsing fails.
+pub fn write_group_checked<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<()> {
+    let validator = WmoValidator::new();
+    let report = validator.validate_parsed_group(group)?;
+    if report.has_errors() {
+        return Err(WmoError::ValidationError(validation_message(&report)));
+    }
+    let mut buffer = Cursor::new(Vec::new());
+    write_group(&mut buffer, group)?;
+    let bytes = buffer.into_inner();
+    let reparsed = parse_wmo(&mut Cursor::new(&bytes))?;
+    let ParsedWmo::Group(reparsed_group) = reparsed else {
+        return Err(WmoError::InvalidFormat(
+            "serialized WMO group reparsed as a root".to_string(),
+        ));
+    };
+    let report = validator.validate_parsed_group(&reparsed_group)?;
+    if report.has_errors() {
+        return Err(WmoError::ValidationError(format!(
+            "serialized WMO group failed validation after reparse: {}",
+            validation_message(&report)
+        )));
+    }
+    writer.write_all(&bytes)?;
+    Ok(())
+}
+
+/// Validated in-memory WMO group serialization.
+pub fn to_bytes_group_checked(group: &WmoGroup) -> Result<Vec<u8>> {
+    let mut buffer = Cursor::new(Vec::new());
+    write_group_checked(&mut buffer, group)?;
+    Ok(buffer.into_inner())
 }

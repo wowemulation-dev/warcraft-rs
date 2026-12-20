@@ -33,4 +33,8 @@ pub enum Error {
     /// Type conversion error
     #[error("Type conversion error: {0}")]
     TypeConversion(String),
+
+    /// Serialized output failed reparsing, schema, or semantic checks
+    #[error("Validation failed: {0}")]
+    ValidationFailed(String),
 }

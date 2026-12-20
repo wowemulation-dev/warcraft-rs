@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use wow_wmo::group_parser::WmoGroup as ParsedGroup;
 use wow_wmo::root_parser::WmoRoot as ParsedRoot;
-use wow_wmo::{ParsedWmo, parse_wmo, write_parsed_group, write_parsed_root};
+use wow_wmo::{
+    ParsedWmo, parse_wmo, to_bytes_parsed_group_checked, to_bytes_parsed_root_checked,
+    write_parsed_group, write_parsed_root,
+};
 
 fn test_data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -161,6 +164,14 @@ fn check_wmo_path(path: &Path) {
                 "root write is not byte-identical for {}",
                 path.display()
             );
+            let checked = to_bytes_parsed_root_checked(&root)
+                .unwrap_or_else(|e| panic!("checked write {}: {e}", path.display()));
+            assert_eq!(
+                checked,
+                bytes,
+                "checked root write changed bytes for {}",
+                path.display()
+            );
             match reparsed {
                 ParsedWmo::Root(other) => assert_root_eq(&root, &other),
                 other => panic!("{} became {:?}", path.display(), other.file_type()),
@@ -177,6 +188,14 @@ fn check_wmo_path(path: &Path) {
                 data,
                 bytes,
                 "group write is not byte-identical for {}",
+                path.display()
+            );
+            let checked = to_bytes_parsed_group_checked(&group)
+                .unwrap_or_else(|e| panic!("checked write {}: {e}", path.display()));
+            assert_eq!(
+                checked,
+                bytes,
+                "checked group write changed bytes for {}",
                 path.display()
             );
             match reparsed {
@@ -811,4 +830,27 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     let mut written = Cursor::new(Vec::new());
     write_parsed_group(&mut written, &group).unwrap();
     assert_eq!(bytes, written.into_inner());
+}
+
+#[test]
+fn test_wmo_checked_write_rejects_invalid_mutation() {
+    let dir = test_data_dir().join("vanilla/World/wmo/Azeroth/Buildings/Stormwind/Stormwind.wmo");
+    if !dir.exists() {
+        eprintln!("skipping missing WMO fixture: {}", dir.display());
+        return;
+    }
+    let data = fs::read(&dir).unwrap();
+    let ParsedWmo::Root(mut root) = parse_wmo(&mut Cursor::new(&data)).unwrap() else {
+        panic!("expected root");
+    };
+    let good = to_bytes_parsed_root_checked(&root).unwrap();
+    assert_eq!(good, data);
+
+    root.n_materials = root.n_materials.wrapping_add(1);
+    let mut rejected = Cursor::new(Vec::new());
+    assert!(wow_wmo::write_parsed_root_checked(&mut rejected, &root).is_err());
+    assert!(
+        rejected.into_inner().is_empty(),
+        "failed checked write emitted bytes"
+    );
 }

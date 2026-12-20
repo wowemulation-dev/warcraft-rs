@@ -370,6 +370,12 @@ pub struct McalChunk {
     /// `size_alpha` field remains authoritative. Preserve the original header
     /// value so no-edit round-trips stay byte-identical.
     pub declared_size: Option<u32>,
+
+    /// Payload length observed when `declared_size` was captured.
+    ///
+    /// Allows the serializer to keep historical header values unchanged while
+    /// recalculating the declared size after an edit changes the alpha payload.
+    pub source_data_len: Option<u32>,
 }
 
 impl McalChunk {
@@ -378,6 +384,7 @@ impl McalChunk {
         Self {
             data,
             declared_size: None,
+            source_data_len: None,
         }
     }
 
@@ -430,6 +437,7 @@ impl BinRead for McalChunk {
         Ok(Self {
             data,
             declared_size: None,
+            source_data_len: None,
         })
     }
 }

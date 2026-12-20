@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 
 use crate::io_ext::ReadExt;
 use std::path::Path;
@@ -4600,6 +4600,91 @@ impl M2Model {
         self.write(&mut file)
     }
 
+    fn checked_fields_match(&self, reparsed: &M2Model) -> bool {
+        let raw = &self.raw_data;
+        let reparsed_raw = &reparsed.raw_data;
+        self.header.version == reparsed.header.version
+            && self.header.flags == reparsed.header.flags
+            && self.header.num_skin_profiles == reparsed.header.num_skin_profiles
+            && self.name == reparsed.name
+            && self.global_sequences == reparsed.global_sequences
+            && self.animation_lookup == reparsed.animation_lookup
+            && self.key_bone_lookup == reparsed.key_bone_lookup
+            && self.animations.len() == reparsed.animations.len()
+            && self.bones.len() == reparsed.bones.len()
+            && self.vertices.len() == reparsed.vertices.len()
+            && self.textures.len() == reparsed.textures.len()
+            && self.materials.len() == reparsed.materials.len()
+            && self.particle_emitters.len() == reparsed.particle_emitters.len()
+            && self.ribbon_emitters.len() == reparsed.ribbon_emitters.len()
+            && self.texture_animations.len() == reparsed.texture_animations.len()
+            && self.color_animations.len() == reparsed.color_animations.len()
+            && self.transparency_animations.len() == reparsed.transparency_animations.len()
+            && self.events.len() == reparsed.events.len()
+            && self.attachments.len() == reparsed.attachments.len()
+            && self.cameras.len() == reparsed.cameras.len()
+            && self.lights.len() == reparsed.lights.len()
+            && raw.playable_animation_lookup == reparsed_raw.playable_animation_lookup
+            && raw.bone_animation_data.len() == reparsed_raw.bone_animation_data.len()
+            && raw.embedded_skins.len() == reparsed_raw.embedded_skins.len()
+            && raw.particle_animation_data.len() == reparsed_raw.particle_animation_data.len()
+            && raw.ribbon_animation_data.len() == reparsed_raw.ribbon_animation_data.len()
+            && raw.texture_animation_data.len() == reparsed_raw.texture_animation_data.len()
+            && raw.color_animation_data.len() == reparsed_raw.color_animation_data.len()
+            && raw.transparency_animation_data.len()
+                == reparsed_raw.transparency_animation_data.len()
+            && raw.event_data.len() == reparsed_raw.event_data.len()
+            && raw.attachment_animation_data.len() == reparsed_raw.attachment_animation_data.len()
+            && raw.camera_animation_data.len() == reparsed_raw.camera_animation_data.len()
+            && raw.light_animation_data.len() == reparsed_raw.light_animation_data.len()
+            && raw.color_replacements == reparsed_raw.color_replacements
+            && raw.bone_lookup_table == reparsed_raw.bone_lookup_table
+            && raw.texture_lookup_table == reparsed_raw.texture_lookup_table
+            && raw.texture_units == reparsed_raw.texture_units
+            && raw.transparency_lookup_table == reparsed_raw.transparency_lookup_table
+            && raw.texture_animation_lookup == reparsed_raw.texture_animation_lookup
+            && raw.attachment_lookup_table == reparsed_raw.attachment_lookup_table
+            && raw.camera_lookup_table == reparsed_raw.camera_lookup_table
+            && raw.texture_flipbooks == reparsed_raw.texture_flipbooks
+            && raw.blend_map_overrides == reparsed_raw.blend_map_overrides
+            && raw.texture_combiner_combos == reparsed_raw.texture_combiner_combos
+    }
+
+    /// Validate, serialize, reparse, and revalidate an M2 model before writing.
+    ///
+    /// The writer receives no bytes if validation, reparsing, semantic
+    /// comparison, or idempotence checks fail. This gate targets legacy MD20
+    /// files used by clients through 5.4.8.
+    pub fn write_checked<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
+        self.validate()?;
+        let mut buffer = Cursor::new(Vec::new());
+        self.write(&mut buffer)?;
+        let bytes = buffer.into_inner();
+        let reparsed = M2Model::parse(&mut Cursor::new(&bytes))?;
+        reparsed.validate()?;
+        if !self.checked_fields_match(&reparsed) {
+            return Err(M2Error::ValidationError(
+                "serialized M2 model changed semantic fields after reparse".to_string(),
+            ));
+        }
+        let mut second = Cursor::new(Vec::new());
+        reparsed.write(&mut second)?;
+        if second.into_inner() != bytes {
+            return Err(M2Error::ValidationError(
+                "serialized M2 model is not idempotent after reparse".to_string(),
+            ));
+        }
+        writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Validated in-memory M2 serialization.
+    pub fn to_bytes_checked(&self) -> Result<Vec<u8>> {
+        let mut writer = Cursor::new(Vec::new());
+        self.write_checked(&mut writer)?;
+        Ok(writer.into_inner())
+    }
+
     /// Write an M2 model to a writer
     pub fn write<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
         // We need to recalculate all offsets and build the file in memory
@@ -7260,11 +7345,12 @@ impl M2Model {
             return Err(M2Error::UnsupportedVersion(self.header.version.to_string()));
         }
 
-        // Validate vertices. Particle/ribbon-only effect models can legitimately
-        // have no geometry vertices.
+        // Validate vertices. Particle/ribbon-only effect models and
+        // camera-only flyby models can legitimately have no geometry vertices.
         if self.vertices.is_empty()
             && self.particle_emitters.is_empty()
             && self.ribbon_emitters.is_empty()
+            && self.cameras.is_empty()
         {
             return Err(M2Error::ValidationError(
                 "Model has no vertices".to_string(),

@@ -1,8 +1,8 @@
 //! DBC file writing functionality
 
-use crate::{Error, FieldType, Record, RecordSet, Result, Schema, Value};
+use crate::{DbcParser, DbcVersion, Error, FieldType, Record, RecordSet, Result, Schema, Value};
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 
 /// Header options for writing a WDB2 file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,6 +187,103 @@ impl<W: Write + Seek> DbcWriter<W> {
         self.write_payload(record_set, &prepared)
     }
 
+    fn checked_schema(&self, record_set: &RecordSet) -> Result<Schema> {
+        if let Some(schema) = self.schema.as_ref() {
+            Ok(schema.clone())
+        } else if let Some(schema) = record_set.schema() {
+            Ok(schema.clone())
+        } else {
+            Err(Error::InvalidRecord(
+                "No schema provided for writing records".to_string(),
+            ))
+        }
+    }
+
+    fn validate_serialized_output(
+        bytes: &[u8],
+        expected_version: DbcVersion,
+        schema: &Schema,
+        expected: &RecordSet,
+    ) -> Result<()> {
+        let parser = DbcParser::parse_bytes(bytes)
+            .map_err(|e| Error::ValidationFailed(format!("serialized DBC failed to parse: {e}")))?
+            .with_schema(schema.clone())
+            .map_err(|e| {
+                Error::ValidationFailed(format!("serialized DBC failed schema validation: {e}"))
+            })?;
+        if parser.version() != expected_version {
+            return Err(Error::ValidationFailed(format!(
+                "serialized DBC version changed: expected {expected_version:?}, got {:?}",
+                parser.version()
+            )));
+        }
+        let actual = parser.parse_records().map_err(|e| {
+            Error::ValidationFailed(format!("serialized DBC records failed to parse: {e}"))
+        })?;
+        if !record_sets_equivalent(expected, &actual) {
+            return Err(Error::ValidationFailed(
+                "serialized DBC records changed after reparse".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Write a standard WDBC file after reparsing and validating the output.
+    ///
+    /// The underlying writer receives no bytes if validation fails.
+    pub fn write_records_checked(&mut self, record_set: &RecordSet) -> Result<()> {
+        let schema = self.checked_schema(record_set)?;
+        let mut buffer = Cursor::new(Vec::new());
+        DbcWriter::new(&mut buffer)
+            .with_schema(schema.clone())
+            .write_records(record_set)?;
+        let bytes = buffer.into_inner();
+        Self::validate_serialized_output(&bytes, DbcVersion::WDBC, &schema, record_set)?;
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Write a WDB2 file after reparsing and validating the output.
+    ///
+    /// The underlying writer receives no bytes if validation fails.
+    pub fn write_records_wdb2_checked(
+        &mut self,
+        record_set: &RecordSet,
+        options: Wdb2WriteOptions,
+    ) -> Result<()> {
+        let schema = self.checked_schema(record_set)?;
+        let mut buffer = Cursor::new(Vec::new());
+        DbcWriter::new(&mut buffer)
+            .with_schema(schema.clone())
+            .write_records_wdb2(record_set, options)?;
+        let bytes = buffer.into_inner();
+        Self::validate_serialized_output(&bytes, DbcVersion::WDB2, &schema, record_set)?;
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Write a WDB5 file after reparsing and validating the output.
+    ///
+    /// The underlying writer receives no bytes if validation fails.
+    pub fn write_records_wdb5_checked(
+        &mut self,
+        record_set: &RecordSet,
+        options: Wdb5WriteOptions,
+    ) -> Result<()> {
+        let schema = self.checked_schema(record_set)?;
+        let mut buffer = Cursor::new(Vec::new());
+        DbcWriter::new(&mut buffer)
+            .with_schema(schema.clone())
+            .write_records_wdb5(record_set, options)?;
+        let bytes = buffer.into_inner();
+        Self::validate_serialized_output(&bytes, DbcVersion::WDB5, &schema, record_set)?;
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(&bytes)?;
+        Ok(())
+    }
+
     fn prepare(&self, record_set: &RecordSet) -> Result<PreparedRecords> {
         let schema = if let Some(schema) = self.schema.as_ref() {
             schema.clone()
@@ -362,4 +459,47 @@ fn collect_strings(
         _ => {}
     }
     Ok(())
+}
+
+fn values_equivalent(
+    left: &Value,
+    right: &Value,
+    left_records: &RecordSet,
+    right_records: &RecordSet,
+) -> bool {
+    match (left, right) {
+        (Value::Int32(a), Value::Int32(b)) => a == b,
+        (Value::UInt32(a), Value::UInt32(b)) => a == b,
+        (Value::Float32(a), Value::Float32(b)) => a.to_bits() == b.to_bits(),
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::UInt8(a), Value::UInt8(b)) => a == b,
+        (Value::Int8(a), Value::Int8(b)) => a == b,
+        (Value::UInt16(a), Value::UInt16(b)) => a == b,
+        (Value::Int16(a), Value::Int16(b)) => a == b,
+        (Value::StringRef(a), Value::StringRef(b)) => {
+            match (left_records.get_string(*a), right_records.get_string(*b)) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(_), Err(_)) => a.offset() == b.offset(),
+                _ => false,
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| values_equivalent(a, b, left_records, right_records))
+        }
+        _ => false,
+    }
+}
+
+fn record_sets_equivalent(left: &RecordSet, right: &RecordSet) -> bool {
+    left.len() == right.len()
+        && left.records().iter().zip(right.records()).all(|(a, b)| {
+            a.values().len() == b.values().len()
+                && a.values()
+                    .iter()
+                    .zip(b.values())
+                    .all(|(a, b)| values_equivalent(a, b, left, right))
+        })
 }

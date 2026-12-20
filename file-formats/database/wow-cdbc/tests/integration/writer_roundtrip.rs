@@ -741,7 +741,7 @@ fn test_real_dbc_corpus_roundtrip() {
         let mut output = Cursor::new(Vec::new());
         if let Err(error) = DbcWriter::new(&mut output)
             .with_schema(schema.clone())
-            .write_records(&records)
+            .write_records_checked(&records)
         {
             failures.push(format!("{}: write: {error}", path.display()));
             continue;
@@ -783,4 +783,91 @@ fn test_real_dbc_corpus_roundtrip() {
     eprintln!(
         "DBC corpus round-trip: {tested} WDBC files passed, {skipped} skipped (non-WDBC or no discovered schema)"
     );
+}
+
+#[test]
+fn test_checked_dbc_writes_gate_and_preserve_records() {
+    use wow_cdbc::{DbcVersion, Wdb2WriteOptions, Wdb5WriteOptions};
+
+    let schema = test_schema();
+    let input = create_test_dbc();
+    let parser = DbcParser::parse_bytes(&input)
+        .unwrap()
+        .with_schema(schema.clone())
+        .unwrap();
+    let records = parser.parse_records().unwrap();
+
+    let mut output = Cursor::new(Vec::new());
+    DbcWriter::new(&mut output)
+        .with_schema(schema.clone())
+        .write_records_checked(&records)
+        .unwrap();
+    let bytes = output.into_inner();
+    let reparsed = DbcParser::parse_bytes(&bytes)
+        .unwrap()
+        .with_schema(schema.clone())
+        .unwrap();
+    assert_eq!(reparsed.version(), DbcVersion::WDBC);
+    assert_eq!(
+        record_to_strings(&reparsed.parse_records().unwrap()),
+        record_to_strings(&records)
+    );
+
+    let mut output = Cursor::new(Vec::new());
+    DbcWriter::new(&mut output)
+        .with_schema(schema.clone())
+        .write_records_wdb2_checked(
+            &records,
+            Wdb2WriteOptions {
+                table_hash: 0x12345678,
+                build: 8125,
+                timestamp: 7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let reparsed = DbcParser::parse_bytes(&output.into_inner())
+        .unwrap()
+        .with_schema(schema.clone())
+        .unwrap();
+    assert_eq!(reparsed.version(), DbcVersion::WDB2);
+    assert_eq!(
+        record_to_strings(&reparsed.parse_records().unwrap()),
+        record_to_strings(&records)
+    );
+
+    let mut output = Cursor::new(Vec::new());
+    DbcWriter::new(&mut output)
+        .with_schema(schema.clone())
+        .write_records_wdb5_checked(
+            &records,
+            Wdb5WriteOptions {
+                table_hash: 1,
+                layout_hash: 2,
+                min_id: 1,
+                max_id: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let reparsed = DbcParser::parse_bytes(&output.into_inner())
+        .unwrap()
+        .with_schema(schema.clone())
+        .unwrap();
+    assert_eq!(reparsed.version(), DbcVersion::WDB5);
+    assert_eq!(
+        record_to_strings(&reparsed.parse_records().unwrap()),
+        record_to_strings(&records)
+    );
+
+    // A schema that drops fields must fail the reparse gate with no output.
+    let mut narrow = Schema::new("Narrow");
+    narrow.add_field(SchemaField::new("ID", FieldType::UInt32));
+    let mut rejected = Cursor::new(Vec::new());
+    let error = DbcWriter::new(&mut rejected)
+        .with_schema(narrow)
+        .write_records_checked(&records)
+        .unwrap_err();
+    assert!(matches!(error, wow_cdbc::Error::ValidationFailed(_)));
+    assert!(rejected.into_inner().is_empty());
 }

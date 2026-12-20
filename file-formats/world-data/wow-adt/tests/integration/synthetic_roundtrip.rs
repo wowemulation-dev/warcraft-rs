@@ -331,6 +331,7 @@ fn test_mcnk_edge_subchunks_and_unknown_preservation() {
         liquid_type: LiquidType::Water,
         extra: vec![0xEE; 84],
         declared_size: None,
+        source_payload_len: None,
     };
     liquid.extra.extend_from_slice(&[0x11, 0x22]);
     detailed_chunk.liquid = Some(liquid);
@@ -1137,5 +1138,364 @@ fn test_adt_validation_rejects_invalid_references() {
     assert!(
         errors.iter().any(|e| e.contains("invalid MDDF index")),
         "{errors:?}"
+    );
+}
+
+#[test]
+fn test_adt_set_write_removes_stale_companions_and_preserves_target_on_error() {
+    use std::fs;
+    use std::io::Cursor;
+    use wow_adt::adt_set::AdtSet;
+    use wow_adt::api::{McnkChunkObject, McnkChunkTexture, Obj0Adt, Tex0Adt};
+    use wow_adt::chunks::mcnk::MclyChunk;
+    use wow_adt::chunks::McnkChunk;
+
+    let make_tex = || Tex0Adt {
+        version: AdtVersion::Cataclysm,
+        textures: vec!["base.blp".to_string()],
+        texture_amplifier: None,
+        texture_params: None,
+        mcnk_textures: vec![McnkChunkTexture {
+            index: 0,
+            layers: Some(MclyChunk { layers: vec![] }),
+            alpha_maps: None,
+            materials: None,
+            shadow: None,
+        }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let make_obj = || Obj0Adt {
+        version: AdtVersion::Cataclysm,
+        models: vec!["tree.m2".to_string()],
+        model_indices: vec![0],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_objects: vec![McnkChunkObject {
+            index: 0,
+            doodad_refs: vec![],
+            wmo_refs: vec![],
+        }],
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+
+    let root = RootAdt {
+        version: AdtVersion::Cataclysm,
+        mhdr: Default::default(),
+        mcin: McinChunk { entries: vec![] },
+        textures: vec![],
+        models: vec![],
+        model_indices: vec![],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_chunks: vec![McnkChunk::default()],
+        flight_bounds: None,
+        water_data: None,
+        texture_flags: None,
+        texture_amplifier: None,
+        texture_params: None,
+        blend_mesh_headers: None,
+        blend_mesh_bounds: None,
+        blend_mesh_vertices: None,
+        blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let mut set = AdtSet {
+        root,
+        texture: Some(make_tex()),
+        texture_lod1: Some(make_tex()),
+        object: Some(make_obj()),
+        object_lod1: Some(make_obj()),
+        lod: None,
+    };
+    assert!(set.validate().is_empty(), "{:?}", set.validate());
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_root = dir.path().join("Trial_0_0.adt");
+    set.write_to_dir(&out_root).unwrap();
+
+    // Dropping secondary companions removes their old files transactionally.
+    set.texture_lod1 = None;
+    set.object_lod1 = None;
+    set.write_to_dir(&out_root).unwrap();
+    assert!(!dir.path().join("Trial_0_0_tex1.adt").exists());
+    assert!(!dir.path().join("Trial_0_0_obj1.adt").exists());
+    let reloaded = AdtSet::load_from_path(&out_root).unwrap();
+    assert!(reloaded.texture_lod1.is_none());
+    assert!(reloaded.object_lod1.is_none());
+
+    // A destination conflict fails before any existing set file is replaced.
+    let root_before = fs::read(&out_root).unwrap();
+    let obj_before = fs::read(dir.path().join("Trial_0_0_obj0.adt")).unwrap();
+    fs::remove_file(dir.path().join("Trial_0_0_tex0.adt")).unwrap();
+    fs::create_dir(dir.path().join("Trial_0_0_tex0.adt")).unwrap();
+    set.root.mcnk_chunks[0].heights = Some(wow_adt::chunks::McvtChunk {
+        heights: vec![42.0; 145],
+    });
+    assert!(set.write_to_dir(&out_root).is_err());
+    assert_eq!(fs::read(&out_root).unwrap(), root_before);
+    assert_eq!(
+        fs::read(dir.path().join("Trial_0_0_obj0.adt")).unwrap(),
+        obj_before
+    );
+    let _ = fs::remove_dir(dir.path().join("Trial_0_0_tex0.adt"));
+
+    // The tested output also round-trips through the normal parser.
+    let ParsedAdt::Root(parsed) =
+        parse_adt(&mut Cursor::new(&fs::read(&out_root).unwrap())).unwrap()
+    else {
+        panic!("expected root");
+    };
+    assert_eq!(parsed.mcnk_chunks.len(), 1);
+}
+
+#[test]
+fn test_adt_set_mcnk_count_mutation_requires_matching_companions() {
+    use std::io::Cursor;
+    use wow_adt::adt_set::AdtSet;
+    use wow_adt::api::{McnkChunkObject, McnkChunkTexture, Obj0Adt, Tex0Adt};
+    use wow_adt::chunks::McnkChunk;
+
+    let make_tex = |count: usize| Tex0Adt {
+        version: AdtVersion::Cataclysm,
+        textures: vec!["base.blp".to_string()],
+        texture_amplifier: None,
+        texture_params: None,
+        mcnk_textures: (0..count)
+            .map(|index| McnkChunkTexture {
+                index,
+                layers: None,
+                alpha_maps: None,
+                materials: None,
+                shadow: None,
+            })
+            .collect(),
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let make_obj = |count: usize| Obj0Adt {
+        version: AdtVersion::Cataclysm,
+        models: vec!["tree.m2".to_string()],
+        model_indices: vec![0],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_objects: (0..count)
+            .map(|index| McnkChunkObject {
+                index,
+                doodad_refs: vec![],
+                wmo_refs: vec![],
+            })
+            .collect(),
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let make_chunk = |x: u32| {
+        let mut chunk = McnkChunk::default();
+        chunk.header.index_x = x;
+        chunk
+    };
+
+    let root = RootAdt {
+        version: AdtVersion::Cataclysm,
+        mhdr: Default::default(),
+        mcin: McinChunk { entries: vec![] },
+        textures: vec![],
+        models: vec![],
+        model_indices: vec![],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_chunks: vec![make_chunk(0)],
+        flight_bounds: None,
+        water_data: None,
+        texture_flags: None,
+        texture_amplifier: None,
+        texture_params: None,
+        blend_mesh_headers: None,
+        blend_mesh_bounds: None,
+        blend_mesh_vertices: None,
+        blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let mut set = AdtSet {
+        root,
+        texture: Some(make_tex(1)),
+        texture_lod1: None,
+        object: Some(make_obj(1)),
+        object_lod1: None,
+        lod: None,
+    };
+
+    // Adding a root chunk without matching companion entries must be rejected.
+    set.root.mcnk_chunks.push(make_chunk(1));
+    assert!(!set.validate().is_empty());
+    assert!(set.to_files_checked().is_err());
+
+    // Matching companion entries make the count-changing edit serializable.
+    set.texture = Some(make_tex(2));
+    set.object = Some(make_obj(2));
+    assert!(set.validate().is_empty(), "{:?}", set.validate());
+    let files = set.to_files_checked().unwrap();
+    let ParsedAdt::Root(root) = parse_adt(&mut Cursor::new(&files.root)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(root.mcnk_chunks.len(), 2);
+    let ParsedAdt::Tex0(tex) =
+        parse_adt(&mut Cursor::new(files.texture.as_ref().unwrap())).unwrap()
+    else {
+        panic!("expected tex0");
+    };
+    assert_eq!(tex.mcnk_textures.len(), 2);
+    let ParsedAdt::Obj0(obj) = parse_adt(&mut Cursor::new(files.object.as_ref().unwrap())).unwrap()
+    else {
+        panic!("expected obj0");
+    };
+    assert_eq!(obj.mcnk_objects.len(), 2);
+}
+
+#[test]
+fn test_mcnk_mutation_updates_declared_sizes_and_duplicate_extras() {
+    use std::io::Cursor;
+    use wow_adt::ChunkId;
+    use wow_adt::adt_set::AdtSet;
+    use wow_adt::chunks::mcnk::{
+        LiquidType, LiquidVertex, McalChunk, MclyChunk, MclyFlags, MclyLayer, MclqChunk, McnrChunk,
+        McvtChunk, VertexNormal,
+    };
+    use wow_adt::chunks::McnkChunk;
+
+    let mut chunk = McnkChunk::default();
+    chunk.header.index_x = 0;
+    chunk.header.index_y = 0;
+    chunk.header.n_layers = 1;
+    chunk.heights = Some(McvtChunk {
+        heights: vec![1.0; 145],
+    });
+    chunk.normals = Some(McnrChunk {
+        normals: vec![VertexNormal { x: 0, y: 127, z: 0 }; 145],
+        padding: vec![0; 13],
+    });
+    chunk.layers = Some(MclyChunk {
+        layers: vec![MclyLayer {
+            texture_id: 0,
+            flags: MclyFlags { value: 0 },
+            offset_in_mcal: 0,
+            effect_id: 0,
+        }],
+    });
+    chunk.alpha = Some(McalChunk {
+        data: vec![0xAA; 16],
+        declared_size: Some(999),
+        source_data_len: Some(16),
+    });
+    chunk.liquid = Some(MclqChunk {
+        min_height: 0.0,
+        max_height: 10.0,
+        vertices: vec![
+            LiquidVertex {
+                union_data: [1, 2, 3, 4],
+                height: 1.0,
+            };
+            81
+        ],
+        tile_flags: [1; 64],
+        liquid_type: LiquidType::Water,
+        extra: vec![0xEE; 84],
+        declared_size: Some(804),
+        source_payload_len: Some(804),
+    });
+    let duplicate_id = ChunkId::from_str("MCBI").unwrap();
+    chunk.extra_subchunks = vec![(duplicate_id, vec![1, 2]), (duplicate_id, vec![3, 4])];
+    // Simulate stale parse metadata with only one occurrence in the order.
+    chunk.subchunk_order = vec![ChunkId::MCVT, ChunkId::MCNR, duplicate_id];
+
+    let root = RootAdt {
+        version: AdtVersion::TBC,
+        mhdr: Default::default(),
+        mcin: McinChunk::default(),
+        textures: vec!["terrain/grass.blp".to_string()],
+        models: vec![],
+        model_indices: vec![],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_chunks: vec![chunk],
+        flight_bounds: Some(MfboChunk {
+            max_plane: [0; 9],
+            min_plane: [0; 9],
+        }),
+        water_data: None,
+        texture_flags: None,
+        texture_amplifier: None,
+        texture_params: None,
+        blend_mesh_headers: None,
+        blend_mesh_bounds: None,
+        blend_mesh_vertices: None,
+        blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let mut set = AdtSet {
+        root,
+        texture: None,
+        texture_lod1: None,
+        object: None,
+        object_lod1: None,
+        lod: None,
+    };
+    assert!(set.validate().is_empty(), "{:?}", set.validate());
+
+    // No-edit serialization still preserves the historical declared sizes.
+    let files = set.to_files_checked().unwrap();
+    let ParsedAdt::Root(unchanged) = parse_adt(&mut Cursor::new(&files.root)).unwrap() else {
+        panic!("expected root");
+    };
+    let unchanged_chunk = &unchanged.mcnk_chunks[0];
+    assert_eq!(
+        unchanged_chunk.alpha.as_ref().unwrap().declared_size,
+        Some(999)
+    );
+    assert_eq!(
+        unchanged_chunk.liquid.as_ref().unwrap().declared_size,
+        Some(804)
+    );
+    assert_eq!(unchanged_chunk.extra_subchunks.len(), 2);
+
+    // Payload-size edits recalculate stale declared sizes rather than reusing them.
+    let mcnk = &mut set.root.mcnk_chunks[0];
+    mcnk.alpha
+        .as_mut()
+        .unwrap()
+        .data
+        .extend_from_slice(&[0xBB; 16]);
+    mcnk.liquid
+        .as_mut()
+        .unwrap()
+        .extra
+        .extend_from_slice(&[0x11, 0x22]);
+    let files = set.to_files_checked().unwrap();
+    let ParsedAdt::Root(edited) = parse_adt(&mut Cursor::new(&files.root)).unwrap() else {
+        panic!("expected root");
+    };
+    let edited_chunk = &edited.mcnk_chunks[0];
+    assert_eq!(edited_chunk.alpha.as_ref().unwrap().data.len(), 32);
+    assert_eq!(edited_chunk.alpha.as_ref().unwrap().declared_size, Some(32));
+    let liquid = edited_chunk.liquid.as_ref().unwrap();
+    assert_eq!(liquid.extra.len(), 86);
+    assert_eq!(liquid.declared_size, Some(806));
+    assert_eq!(
+        edited_chunk.extra_subchunks,
+        vec![(duplicate_id, vec![1, 2]), (duplicate_id, vec![3, 4]),]
     );
 }

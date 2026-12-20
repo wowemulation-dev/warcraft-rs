@@ -25,6 +25,11 @@ fn parse(data: &[u8], version: WowVersion) -> wow_wdt::WdtFile {
 fn write(file: &wow_wdt::WdtFile) -> Vec<u8> {
     let mut output = Vec::new();
     WdtWriter::new(&mut output).write(file).expect("write WDT");
+    let mut checked = Vec::new();
+    WdtWriter::new(&mut checked)
+        .write_checked(file)
+        .expect("checked write WDT");
+    assert_eq!(checked, output, "checked WDT write changed bytes");
     output
 }
 

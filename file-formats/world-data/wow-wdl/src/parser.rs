@@ -554,6 +554,28 @@ impl WdlParser {
         Ok(())
     }
 
+    /// Validate, serialize, reparse, and revalidate a WDL file before writing.
+    ///
+    /// This is the write gate for editing workflows. The provided writer is
+    /// left untouched when validation or reparsing fails.
+    pub fn write_checked<W: Write + Seek>(&self, writer: &mut W, file: &WdlFile) -> Result<()> {
+        crate::validation::validate_wdl_file(file)?;
+        let mut buffer = Cursor::new(Vec::new());
+        self.write(&mut buffer, file)?;
+        let bytes = buffer.into_inner();
+        let reparsed = WdlParser::with_version(file.version).parse(&mut Cursor::new(&bytes))?;
+        crate::validation::validate_wdl_file(&reparsed)?;
+        writer.write_all(&bytes).map_err(WdlError::Io)?;
+        Ok(())
+    }
+
+    /// Validated in-memory WDL serialization.
+    pub fn to_bytes_checked(&self, file: &WdlFile) -> Result<Vec<u8>> {
+        let mut buffer = Cursor::new(Vec::new());
+        self.write_checked(&mut buffer, file)?;
+        Ok(buffer.into_inner())
+    }
+
     /// Parses zero-terminated strings from a buffer
     ///
     /// Internal helper method to parse null-terminated strings from a byte buffer.

@@ -34,11 +34,19 @@ fn assert_model_roundtrip(path: &Path) {
     let data = fs::read(path).expect("read M2 fixture");
     let model = M2Model::parse(&mut Cursor::new(&data))
         .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let bytes = model
+        .to_bytes_checked()
+        .unwrap_or_else(|e| panic!("checked write {}: {e}", path.display()));
     let mut output = Cursor::new(Vec::new());
     model
         .write(&mut output)
         .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-    let bytes = output.into_inner();
+    assert_eq!(
+        bytes,
+        output.into_inner(),
+        "checked write changed bytes for {}",
+        path.display()
+    );
     let reparsed = M2Model::parse(&mut Cursor::new(&bytes))
         .unwrap_or_else(|e| panic!("reparse {}: {e}", path.display()));
     let mut output2 = Cursor::new(Vec::new());
@@ -1195,4 +1203,31 @@ fn test_real_m2_corpus_roundtrip() {
         dirs.len(),
         if dirs.len() == 1 { "y" } else { "ies" }
     );
+}
+
+#[test]
+fn test_m2_checked_write_rejects_invalid_mutation() {
+    let path = test_data_dir().join("wotlk/FireTotem.m2");
+    if !path.exists() {
+        eprintln!("skipping missing M2 fixture: {}", path.display());
+        return;
+    }
+    let data = fs::read(&path).unwrap();
+    let model = M2Model::parse(&mut Cursor::new(&data)).unwrap();
+    let checked = model.to_bytes_checked().unwrap();
+    let mut plain = Cursor::new(Vec::new());
+    model.write(&mut plain).unwrap();
+    assert_eq!(checked, plain.into_inner());
+
+    let mut invalid = model.clone();
+    invalid.header.version = 1;
+    assert!(invalid.to_bytes_checked().is_err());
+
+    let mut invalid_parent = model.clone();
+    if let Some(bone) = invalid_parent.bones.first_mut() {
+        bone.parent_bone = i16::MAX;
+    } else {
+        panic!("fixture has no bones");
+    }
+    assert!(invalid_parent.to_bytes_checked().is_err());
 }

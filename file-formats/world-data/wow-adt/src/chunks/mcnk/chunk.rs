@@ -306,6 +306,7 @@ impl McnkChunk {
             )?;
             let mut mcal = McalChunk::read_le(&mut std::io::Cursor::new(data))?;
             mcal.declared_size = Some(chunk_header.size);
+            mcal.source_data_len = Some(mcal.data.len() as u32);
             Some(mcal)
         } else {
             None
@@ -415,11 +416,13 @@ impl McnkChunk {
                 "MCLQ",
             )?;
             if chunk_header.id == ChunkId::MCLQ && !data.is_empty() {
+                let data_len = data.len();
                 let mut liquid =
                     MclqChunk::read_le_args(&mut std::io::Cursor::new(data), header.flags.value)
                         .ok();
                 if let Some(ref mut liquid) = liquid {
                     liquid.declared_size = Some(chunk_header.size);
+                    liquid.source_payload_len = Some(data_len as u32);
                 }
                 liquid
             } else {

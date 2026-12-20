@@ -45,9 +45,46 @@ pub fn encode_blp0(image: &BlpImage) -> Result<BlpWithMipmaps, Error> {
     encode_blp_with_external(image)
 }
 
-/// Encode BLP1 or BLP2 into bytes
+fn validate_encoded_blp(image: &BlpImage, bytes: &[u8]) -> Result<(), Error> {
+    let reparsed = crate::parser::parse_blp(bytes).map_err(|error| {
+        Error::ValidationFailed(format!("encoded BLP failed to reparse: {error}"))
+    })?;
+    if reparsed != *image {
+        if reparsed.header != image.header {
+            return Err(Error::ValidationFailed(format!(
+                "encoded BLP header changed after reparse: {:?} != {:?}",
+                reparsed.header, image.header
+            )));
+        }
+        return Err(Error::ValidationFailed(format!(
+            "encoded BLP content changed after reparse: {:?} != {:?}",
+            reparsed.content, image.content
+        )));
+    }
+    Ok(())
+}
+
+/// Encode BLP1 or BLP2 into bytes after validating the encoded output by
+/// reparsing it. BLP0 files with external mipmaps use the low-level
+/// [`encode_blp0`] path because their mipmap data lives outside the main file.
 pub fn encode_blp(image: &BlpImage) -> Result<Vec<u8>, Error> {
     let res = encode_blp_with_external(image)?;
+    if res.blp_mipmaps.is_empty() {
+        validate_encoded_blp(image, &res.blp_bytes)?;
+    }
+    Ok(res.blp_bytes)
+}
+
+/// Checked BLP encoding: rejects outputs that cannot be validated in memory or
+/// that change after reparsing.
+pub fn encode_blp_checked(image: &BlpImage) -> Result<Vec<u8>, Error> {
+    let res = encode_blp_with_external(image)?;
+    if !res.blp_mipmaps.is_empty() {
+        return Err(Error::ValidationFailed(
+            "BLP0 external mipmaps are not supported by the in-memory reparse gate".to_string(),
+        ));
+    }
+    validate_encoded_blp(image, &res.blp_bytes)?;
     Ok(res.blp_bytes)
 }
 

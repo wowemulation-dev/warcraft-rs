@@ -391,3 +391,41 @@ fn test_parse_rejects_malformed_mwid_chunk() {
     let err = parser.parse(&mut Cursor::new(&data)).unwrap_err();
     assert!(err.to_string().contains("MWID"), "unexpected error: {err}");
 }
+
+#[test]
+fn test_wdl_write_checked_gates_invalid_mutations() {
+    let data = create_test_wdl_file(WdlVersion::Wotlk);
+    let parser = WdlParser::with_version(WdlVersion::Wotlk);
+    let mut file = parser.parse(&mut Cursor::new(&data)).unwrap();
+    let mut output = Vec::new();
+    parser
+        .write_checked(&mut Cursor::new(&mut output), &file)
+        .unwrap();
+    assert_eq!(output, data);
+
+    let key = *file.heightmap_tiles.keys().next().unwrap();
+    file.heightmap_tiles
+        .get_mut(&key)
+        .unwrap()
+        .outer_values
+        .pop();
+    let mut rejected = Vec::new();
+    assert!(
+        parser
+            .write_checked(&mut Cursor::new(&mut rejected), &file)
+            .is_err()
+    );
+    assert!(rejected.is_empty(), "failed checked write emitted bytes");
+
+    // Also catch structural chunk-shape mutations.
+    let mut file2 = parser.parse(&mut Cursor::new(&data)).unwrap();
+    let invalid_chunk = Chunk::new(MVER_MAGIC, vec![1, 2]);
+    file2.chunks.push(invalid_chunk);
+    let mut rejected = Vec::new();
+    assert!(
+        parser
+            .write_checked(&mut Cursor::new(&mut rejected), &file2)
+            .is_err()
+    );
+    assert!(rejected.is_empty());
+}
