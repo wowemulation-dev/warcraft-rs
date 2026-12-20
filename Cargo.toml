@@ -18,6 +18,7 @@ members = [
 
   # FFI
   "ffi/storm-ffi",
+  "ffi/wow-blender",
 
   # CLI
   "warcraft-rs",

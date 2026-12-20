@@ -1,0 +1,31 @@
+[package]
+name = "wow-blender"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PyO3 transaction bridge for Blender WoW editing workflows"
+keywords = ["wow", "blender", "pyo3", "adt", "modding"]
+categories = ["game-development", "parser-implementations"]
+
+[lib]
+name = "wow_blender"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.28.3", features = ["abi3-py39"] }
+thiserror.workspace = true
+wow-adt = { path = "../../file-formats/world-data/wow-adt" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
