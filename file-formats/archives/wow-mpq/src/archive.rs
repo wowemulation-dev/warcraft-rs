@@ -2044,23 +2044,31 @@ impl Archive {
                 );
 
                 // Patch file sectors use standard MPQ compression (Zlib/BZip2/etc)
-                // First byte indicates compression method, remaining bytes are compressed PTCH data
-                let compression_method = sector_data[0];
-                log::debug!(
-                    "Decompressing sector {} with method 0x{:02X} ({} bytes compressed)",
-                    i,
-                    compression_method,
-                    sector_data.len() - 1
-                );
-
-                // Decompress using standard MPQ decompression
+                // when smaller than the expected sector size. A sector stored at
+                // full size is uncompressed and has no compression method byte.
                 let expected_size =
                     sector_size.min(patch_data_size as usize - decompressed_data.len());
-                let sector_decompressed = compression::decompress(
-                    &sector_data[1..], // Skip compression method byte
-                    compression_method,
-                    expected_size,
-                )?;
+                let sector_decompressed = if sector_compressed_size < expected_size {
+                    let compression_method = sector_data[0];
+                    log::debug!(
+                        "Decompressing sector {} with method 0x{:02X} ({} bytes compressed)",
+                        i,
+                        compression_method,
+                        sector_data.len() - 1
+                    );
+                    compression::decompress(
+                        &sector_data[1..], // Skip compression method byte
+                        compression_method,
+                        expected_size,
+                    )?
+                } else {
+                    log::debug!(
+                        "Sector {} stored uncompressed ({} bytes)",
+                        i,
+                        sector_compressed_size
+                    );
+                    sector_data[..expected_size.min(sector_data.len())].to_vec()
+                };
 
                 log::debug!(
                     "Sector {} decompressed to {} bytes",

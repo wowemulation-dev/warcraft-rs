@@ -183,7 +183,7 @@ fn apply_bsd0_patch(patch: &PatchFile, base_data: &[u8]) -> Result<Vec<u8>> {
 
     // Process control blocks
     let mut new_offset = 0usize;
-    let mut old_offset = 0usize;
+    let mut old_offset: isize = 0;
     let mut data_ptr = 0usize;
     let mut extra_ptr = 0usize;
 
@@ -220,20 +220,18 @@ fn apply_bsd0_patch(patch: &PatchFile, base_data: &[u8]) -> Result<Vec<u8>> {
             .copy_from_slice(&data_block[data_ptr..data_ptr + add_data_length]);
         data_ptr += add_data_length;
 
-        // Combine with old data (wrapping addition)
-        let combine_size = if old_offset + add_data_length >= base_data.len() {
-            base_data.len().saturating_sub(old_offset)
-        } else {
-            add_data_length
-        };
-
-        for j in 0..combine_size {
-            new_data[new_offset + j] =
-                new_data[new_offset + j].wrapping_add(base_data[old_offset + j]);
+        // Combine with old data (wrapping addition). Offsets outside the
+        // old file contribute zero bytes, matching bsdiff's bspatch.
+        for j in 0..add_data_length {
+            let old_index = old_offset + j as isize;
+            if old_index >= 0 && (old_index as usize) < base_data.len() {
+                new_data[new_offset + j] =
+                    new_data[new_offset + j].wrapping_add(base_data[old_index as usize]);
+            }
         }
 
         new_offset += add_data_length;
-        old_offset += add_data_length;
+        old_offset += add_data_length as isize;
 
         // Step 2: Copy from extra block
         if new_offset + mov_data_length > new_file_size {
@@ -254,17 +252,13 @@ fn apply_bsd0_patch(patch: &PatchFile, base_data: &[u8]) -> Result<Vec<u8>> {
         extra_ptr += mov_data_length;
         new_offset += mov_data_length;
 
-        // Step 3: Adjust old offset (signed!)
-        let old_move_length = if old_move_length_raw & 0x80000000 != 0 {
-            // Negative offset
-            let neg_val = 0x80000000u32.wrapping_sub(old_move_length_raw);
-            old_offset = old_offset.saturating_sub(neg_val as usize);
-            0
+        // Step 3: Adjust old offset using bsdiff's sign-magnitude encoding.
+        let magnitude = (old_move_length_raw & 0x7fff_ffff) as isize;
+        if old_move_length_raw & 0x8000_0000 != 0 {
+            old_offset -= magnitude;
         } else {
-            old_move_length_raw as usize
-        };
-
-        old_offset += old_move_length;
+            old_offset += magnitude;
+        }
     }
 
     // Verify final offset matches expected size
@@ -505,6 +499,37 @@ mod tests {
 
         assert_eq!(result, new_data);
         assert_eq!(result[0], 0x01);
+    }
+
+    #[test]
+    fn test_bsd0_negative_old_offset_sign_magnitude() {
+        // Seek backwards two bytes after the first block using bsdiff's
+        // sign-magnitude encoding (0x8000_0002 = -2), then reuse old[0..2].
+        let old_data = vec![0x10u8, 0x20, 0x30, 0x40];
+        let new_data = vec![0x11u8, 0x22, 0x10, 0x20];
+
+        let mut patch_data = Vec::new();
+        patch_data.extend_from_slice(&0x3034464649445342u64.to_le_bytes());
+        patch_data.extend_from_slice(&24u64.to_le_bytes());
+        patch_data.extend_from_slice(&4u64.to_le_bytes());
+        patch_data.extend_from_slice(&4u64.to_le_bytes());
+
+        // Control block 1: add=2, mov=0, old_move=-2
+        patch_data.extend_from_slice(&2u32.to_le_bytes());
+        patch_data.extend_from_slice(&0u32.to_le_bytes());
+        patch_data.extend_from_slice(&0x8000_0002u32.to_le_bytes());
+
+        // Control block 2: add=2, mov=0, old_move=0
+        patch_data.extend_from_slice(&2u32.to_le_bytes());
+        patch_data.extend_from_slice(&0u32.to_le_bytes());
+        patch_data.extend_from_slice(&0u32.to_le_bytes());
+
+        patch_data.extend_from_slice(&[0x01, 0x02, 0x00, 0x00]);
+
+        let patch = create_bsd0_patch(&old_data, &new_data, patch_data);
+        let result = apply_patch(&patch, &old_data).expect("Failed to apply BSD0 patch");
+
+        assert_eq!(result, new_data);
     }
 
     #[test]
