@@ -110,6 +110,25 @@ yaml = ["dbc", "serde", "dep:serde_yaml_ng"]
 name = "warcraft-rs"
 path = "src/main.rs"
 
+# Examples import feature-gated format crates. Declare the gates so
+# cargo test --no-default-features skips them instead of failing to
+# compile (CI runs the changed crates both ways).
+[[example]]
+name = "adt_render"
+required-features = ["adt", "blp", "m2", "wdt", "wmo"]
+
+[[example]]
+name = "m2_item_render"
+required-features = ["blp", "m2"]
+
+[[example]]
+name = "m2_render"
+required-features = ["blp", "m2"]
+
+[[example]]
+name = "wmo_render"
+required-features = ["blp", "m2", "wmo"]
+
 [dev-dependencies]
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
