@@ -528,8 +528,8 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
                     } else {
                         0.55 + 0.45 * dot(normal, light).abs().min(1.0)
                     };
-                    for channel in 0..3 {
-                        color[channel] *= shade * batch.color[channel];
+                    for (color_channel, batch_channel) in color.iter_mut().zip(batch.color) {
+                        *color_channel *= shade * batch_channel;
                     }
                     if opaque {
                         color_buffer[pixel] = color;

@@ -319,7 +319,10 @@ impl AdtTransaction {
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::len_zero
+    clippy::len_zero,
+    // Heights round-trip bit-exactly through the ADT files, so the test
+    // assertions compare floats for exact equality on purpose.
+    clippy::float_cmp
 )]
 mod tests {
     use super::*;
