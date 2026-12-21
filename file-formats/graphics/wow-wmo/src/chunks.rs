@@ -425,9 +425,9 @@ impl MouvEntry {
     /// `time_ms`.
     pub fn offsets_at(&self, time_ms: f64) -> [[f32; 2]; 2] {
         let mut offsets = [[0.0_f32; 2]; 2];
-        for layer in 0..2 {
-            for axis in 0..2 {
-                let speed = f64::from(self.translation_speed[layer][axis]);
+        for (layer, speeds) in self.translation_speed.iter().enumerate() {
+            for (axis, &speed_f32) in speeds.iter().enumerate() {
+                let speed = f64::from(speed_f32);
                 if speed == 0.0 {
                     continue;
                 }

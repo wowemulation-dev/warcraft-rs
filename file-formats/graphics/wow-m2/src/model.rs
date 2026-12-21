@@ -831,7 +831,7 @@ pub fn parse_m2<R: Read + Seek>(reader: &mut R) -> Result<M2Format> {
     }
 }
 
-/// Reads a WotLK+ nested M2Array<M2Array<T>> into a self-contained blob:
+/// Reads a WotLK+ nested `M2Array<M2Array<T>>` into a self-contained blob:
 /// outer headers (8 bytes each) followed by inner data. Inner offsets are
 /// stored relative to the blob start and patched to absolute offsets on write.
 fn read_nested_track_raw<R: Read + Seek>(
