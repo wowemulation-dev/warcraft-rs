@@ -4,8 +4,8 @@
 //! Usage:
 //!   cargo run -p warcraft-rs --example adt_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
-//!     [--top-only] [--fixed-tile] [--nav-overlay] [--nav-agent PROFILE] \
-//!     [--nav-cs F] [--stats] <root.adt|map.wdt>...
+//!     [--top-only] [--fixed-tile] [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... \
+//!     [--nav-overlay] [--nav-agent PROFILE] [--nav-cs F] [--stats] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -69,6 +69,8 @@ struct Options {
     no_models: bool,
     top_only: bool,
     fixed_tile: bool,
+    focus: Option<(f32, f32, f32, f32)>,
+    hide_models: Vec<String>,
     nav_overlay: bool,
     nav_agent: String,
     nav_cell_size: f32,
@@ -92,6 +94,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         no_models: false,
         top_only: false,
         fixed_tile: false,
+        focus: None,
+        hide_models: Vec::new(),
         nav_overlay: false,
         nav_agent: "human".to_string(),
         nav_cell_size: 0.266_666_6,
@@ -134,6 +138,28 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--no-models" => opts.no_models = true,
             "--top-only" => opts.top_only = true,
             "--fixed-tile" => opts.fixed_tile = true,
+            "--focus" => {
+                let raw = args.next().ok_or("--focus requires X,Y,Z,RADIUS")?;
+                let values: Vec<f32> = raw
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "--focus expects four numbers: X,Y,Z,RADIUS")?;
+                let [x, y, z, radius] = values.as_slice() else {
+                    return Err("--focus expects four numbers: X,Y,Z,RADIUS".into());
+                };
+                if *radius <= 0.0 {
+                    return Err("--focus radius must be positive".into());
+                }
+                opts.focus = Some((*x, *y, *z, *radius));
+            }
+            "--hide-model" => {
+                opts.hide_models.push(
+                    args.next()
+                        .ok_or("--hide-model requires a pattern")?
+                        .to_ascii_lowercase(),
+                );
+            }
             "--nav-overlay" => opts.nav_overlay = true,
             "--nav-agent" => {
                 opts.nav_agent = args.next().ok_or("--nav-agent requires a profile name")?;
@@ -1507,6 +1533,7 @@ fn load_tile_models(
     time_ms: f64,
     cache: &mut ModelCache,
     tile_bounds: Option<[f32; 4]>,
+    hide_models: &[String],
     out: &mut TileGeometry,
 ) {
     for placement in &root.doodad_placements {
@@ -1514,6 +1541,9 @@ fn load_tile_models(
             continue;
         };
         let key = name.to_ascii_lowercase();
+        if hide_models.iter().any(|pattern| key.contains(pattern)) {
+            continue;
+        }
         let transform = placement.placement_transform();
         if let Some(bounds) = tile_bounds
             && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
@@ -1697,6 +1727,20 @@ impl ViewTransform {
             width,
             height,
         })
+    }
+
+    fn from_focus(camera: Camera, center: [f32; 3], radius: f32, width: u32, height: u32) -> Self {
+        let (h, v, _) = camera.project_raw(center);
+        let min_dim = width.min(height) as f32;
+        let scale = ((min_dim * 0.5 - 16.0).max(1.0)) / radius.max(0.1);
+        Self {
+            camera,
+            scale,
+            center_h: h,
+            center_v: v,
+            width,
+            height,
+        }
     }
 
     fn fixed_top(tile_x: u32, tile_y: u32, width: u32, height: u32) -> Self {
@@ -2939,6 +2983,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 time_ms,
                 &mut cache,
                 None,
+                &options.hide_models,
                 &mut model_geometry,
             );
             // Large models placed in an adjacent tile can overlap this tile's
@@ -2956,6 +3001,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             time_ms,
                             &mut cache,
                             Some(bounds),
+                            &options.hide_models,
                             &mut model_geometry,
                         );
                     }
@@ -3044,6 +3090,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 options.width,
                 options.height,
                 fixed_view,
+            )
+        } else if let Some((x, y, z, radius)) = options.focus {
+            let view = ViewTransform::from_focus(
+                oblique_camera,
+                [x, y, z],
+                radius,
+                options.width,
+                options.height,
+            );
+            render_view(
+                &scene,
+                oblique_camera,
+                options.width,
+                options.height,
+                Some(view),
             )
         } else {
             let oblique = render_view(&scene, oblique_camera, options.width, options.height, None);
