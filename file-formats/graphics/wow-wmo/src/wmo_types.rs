@@ -198,6 +198,26 @@ impl WmoBlendMode {
     pub fn is_transparent(self) -> bool {
         !matches!(self, Self::Opaque | Self::AlphaKey)
     }
+
+    /// Raw `EGxBlend` index for this blend mode.
+    pub fn egx_index(self) -> u32 {
+        match self {
+            Self::Opaque => 0,
+            Self::AlphaKey => 1,
+            Self::Alpha => 2,
+            Self::Add => 3,
+            Self::Mod => 4,
+            Self::Mod2x => 5,
+            Self::ModAdd => 6,
+            Self::InvSrcAlphaAdd => 7,
+            Self::InvSrcAlphaOpaque => 8,
+            Self::SrcAlphaOpaque => 9,
+            Self::NoAlphaAdd => 10,
+            Self::ConstantAlpha => 11,
+            Self::Screen => 12,
+            Self::BlendAdd => 13,
+        }
+    }
 }
 
 /// Represents a WMO material

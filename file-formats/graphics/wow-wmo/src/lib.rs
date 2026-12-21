@@ -185,6 +185,7 @@ pub use chunk_id::ChunkId;
 
 /// Re-export API types from our binrw implementation
 pub use api::{ParseResult, ParsedWmo, discover_wmo_chunks, parse_wmo, parse_wmo_with_metadata};
+pub use root_parser::ResolvedWmoMaterial;
 
 // Internal parsers are accessed via the ParsedWmo enum from api module
 

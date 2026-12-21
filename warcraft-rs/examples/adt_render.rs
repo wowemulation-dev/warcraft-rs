@@ -41,7 +41,7 @@ use wow_m2::effects::{
 use wow_m2::{AnimationManagerBuilder, parse_m2, parse_skin};
 use wow_mpq::Archive;
 use wow_wdt::chunks::MphdFlags;
-use wow_wmo::{ParsedWmo, WmoBlendMode, parse_wmo};
+use wow_wmo::{ParsedWmo, parse_wmo};
 use wow_wdt::version::WowVersion;
 use wow_wdt::WdtReader;
 
@@ -980,25 +980,6 @@ struct ModelVertexTemplate {
     uv2: Option<[f32; 2]>,
 }
 
-fn blend_from_wmo(mode: WmoBlendMode) -> BlendOp {
-    match mode {
-        WmoBlendMode::Opaque => BlendOp::Opaque,
-        WmoBlendMode::AlphaKey => BlendOp::AlphaKey,
-        WmoBlendMode::Alpha => BlendOp::Alpha,
-        WmoBlendMode::Add => BlendOp::Add,
-        WmoBlendMode::Mod => BlendOp::Mod,
-        WmoBlendMode::Mod2x => BlendOp::Mod2x,
-        WmoBlendMode::ModAdd => BlendOp::ModAdd,
-        WmoBlendMode::InvSrcAlphaAdd => BlendOp::InvSrcAlphaAdd,
-        WmoBlendMode::InvSrcAlphaOpaque => BlendOp::InvSrcAlphaOpaque,
-        WmoBlendMode::SrcAlphaOpaque => BlendOp::SrcAlphaOpaque,
-        WmoBlendMode::NoAlphaAdd => BlendOp::NoAlphaAdd,
-        WmoBlendMode::ConstantAlpha => BlendOp::ConstantAlpha,
-        WmoBlendMode::Screen => BlendOp::Screen,
-        WmoBlendMode::BlendAdd => BlendOp::BlendAdd,
-    }
-}
-
 #[derive(Clone, Copy)]
 struct BatchTextureLayer {
     texture_id: Option<usize>,
@@ -1546,18 +1527,16 @@ fn load_wmo_template(
                 if triangles.is_empty() {
                     return None;
                 }
-                let material = root.materials.get(material_id);
-                let blend = material.map_or(BlendOp::Opaque, |material| {
-                    blend_from_wmo(material.blend_mode_kind())
-                });
-                let unlit = material.is_some_and(|material| material.is_unlit());
-                let two_sided = material.is_some_and(|material| material.is_two_sided());
-                let texture_name = material
-                    .and_then(|material| root.texture_offset_index_map.get(&material.texture_1))
-                    .and_then(|index| root.textures.get(*index as usize));
+                let resolved = root.resolve_material(material_id, time_ms);
+                let blend = resolved
+                    .as_ref()
+                    .and_then(|material| BlendOp::from_egx_index(material.blend_mode.egx_index()))
+                    .unwrap_or(BlendOp::Opaque);
+                let texture_name = resolved
+                    .as_ref()
+                    .and_then(|material| material.texture_name.as_deref());
                 let texture_id = texture_name.and_then(|name| loader.get(name));
-                let fallback = texture_fallback(texture_name.map(String::as_str), material_id);
-                let uv_offsets = root.material_uv_offsets(material_id, time_ms);
+                let fallback = texture_fallback(texture_name, material_id);
                 Some(ModelBatchTemplate {
                     triangles,
                     layers: vec![BatchTextureLayer {
@@ -1565,16 +1544,20 @@ fn load_wmo_template(
                         fallback,
                         mapping: TextureMapping::Uv0,
                         uv_transform: UvTransform {
-                            translation: uv_offsets[0],
+                            translation: resolved
+                                .as_ref()
+                                .map_or([0.0; 2], |material| material.uv_offsets[0]),
                             ..UvTransform::identity()
                         },
                     }],
                     blend,
-                    unlit,
-                    two_sided,
+                    unlit: resolved.as_ref().is_some_and(|material| material.unlit),
+                    two_sided: resolved.as_ref().is_some_and(|material| material.two_sided),
                     color: [1.0, 1.0, 1.0],
                     alpha: 1.0,
-                    shader_id: material.map_or(0, |material| material.shader as u16),
+                    shader_id: resolved
+                        .as_ref()
+                        .map_or(0, |material| material.shader as u16),
                 })
             };
 

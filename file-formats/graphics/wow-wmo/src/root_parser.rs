@@ -57,7 +57,27 @@ pub struct RawStringChunks {
     pub mosb: Option<RawValueChunk>,
 }
 
-/// Return UV translation offsets for `material_index` at `time_ms`.
+/// Render-ready WMO material state resolved from root tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedWmoMaterial {
+    /// First texture filename, if resolved from MOTX.
+    pub texture_name: Option<String>,
+    /// Second texture filename for multi-layer shaders.
+    pub texture2_name: Option<String>,
+    /// Third texture filename for multi-layer shaders.
+    pub texture3_name: Option<String>,
+    /// Material blend mode.
+    pub blend_mode: crate::wmo_types::WmoBlendMode,
+    /// Lighting is disabled.
+    pub unlit: bool,
+    /// Material is two-sided.
+    pub two_sided: bool,
+    /// WMO shader type.
+    pub shader: u32,
+    /// MOUV translation offsets for both texture layers.
+    pub uv_offsets: [[f32; 2]; 2],
+}
+
 impl WmoRoot {
     /// Evaluate MOUV translation offsets for the two texture layers of a
     /// material.
@@ -65,6 +85,33 @@ impl WmoRoot {
         self.uv_transforms
             .get(material_index)
             .map_or([[0.0; 2]; 2], |entry| entry.offsets_at(time_ms))
+    }
+
+    fn material_texture_name(&self, texture_offset: u32) -> Option<String> {
+        self.texture_offset_index_map
+            .get(&texture_offset)
+            .and_then(|index| self.textures.get(*index as usize))
+            .cloned()
+    }
+
+    /// Resolve material flags, textures, shader, and UV offsets for a
+    /// material index.
+    pub fn resolve_material(
+        &self,
+        material_id: usize,
+        time_ms: f64,
+    ) -> Option<ResolvedWmoMaterial> {
+        let material = self.materials.get(material_id)?;
+        Some(ResolvedWmoMaterial {
+            texture_name: self.material_texture_name(material.texture_1),
+            texture2_name: self.material_texture_name(material.texture_2),
+            texture3_name: self.material_texture_name(material.texture_3),
+            blend_mode: material.blend_mode_kind(),
+            unlit: material.is_unlit(),
+            two_sided: material.is_two_sided(),
+            shader: material.shader,
+            uv_offsets: self.material_uv_offsets(material_id, time_ms),
+        })
     }
 }
 

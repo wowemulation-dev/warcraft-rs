@@ -89,6 +89,27 @@ impl BlendOp {
         }
     }
 
+    /// Convert a direct client `EGxBlend` index (used by WMO materials).
+    pub fn from_egx_index(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Opaque),
+            1 => Some(Self::AlphaKey),
+            2 => Some(Self::Alpha),
+            3 => Some(Self::Add),
+            4 => Some(Self::Mod),
+            5 => Some(Self::Mod2x),
+            6 => Some(Self::ModAdd),
+            7 => Some(Self::InvSrcAlphaAdd),
+            8 => Some(Self::InvSrcAlphaOpaque),
+            9 => Some(Self::SrcAlphaOpaque),
+            10 => Some(Self::NoAlphaAdd),
+            11 => Some(Self::ConstantAlpha),
+            12 => Some(Self::Screen),
+            13 => Some(Self::BlendAdd),
+            _ => None,
+        }
+    }
+
     /// Whether this blend mode requires the transparent pass.
     pub fn is_transparent(self) -> bool {
         !matches!(self, Self::Opaque | Self::AlphaKey)

@@ -1,10 +1,15 @@
-//! Render M2 model geometry to PNG for visual inspection.
+//! Render textured M2 models to PNG for visual inspection.
 //!
 //! Usage:
-//!   cargo run -p warcraft-rs --example m2_render -- [--out DIR] <model.m2>...
+//!   cargo run -p warcraft-rs --example m2_render -- \
+//!     [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] [--time SECONDS] \
+//!     [--width N] [--height N] <model.m2>...
 //!
 //! External `.skin` files are resolved case-insensitively next to the model.
-//! Pre-WotLK models use their embedded skin profiles.
+//! Pre-WotLK models use their embedded skin profiles. Embedded textures are
+//! resolved from `--assets-root` and the supplied MPQ archives in priority
+//! order. Material layers, blend modes, UV transforms, particles, and ribbons
+//! are resolved through the `wow-m2` crate.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -13,7 +18,74 @@ use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use wow_m2::{M2Model, SkinFile, parse_m2};
+
+use common::textured::{
+    MeshBatch, MeshLayer, MeshParticle, MeshRibbon, MeshVertex, TexturedMesh, load_texture,
+    render_textured_two_views, texture_source,
+};
+use wow_m2::effects::{BlendOp, resolve_batch, sample_particles, sample_ribbons};
+use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2};
+
+struct Options {
+    out_dir: PathBuf,
+    mpqs: Vec<PathBuf>,
+    assets_root: Option<PathBuf>,
+    time: f32,
+    width: u32,
+    height: u32,
+    inputs: Vec<PathBuf>,
+}
+
+fn parse_args() -> Result<Options, Box<dyn Error>> {
+    let mut options = Options {
+        out_dir: PathBuf::from("."),
+        mpqs: Vec::new(),
+        assets_root: None,
+        time: 0.0,
+        width: 384,
+        height: 512,
+        inputs: Vec::new(),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => {
+                options.out_dir = PathBuf::from(args.next().ok_or("--out requires a directory")?);
+            }
+            "--mpq" => {
+                options
+                    .mpqs
+                    .push(PathBuf::from(args.next().ok_or("--mpq requires a path")?));
+            }
+            "--assets-root" => {
+                options.assets_root = Some(PathBuf::from(
+                    args.next().ok_or("--assets-root requires a path")?,
+                ));
+            }
+            "--time" => {
+                options.time = args.next().ok_or("--time requires a value")?.parse()?;
+            }
+            "--width" => {
+                options.width = args.next().ok_or("--width requires a value")?.parse()?;
+            }
+            "--height" => {
+                options.height = args.next().ok_or("--height requires a value")?.parse()?;
+            }
+            other => options.inputs.push(PathBuf::from(other)),
+        }
+    }
+    if options.inputs.is_empty() {
+        return Err(
+            "usage: m2_render [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] \
+             [--time SECONDS] [--width N] [--height N] <model.m2>..."
+                .into(),
+        );
+    }
+    if options.width == 0 || options.height == 0 {
+        return Err("width and height must be nonzero".into());
+    }
+    Ok(options)
+}
 
 fn find_skin(path: &Path) -> Option<PathBuf> {
     let directory = path.parent()?;
@@ -50,23 +122,12 @@ fn load_skin(path: &Path, model: &M2Model, data: &[u8]) -> Option<SkinFile> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1).peekable();
-    let mut out_dir = PathBuf::from(".");
-    let mut inputs = Vec::new();
-    while let Some(arg) = args.next() {
-        if arg == "--out" {
-            out_dir = PathBuf::from(args.next().ok_or("--out requires a directory argument")?);
-        } else {
-            inputs.push(PathBuf::from(arg));
-        }
-    }
-    if inputs.is_empty() {
-        eprintln!("Usage: m2_render [--out DIR] <model.m2>...");
-        std::process::exit(2);
-    }
-    fs::create_dir_all(&out_dir)?;
+    let options = parse_args()?;
+    fs::create_dir_all(&options.out_dir)?;
+    let mut textures = texture_source(&options.mpqs, options.assets_root.as_deref())?;
+    let time_ms = f64::from(options.time) * 1000.0;
 
-    for path in &inputs {
+    for path in &options.inputs {
         let data = fs::read(path)?;
         let format = parse_m2(&mut Cursor::new(&data))?;
         let model = format.model();
@@ -74,31 +135,156 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("skipping {}: no usable skin", path.display());
             continue;
         };
-        let triangles_raw = skin.triangles();
-        if triangles_raw.is_empty() || triangles_raw.len() % 3 != 0 {
+        let base_animation = AnimationManagerBuilder::from_model(model, &data).ok();
+        let mut animation = base_animation.clone();
+        if let Some(manager) = animation.as_mut() {
+            manager.update(time_ms);
+        }
+        let mut mesh = TexturedMesh {
+            vertices: model
+                .vertices
+                .iter()
+                .map(|vertex| MeshVertex {
+                    position: [vertex.position.x, vertex.position.y, vertex.position.z],
+                    normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
+                    uv: [vertex.tex_coords.x, vertex.tex_coords.y],
+                    uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
+                })
+                .collect(),
+            ..TexturedMesh::default()
+        };
+        let tri_indices = skin.triangles();
+        for batch in skin.batches() {
+            let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
+                continue;
+            };
+            let start = submesh.triangle_start as usize;
+            let count = submesh.triangle_count as usize;
+            if start + count > tri_indices.len() {
+                continue;
+            }
+            let resolved = resolve_batch(model, batch, animation.as_ref());
+            let Some(blend) = BlendOp::from_m2(resolved.blend_mode) else {
+                continue;
+            };
+            let mut layers = Vec::with_capacity(resolved.layers.len());
+            for layer in resolved.layers {
+                let texture_name = model
+                    .textures
+                    .get(layer.texture_slot)
+                    .map(|texture| texture.filename.string.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let (texture, fallback) =
+                    load_texture(&mut textures, &texture_name, layer.texture_slot);
+                layers.push(MeshLayer {
+                    texture,
+                    fallback,
+                    mapping: layer.mapping,
+                    uv_transform: layer.uv_transform,
+                });
+            }
+            let mut triangles = Vec::new();
+            for chunk in tri_indices[start..start + count].as_chunks::<3>().0 {
+                let a = chunk[0] as usize;
+                let b = chunk[1] as usize;
+                let c = chunk[2] as usize;
+                if a < mesh.vertices.len() && b < mesh.vertices.len() && c < mesh.vertices.len() {
+                    triangles.push([a as u32, b as u32, c as u32]);
+                }
+            }
+            if triangles.is_empty() || layers.is_empty() {
+                continue;
+            }
+            // Transparent effect planes commonly rely on billboard bones that
+            // are not simulated in a static model view.
+            let two_sided = resolved.two_sided || blend.is_transparent();
+            mesh.batches.push(MeshBatch {
+                triangles,
+                layers,
+                blend,
+                unlit: resolved.unlit,
+                two_sided,
+                color: resolved.color,
+                alpha: resolved.alpha,
+                shader_id: resolved.shader_id,
+            });
+        }
+        let seed = path.to_string_lossy().bytes().fold(17u64, |acc, byte| {
+            acc.wrapping_mul(33).wrapping_add(u64::from(byte))
+        });
+        for particle in sample_particles(model, seed, time_ms, 128) {
+            let Some(blend) = BlendOp::from_m2(particle.blend_mode) else {
+                continue;
+            };
+            let texture_name = model
+                .textures
+                .get(particle.texture_slot)
+                .map(|texture| texture.filename.string.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let (texture, fallback) =
+                load_texture(&mut textures, &texture_name, particle.texture_slot);
+            mesh.particles.push(MeshParticle {
+                position: particle.position,
+                size: particle.size,
+                color: particle.color,
+                alpha: particle.alpha,
+                texture,
+                fallback,
+                blend,
+            });
+        }
+        for ribbon in sample_ribbons(
+            model,
+            &data,
+            base_animation.as_ref(),
+            animation.as_ref(),
+            time_ms,
+        ) {
+            let Some(blend) = BlendOp::from_m2(ribbon.blend_mode) else {
+                continue;
+            };
+            let texture_name = model
+                .textures
+                .get(ribbon.texture_slot)
+                .map(|texture| texture.filename.string.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let (texture, fallback) =
+                load_texture(&mut textures, &texture_name, ribbon.texture_slot);
+            mesh.ribbons.push(MeshRibbon {
+                start: ribbon.start,
+                end: ribbon.end,
+                half_width: ribbon.half_width,
+                uv_start: ribbon.uv_start,
+                uv_end: ribbon.uv_end,
+                color: ribbon.color,
+                alpha: ribbon.alpha,
+                texture,
+                fallback,
+                blend,
+            });
+        }
+        if mesh.batches.is_empty() && mesh.particles.is_empty() && mesh.ribbons.is_empty() {
             eprintln!(
-                "skipping {}: empty or invalid triangle list",
+                "skipping {}: no renderable geometry or emitters",
                 path.display()
             );
             continue;
         }
-        let positions: Vec<[f32; 3]> = model
-            .vertices
-            .iter()
-            .map(|vertex| [vertex.position.x, vertex.position.y, vertex.position.z])
-            .collect();
-        let triangles: Vec<[u16; 3]> = triangles_raw.as_chunks::<3>().0.to_vec();
-        let image = common::render_two_views(&positions, &triangles, 384, 512, [184, 209, 255]);
+        let image = render_textured_two_views(&mesh, options.width, options.height);
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_else(|| "model".to_string());
-        let output = out_dir.join(format!("{stem}.png"));
+        let output = options.out_dir.join(format!("{stem}.png"));
         image.save(&output)?;
+        let triangles: usize = mesh.batches.iter().map(|batch| batch.triangles.len()).sum();
         println!(
-            "rendered {} vertices, {} triangles -> {}",
-            positions.len(),
-            triangles.len(),
+            "rendered {} vertices, {} triangles, {} batches, {} particles, {} ribbons -> {}",
+            mesh.vertices.len(),
+            triangles,
+            mesh.batches.len(),
+            mesh.particles.len(),
+            mesh.ribbons.len(),
             output.display()
         );
     }
