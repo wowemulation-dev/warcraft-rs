@@ -1027,7 +1027,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     let mut batches = Vec::new();
     let mut saw_batch = false;
     if let Some(skin) = skin.as_ref() {
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         for batch in skin.batches() {
             let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
                 continue;
@@ -1085,7 +1085,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
         && !vertices.is_empty()
         && let Some(skin) = skin.as_ref()
     {
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         let texture_id = texture_ids.first().copied().flatten();
         let fallback = texture_fallback(texture_names.first().map(String::as_str), 0);
         let mut triangles = Vec::new();

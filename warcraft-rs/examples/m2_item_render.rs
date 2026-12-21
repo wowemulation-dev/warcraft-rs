@@ -445,7 +445,7 @@ fn prepare_model(
             SkinFile::parse(&mut Cursor::new(&skin_data))
                 .map_err(|error| format!("parse skin for {model_rel}: {error}"))?
         };
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         let mut saw_batch = false;
         for batch in skin.batches() {
             saw_batch = true;

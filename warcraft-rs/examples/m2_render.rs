@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .collect(),
             ..TexturedMesh::default()
         };
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         for batch in skin.batches() {
             let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
                 continue;
