@@ -1004,9 +1004,12 @@ fn render_view(
         let left = center.0 - px * 0.5;
         let top = center.1 - px * 0.5;
         let min_x = left.floor().max(0.0) as i32;
-        let max_x = ((left + px).ceil().min(size as f32) as i32 - 1).max(min_x);
+        let max_x = ((left + px).ceil().min(size as f32) as i32 - 1).min(size as i32 - 1);
         let min_y = top.floor().max(0.0) as i32;
-        let max_y = ((top + px).ceil().min(size as f32) as i32 - 1).max(min_y);
+        let max_y = ((top + px).ceil().min(size as f32) as i32 - 1).min(size as i32 - 1);
+        if max_x < min_x || max_y < min_y {
+            continue;
+        }
         for y in min_y..=max_y {
             for x in min_x..=max_x {
                 let u = (x as f32 + 0.5 - left) / px;
