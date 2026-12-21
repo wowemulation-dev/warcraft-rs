@@ -34,7 +34,8 @@ use wow_adt::chunks::mh2o::VertexDataArray;
 use wow_adt::McnkChunk;
 use wow_blp::convert::blp_to_image;
 use wow_blp::parser::parse_blp;
-use wow_m2::{parse_m2, parse_skin};
+use wow_m2::common::M2Array;
+use wow_m2::{AnimationManager, AnimationManagerBuilder, M2Model, parse_m2, parse_skin};
 use wow_mpq::Archive;
 use wow_wdt::chunks::MphdFlags;
 use wow_wmo::{ParsedWmo, parse_wmo};
@@ -973,27 +974,183 @@ struct ModelVertexTemplate {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    uv2: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlendMode {
+    Opaque,
+    AlphaKey,
+    Alpha,
+    Add,
+    Mod,
+    Mod2x,
+    ModAdd,
+    InvSrcAlphaAdd,
+    InvSrcAlphaOpaque,
+    SrcAlphaOpaque,
+    NoAlphaAdd,
+    ConstantAlpha,
+    Screen,
+    BlendAdd,
+}
+
+impl BlendMode {
+    /// M2 materials store the M2BLEND index (not the direct EGxBlend index).
+    fn from_m2(value: u16) -> Option<Self> {
+        match value {
+            0 => Some(Self::Opaque),
+            1 => Some(Self::AlphaKey),
+            2 => Some(Self::Alpha),
+            3 => Some(Self::NoAlphaAdd),
+            4 => Some(Self::Add),
+            5 => Some(Self::Mod),
+            6 => Some(Self::Mod2x),
+            7 => Some(Self::BlendAdd),
+            _ => None,
+        }
+    }
+
+    /// WMO materials store the direct EGxBlend index.
+    fn from_wmo(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Opaque),
+            1 => Some(Self::AlphaKey),
+            2 => Some(Self::Alpha),
+            3 => Some(Self::Add),
+            4 => Some(Self::Mod),
+            5 => Some(Self::Mod2x),
+            6 => Some(Self::ModAdd),
+            7 => Some(Self::InvSrcAlphaAdd),
+            8 => Some(Self::InvSrcAlphaOpaque),
+            9 => Some(Self::SrcAlphaOpaque),
+            10 => Some(Self::NoAlphaAdd),
+            11 => Some(Self::ConstantAlpha),
+            12 => Some(Self::Screen),
+            13 => Some(Self::BlendAdd),
+            _ => None,
+        }
+    }
+
+    fn is_transparent(self) -> bool {
+        !matches!(self, Self::Opaque | Self::AlphaKey)
+    }
+
+    /// M2 lighting is disabled for multiplicative blend modes even when the
+    /// unlit material flag is not set.
+    fn disables_lighting(self) -> bool {
+        matches!(self, Self::Mod | Self::Mod2x | Self::ModAdd)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UvTransform {
+    scale: [f32; 2],
+    rotation: [f32; 2],
+    translation: [f32; 2],
+}
+
+impl UvTransform {
+    fn identity() -> Self {
+        Self {
+            scale: [1.0, 1.0],
+            rotation: [1.0, 0.0],
+            translation: [0.0, 0.0],
+        }
+    }
+
+    fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        let u = uv[0] * self.scale[0];
+        let v = uv[1] * self.scale[1];
+        let ru = u * self.rotation[0] - v * self.rotation[1];
+        let rv = u * self.rotation[1] + v * self.rotation[0];
+        [ru + self.translation[0], rv + self.translation[1]]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BatchTextureLayer {
+    texture_id: Option<usize>,
+    fallback: [u8; 3],
+    uv_transform: UvTransform,
+    env_map: bool,
+    uv_set: u8,
 }
 
 struct ModelBatchTemplate {
     triangles: Vec<[u32; 3]>,
-    texture_id: Option<usize>,
-    fallback: [u8; 3],
-    alpha_test: bool,
+    layers: Vec<BatchTextureLayer>,
+    blend: BlendMode,
+    unlit: bool,
+    two_sided: bool,
+    color: [f32; 3],
+    alpha: f32,
+    shader_id: u16,
 }
 
-struct ModelTemplate {
-    vertices: Vec<ModelVertexTemplate>,
-    batches: Vec<ModelBatchTemplate>,
+#[derive(Clone, Copy)]
+struct TriangleTextureLayer {
+    texture_id: Option<usize>,
+    fallback: [u8; 3],
+    uvs: [[f32; 2]; 3],
+    env_map: bool,
 }
 
 struct ModelTriangle {
     positions: [[f32; 3]; 3],
     normals: [[f32; 3]; 3],
-    uvs: [[f32; 2]; 3],
+    layers: Vec<TriangleTextureLayer>,
+    blend: BlendMode,
+    unlit: bool,
+    two_sided: bool,
+    color: [f32; 3],
+    alpha: f32,
+    shader_id: u16,
+}
+
+#[derive(Clone, Copy)]
+struct ParticleTemplate {
+    position: [f32; 3],
+    size: f32,
+    color: [f32; 3],
+    alpha: f32,
     texture_id: Option<usize>,
     fallback: [u8; 3],
-    alpha_test: bool,
+    blend: BlendMode,
+}
+
+#[derive(Clone, Copy)]
+struct ParticleSprite {
+    position: [f32; 3],
+    size: f32,
+    color: [f32; 3],
+    alpha: f32,
+    texture_id: Option<usize>,
+    fallback: [u8; 3],
+    blend: BlendMode,
+}
+
+#[derive(Clone, Copy)]
+struct RibbonSegment {
+    start: [f32; 3],
+    end: [f32; 3],
+    half_width: f32,
+    uv_start: [f32; 2],
+    uv_end: [f32; 2],
+    color: [f32; 3],
+    alpha: f32,
+    texture_id: Option<usize>,
+    fallback: [u8; 3],
+    blend: BlendMode,
+}
+
+struct ModelTemplate {
+    vertices: Vec<ModelVertexTemplate>,
+    batches: Vec<ModelBatchTemplate>,
+    particles: Vec<ParticleTemplate>,
+    ribbons: Vec<RibbonSegment>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -1149,28 +1306,432 @@ fn read_model_file(loader: &mut TextureLoader, name: &str) -> Option<(Vec<u8>, S
     None
 }
 
-fn load_m2_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTemplate> {
+struct ParticleRng(u64);
+
+impl ParticleRng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 1 } else { seed })
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as u32) as f32 / u32::MAX as f32
+    }
+
+    fn signed(&mut self) -> f32 {
+        self.unit() * 2.0 - 1.0
+    }
+}
+
+fn animation_first_f32(block: &wow_m2::chunks::animation::M2AnimationBlock<f32>) -> Option<f32> {
+    block.track.values.data.first().copied()
+}
+
+fn curve3(values: [f32; 3], mid_point: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let mid = mid_point.clamp(0.001, 0.999);
+    if t < mid {
+        values[0] + (values[1] - values[0]) * (t / mid)
+    } else {
+        values[1] + (values[2] - values[1]) * ((t - mid) / (1.0 - mid))
+    }
+}
+
+fn curve_color(values: [[u8; 4]; 3], mid_point: f32, t: f32) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    for channel in 0..4 {
+        let v = [
+            f32::from(values[0][channel]),
+            f32::from(values[1][channel]),
+            f32::from(values[2][channel]),
+        ];
+        out[channel] = curve3(v, mid_point, t).clamp(0.0, 255.0) / 255.0;
+    }
+    out
+}
+
+fn build_m2_particles(
+    model: &M2Model,
+    name: &str,
+    texture_ids: &[Option<usize>],
+    texture_names: &[String],
+    time_ms: f64,
+) -> Vec<ParticleTemplate> {
+    let mut particles = Vec::new();
+    let time_sec = time_ms / 1000.0;
+    for (emitter_index, emitter) in model.particle_emitters.iter().enumerate() {
+        let lifespan = animation_first_f32(&emitter.lifespan_animation)
+            .unwrap_or(emitter.lifetime)
+            .max(0.05);
+        let emission_rate = animation_first_f32(&emitter.emission_rate_animation)
+            .unwrap_or(emitter.emission_rate)
+            .max(0.0);
+        if emission_rate <= 0.0 {
+            continue;
+        }
+        let speed = animation_first_f32(&emitter.emission_speed_animation)
+            .unwrap_or(emitter.emission_velocity);
+        let speed_variation = animation_first_f32(&emitter.speed_variation_animation)
+            .unwrap_or(emitter.speed_variation);
+        let vertical_range = animation_first_f32(&emitter.vertical_range_animation)
+            .unwrap_or(emitter.vertical_range);
+        let horizontal_range = animation_first_f32(&emitter.horizontal_range_animation)
+            .unwrap_or(emitter.horizontal_range);
+        let gravity = animation_first_f32(&emitter.gravity_animation).unwrap_or(emitter.gravity);
+        let area_length = animation_first_f32(&emitter.emission_area_animation)
+            .unwrap_or(emitter.emission_area_length);
+        let area_width = animation_first_f32(&emitter.z_scale_animation)
+            .unwrap_or(emitter.emission_area_width)
+            .max(0.0);
+        let z_source = animation_first_f32(&emitter.z_source_animation).unwrap_or(0.0);
+        let scales = if emitter.scale_values.iter().all(|&v| v <= 0.0) {
+            [1.0, 1.0, 1.0]
+        } else {
+            emitter.scale_values
+        };
+        let colors = if emitter
+            .color_values
+            .iter()
+            .all(|c| c.iter().all(|&v| v == 0))
+        {
+            [[255, 255, 255, 255]; 3]
+        } else {
+            emitter.color_values
+        };
+        let texture_index = emitter.texture_index as usize;
+        let texture_id = texture_ids.get(texture_index).copied().flatten();
+        let fallback = texture_fallback(
+            texture_names.get(texture_index).map(String::as_str),
+            texture_index,
+        );
+        let blend = BlendMode::from_m2(emitter.blending_type as u16).unwrap_or(BlendMode::Add);
+        let alive = emission_rate * lifespan;
+        let count = alive.round().clamp(1.0, 256.0) as usize;
+        let seed = name.bytes().fold(17u64, |acc, b| {
+            acc.wrapping_mul(33).wrapping_add(u64::from(b))
+        }) ^ ((emitter_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = ParticleRng::new(seed);
+        for _ in 0..count {
+            let phase = rng.unit();
+            let age = (time_sec + f64::from(phase) * f64::from(lifespan)) % f64::from(lifespan);
+            let age = age as f32;
+            let life_t = (age / lifespan).clamp(0.0, 1.0);
+            let r0 = rng.unit();
+            let r1 = rng.unit();
+            let r2 = rng.unit();
+            let r3 = rng.unit();
+            let (spawn_offset, direction) = match emitter.emitter_type {
+                wow_m2::M2ParticleEmitterType::Plane => {
+                    let plane_width = if area_width > 0.0 {
+                        area_width
+                    } else {
+                        area_length
+                    };
+                    let x = (r0 - 0.5) * area_length;
+                    let y = (r1 - 0.5) * plane_width;
+                    let azimuth = r2 * std::f32::consts::TAU;
+                    let elevation = r3 * vertical_range;
+                    let dir = [
+                        elevation.sin() * azimuth.cos(),
+                        elevation.sin() * azimuth.sin(),
+                        elevation.cos().abs(),
+                    ];
+                    ([x, y, 0.0], dir)
+                }
+                wow_m2::M2ParticleEmitterType::Sphere => {
+                    let elevation = r0 * vertical_range.max(0.001);
+                    let azimuth = r1 * std::f32::consts::TAU;
+                    let dir = [
+                        elevation.cos() * azimuth.cos(),
+                        elevation.cos() * azimuth.sin(),
+                        elevation.sin(),
+                    ];
+                    let max_radius = area_width.max(area_length);
+                    let radius = if max_radius > 0.0 {
+                        area_length + r2 * (max_radius - area_length)
+                    } else {
+                        0.0
+                    };
+                    ([dir[0] * radius, dir[1] * radius, dir[2] * radius], dir)
+                }
+                _ => {
+                    let azimuth = r0 * std::f32::consts::TAU;
+                    let elevation = r1 * vertical_range;
+                    let dir = [
+                        elevation.sin() * azimuth.cos(),
+                        elevation.sin() * azimuth.sin(),
+                        elevation.cos().abs(),
+                    ];
+                    let _ = horizontal_range;
+                    let _ = z_source;
+                    ([0.0, 0.0, 0.0], dir)
+                }
+            };
+            let speed_scale = 1.0 + speed_variation * rng.signed();
+            let velocity = [
+                direction[0] * speed * speed_scale,
+                direction[1] * speed * speed_scale,
+                direction[2] * speed * speed_scale,
+            ];
+            let mut position = [
+                emitter.position.x + spawn_offset[0] + velocity[0] * age,
+                emitter.position.y + spawn_offset[1] + velocity[1] * age,
+                emitter.position.z + spawn_offset[2] + velocity[2] * age
+                    - 0.5 * gravity * age * age,
+            ];
+            if emitter.emitter_type == wow_m2::M2ParticleEmitterType::Sphere
+                && emitter
+                    .flags
+                    .contains(wow_m2::M2ParticleFlags::SPHERE_AS_SOURCE)
+            {
+                // Upward-biased source keeps ground-aligned effects above z=0.
+                let _ = &mut position;
+            }
+            let size = curve3(scales, emitter.mid_point, life_t).max(0.0);
+            let color = curve_color(colors, emitter.mid_point, life_t);
+            if color[3] <= 0.001 || size <= 0.001 {
+                continue;
+            }
+            particles.push(ParticleTemplate {
+                position,
+                size,
+                color: [color[0], color[1], color[2]],
+                alpha: color[3],
+                texture_id,
+                fallback,
+                blend,
+            });
+        }
+    }
+    particles
+}
+
+fn read_u16_array(bytes: &[u8], array: &M2Array<u16>) -> Vec<u16> {
+    let start = array.offset as usize;
+    let length = array.count as usize * 2;
+    let Some(slice) = bytes.get(start..start.saturating_add(length)) else {
+        return Vec::new();
+    };
+    slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn bone_world_position(model: &M2Model, manager: &AnimationManager, bone_index: usize) -> [f32; 3] {
+    let mut position = [0.0, 0.0, 0.0];
+    let mut index = bone_index as i32;
+    let mut guard = 0;
+    while index >= 0 && (index as usize) < model.bones.len() && guard < 32 {
+        let bone = &model.bones[index as usize];
+        let translation = manager.get_bone_translation(index as usize);
+        position[0] += bone.pivot.x + translation.x;
+        position[1] += bone.pivot.y + translation.y;
+        position[2] += bone.pivot.z + translation.z;
+        index = i32::from(bone.parent_bone);
+        guard += 1;
+    }
+    position
+}
+
+fn build_m2_ribbons(
+    model: &M2Model,
+    bytes: &[u8],
+    texture_ids: &[Option<usize>],
+    texture_names: &[String],
+    base_animation: Option<&AnimationManager>,
+    animation: Option<&AnimationManager>,
+    time_ms: f64,
+) -> Vec<RibbonSegment> {
+    let mut segments = Vec::new();
+    for (index, ribbon) in model.ribbon_emitters.iter().enumerate() {
+        let texture_indices = read_u16_array(bytes, &ribbon.texture_indices);
+        let material_indices = read_u16_array(bytes, &ribbon.material_indices);
+        let texture_index = texture_indices.first().copied().unwrap_or(0) as usize;
+        let material_index = material_indices.first().copied().unwrap_or(0) as usize;
+        let material = model.materials.get(material_index);
+        let blend = material
+            .and_then(|m| BlendMode::from_m2(m.blend_mode.bits()))
+            .unwrap_or(BlendMode::Add);
+
+        let texture_id = texture_ids.get(texture_index).copied().flatten();
+        let fallback = texture_fallback(
+            texture_names.get(texture_index).map(String::as_str),
+            texture_index,
+        );
+        let (color, alpha, height_above, height_below) =
+            if let (Some(_base), Some(anim)) = (base_animation, animation) {
+                let c = anim.get_ribbon_color(index);
+                let a = anim.get_ribbon_alpha(index) * anim.get_ribbon_visibility(index);
+                let above = anim.get_ribbon_height_above(index);
+                let below = anim.get_ribbon_height_below(index);
+                ([c.r, c.g, c.b], a, above, below)
+            } else {
+                let c = ribbon
+                    .color_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(wow_m2::chunks::color_animation::M2Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                    });
+                let a = ribbon
+                    .alpha_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(1.0);
+                let above = ribbon
+                    .height_above_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0);
+                let below = ribbon
+                    .height_below_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0);
+                ([c.r, c.g, c.b], a, above, below)
+            };
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            continue;
+        }
+        let width = (height_above + height_below).max(0.01);
+        let count =
+            ((ribbon.edges_per_second * ribbon.edge_lifetime).round() as usize).clamp(2, 64);
+        let mut points = Vec::with_capacity(count + 1);
+        for sample in 0..=count {
+            let fraction = sample as f32 / count as f32;
+            let age = fraction * ribbon.edge_lifetime;
+            let sample_time_ms = (time_ms - f64::from(age) * 1000.0).max(0.0);
+            let bone = if let Some(base) = base_animation {
+                let mut sample_manager = base.clone();
+                sample_manager.update(sample_time_ms);
+                let mut position =
+                    bone_world_position(model, &sample_manager, ribbon.bone_index as usize);
+                position[0] += ribbon.position.x;
+                position[1] += ribbon.position.y;
+                position[2] += ribbon.position.z - 0.5 * ribbon.gravity * age * age;
+                position
+            } else {
+                // Static fallback: a short horizontal arc so static ribbons
+                // with no bone animation still show their strip.
+                let radius = width.max(0.5);
+                let angle = fraction * std::f32::consts::PI;
+                [
+                    ribbon.position.x + angle.cos() * radius,
+                    ribbon.position.y + angle.sin() * radius,
+                    ribbon.position.z,
+                ]
+            };
+            points.push((bone, fraction));
+        }
+        let slot = animation.map_or(0, |anim| anim.get_ribbon_texture_slot(index));
+        let rows = ribbon.texture_rows.max(1);
+        let cols = ribbon.texture_cols.max(1);
+        let slot = slot % rows.saturating_mul(cols).max(1);
+        let cell_col = slot % cols;
+        let cell_row = slot / cols;
+        let u_min = cell_col as f32 / cols as f32;
+        let u_max = (cell_col + 1) as f32 / cols as f32;
+        let v_min = cell_row as f32 / rows as f32;
+        let v_max = (cell_row + 1) as f32 / rows as f32;
+        for pair in points.windows(2) {
+            let (start, f0) = pair[0];
+            let (end, f1) = pair[1];
+            let distance = dot(
+                [end[0] - start[0], end[1] - start[1], end[2] - start[2]],
+                [end[0] - start[0], end[1] - start[1], end[2] - start[2]],
+            )
+            .sqrt();
+            if distance < 1e-4 {
+                continue;
+            }
+            segments.push(RibbonSegment {
+                start,
+                end,
+                half_width: width * 0.5,
+                uv_start: [u_min, v_min + (v_max - v_min) * f0],
+                uv_end: [u_max, v_min + (v_max - v_min) * f1],
+                color,
+                alpha,
+                texture_id,
+                fallback,
+                blend,
+            });
+        }
+    }
+    segments
+}
+
+fn template_bounds(vertices: &[ModelVertexTemplate]) -> ([f32; 3], [f32; 3]) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for vertex in vertices {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(vertex.position[axis]);
+            max[axis] = max[axis].max(vertex.position[axis]);
+        }
+    }
+    if !min[0].is_finite() {
+        ([0.0; 3], [0.0; 3])
+    } else {
+        (min, max)
+    }
+}
+
+fn lookup_uv_transform(
+    model: &M2Model,
+    animation: Option<&AnimationManager>,
+    combo_index: usize,
+) -> UvTransform {
+    model
+        .raw_data
+        .texture_animation_lookup
+        .get(combo_index)
+        .copied()
+        .filter(|&index| index != u16::MAX)
+        .and_then(|index| {
+            let manager = animation?;
+            let index = index as usize;
+            if index >= manager.texture_animation_count() {
+                return None;
+            }
+            let translation = manager.get_texture_translation(index);
+            let scaling = manager.get_texture_scaling(index);
+            let rotation = manager.get_texture_rotation(index);
+            let angle = 2.0 * rotation.z.atan2(rotation.w);
+            Some(UvTransform {
+                scale: [scaling.x, scaling.y],
+                rotation: [angle.cos(), angle.sin()],
+                translation: [translation.x, translation.y],
+            })
+        })
+        .unwrap_or_else(UvTransform::identity)
+}
+
+fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Option<ModelTemplate> {
     let (bytes, used_name) = read_model_file(loader, name)?;
     let format = parse_m2(&mut Cursor::new(&bytes)).ok()?;
     let model = format.model();
-    // Small particle-emitter helper meshes are effect volumes, not visible models.
-    if !model.particle_emitters.is_empty() && model.vertices.len() <= 32 {
-        return None;
-    }
-    let skin = if model.header.version <= 263 {
-        model.parse_embedded_skin(&bytes, 0).ok().or_else(|| {
-            model
-                .parse_all_embedded_skins(&bytes)
-                .ok()?
-                .into_iter()
-                .next()
-        })?
-    } else {
-        let skin_name = skin_sibling_name(&used_name)?;
-        let skin_bytes = loader.read_file(&skin_name)?;
-        parse_skin(&mut Cursor::new(&skin_bytes)).ok()?
-    };
-
     let vertices: Vec<ModelVertexTemplate> = model
         .vertices
         .iter()
@@ -1178,11 +1739,24 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTempl
             position: [vertex.position.x, vertex.position.y, vertex.position.z],
             normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
             uv: [vertex.tex_coords.x, vertex.tex_coords.y],
+            uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
         })
         .collect();
-    if vertices.is_empty() {
-        return None;
-    }
+    let skin = if vertices.is_empty() {
+        None
+    } else if model.header.version <= 263 {
+        model.parse_embedded_skin(&bytes, 0).ok().or_else(|| {
+            model
+                .parse_all_embedded_skins(&bytes)
+                .ok()?
+                .into_iter()
+                .next()
+        })
+    } else {
+        let skin_name = skin_sibling_name(&used_name)?;
+        let skin_bytes = loader.read_file(&skin_name)?;
+        parse_skin(&mut Cursor::new(&skin_bytes)).ok()
+    };
 
     let texture_names: Vec<String> = model
         .textures
@@ -1200,55 +1774,129 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTempl
         })
         .collect();
 
-    let lookup = &model.raw_data.texture_lookup_table;
-    let tri_indices = skin.triangles();
+    // Resolve animated UV transforms and texture weights once per model at
+    // the requested render time.
+    let base_animation = AnimationManagerBuilder::from_model(model, &bytes).ok();
+    let mut animation = base_animation.clone();
+    if let Some(manager) = animation.as_mut() {
+        manager.update(time_ms);
+    }
+
     let mut batches = Vec::new();
     let mut saw_batch = false;
-    for batch in skin.batches() {
-        let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
-            continue;
-        };
-        saw_batch = true;
-        let start = submesh.triangle_start as usize;
-        let count = submesh.triangle_count as usize;
-        if start + count > tri_indices.len() {
-            continue;
-        }
-        let blend_mode = model
-            .materials
-            .get(batch.material_index as usize)
-            .map_or(0, |material| material.blend_mode.bits());
-        if blend_mode > 2 {
-            continue;
-        }
-        let texture_index = lookup
-            .get(batch.texture_combo_index as usize)
-            .copied()
-            .unwrap_or(batch.texture_combo_index) as usize;
-        let texture_id = texture_ids.get(texture_index).copied().flatten();
-        let fallback = texture_fallback(
-            texture_names.get(texture_index).map(String::as_str),
-            texture_index,
-        );
-        let mut triangles = Vec::new();
-        for chunk in tri_indices[start..start + count].as_chunks::<3>().0 {
-            let a = chunk[0] as usize;
-            let b = chunk[1] as usize;
-            let c = chunk[2] as usize;
-            if a < vertices.len() && b < vertices.len() && c < vertices.len() {
-                triangles.push([a as u32, b as u32, c as u32]);
+    if let Some(skin) = skin.as_ref() {
+        let lookup = &model.raw_data.texture_lookup_table;
+        let tri_indices = skin.triangles();
+        for batch in skin.batches() {
+            let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
+                continue;
+            };
+            saw_batch = true;
+            let start = submesh.triangle_start as usize;
+            let count = submesh.triangle_count as usize;
+            if start + count > tri_indices.len() {
+                continue;
+            }
+            let material = model.materials.get(batch.material_index as usize);
+            let Some(blend) = material.map_or(Some(BlendMode::Opaque), |m| {
+                BlendMode::from_m2(m.blend_mode.bits())
+            }) else {
+                continue;
+            };
+            let unlit = material.is_some_and(|material| material.flags.bits() & 0x01 != 0);
+            let two_sided = material.is_some_and(|material| material.flags.bits() & 0x04 != 0);
+            let texture_weight = model
+                .raw_data
+                .transparency_lookup_table
+                .get(batch.texture_weight_combo_index as usize)
+                .copied()
+                .filter(|&index| index != u16::MAX)
+                .map(|index| {
+                    if let Some(manager) = animation.as_ref() {
+                        manager.get_transparency_alpha(index as usize)
+                    } else {
+                        model
+                            .transparency_animations
+                            .get(index as usize)
+                            .and_then(|anim| anim.alpha.track.values.data.first())
+                            .map_or(1.0, |&value| f32::from(value) / 32767.0)
+                    }
+                })
+                .unwrap_or(1.0);
+            let (color, color_alpha) = if batch.color_index != u16::MAX
+                && let Some(manager) = animation.as_ref()
+            {
+                let color = manager.get_color(batch.color_index as usize);
+                (
+                    [color.r, color.g, color.b],
+                    manager.get_color_alpha(batch.color_index as usize),
+                )
+            } else {
+                ([1.0, 1.0, 1.0], 1.0)
+            };
+            let layer_count = (batch.texture_count as usize).max(1);
+            let mut layers = Vec::with_capacity(layer_count);
+            for layer_index in 0..layer_count {
+                let combo_index = batch.texture_combo_index as usize + layer_index;
+                let texture_index = lookup
+                    .get(combo_index)
+                    .copied()
+                    .unwrap_or(combo_index as u16) as usize;
+                let texture_id = texture_ids.get(texture_index).copied().flatten();
+                let fallback = texture_fallback(
+                    texture_names.get(texture_index).map(String::as_str),
+                    texture_index,
+                );
+                let mapping = model
+                    .raw_data
+                    .texture_units
+                    .get(batch.texture_coord_combo_index as usize + layer_index)
+                    .copied()
+                    .map(|value| value as i16);
+                let env_map = mapping == Some(-1);
+                let uv_set = if mapping == Some(1) { 1 } else { 0 };
+                let uv_transform = lookup_uv_transform(
+                    model,
+                    animation.as_ref(),
+                    batch.texture_transform_combo_index as usize + layer_index,
+                );
+                layers.push(BatchTextureLayer {
+                    texture_id,
+                    fallback,
+                    uv_transform,
+                    env_map,
+                    uv_set,
+                });
+            }
+            let mut triangles = Vec::new();
+            for chunk in tri_indices[start..start + count].as_chunks::<3>().0 {
+                let a = chunk[0] as usize;
+                let b = chunk[1] as usize;
+                let c = chunk[2] as usize;
+                if a < vertices.len() && b < vertices.len() && c < vertices.len() {
+                    triangles.push([a as u32, b as u32, c as u32]);
+                }
+            }
+            if !triangles.is_empty() {
+                batches.push(ModelBatchTemplate {
+                    triangles,
+                    layers,
+                    blend,
+                    unlit,
+                    two_sided,
+                    color,
+                    alpha: (texture_weight * color_alpha).clamp(0.0, 1.0),
+                    shader_id: batch.shader_id,
+                });
             }
         }
-        if !triangles.is_empty() {
-            batches.push(ModelBatchTemplate {
-                triangles,
-                texture_id,
-                fallback,
-                alpha_test: blend_mode != 0,
-            });
-        }
     }
-    if batches.is_empty() && !saw_batch {
+    if batches.is_empty()
+        && !saw_batch
+        && !vertices.is_empty()
+        && let Some(skin) = skin.as_ref()
+    {
+        let tri_indices = skin.triangles();
         let texture_id = texture_ids.first().copied().flatten();
         let fallback = texture_fallback(texture_names.first().map(String::as_str), 0);
         let mut triangles = Vec::new();
@@ -1263,16 +1911,67 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTempl
         if !triangles.is_empty() {
             batches.push(ModelBatchTemplate {
                 triangles,
-                texture_id,
-                fallback,
-                alpha_test: false,
+                layers: vec![BatchTextureLayer {
+                    texture_id,
+                    fallback,
+                    uv_transform: UvTransform::identity(),
+                    env_map: false,
+                    uv_set: 0,
+                }],
+                blend: BlendMode::Opaque,
+                unlit: false,
+                two_sided: false,
+                color: [1.0, 1.0, 1.0],
+                alpha: 1.0,
+                shader_id: 0,
             });
         }
     }
-    if batches.is_empty() {
+    let particles = build_m2_particles(model, name, &texture_ids, &texture_names, time_ms);
+    let ribbons = build_m2_ribbons(
+        model,
+        &bytes,
+        &texture_ids,
+        &texture_names,
+        base_animation.as_ref(),
+        animation.as_ref(),
+        time_ms,
+    );
+    if batches.is_empty() && particles.is_empty() && ribbons.is_empty() {
         return None;
     }
-    Some(ModelTemplate { vertices, batches })
+    let (mut bounds_min, mut bounds_max) = template_bounds(&vertices);
+    if vertices.is_empty() {
+        bounds_min = [f32::INFINITY; 3];
+        bounds_max = [f32::NEG_INFINITY; 3];
+    }
+    for particle in &particles {
+        let half = particle.size * 0.5;
+        for axis in 0..3 {
+            bounds_min[axis] = bounds_min[axis].min(particle.position[axis] - half);
+            bounds_max[axis] = bounds_max[axis].max(particle.position[axis] + half);
+        }
+    }
+    for ribbon in &ribbons {
+        for point in [ribbon.start, ribbon.end] {
+            for axis in 0..3 {
+                bounds_min[axis] = bounds_min[axis].min(point[axis] - ribbon.half_width);
+                bounds_max[axis] = bounds_max[axis].max(point[axis] + ribbon.half_width);
+            }
+        }
+    }
+    if !bounds_min[0].is_finite() {
+        bounds_min = [0.0; 3];
+        bounds_max = [0.0; 3];
+    }
+    Some(ModelTemplate {
+        vertices,
+        batches,
+        particles,
+        ribbons,
+        bounds_min,
+        bounds_max,
+    })
 }
 
 fn load_wmo_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTemplate> {
@@ -1309,6 +2008,7 @@ fn load_wmo_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTemp
                 position: [position.x, position.y, position.z],
                 normal,
                 uv,
+                uv2: None,
             });
         }
 
@@ -1331,10 +2031,14 @@ fn load_wmo_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTemp
                     return None;
                 }
                 let material = root.materials.get(material_id);
-                if material.is_some_and(|material| material.blend_mode > 2) {
-                    return None;
-                }
-                let alpha_test = material.is_some_and(|material| material.blend_mode != 0);
+                // WMO materials store direct EGxBlend indices. WMO UV
+                // animation (MOUV) only exists in Legion+, outside the
+                // 1.12.1-5.4.8 clients supported here.
+                let blend = material
+                    .and_then(|material| BlendMode::from_wmo(material.blend_mode))
+                    .unwrap_or(BlendMode::Opaque);
+                let unlit = material.is_some_and(|material| material.flags & 0x01 != 0);
+                let two_sided = material.is_some_and(|material| material.flags & 0x04 != 0);
                 let texture_name = material
                     .and_then(|material| root.texture_offset_index_map.get(&material.texture_1))
                     .and_then(|index| root.textures.get(*index as usize));
@@ -1342,9 +2046,19 @@ fn load_wmo_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTemp
                 let fallback = texture_fallback(texture_name.map(String::as_str), material_id);
                 Some(ModelBatchTemplate {
                     triangles,
-                    texture_id,
-                    fallback,
-                    alpha_test,
+                    layers: vec![BatchTextureLayer {
+                        texture_id,
+                        fallback,
+                        uv_transform: UvTransform::identity(),
+                        env_map: false,
+                        uv_set: 0,
+                    }],
+                    blend,
+                    unlit,
+                    two_sided,
+                    color: [1.0, 1.0, 1.0],
+                    alpha: 1.0,
+                    shader_id: material.map_or(0, |material| material.shader as u16),
                 })
             };
 
@@ -1367,13 +2081,23 @@ fn load_wmo_template(name: &str, loader: &mut TextureLoader) -> Option<ModelTemp
     if vertices.is_empty() || batches.is_empty() {
         return None;
     }
-    Some(ModelTemplate { vertices, batches })
+    let (bounds_min, bounds_max) = template_bounds(&vertices);
+    Some(ModelTemplate {
+        vertices,
+        batches,
+        particles: Vec::new(),
+        ribbons: Vec::new(),
+        bounds_min,
+        bounds_max,
+    })
 }
 
-fn add_template_triangles(
+fn add_template_geometry(
     template: &ModelTemplate,
     placement: PlacementTransform,
-    out: &mut Vec<ModelTriangle>,
+    out_triangles: &mut Vec<ModelTriangle>,
+    out_particles: &mut Vec<ParticleSprite>,
+    out_ribbons: &mut Vec<RibbonSegment>,
 ) {
     let transformed: Vec<([f32; 3], [f32; 3])> = template
         .vertices
@@ -1404,63 +2128,239 @@ fn add_template_triangles(
                 let face = face_normal(pa, pb, pc);
                 normals = [face; 3];
             }
-            out.push(ModelTriangle {
+            let layers = batch
+                .layers
+                .iter()
+                .map(|layer| {
+                    let uv_for = |index: usize| {
+                        let vertex = &template.vertices[index];
+                        let uv = if layer.uv_set == 1 {
+                            vertex.uv2.unwrap_or(vertex.uv)
+                        } else {
+                            vertex.uv
+                        };
+                        layer.uv_transform.apply(uv)
+                    };
+                    TriangleTextureLayer {
+                        texture_id: layer.texture_id,
+                        fallback: layer.fallback,
+                        uvs: [uv_for(a as usize), uv_for(b as usize), uv_for(c as usize)],
+                        env_map: layer.env_map,
+                    }
+                })
+                .collect();
+            out_triangles.push(ModelTriangle {
                 positions,
                 normals,
-                uvs: [
-                    template.vertices[a as usize].uv,
-                    template.vertices[b as usize].uv,
-                    template.vertices[c as usize].uv,
-                ],
-                texture_id: batch.texture_id,
-                fallback: batch.fallback,
-                alpha_test: batch.alpha_test,
+                layers,
+                blend: batch.blend,
+                unlit: batch.unlit,
+                two_sided: batch.two_sided,
+                color: batch.color,
+                alpha: batch.alpha,
+                shader_id: batch.shader_id,
             });
         }
     }
+    for particle in &template.particles {
+        out_particles.push(ParticleSprite {
+            position: placement.transform_point(particle.position),
+            size: particle.size * placement.scale,
+            color: particle.color,
+            alpha: particle.alpha,
+            texture_id: particle.texture_id,
+            fallback: particle.fallback,
+            blend: particle.blend,
+        });
+    }
+    for ribbon in &template.ribbons {
+        out_ribbons.push(RibbonSegment {
+            start: placement.transform_point(ribbon.start),
+            end: placement.transform_point(ribbon.end),
+            half_width: ribbon.half_width * placement.scale,
+            uv_start: ribbon.uv_start,
+            uv_end: ribbon.uv_end,
+            color: ribbon.color,
+            alpha: ribbon.alpha,
+            texture_id: ribbon.texture_id,
+            fallback: ribbon.fallback,
+            blend: ribbon.blend,
+        });
+    }
 }
 
-fn load_tile_models(root: &RootAdt, loader: &mut TextureLoader, out: &mut Vec<ModelTriangle>) {
-    let mut m2_cache: HashMap<String, Option<ModelTemplate>> = HashMap::new();
+#[derive(Default)]
+struct ModelCache {
+    m2: HashMap<String, Option<ModelTemplate>>,
+    wmo: HashMap<String, Option<ModelTemplate>>,
+}
+
+#[derive(Default)]
+struct TileGeometry {
+    triangles: Vec<ModelTriangle>,
+    particles: Vec<ParticleSprite>,
+    ribbons: Vec<RibbonSegment>,
+}
+
+fn tile_world_bounds(tile_x: u32, tile_y: u32) -> [f32; 4] {
+    let tx = tile_x as f32;
+    let ty = tile_y as f32;
+    // Matches ViewTransform::fixed_top: world_x maps from tile_y, world_y
+    // maps from tile_x.
+    [
+        (31.0 - ty) * TERRAIN_TILE_SIZE,
+        (32.0 - ty) * TERRAIN_TILE_SIZE,
+        (31.0 - tx) * TERRAIN_TILE_SIZE,
+        (32.0 - tx) * TERRAIN_TILE_SIZE,
+    ]
+}
+
+fn neighbor_tile_paths(path: &Path, tile_x: u32, tile_y: u32) -> Vec<PathBuf> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Vec::new();
+    };
+    let mut parts = stem.rsplitn(3, '_');
+    let Some(_y) = parts.next() else {
+        return Vec::new();
+    };
+    let Some(_x) = parts.next() else {
+        return Vec::new();
+    };
+    let Some(prefix) = parts.next() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = tile_x as i32 + dx;
+            let ny = tile_y as i32 + dy;
+            if nx < 0 || ny < 0 {
+                continue;
+            }
+            let candidate = parent.join(format!("{prefix}_{nx}_{ny}.adt"));
+            if candidate.is_file() {
+                paths.push(candidate);
+            }
+        }
+    }
+    paths
+}
+
+fn placement_overlaps_tile(
+    template: &ModelTemplate,
+    placement: PlacementTransform,
+    bounds: [f32; 4],
+) -> bool {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &x in &[template.bounds_min[0], template.bounds_max[0]] {
+        for &y in &[template.bounds_min[1], template.bounds_max[1]] {
+            for &z in &[template.bounds_min[2], template.bounds_max[2]] {
+                let world = placement.transform_point([x, y, z]);
+                min_x = min_x.min(world[0]);
+                max_x = max_x.max(world[0]);
+                min_y = min_y.min(world[1]);
+                max_y = max_y.max(world[1]);
+            }
+        }
+    }
+    min_x <= bounds[1] && max_x >= bounds[0] && min_y <= bounds[3] && max_y >= bounds[2]
+}
+
+fn placement_near_tile(placement: PlacementTransform, bounds: [f32; 4], margin: f32) -> bool {
+    let origin = placement.transform_point([0.0, 0.0, 0.0]);
+    origin[0] >= bounds[0] - margin
+        && origin[0] <= bounds[1] + margin
+        && origin[1] >= bounds[2] - margin
+        && origin[1] <= bounds[3] + margin
+}
+
+fn load_tile_models(
+    root: &RootAdt,
+    loader: &mut TextureLoader,
+    time_ms: f64,
+    cache: &mut ModelCache,
+    tile_bounds: Option<[f32; 4]>,
+    out: &mut TileGeometry,
+) {
     for placement in &root.doodad_placements {
         let Some(name) = resolve_adt_name(&root.models, &root.model_indices, placement.name_id)
         else {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        if !m2_cache.contains_key(&key) {
-            let template = load_m2_template(name, loader);
-            m2_cache.insert(key.clone(), template);
+        let scale = if placement.scale == 0 {
+            1.0
+        } else {
+            placement.get_scale()
+        };
+        let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+        if let Some(bounds) = tile_bounds
+            && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
+        {
+            continue;
         }
-        if let Some(Some(template)) = m2_cache.get(&key) {
-            let scale = if placement.scale == 0 {
-                1.0
-            } else {
-                placement.get_scale()
-            };
-            let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
-            add_template_triangles(template, transform, out);
+        if !cache.m2.contains_key(&key) {
+            let template = load_m2_template(name, loader, time_ms);
+            cache.m2.insert(key.clone(), template);
+        }
+        if let Some(Some(template)) = cache.m2.get(&key) {
+            if let Some(bounds) = tile_bounds
+                && !placement_overlaps_tile(template, transform, bounds)
+            {
+                continue;
+            }
+            add_template_geometry(
+                template,
+                transform,
+                &mut out.triangles,
+                &mut out.particles,
+                &mut out.ribbons,
+            );
         }
     }
 
-    let mut wmo_cache: HashMap<String, Option<ModelTemplate>> = HashMap::new();
     for placement in &root.wmo_placements {
         let Some(name) = resolve_adt_name(&root.wmos, &root.wmo_indices, placement.name_id) else {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        if !wmo_cache.contains_key(&key) {
-            let template = load_wmo_template(name, loader);
-            wmo_cache.insert(key.clone(), template);
+        let scale = if placement.scale == 0 {
+            1.0
+        } else {
+            placement.get_scale()
+        };
+        let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+        if let Some(bounds) = tile_bounds
+            && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
+        {
+            continue;
         }
-        if let Some(Some(template)) = wmo_cache.get(&key) {
-            let scale = if placement.scale == 0 {
-                1.0
-            } else {
-                placement.get_scale()
-            };
-            let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
-            add_template_triangles(template, transform, out);
+        if !cache.wmo.contains_key(&key) {
+            let template = load_wmo_template(name, loader);
+            cache.wmo.insert(key.clone(), template);
+        }
+        if let Some(Some(template)) = cache.wmo.get(&key) {
+            if let Some(bounds) = tile_bounds
+                && !placement_overlaps_tile(template, transform, bounds)
+            {
+                continue;
+            }
+            add_template_geometry(
+                template,
+                transform,
+                &mut out.triangles,
+                &mut out.particles,
+                &mut out.ribbons,
+            );
         }
     }
 }
@@ -1479,7 +2379,7 @@ impl Camera {
         }
     }
 
-    fn project_raw(self, point: [f32; 3]) -> (f32, f32, f32) {
+    fn basis(self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let cy = self.yaw.cos();
         let sy = self.yaw.sin();
         let right = [cy, sy, 0.0];
@@ -1488,6 +2388,15 @@ impl Camera {
         let cosp = self.pitch.cos();
         let up = [v[0] * sinp, v[1] * sinp, cosp];
         let to_camera = [-v[0] * cosp, -v[1] * cosp, sinp];
+        (right, up, to_camera)
+    }
+
+    fn to_camera(self) -> [f32; 3] {
+        self.basis().2
+    }
+
+    fn project_raw(self, point: [f32; 3]) -> (f32, f32, f32) {
+        let (right, up, to_camera) = self.basis();
         (dot(point, right), dot(point, up), dot(point, to_camera))
     }
 }
@@ -1880,9 +2789,227 @@ fn rasterize_triangle(
     }
 }
 
+struct ResolvedLayer {
+    texture_id: Option<usize>,
+    fallback: [u8; 3],
+    uvs: [[f32; 2]; 3],
+}
+
+fn env_map_uv(camera: Camera, normal: [f32; 3]) -> [f32; 2] {
+    let (right, up, to_camera) = camera.basis();
+    let mut n = [dot(normal, right), dot(normal, up), dot(normal, to_camera)];
+    let len = dot(n, n).sqrt().max(1e-6);
+    n = [n[0] / len, n[1] / len, n[2] / len];
+    // Reflect the view vector [0, 0, -1] around the camera-space normal,
+    // then apply the spherical environment map projection.
+    let axis = -n[2];
+    let r = [
+        -2.0 * axis * n[0],
+        -2.0 * axis * n[1],
+        -1.0 - 2.0 * axis * n[2],
+    ];
+    let temp = [r[0], r[1], r[2] + 1.0];
+    let tlen = dot(temp, temp).sqrt().max(1e-6);
+    [temp[0] / tlen * 0.5 + 0.5, temp[1] / tlen * 0.5 + 0.5]
+}
+
+fn resolve_layers(triangle: &ModelTriangle, camera: Camera) -> Vec<ResolvedLayer> {
+    let env_uvs = triangle.layers.iter().any(|layer| layer.env_map).then(|| {
+        [
+            env_map_uv(camera, triangle.normals[0]),
+            env_map_uv(camera, triangle.normals[1]),
+            env_map_uv(camera, triangle.normals[2]),
+        ]
+    });
+    triangle
+        .layers
+        .iter()
+        .map(|layer| ResolvedLayer {
+            texture_id: layer.texture_id,
+            fallback: layer.fallback,
+            uvs: if layer.env_map {
+                env_uvs.unwrap_or(layer.uvs)
+            } else {
+                layer.uvs
+            },
+        })
+        .collect()
+}
+
+fn sample_surface(
+    layers: &[ResolvedLayer],
+    textures: &[Texture],
+    weights: [f32; 3],
+    shader_id: u16,
+) -> ([f32; 3], f32) {
+    let Some(first_layer) = layers.first() else {
+        return ([255.0, 255.0, 255.0], 1.0);
+    };
+    let sample_layer = |layer: &ResolvedLayer| -> [f32; 4] {
+        let u = weights[0] * layer.uvs[0][0]
+            + weights[1] * layer.uvs[1][0]
+            + weights[2] * layer.uvs[2][0];
+        let v = weights[0] * layer.uvs[0][1]
+            + weights[1] * layer.uvs[1][1]
+            + weights[2] * layer.uvs[2][1];
+        if let Some(texture_id) = layer.texture_id
+            && let Some(texture) = textures.get(texture_id)
+        {
+            sample_texture(texture, u, v, 0.0)
+        } else {
+            [
+                f32::from(layer.fallback[0]),
+                f32::from(layer.fallback[1]),
+                f32::from(layer.fallback[2]),
+                255.0,
+            ]
+        }
+    };
+    let mut acc = sample_layer(first_layer);
+    let mut alpha = acc[3];
+    for (index, layer) in layers.iter().enumerate().skip(1) {
+        let sample = sample_layer(layer);
+        let code = if shader_id & 0x8000 != 0 {
+            shader_id & 0x7
+        } else {
+            (shader_id >> (4 * (index - 1).min(3))) & 0x7
+        };
+        match code {
+            2 => {
+                // Decal: mix previous and texture by previous alpha.
+                let t = (alpha / 255.0).clamp(0.0, 1.0);
+                for channel in 0..3 {
+                    acc[channel] = acc[channel] * (1.0 - t) + sample[channel] * t;
+                }
+            }
+            3 => {
+                for channel in 0..3 {
+                    acc[channel] += sample[channel];
+                }
+                alpha = (alpha + sample[3]).min(255.0);
+            }
+            4 => {
+                for channel in 0..3 {
+                    acc[channel] = acc[channel] * sample[channel] / 255.0 * 2.0;
+                }
+                alpha = (alpha * sample[3] / 255.0 * 2.0).min(255.0);
+            }
+            5 => {
+                // Fade: mix texture and previous by previous alpha.
+                let t = (alpha / 255.0).clamp(0.0, 1.0);
+                for channel in 0..3 {
+                    acc[channel] = sample[channel] * (1.0 - t) + acc[channel] * t;
+                }
+            }
+            6 => {
+                for channel in 0..3 {
+                    acc[channel] = acc[channel] * sample[channel] / 255.0 * 2.0;
+                }
+            }
+            7 => {
+                for channel in 0..3 {
+                    acc[channel] += sample[channel];
+                }
+            }
+            1 => {
+                for channel in 0..3 {
+                    acc[channel] = acc[channel] * sample[channel] / 255.0;
+                }
+                alpha *= sample[3] / 255.0;
+            }
+            _ => {
+                // Opaque combiner: modulate RGB, pass alpha through.
+                for channel in 0..3 {
+                    acc[channel] = acc[channel] * sample[channel] / 255.0;
+                }
+            }
+        }
+    }
+    (
+        [
+            acc[0].clamp(0.0, 255.0),
+            acc[1].clamp(0.0, 255.0),
+            acc[2].clamp(0.0, 255.0),
+        ],
+        (alpha / 255.0).clamp(0.0, 1.0),
+    )
+}
+
+fn blend_colors(
+    old: [f32; 3],
+    src: [f32; 3],
+    texture_alpha: f32,
+    element_alpha: f32,
+    blend: BlendMode,
+) -> [f32; 3] {
+    let src_alpha = (texture_alpha * element_alpha).clamp(0.0, 1.0);
+    let out = match blend {
+        BlendMode::Alpha => [
+            old[0] * (1.0 - src_alpha) + src[0] * src_alpha,
+            old[1] * (1.0 - src_alpha) + src[1] * src_alpha,
+            old[2] * (1.0 - src_alpha) + src[2] * src_alpha,
+        ],
+        BlendMode::Add => [
+            old[0] + src[0] * src_alpha,
+            old[1] + src[1] * src_alpha,
+            old[2] + src[2] * src_alpha,
+        ],
+        BlendMode::Mod => [
+            old[0] * src[0] / 255.0,
+            old[1] * src[1] / 255.0,
+            old[2] * src[2] / 255.0,
+        ],
+        BlendMode::Mod2x => [
+            old[0] * src[0] / 255.0 * 2.0,
+            old[1] * src[1] / 255.0 * 2.0,
+            old[2] * src[2] / 255.0 * 2.0,
+        ],
+        BlendMode::ModAdd => [
+            old[0] + old[0] * src[0] / 255.0,
+            old[1] + old[1] * src[1] / 255.0,
+            old[2] + old[2] * src[2] / 255.0,
+        ],
+        BlendMode::InvSrcAlphaAdd => [
+            old[0] + src[0] * (1.0 - src_alpha),
+            old[1] + src[1] * (1.0 - src_alpha),
+            old[2] + src[2] * (1.0 - src_alpha),
+        ],
+        BlendMode::InvSrcAlphaOpaque => [
+            src[0] * (1.0 - src_alpha),
+            src[1] * (1.0 - src_alpha),
+            src[2] * (1.0 - src_alpha),
+        ],
+        BlendMode::SrcAlphaOpaque => [src[0] * src_alpha, src[1] * src_alpha, src[2] * src_alpha],
+        BlendMode::NoAlphaAdd => [old[0] + src[0], old[1] + src[1], old[2] + src[2]],
+        BlendMode::ConstantAlpha => [
+            old[0] * (1.0 - element_alpha) + src[0] * element_alpha,
+            old[1] * (1.0 - element_alpha) + src[1] * element_alpha,
+            old[2] * (1.0 - element_alpha) + src[2] * element_alpha,
+        ],
+        BlendMode::Screen => [
+            old[0] + src[0] * (1.0 - old[0] / 255.0),
+            old[1] + src[1] * (1.0 - old[1] / 255.0),
+            old[2] + src[2] * (1.0 - old[2] / 255.0),
+        ],
+        BlendMode::BlendAdd => [
+            src[0] + old[0] * (1.0 - src_alpha),
+            src[1] + old[1] * (1.0 - src_alpha),
+            src[2] + old[2] * (1.0 - src_alpha),
+        ],
+        BlendMode::Opaque | BlendMode::AlphaKey => src,
+    };
+    [
+        out[0].clamp(0.0, 255.0),
+        out[1].clamp(0.0, 255.0),
+        out[2].clamp(0.0, 255.0),
+    ]
+}
+
 struct RenderScene<'a> {
     chunks: &'a [ChunkMesh],
     models: &'a [ModelTriangle],
+    particles: &'a [ParticleSprite],
+    ribbons: &'a [RibbonSegment],
     water: &'a [WaterSurface],
     textures: &'a [Texture],
     mesh_only: bool,
@@ -1898,6 +3025,8 @@ fn render_view(
     let RenderScene {
         chunks,
         models,
+        particles,
+        ribbons,
         water,
         textures,
         mesh_only,
@@ -1918,6 +3047,7 @@ fn render_view(
         let length = dot(light, light).sqrt();
         [light[0] / length, light[1] / length, light[2] / length]
     };
+    let camera_forward = view.camera.to_camera();
 
     for mesh in chunks {
         let screen: Vec<[f32; 3]> = mesh.positions.iter().map(|&p| view.project(p)).collect();
@@ -2063,7 +3193,18 @@ fn render_view(
         }
     }
 
-    for triangle in models {
+    for triangle in models
+        .iter()
+        .filter(|triangle| !triangle.blend.is_transparent())
+    {
+        let face = face_normal(
+            triangle.positions[0],
+            triangle.positions[1],
+            triangle.positions[2],
+        );
+        if !triangle.two_sided && dot(face, camera_forward) <= 0.0 {
+            continue;
+        }
         let screen = [
             view.project(triangle.positions[0]),
             view.project(triangle.positions[1]),
@@ -2076,43 +3217,26 @@ fn render_view(
         if max_x < 0.0 || min_x >= width as f32 || max_y < 0.0 || min_y >= height as f32 {
             continue;
         }
-        let face = face_normal(
-            triangle.positions[0],
-            triangle.positions[1],
-            triangle.positions[2],
-        );
         let sp = [
             (screen[0][0], screen[0][1], screen[0][2]),
             (screen[1][0], screen[1][1], screen[1][2]),
             (screen[2][0], screen[2][1], screen[2][2]),
         ];
-        let uvs = triangle.uvs;
+        let layers = resolve_layers(triangle, view.camera);
         let normals = triangle.normals;
-        let texture_id = triangle.texture_id;
-        let fallback = triangle.fallback;
-        let alpha_test = triangle.alpha_test;
+        let blend = triangle.blend;
+        let unlit = triangle.unlit || blend.disables_lighting();
+        let tint = triangle.color;
+        let shader_id = triangle.shader_id;
         rasterize_triangle(sp, width, height, |x, y, depth, weights| {
             let index = (y * width + x) as usize;
             if depth <= z_buffer[index] {
                 return;
             }
-            let u = weights[0] * uvs[0][0] + weights[1] * uvs[1][0] + weights[2] * uvs[2][0];
-            let v = weights[0] * uvs[0][1] + weights[1] * uvs[1][1] + weights[2] * uvs[2][1];
-            let mut color = if let Some(texture_id) = texture_id
-                && let Some(texture) = textures.get(texture_id)
-            {
-                let sample = sample_texture(texture, u, v, 0.0);
-                if alpha_test && sample[3] < 128.0 {
-                    return;
-                }
-                [sample[0], sample[1], sample[2]]
-            } else {
-                [
-                    f32::from(fallback[0]),
-                    f32::from(fallback[1]),
-                    f32::from(fallback[2]),
-                ]
-            };
+            let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
+            if blend == BlendMode::AlphaKey && texture_alpha < 0.5 {
+                return;
+            }
             let normal = [
                 weights[0] * normals[0][0]
                     + weights[1] * normals[1][0]
@@ -2130,9 +3254,13 @@ fn render_view(
             } else {
                 (face[0], face[1], face[2])
             };
-            let shade = 0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs();
-            for value in &mut color {
-                *value *= shade;
+            let shade = if unlit {
+                1.0
+            } else {
+                0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs()
+            };
+            for channel in 0..3 {
+                color[channel] *= shade * tint[channel];
             }
             image.put_pixel(
                 x,
@@ -2195,6 +3323,238 @@ fn render_view(
                     blend(old[2], color[2]),
                 ]),
             );
+        }
+    }
+
+    // Blended effect geometry: depth-test against opaque terrain, models, and
+    // liquids without writing depth. Additive/mod modes are order independent;
+    // alpha blended triangles are sorted back to front.
+    let mut transparent: Vec<&ModelTriangle> = models
+        .iter()
+        .filter(|triangle| triangle.blend.is_transparent())
+        .collect();
+    transparent.sort_by(|a, b| {
+        let center = |triangle: &ModelTriangle| {
+            [
+                (triangle.positions[0][0] + triangle.positions[1][0] + triangle.positions[2][0])
+                    / 3.0,
+                (triangle.positions[0][1] + triangle.positions[1][1] + triangle.positions[2][1])
+                    / 3.0,
+                (triangle.positions[0][2] + triangle.positions[1][2] + triangle.positions[2][2])
+                    / 3.0,
+            ]
+        };
+        let da = view.project(center(a))[2];
+        let db = view.project(center(b))[2];
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for triangle in transparent {
+        let face = face_normal(
+            triangle.positions[0],
+            triangle.positions[1],
+            triangle.positions[2],
+        );
+        if !triangle.two_sided && dot(face, camera_forward) <= 0.0 {
+            continue;
+        }
+        let screen = [
+            view.project(triangle.positions[0]),
+            view.project(triangle.positions[1]),
+            view.project(triangle.positions[2]),
+        ];
+        let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
+        let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
+        let min_y = screen[0][1].min(screen[1][1]).min(screen[2][1]);
+        let max_y = screen[0][1].max(screen[1][1]).max(screen[2][1]);
+        if max_x < 0.0 || min_x >= width as f32 || max_y < 0.0 || min_y >= height as f32 {
+            continue;
+        }
+        let sp = [
+            (screen[0][0], screen[0][1], screen[0][2]),
+            (screen[1][0], screen[1][1], screen[1][2]),
+            (screen[2][0], screen[2][1], screen[2][2]),
+        ];
+        let layers = resolve_layers(triangle, view.camera);
+        let normals = triangle.normals;
+        let blend = triangle.blend;
+        let unlit = triangle.unlit || blend.disables_lighting();
+        let tint = triangle.color;
+        let element_alpha = triangle.alpha;
+        let shader_id = triangle.shader_id;
+        rasterize_triangle(sp, width, height, |x, y, depth, weights| {
+            let index = (y * width + x) as usize;
+            if depth <= z_buffer[index] {
+                return;
+            }
+            let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
+            let shade = if unlit {
+                1.0
+            } else {
+                let normal = [
+                    weights[0] * normals[0][0]
+                        + weights[1] * normals[1][0]
+                        + weights[2] * normals[2][0],
+                    weights[0] * normals[0][1]
+                        + weights[1] * normals[1][1]
+                        + weights[2] * normals[2][1],
+                    weights[0] * normals[0][2]
+                        + weights[1] * normals[1][2]
+                        + weights[2] * normals[2][2],
+                ];
+                let length = dot(normal, normal).sqrt();
+                let (nx, ny, nz) = if length > 1e-4 {
+                    (normal[0] / length, normal[1] / length, normal[2] / length)
+                } else {
+                    (face[0], face[1], face[2])
+                };
+                0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs()
+            };
+            for channel in 0..3 {
+                color[channel] *= shade * tint[channel];
+            }
+            let old = image.get_pixel(x, y).0;
+            let old = [f32::from(old[0]), f32::from(old[1]), f32::from(old[2])];
+            let out = blend_colors(old, color, texture_alpha, element_alpha, blend);
+            image.put_pixel(x, y, image::Rgb([out[0] as u8, out[1] as u8, out[2] as u8]));
+        });
+    }
+
+    // Ribbon emitters: camera-facing strips between sampled trail positions.
+    let mut ribbon_order: Vec<&RibbonSegment> = ribbons.iter().collect();
+    ribbon_order.sort_by(|a, b| {
+        let center = |segment: &RibbonSegment| {
+            [
+                (segment.start[0] + segment.end[0]) * 0.5,
+                (segment.start[1] + segment.end[1]) * 0.5,
+                (segment.start[2] + segment.end[2]) * 0.5,
+            ]
+        };
+        let da = view.project(center(a))[2];
+        let db = view.project(center(b))[2];
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for ribbon in ribbon_order {
+        let s = view.project(ribbon.start);
+        let e = view.project(ribbon.end);
+        let dx = e[0] - s[0];
+        let dy = e[1] - s[1];
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < 1e-4 {
+            continue;
+        }
+        let nx = -dy / length;
+        let ny = dx / length;
+        let hw = ribbon.half_width * view.scale;
+        let p0 = (s[0] + nx * hw, s[1] + ny * hw, s[2]);
+        let p1 = (s[0] - nx * hw, s[1] - ny * hw, s[2]);
+        let p2 = (e[0] + nx * hw, e[1] + ny * hw, e[2]);
+        let p3 = (e[0] - nx * hw, e[1] - ny * hw, e[2]);
+        let uv0 = ribbon.uv_start;
+        let uv1 = [ribbon.uv_end[0], ribbon.uv_start[1]];
+        let uv2 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv3 = ribbon.uv_end;
+        let triangles = [
+            ([p0, p1, p2], [uv0, uv1, uv2]),
+            ([p1, p3, p2], [uv1, uv3, uv2]),
+        ];
+        for (points, uvs) in triangles {
+            rasterize_triangle(points, width, height, |x, y, depth, weights| {
+                let index = (y * width + x) as usize;
+                if depth <= z_buffer[index] {
+                    return;
+                }
+                let u = weights[0] * uvs[0][0] + weights[1] * uvs[1][0] + weights[2] * uvs[2][0];
+                let v = weights[0] * uvs[0][1] + weights[1] * uvs[1][1] + weights[2] * uvs[2][1];
+                let (sample, texture_alpha) = if let Some(texture_id) = ribbon.texture_id
+                    && let Some(texture) = textures.get(texture_id)
+                {
+                    let sample = sample_texture(texture, u, v, 0.0);
+                    ([sample[0], sample[1], sample[2]], sample[3] / 255.0)
+                } else {
+                    (
+                        [
+                            f32::from(ribbon.fallback[0]),
+                            f32::from(ribbon.fallback[1]),
+                            f32::from(ribbon.fallback[2]),
+                        ],
+                        1.0,
+                    )
+                };
+                if ribbon.blend == BlendMode::AlphaKey && texture_alpha < 0.5 {
+                    return;
+                }
+                let color = [
+                    sample[0] * ribbon.color[0],
+                    sample[1] * ribbon.color[1],
+                    sample[2] * ribbon.color[2],
+                ];
+                let old = image.get_pixel(x, y).0;
+                let old = [f32::from(old[0]), f32::from(old[1]), f32::from(old[2])];
+                let out = blend_colors(old, color, texture_alpha, ribbon.alpha, ribbon.blend);
+                image.put_pixel(x, y, image::Rgb([out[0] as u8, out[1] as u8, out[2] as u8]));
+            });
+        }
+    }
+
+    // Particle emitters: screen-aligned billboard sprites.
+    let mut particle_order: Vec<&ParticleSprite> = particles.iter().collect();
+    particle_order.sort_by(|a, b| {
+        let da = view.project(a.position)[2];
+        let db = view.project(b.position)[2];
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for sprite in particle_order {
+        let center = view.project(sprite.position);
+        let px = (sprite.size * view.scale).max(1.0);
+        let left = center[0] - px * 0.5;
+        let top = center[1] - px * 0.5;
+        let min_x = left.floor().max(0.0) as i32;
+        let max_x = ((left + px).ceil().min(width as f32) as i32 - 1).max(min_x);
+        let min_y = top.floor().max(0.0) as i32;
+        let max_y = ((top + px).ceil().min(height as f32) as i32 - 1).max(min_y);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let u = (x as f32 + 0.5 - left) / px;
+                let v = (y as f32 + 0.5 - top) / px;
+                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                    continue;
+                }
+                let index = (y as u32 * width + x as u32) as usize;
+                if center[2] <= z_buffer[index] {
+                    continue;
+                }
+                let (sample, texture_alpha) = if let Some(texture_id) = sprite.texture_id
+                    && let Some(texture) = textures.get(texture_id)
+                {
+                    let sample = sample_texture(texture, u, v, 0.0);
+                    ([sample[0], sample[1], sample[2]], sample[3] / 255.0)
+                } else {
+                    (
+                        [
+                            f32::from(sprite.fallback[0]),
+                            f32::from(sprite.fallback[1]),
+                            f32::from(sprite.fallback[2]),
+                        ],
+                        1.0,
+                    )
+                };
+                if sprite.blend == BlendMode::AlphaKey && texture_alpha < 0.5 {
+                    continue;
+                }
+                let color = [
+                    sample[0] * sprite.color[0],
+                    sample[1] * sprite.color[1],
+                    sample[2] * sprite.color[2],
+                ];
+                let old = image.get_pixel(x as u32, y as u32).0;
+                let old = [f32::from(old[0]), f32::from(old[1]), f32::from(old[2])];
+                let out = blend_colors(old, color, texture_alpha, sprite.alpha, sprite.blend);
+                image.put_pixel(
+                    x as u32,
+                    y as u32,
+                    image::Rgb([out[0] as u8, out[1] as u8, out[2] as u8]),
+                );
+            }
         }
     }
 
@@ -2282,12 +3642,42 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         }
 
-        let mut model_triangles = Vec::new();
+        let tile_coords = parse_tile_coords(path);
+        let mut model_geometry = TileGeometry::default();
         if !options.mesh_only
             && !options.no_models
             && let Some(loader) = loader.as_mut()
         {
-            load_tile_models(&root, loader, &mut model_triangles);
+            let time_ms = f64::from(options.time) * 1000.0;
+            let mut cache = ModelCache::default();
+            load_tile_models(
+                &root,
+                loader,
+                time_ms,
+                &mut cache,
+                None,
+                &mut model_geometry,
+            );
+            // Large models placed in an adjacent tile can overlap this tile's
+            // viewport. Include those placements for fixed-grid renders so
+            // stitched tiles do not clip them at the boundary.
+            if options.fixed_tile
+                && let Some((tile_x, tile_y)) = tile_coords
+            {
+                let bounds = tile_world_bounds(tile_x, tile_y);
+                for neighbor_path in neighbor_tile_paths(path, tile_x, tile_y) {
+                    if let Ok(neighbor_root) = load_terrain(&neighbor_path) {
+                        load_tile_models(
+                            &neighbor_root,
+                            loader,
+                            time_ms,
+                            &mut cache,
+                            Some(bounds),
+                            &mut model_geometry,
+                        );
+                    }
+                }
+            }
         }
 
         let skip_untextured = !options.mesh_only
@@ -2325,7 +3715,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let top_camera = Camera::from_degrees(-90.0, 90.0);
         let scene = RenderScene {
             chunks: &chunks,
-            models: &model_triangles,
+            models: &model_geometry.triangles,
+            particles: &model_geometry.particles,
+            ribbons: &model_geometry.ribbons,
             water: &water,
             textures,
             mesh_only: options.mesh_only,
@@ -2334,7 +3726,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let render_start = Instant::now();
         let image = if options.top_only {
             let fixed_view = if options.fixed_tile {
-                let (tile_x, tile_y) = parse_tile_coords(path).ok_or_else(|| {
+                let (tile_x, tile_y) = tile_coords.ok_or_else(|| {
                     format!(
                         "--fixed-tile needs a <Map>_<x>_<y>.adt filename: {}",
                         path.display()

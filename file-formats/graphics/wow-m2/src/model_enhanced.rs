@@ -372,9 +372,9 @@ impl M2Model {
 
         for material in &self.materials {
             let blend_mode = self.get_blend_mode_description(material);
-            let is_transparent = material
+            let is_transparent = !material
                 .flags
-                .contains(crate::chunks::material::M2RenderFlags::NO_ZBUFFER)
+                .contains(crate::chunks::material::M2RenderFlags::DEPTH_WRITE)
                 || material.blend_mode.bits() != 0; // Non-opaque blend modes are transparent
             let is_two_sided = material
                 .flags

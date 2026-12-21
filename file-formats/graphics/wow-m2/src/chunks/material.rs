@@ -5,32 +5,32 @@ use crate::error::Result;
 use crate::version::M2Version;
 
 bitflags::bitflags! {
-    /// Render flags as defined in the M2 format
+    /// Render flags as defined in the M2 format.
+    ///
+    /// Bit layout follows the client's `M2Material::flags` field (wowdev.wiki).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct M2RenderFlags: u16 {
         /// Unlit
         const UNLIT = 0x01;
         /// Unfogged
         const UNFOGGED = 0x02;
-        /// No backface culling
+        /// No backface culling (two-sided)
         const NO_BACKFACE_CULLING = 0x04;
-        /// No z-buffer
-        const NO_ZBUFFER = 0x08;
-        /// Affeceted by projection
-        const AFFECTED_BY_PROJECTION = 0x10;
-        /// Depth test
-        const DEPTH_TEST = 0x20;
-        /// Depth write
-        const DEPTH_WRITE = 0x40;
-        /// Unused in code
-        const UNUSED = 0x80;
+        /// Depth test enabled
+        const DEPTH_TEST = 0x08;
+        /// Depth write enabled
+        const DEPTH_WRITE = 0x10;
         /// Shadow batch related 1
-        const SHADOW_BATCH_1 = 0x100;
+        const SHADOW_BATCH_1 = 0x40;
         /// Shadow batch related 2
-        const SHADOW_BATCH_2 = 0x200;
+        const SHADOW_BATCH_2 = 0x80;
+        /// Seen in one Wrath model (HFjord_Fog_02.m2)
+        const UNKNOWN_100 = 0x100;
+        /// Shadow batch related
+        const UNKNOWN_200 = 0x200;
         /// Unknown
         const UNKNOWN_400 = 0x400;
-        /// Unknown
+        /// Disable alpha for custom elements (MoP+)
         const UNKNOWN_800 = 0x800;
     }
 }
