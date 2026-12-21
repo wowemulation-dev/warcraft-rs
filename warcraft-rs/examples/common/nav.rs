@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io::Cursor;
 
-use landmark::{PolyMesh, PolyMeshDetail, RecastBuilder, RecastConfig};
+use landmark::{
+    CompactHeightfield, PolyMesh, PolyMeshDetail, RecastBuilder, RecastConfig, erode_walkable_area,
+    median_filter_walkable_area,
+};
 use wow_adt::api::RootAdt;
 use wow_m2::{M2CollisionMesh, parse_m2};
 use wow_mpq::Archive;
@@ -16,6 +19,118 @@ pub const GRID_STEP: f32 = CHUNK_SIZE / 16.0;
 pub const ZEROPOINT: f32 = 17066.666;
 
 pub type CollisionMeshData = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+/// Character collision dimensions used to bake a Recast navmesh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentProfile {
+    /// Profile name used for output directories and diagnostics.
+    pub name: String,
+    /// Character collision radius in world units.
+    pub radius: f32,
+    /// Character collision height in world units.
+    pub height: f32,
+    /// Maximum step/climb height in world units.
+    pub climb: f32,
+    /// Maximum walkable slope in degrees.
+    pub slope_degrees: f32,
+}
+
+impl AgentProfile {
+    /// Build a custom profile.
+    pub fn new(name: impl Into<String>, radius: f32, height: f32, climb: f32) -> Self {
+        Self {
+            name: name.into(),
+            radius,
+            height,
+            climb,
+            slope_degrees: 55.0,
+        }
+    }
+
+    /// Human male collision box (`CreatureModelData.dbc` 1.12.1: width 0.6111, height 2.031).
+    pub fn human() -> Self {
+        Self::new("human", 0.305_555_6, 2.031, 1.6)
+    }
+
+    /// Built-in playable race profiles from 1.12.1 `CreatureModelData.dbc`,
+    /// using the larger male/female collision box per race.
+    pub fn builtin(name: &str) -> Option<Self> {
+        let profile = match name.to_ascii_lowercase().as_str() {
+            "human" => Self::new("human", 0.305_555_6, 2.031, 1.6),
+            "orc" => Self::new("orc", 0.375, 2.361, 1.6),
+            "dwarf" => Self::new("dwarf", 0.347_222_2, 1.667, 1.6),
+            "nightelf" | "night_elf" => Self::new("nightelf", 0.388_888_9, 2.438, 1.6),
+            "undead" | "scourge" => Self::new("undead", 0.347_222_2, 1.861, 1.6),
+            "tauren" => Self::new("tauren", 0.347_222_2, 2.111, 1.6),
+            "gnome" => Self::new("gnome", 0.347_222_2, 1.056, 1.6),
+            "troll" => Self::new("troll", 0.347_222_2, 2.083, 1.6),
+            _ => return None,
+        };
+        Some(profile)
+    }
+
+    /// Names of all built-in profiles.
+    pub fn builtin_names() -> &'static [&'static str] {
+        &[
+            "human", "orc", "dwarf", "nightelf", "undead", "tauren", "gnome", "troll",
+        ]
+    }
+}
+
+/// Recast cell counts derived from an agent profile.
+pub fn profile_cells(profile: &AgentProfile, cell_size: f32) -> (i32, i32, i32) {
+    let cells = |value: f32| ((value / cell_size) - 1e-4).ceil().max(1.0) as i32;
+    (
+        cells(profile.radius),
+        cells(profile.height),
+        cells(profile.climb),
+    )
+}
+
+fn agent_recast_config(
+    min: [f32; 3],
+    max: [f32; 3],
+    cell_size: f32,
+    profile: &AgentProfile,
+) -> RecastConfig {
+    let (radius, height, climb) = profile_cells(profile, cell_size);
+    let mut config = RecastConfig::default();
+    config.cs = cell_size;
+    config.ch = cell_size;
+    config.walkable_slope_angle = profile.slope_degrees;
+    config.walkable_height = height;
+    config.walkable_climb = climb;
+    config.walkable_radius = radius;
+    config.max_edge_len = (533.3333 / cell_size / 25.0).round() as i32 + 1;
+    config.min_region_area = 3600;
+    config.merge_region_area = 2500;
+    config.max_simplification_error = 1.8;
+    config.detail_sample_dist = 16.0;
+    config.detail_sample_max_error = 1.0;
+    config.max_vertices_per_polygon = 6;
+    config.border_size = 0;
+    config.calculate_grid_size(glam::Vec3::from_array(min), glam::Vec3::from_array(max));
+    config
+}
+
+fn recast_mesh(triangles: &[CollisionTriangle]) -> (Vec<f32>, Vec<i32>, [f32; 3], [f32; 3]) {
+    let mut vertices = Vec::with_capacity(triangles.len() * 9);
+    let mut indices = Vec::with_capacity(triangles.len() * 3);
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for triangle in triangles {
+        for point in triangle.points {
+            let p = world_to_recast(point);
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+            indices.push((vertices.len() / 3) as i32);
+            vertices.extend_from_slice(&p);
+        }
+    }
+    (vertices, indices, min, max)
+}
 
 pub struct NavArchiveLoader {
     archives: Vec<Archive>,
@@ -438,40 +553,97 @@ pub fn recast_to_world(point: [f32; 3]) -> [f32; 3] {
 pub fn build_navmesh(
     triangles: &[CollisionTriangle],
     cell_size: f32,
+    profile: &AgentProfile,
 ) -> Result<(PolyMesh, PolyMeshDetail), Box<dyn Error>> {
-    let mut vertices = Vec::with_capacity(triangles.len() * 9);
-    let mut indices = Vec::with_capacity(triangles.len() * 3);
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for triangle in triangles {
-        for point in triangle.points {
-            let p = world_to_recast(point);
-            for axis in 0..3 {
-                min[axis] = min[axis].min(p[axis]);
-                max[axis] = max[axis].max(p[axis]);
-            }
-            indices.push((vertices.len() / 3) as i32);
-            vertices.extend_from_slice(&p);
-        }
-    }
-    let cell_height = cell_size;
-    let scale = cell_size / 0.533_333_3;
-    let mut config = RecastConfig::default();
-    config.cs = cell_size;
-    config.ch = cell_height;
-    config.walkable_slope_angle = 55.0;
-    config.walkable_height = (3.0 * scale).round().max(1.0) as i32;
-    config.walkable_climb = (3.0 * scale).round().max(1.0) as i32;
-    config.walkable_radius = scale.round().max(1.0) as i32;
-    config.max_edge_len = 41;
-    config.min_region_area = 3600;
-    config.merge_region_area = 2500;
-    config.max_simplification_error = 1.8;
-    config.detail_sample_dist = 16.0;
-    config.detail_sample_max_error = 1.0;
-    config.max_vertices_per_polygon = 6;
-    config.border_size = 0;
-    config.calculate_grid_size(glam::Vec3::from_array(min), glam::Vec3::from_array(max));
+    let (vertices, indices, min, max) = recast_mesh(triangles);
+    let config = agent_recast_config(min, max, cell_size, profile);
     let (poly_mesh, detail_mesh) = RecastBuilder::new(config).build_mesh(&vertices, &indices)?;
     Ok((poly_mesh, detail_mesh))
+}
+
+fn agent_walkable_at(chf: &CompactHeightfield, point: [f32; 3]) -> bool {
+    let bmin = chf.bmin();
+    let cs = chf.cs();
+    let ch = chf.ch();
+    let x = ((point[0] - bmin.x) / cs).floor() as i32;
+    let z = ((point[2] - bmin.z) / cs).floor() as i32;
+    if x < 0 || z < 0 || x >= chf.width() || z >= chf.height() {
+        return false;
+    }
+    let cell_index = (z * chf.width() + x) as usize;
+    let Some(cell) = chf.cells().get(cell_index) else {
+        return false;
+    };
+    let Some(first) = cell.index else {
+        return false;
+    };
+    let tolerance = ch * 2.0 + 0.05;
+    for offset in 0..cell.count {
+        let index = first + offset;
+        let Some(span) = chf.spans().get(index) else {
+            continue;
+        };
+        if chf.areas().get(index).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let surface_y = bmin.y + (span.y as f32 + 1.0) * ch;
+        if (surface_y - point[1]).abs() <= tolerance {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify collision triangles by the post-erosion Recast walkability mask
+/// for the supplied agent profile.
+pub fn classify_agent_walkable(
+    triangles: &[CollisionTriangle],
+    cell_size: f32,
+    profile: &AgentProfile,
+) -> Result<Vec<bool>, Box<dyn Error>> {
+    let (vertices, indices, min, max) = recast_mesh(triangles);
+    let config = agent_recast_config(min, max, cell_size, profile);
+    let builder = RecastBuilder::new(config.clone());
+    let heightfield = builder.build_heightfield(&vertices, &indices)?;
+    let mut chf = CompactHeightfield::build_from_heightfield(
+        &heightfield,
+        config.walkable_height,
+        config.walkable_climb,
+    )?;
+    erode_walkable_area(&mut chf, config.walkable_radius)?;
+    median_filter_walkable_area(&mut chf)?;
+
+    let mut mask = Vec::with_capacity(triangles.len());
+    for triangle in triangles {
+        let [a, b, c] = triangle.points;
+        let centroid = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        let samples = [
+            centroid,
+            [
+                (centroid[0] + a[0]) * 0.5,
+                (centroid[1] + a[1]) * 0.5,
+                (centroid[2] + a[2]) * 0.5,
+            ],
+            [
+                (centroid[0] + b[0]) * 0.5,
+                (centroid[1] + b[1]) * 0.5,
+                (centroid[2] + b[2]) * 0.5,
+            ],
+            [
+                (centroid[0] + c[0]) * 0.5,
+                (centroid[1] + c[1]) * 0.5,
+                (centroid[2] + c[2]) * 0.5,
+            ],
+        ];
+        let walkable_samples = samples
+            .into_iter()
+            .filter(|point| agent_walkable_at(&chf, world_to_recast(*point)))
+            .count();
+        mask.push(walkable_samples >= 2);
+    }
+    Ok(mask)
 }

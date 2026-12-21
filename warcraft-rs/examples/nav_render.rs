@@ -3,12 +3,12 @@
 //! Usage:
 //!   cargo run -p warcraft-rs --example nav_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--width N] [--height N] [--cs F] \
-//!     [--no-nav] <root.adt>...
+//!     [--agent PROFILE]... [--no-nav] <root.adt|map.wdt>...
 //!
 //! The extractor combines ADT terrain with WMO and M2 collision geometry,
-//! builds a Recast navigation mesh from the merged triangle soup, and writes
-//! two top-down PNGs per tile: slope-classified collision geometry and the
-//! Recast polygon overlay.
+//! builds per-agent Recast navigation meshes from the merged triangle soup,
+//! and writes two top-down PNGs per tile/profile: the post-erosion agent
+//! walkability mask and the Recast polygon overlay.
 
 #[allow(dead_code)]
 #[path = "common/mod.rs"]
@@ -20,7 +20,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use common::View;
-use common::nav::{self, CollisionTriangle, NavArchiveLoader, SlopeClass};
+use common::nav::{self, AgentProfile, CollisionTriangle, NavArchiveLoader, profile_cells};
 use common::textured::{MeshBatch, MeshLayer, MeshVertex, TexturedMesh, render_textured_view};
 use image::RgbImage;
 use landmark::{MESH_NULL_IDX, PolyMesh};
@@ -35,6 +35,7 @@ struct Options {
     width: u32,
     height: u32,
     cell_size: f32,
+    agents: Vec<String>,
     build_navmesh: bool,
     inputs: Vec<PathBuf>,
 }
@@ -45,7 +46,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         mpqs: Vec::new(),
         width: 1024,
         height: 1024,
-        cell_size: 0.533_333_3,
+        cell_size: 0.266_666_6,
+        agents: Vec::new(),
         build_navmesh: true,
         inputs: Vec::new(),
     };
@@ -68,6 +70,11 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             }
             "--cs" => {
                 options.cell_size = args.next().ok_or("--cs requires a value")?.parse()?;
+            }
+            "--agent" => {
+                options
+                    .agents
+                    .push(args.next().ok_or("--agent requires a profile name")?);
             }
             "--no-nav" => options.build_navmesh = false,
             other => options.inputs.push(PathBuf::from(other)),
@@ -131,20 +138,20 @@ fn make_batch() -> MeshBatch {
     }
 }
 
-fn render_walkable_map(triangles: &[CollisionTriangle], width: u32, height: u32) -> RgbImage {
+fn render_walkable_map(
+    triangles: &[CollisionTriangle],
+    mask: &[bool],
+    width: u32,
+    height: u32,
+) -> RgbImage {
     let mut mesh = TexturedMesh {
-        batches: (0..3).map(|_| make_batch()).collect(),
+        batches: (0..2).map(|_| make_batch()).collect(),
         ..TexturedMesh::default()
     };
-    mesh.batches[0].layers = layer([58, 150, 108]);
-    mesh.batches[1].layers = layer([205, 148, 60]);
-    mesh.batches[2].layers = layer([62, 70, 88]);
-    for triangle in triangles {
-        let index = match triangle.class {
-            SlopeClass::Walkable => 0,
-            SlopeClass::Steep => 1,
-            SlopeClass::Wall => 2,
-        };
+    mesh.batches[0].layers = layer([50, 190, 115]);
+    mesh.batches[1].layers = layer([205, 60, 60]);
+    for (triangle, walkable) in triangles.iter().zip(mask.iter().copied()) {
+        let index = usize::from(!walkable);
         append_triangles(&mut mesh, index, [triangle.points]);
     }
     render_textured_view(&mesh, top_view(), width, height)
@@ -265,10 +272,39 @@ fn extract_wmo_only_map(
     ))
 }
 
+fn selected_agents(options: &Options) -> Result<Vec<AgentProfile>, Box<dyn Error>> {
+    let names = if options.agents.is_empty() {
+        vec!["human".to_string()]
+    } else {
+        options.agents.clone()
+    };
+    let mut profiles = Vec::new();
+    for name in names {
+        if name.eq_ignore_ascii_case("all") {
+            for builtin in AgentProfile::builtin_names() {
+                if let Some(profile) = AgentProfile::builtin(builtin) {
+                    profiles.push(profile);
+                }
+            }
+            continue;
+        }
+        let Some(profile) = AgentProfile::builtin(&name) else {
+            return Err(format!(
+                "unknown agent profile '{name}' (use: {} or all)",
+                AgentProfile::builtin_names().join(", ")
+            )
+            .into());
+        };
+        profiles.push(profile);
+    }
+    Ok(profiles)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args()?;
     fs::create_dir_all(&options.out_dir)?;
     let mut loader = NavArchiveLoader::new(&options.mpqs)?;
+    let agents = selected_agents(&options)?;
     for path in &options.inputs {
         let triangles = if path
             .extension()
@@ -284,44 +320,49 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("skipping {}: no collision geometry", path.display());
             continue;
         }
-        let mut walkable = 0usize;
-        let mut steep = 0usize;
-        let mut wall = 0usize;
-        for triangle in &triangles {
-            match triangle.class {
-                SlopeClass::Walkable => walkable += 1,
-                SlopeClass::Steep => steep += 1,
-                SlopeClass::Wall => wall += 1,
-            }
-        }
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("adt");
-        let walkable_path = options.out_dir.join(format!("{stem}_walkable.png"));
-        render_walkable_map(&triangles, options.width, options.height).save(&walkable_path)?;
-        println!(
-            "{stem}: collision={} walkable={walkable} steep={steep} wall={wall} -> {}",
-            triangles.len(),
-            walkable_path.display()
-        );
-        if options.build_navmesh {
-            match nav::build_navmesh(&triangles, options.cell_size) {
-                Ok((poly_mesh, detail_mesh)) => {
-                    let nav_path = options.out_dir.join(format!("{stem}_navmesh.png"));
-                    render_navmesh_map(&triangles, &poly_mesh, options.width, options.height)
-                        .save(&nav_path)?;
-                    println!(
-                        "{stem}: recast verts={} polys={} detail_verts={} detail_tris={} -> {}",
-                        poly_mesh.vert_count(),
-                        poly_mesh.poly_count(),
-                        detail_mesh.vert_count(),
-                        detail_mesh.tri_count(),
-                        nav_path.display()
-                    );
-                }
-                Err(error) => {
-                    eprintln!("{stem}: recast failed: {error}");
+        for agent in &agents {
+            let mask = nav::classify_agent_walkable(&triangles, options.cell_size, agent)?;
+            let walkable = mask.iter().filter(|&&value| value).count();
+            let non_walkable = mask.len() - walkable;
+            let walkable_path = options
+                .out_dir
+                .join(format!("{stem}_{}_walkable.png", agent.name));
+            render_walkable_map(&triangles, &mask, options.width, options.height)
+                .save(&walkable_path)?;
+            let (radius_cells, height_cells, climb_cells) = profile_cells(agent, options.cell_size);
+            println!(
+                "{stem} [{}]: radius={:.3} height={:.3} cells={radius_cells}/{height_cells}/{climb_cells} collision={} walkable={walkable} non_walkable={non_walkable} -> {}",
+                agent.name,
+                agent.radius,
+                agent.height,
+                triangles.len(),
+                walkable_path.display()
+            );
+            if options.build_navmesh {
+                match nav::build_navmesh(&triangles, options.cell_size, agent) {
+                    Ok((poly_mesh, detail_mesh)) => {
+                        let nav_path = options
+                            .out_dir
+                            .join(format!("{stem}_{}_navmesh.png", agent.name));
+                        render_navmesh_map(&triangles, &poly_mesh, options.width, options.height)
+                            .save(&nav_path)?;
+                        println!(
+                            "{stem} [{}]: recast verts={} polys={} detail_verts={} detail_tris={} -> {}",
+                            agent.name,
+                            poly_mesh.vert_count(),
+                            poly_mesh.poly_count(),
+                            detail_mesh.vert_count(),
+                            detail_mesh.tri_count(),
+                            nav_path.display()
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("{stem} [{}]: recast failed: {error}", agent.name);
+                    }
                 }
             }
         }

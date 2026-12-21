@@ -4,7 +4,8 @@
 //! Usage:
 //!   cargo run -p warcraft-rs --example adt_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
-//!     [--top-only] [--fixed-tile] [--nav-overlay] [--stats] <root.adt>...
+//!     [--top-only] [--fixed-tile] [--nav-overlay] [--nav-agent PROFILE] \
+//!     [--nav-cs F] [--stats] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -25,7 +26,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::nav::{self, CollisionTriangle, NavArchiveLoader, SlopeClass};
+use common::nav::{self, AgentProfile, CollisionTriangle, NavArchiveLoader};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File};
@@ -70,6 +71,8 @@ struct Options {
     top_only: bool,
     fixed_tile: bool,
     nav_overlay: bool,
+    nav_agent: String,
+    nav_cell_size: f32,
     stats: bool,
     inputs: Vec<PathBuf>,
 }
@@ -91,6 +94,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         top_only: false,
         fixed_tile: false,
         nav_overlay: false,
+        nav_agent: "human".to_string(),
+        nav_cell_size: 0.266_666_6,
         stats: false,
         inputs: Vec::new(),
     };
@@ -131,6 +136,12 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--top-only" => opts.top_only = true,
             "--fixed-tile" => opts.fixed_tile = true,
             "--nav-overlay" => opts.nav_overlay = true,
+            "--nav-agent" => {
+                opts.nav_agent = args.next().ok_or("--nav-agent requires a profile name")?;
+            }
+            "--nav-cs" => {
+                opts.nav_cell_size = args.next().ok_or("--nav-cs requires a value")?.parse()?;
+            }
             "--stats" => opts.stats = true,
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}").into());
@@ -2403,18 +2414,19 @@ fn sample_surface(
 
 fn build_nav_overlay_triangles(
     triangles: &[CollisionTriangle],
+    mask: &[bool],
 ) -> (Vec<ModelTriangle>, usize, usize) {
     let mut output = Vec::with_capacity(triangles.len());
     let mut walkable = 0usize;
     let mut non_walkable = 0usize;
-    for triangle in triangles {
+    for (index, triangle) in triangles.iter().enumerate() {
         let normal = face_normal(triangle.points[0], triangle.points[1], triangle.points[2]);
         let lift = if normal[2] > 0.2 { 0.18 } else { 0.03 };
         let mut points = triangle.points;
         for point in &mut points {
             point[2] += lift;
         }
-        let is_walkable = triangle.class == SlopeClass::Walkable;
+        let is_walkable = mask.get(index).copied().unwrap_or(false);
         if is_walkable {
             walkable += 1;
         } else {
@@ -3036,6 +3048,7 @@ fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
 fn render_wmo_only_map(
     path: &Path,
     options: &Options,
+    nav_profile: Option<&AgentProfile>,
     loader: &mut Option<TextureLoader>,
     nav_loader: &mut Option<NavArchiveLoader>,
 ) -> Result<(), Box<dyn Error>> {
@@ -3082,7 +3095,7 @@ fn render_wmo_only_map(
         &mut model_geometry.ribbons,
     );
     let mut nav_summary = None;
-    if let Some(nav_loader) = nav_loader.as_mut() {
+    if let (Some(nav_loader), Some(profile)) = (nav_loader.as_mut(), nav_profile) {
         let collision = nav::extract_wmo_collision(
             &wmo_name,
             placement.position,
@@ -3090,9 +3103,15 @@ fn render_wmo_only_map(
             scale,
             nav_loader,
         );
-        let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision);
+        let mask = nav::classify_agent_walkable(&collision, options.nav_cell_size, profile)?;
+        let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision, &mask);
         model_geometry.triangles.extend(overlay);
-        nav_summary = Some((collision.len(), walkable, non_walkable));
+        nav_summary = Some((
+            profile.name.clone(),
+            collision.len(),
+            walkable,
+            non_walkable,
+        ));
     }
     let chunks: Vec<ChunkMesh> = Vec::new();
     let water: Vec<WaterSurface> = Vec::new();
@@ -3144,9 +3163,9 @@ fn render_wmo_only_map(
         model_geometry.triangles.len(),
         output.display()
     );
-    if let Some((total, walkable, non_walkable)) = nav_summary {
+    if let Some((profile, total, walkable, non_walkable)) = nav_summary {
         println!(
-            "nav overlay: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
+            "nav overlay [{profile}]: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
         );
     }
     Ok(())
@@ -3160,6 +3179,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Some(TextureLoader::new(&options.mpqs)?)
     };
+    let nav_profile = if options.nav_overlay {
+        Some(AgentProfile::builtin(&options.nav_agent).ok_or_else(|| {
+            format!(
+                "unknown --nav-agent '{}' (use: {})",
+                options.nav_agent,
+                AgentProfile::builtin_names().join(", ")
+            )
+        })?)
+    } else {
+        None
+    };
     let mut nav_loader = if options.nav_overlay {
         Some(NavArchiveLoader::new(&options.mpqs)?)
     } else {
@@ -3171,7 +3201,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wdt"))
         {
-            render_wmo_only_map(path, &options, &mut loader, &mut nav_loader)?;
+            render_wmo_only_map(
+                path,
+                &options,
+                nav_profile.as_ref(),
+                &mut loader,
+                &mut nav_loader,
+            )?;
             continue;
         }
         let tile_start = Instant::now();
@@ -3261,11 +3297,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         let mut nav_summary = None;
-        if let Some(nav_loader) = nav_loader.as_mut() {
+        if let (Some(nav_loader), Some(profile)) = (nav_loader.as_mut(), nav_profile.as_ref()) {
             let collision = nav::extract_collision(&root, nav_loader);
-            let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision);
+            let mask = nav::classify_agent_walkable(&collision, options.nav_cell_size, profile)?;
+            let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision, &mask);
             model_geometry.triangles.extend(overlay);
-            nav_summary = Some((collision.len(), walkable, non_walkable));
+            nav_summary = Some((
+                profile.name.clone(),
+                collision.len(),
+                walkable,
+                non_walkable,
+            ));
         }
 
         let skip_untextured = !options.mesh_only
@@ -3364,9 +3406,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             height_layers,
             output.display()
         );
-        if let Some((total, walkable, non_walkable)) = nav_summary {
+        if let Some((profile, total, walkable, non_walkable)) = nav_summary {
             println!(
-                "nav overlay: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
+                "nav overlay [{profile}]: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
             );
         }
         if options.stats {
