@@ -5,7 +5,8 @@
 //!   cargo run -p warcraft-rs --example adt_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
 //!     [--top-only] [--fixed-tile] [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... \
-//!     [--nav-overlay] [--nav-agent PROFILE] [--nav-cs F] [--stats] <root.adt|map.wdt>...
+//!     [--zone NAME] [--tile-pixels N] [--nav-overlay] [--nav-agent PROFILE] \
+//!     [--nav-cs F] [--stats] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -27,7 +28,7 @@
 mod common;
 
 use common::nav::{self, AgentProfile, CollisionTriangle, NavArchiveLoader};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
@@ -70,6 +71,8 @@ struct Options {
     top_only: bool,
     fixed_tile: bool,
     focus: Option<(f32, f32, f32, f32)>,
+    zone_name: Option<String>,
+    tile_pixels: u32,
     hide_models: Vec<String>,
     nav_overlay: bool,
     nav_agent: String,
@@ -95,6 +98,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         top_only: false,
         fixed_tile: false,
         focus: None,
+        zone_name: None,
+        tile_pixels: 768,
         hide_models: Vec::new(),
         nav_overlay: false,
         nav_agent: "human".to_string(),
@@ -160,6 +165,15 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
                         .to_ascii_lowercase(),
                 );
             }
+            "--zone" => {
+                opts.zone_name = Some(args.next().ok_or("--zone requires a name")?);
+            }
+            "--tile-pixels" => {
+                opts.tile_pixels = args
+                    .next()
+                    .ok_or("--tile-pixels requires a value")?
+                    .parse()?;
+            }
             "--nav-overlay" => opts.nav_overlay = true,
             "--nav-agent" => {
                 opts.nav_agent = args.next().ok_or("--nav-agent requires a profile name")?;
@@ -182,6 +196,9 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
     }
     if opts.width == 0 || opts.height == 0 {
         return Err("width and height must be nonzero".into());
+    }
+    if opts.tile_pixels == 0 {
+        return Err("tile-pixels must be nonzero".into());
     }
     if opts.fixed_tile && opts.width != opts.height {
         return Err("--fixed-tile requires square --width and --height".into());
@@ -1527,6 +1544,7 @@ fn placement_near_tile(placement: PlacementTransform, bounds: [f32; 4], margin: 
         && origin[1] <= bounds[3] + margin
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_tile_models(
     root: &RootAdt,
     loader: &mut TextureLoader,
@@ -1534,6 +1552,7 @@ fn load_tile_models(
     cache: &mut ModelCache,
     tile_bounds: Option<[f32; 4]>,
     hide_models: &[String],
+    mut seen_placements: Option<&mut HashSet<(u8, u32)>>,
     out: &mut TileGeometry,
 ) {
     for placement in &root.doodad_placements {
@@ -1542,6 +1561,11 @@ fn load_tile_models(
         };
         let key = name.to_ascii_lowercase();
         if hide_models.iter().any(|pattern| key.contains(pattern)) {
+            continue;
+        }
+        if let Some(seen) = seen_placements.as_deref_mut()
+            && !seen.insert((0, placement.unique_id))
+        {
             continue;
         }
         let transform = placement.placement_transform();
@@ -1575,6 +1599,11 @@ fn load_tile_models(
             continue;
         };
         let key = name.to_ascii_lowercase();
+        if let Some(seen) = seen_placements.as_deref_mut()
+            && !seen.insert((1, placement.unique_id))
+        {
+            continue;
+        }
         let transform = placement.placement_transform();
         if let Some(bounds) = tile_bounds
             && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
@@ -1757,6 +1786,35 @@ impl ViewTransform {
             center_v: (min_v + max_v) * 0.5,
             width,
             height,
+        }
+    }
+
+    fn from_tile_grid(
+        camera: Camera,
+        min_tile_x: u32,
+        max_tile_x: u32,
+        min_tile_y: u32,
+        max_tile_y: u32,
+        tile_pixels: u32,
+    ) -> Self {
+        let tile_size = TERRAIN_TILE_SIZE;
+        let min_x = (31.0 - max_tile_y as f32) * tile_size;
+        let max_x = (32.0 - min_tile_y as f32) * tile_size;
+        let min_y = (31.0 - max_tile_x as f32) * tile_size;
+        let max_y = (32.0 - min_tile_x as f32) * tile_size;
+        let min_h = -max_y;
+        let max_h = -min_y;
+        let min_v = min_x;
+        let max_v = max_x;
+        let tiles_x = max_tile_x - min_tile_x + 1;
+        let tiles_y = max_tile_y - min_tile_y + 1;
+        Self {
+            camera,
+            scale: tile_pixels as f32 / tile_size,
+            center_h: (min_h + max_h) * 0.5,
+            center_v: (min_v + max_v) * 0.5,
+            width: tiles_x * tile_pixels,
+            height: tiles_y * tile_pixels,
         }
     }
 
@@ -2775,6 +2833,154 @@ fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
     Some((tile.tile_x, tile.tile_y))
 }
 
+fn render_zone(
+    options: &Options,
+    zone_name: &str,
+    loader: &mut Option<TextureLoader>,
+) -> Result<(), Box<dyn Error>> {
+    if options.mesh_only || options.untextured {
+        return Err("--zone requires texture/model loading (omit --mesh-only/--untextured)".into());
+    }
+    if options.nav_overlay {
+        return Err("--zone does not support --nav-overlay".into());
+    }
+    let Some(loader) = loader.as_mut() else {
+        return Err("--zone requires MPQ archives".into());
+    };
+    let time_ms = f64::from(options.time) * 1000.0;
+    let mut chunks = Vec::new();
+    let mut water = Vec::new();
+    let mut model_geometry = TileGeometry::default();
+    let mut cache = ModelCache::default();
+    let mut seen_placements = HashSet::new();
+    let mut min_tx = u32::MAX;
+    let mut max_tx = 0u32;
+    let mut min_ty = u32::MAX;
+    let mut max_ty = 0u32;
+    let mut loaded = 0usize;
+    let mut total_textures = 0usize;
+    let mut tile_count = 0usize;
+
+    for path in &options.inputs {
+        let root = load_terrain(path)?;
+        let (tx, ty) = parse_tile_coords(path).ok_or_else(|| {
+            format!(
+                "--zone needs <Map>_<x>_<y>.adt filenames: {}",
+                path.display()
+            )
+        })?;
+        min_tx = min_tx.min(tx);
+        max_tx = max_tx.max(tx);
+        min_ty = min_ty.min(ty);
+        max_ty = max_ty.max(ty);
+        tile_count += 1;
+
+        let big_alpha = detect_big_alpha(path, &root);
+        let mtxp = root.texture_params.as_ref().map(|p| p.entries.as_slice());
+        let mtxf = root.texture_flags.as_ref().map(|f| f.flags.as_slice());
+        let mut texture_infos = Vec::with_capacity(root.textures.len());
+        for (index, name) in root.textures.iter().enumerate() {
+            let params = mtxp.and_then(|e| e.get(index));
+            let flags = params
+                .map(|e| e.flags)
+                .or_else(|| mtxf.and_then(|f| f.get(index).copied()))
+                .unwrap_or(0);
+            let height_scale = params.map_or(0.0, |e| e.height_scale);
+            let height_offset = params.map_or(1.0, |e| e.height_offset);
+            let uses_height = height_scale != 0.0 || height_offset != 1.0;
+            let loaded_id = loader.get(name);
+            if loaded_id.is_some() {
+                loaded += 1;
+            }
+            let height_id = if uses_height {
+                loader.get(&height_texture_name(name))
+            } else {
+                None
+            };
+            texture_infos.push(TextureInfo {
+                loaded_id,
+                height_id,
+                fallback: fallback_color(name, index),
+                flags,
+                height_scale,
+                height_offset,
+                uses_height,
+            });
+        }
+        total_textures += root.textures.len();
+
+        load_tile_models(
+            &root,
+            loader,
+            time_ms,
+            &mut cache,
+            None,
+            &options.hide_models,
+            Some(&mut seen_placements),
+            &mut model_geometry,
+        );
+
+        let skip_untextured = root
+            .mcnk_chunks
+            .iter()
+            .any(|chunk| chunk.layers.as_ref().is_some_and(|l| !l.layers.is_empty()));
+        chunks.extend(root.mcnk_chunks.iter().filter_map(|chunk| {
+            build_chunk_mesh(chunk, big_alpha, &texture_infos, options, skip_untextured)
+        }));
+        water.extend(build_water_surfaces(&root, options.z_scale));
+    }
+
+    if chunks.is_empty() {
+        return Err("--zone inputs contain no renderable terrain heights".into());
+    }
+
+    let textures = loader.textures.as_slice();
+    let scene = RenderScene {
+        chunks: &chunks,
+        models: &model_geometry.triangles,
+        particles: &model_geometry.particles,
+        ribbons: &model_geometry.ribbons,
+        water: &water,
+        textures,
+        mesh_only: false,
+    };
+    let oblique_camera = Camera::from_degrees(options.yaw_deg, options.pitch_deg);
+    let top_camera = Camera::from_degrees(-90.0, 90.0);
+    let oblique = render_view(&scene, oblique_camera, options.width, options.height, None);
+    let top_view = ViewTransform::from_tile_grid(
+        top_camera,
+        min_tx,
+        max_tx,
+        min_ty,
+        max_ty,
+        options.tile_pixels,
+    );
+    let top_width = top_view.width;
+    let top_height = top_view.height;
+    let top = render_view(&scene, top_camera, top_width, top_height, Some(top_view));
+    let oblique_out = options.out_dir.join(format!("{zone_name}_oblique.png"));
+    let top_out = options.out_dir.join(format!("{zone_name}_top.png"));
+    oblique.save(&oblique_out)?;
+    top.save(&top_out)?;
+    println!(
+        "rendered zone {zone_name}: {tile_count} tiles, {} chunks, {} triangles, {} water triangles, {}/{} textures, {} placements -> {}",
+        chunks.len(),
+        chunks.iter().map(|m| m.triangles.len()).sum::<usize>(),
+        water.iter().map(|s| s.triangles.len()).sum::<usize>(),
+        loaded,
+        total_textures,
+        seen_placements.len(),
+        oblique_out.display()
+    );
+    println!(
+        "zone top view: {}x{} -> {}",
+        top_width,
+        top_height,
+        top_out.display()
+    );
+    Ok(())
+}
+
 fn render_wmo_only_map(
     path: &Path,
     options: &Options,
@@ -2907,6 +3113,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
+    if let Some(zone_name) = options.zone_name.clone() {
+        render_zone(&options, &zone_name, &mut loader)?;
+        return Ok(());
+    }
+
     for path in &options.inputs {
         if path
             .extension()
@@ -2984,6 +3195,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &mut cache,
                 None,
                 &options.hide_models,
+                None,
                 &mut model_geometry,
             );
             // Large models placed in an adjacent tile can overlap this tile's
@@ -3002,6 +3214,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             &mut cache,
                             Some(bounds),
                             &options.hide_models,
+                            None,
                             &mut model_geometry,
                         );
                     }
