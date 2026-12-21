@@ -34,26 +34,25 @@ use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wow_adt::adt_set::AdtSet;
-use wow_adt::api::RootAdt;
 use wow_adt::chunks::mcnk::mclq::LiquidType;
-use wow_adt::chunks::mh2o::VertexDataArray;
-use wow_adt::McnkChunk;
+use wow_adt::{
+    McnkChunk, PlacementTransform, RootAdt, TERRAIN_GRID_STEP as GRID_STEP, TERRAIN_TILE_SIZE,
+    adt_file_name, parse_adt_tile_name, tile_world_bounds,
+};
 use wow_blp::convert::blp_to_image;
 use wow_blp::parser::parse_blp;
 use wow_m2::effects::{
     BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch, sample_particles,
     sample_ribbons, sphere_map_uv,
 };
-use wow_m2::{AnimationManagerBuilder, parse_m2, parse_skin};
+use wow_m2::{
+    AnimationManagerBuilder, model_path_candidates, parse_m2, parse_skin, skin_path_for_model,
+};
 use wow_mpq::Archive;
 use wow_wdt::chunks::MphdFlags;
-use wow_wmo::{ParsedWmo, parse_wmo};
+use wow_wmo::{ParsedWmo, group_file_name, parse_wmo};
 use wow_wdt::version::WowVersion;
 use wow_wdt::WdtReader;
-
-const TERRAIN_TILE_SIZE: f32 = 533.333_3;
-const CHUNK_SIZE: f32 = TERRAIN_TILE_SIZE / 16.0;
-const GRID_STEP: f32 = CHUNK_SIZE / 16.0;
 
 struct Options {
     out_dir: PathBuf,
@@ -800,197 +799,37 @@ fn build_chunk_mesh(
     })
 }
 
-#[derive(Clone, Copy)]
-enum LiquidKind {
-    Water,
-    Ocean,
-    Magma,
-    Slime,
-}
-
-impl LiquidKind {
-    /// Map an MH2O `liquid_type` LiquidType.dbc ID to the basic liquid kind.
-    /// The DBC `Type` column classifies every record as water (0), ocean (1),
-    /// magma (2), or slime (3) across WotLK, Cataclysm, and MoP.
-    fn from_mh2o_type(liquid_type: u16) -> Self {
-        match liquid_type {
-            2 | 6 | 10 | 14 | 100 | 101 | 321 | 324 | 350 | 412 => Self::Ocean,
-            3 | 7 | 11 | 15 | 19 | 121 | 141 | 302 | 303 | 397 | 404 | 671 | 739 => Self::Magma,
-            4 | 8 | 12 | 20 | 21 => Self::Slime,
-            _ => Self::Water,
-        }
-    }
-
-    fn from_mclq(liquid_type: LiquidType) -> Self {
-        match liquid_type {
-            LiquidType::Water => Self::Water,
-            LiquidType::Ocean => Self::Ocean,
-            LiquidType::Magma => Self::Magma,
-            LiquidType::Slime => Self::Slime,
-        }
-    }
-
-    fn color_and_alpha(self) -> ([u8; 3], f32) {
-        match self {
-            Self::Ocean => ([45, 92, 150], 0.62),
-            Self::Magma => ([210, 92, 32], 0.78),
-            Self::Slime => ([86, 140, 54], 0.60),
-            Self::Water => ([62, 122, 186], 0.55),
-        }
+fn liquid_style(liquid_type: LiquidType) -> ([u8; 3], f32) {
+    match liquid_type {
+        LiquidType::Ocean => ([45, 92, 150], 0.62),
+        LiquidType::Magma => ([210, 92, 32], 0.78),
+        LiquidType::Slime => ([86, 140, 54], 0.60),
+        LiquidType::Water => ([62, 122, 186], 0.55),
     }
 }
 
 fn build_water_surfaces(root: &RootAdt, z_scale: f32) -> Vec<WaterSurface> {
-    let mut surfaces = Vec::new();
-    for (chunk_index, chunk) in root.mcnk_chunks.iter().enumerate() {
-        let pos = chunk.header.position;
-
-        // Legacy MCLQ liquid (Vanilla/TBC).
-        if let Some(liquid) = &chunk.liquid
-            && liquid.vertices.len() == 81
-        {
-            let mut positions = Vec::with_capacity(81);
-            for gy in 0..9 {
-                for gx in 0..9 {
-                    let vertex = liquid.get_vertex(gx, gy).copied();
-                    // Unused MCLQ vertices store FLT_MAX; ignore implausible heights.
-                    let height = vertex
-                        .map(|v| v.height)
-                        .filter(|h| h.is_finite() && h.abs() <= 10000.0)
-                        .unwrap_or(liquid.base_height());
-                    let x = pos[0] - gy as f32 * (CHUNK_SIZE / 8.0);
-                    let y = pos[1] - gx as f32 * (CHUNK_SIZE / 8.0);
-                    positions.push([x, y, height * z_scale]);
-                }
+    root.liquid_surfaces()
+        .into_iter()
+        .map(|surface| {
+            let (color, alpha) = liquid_style(surface.liquid_type);
+            WaterSurface {
+                positions: surface
+                    .positions
+                    .into_iter()
+                    .map(|[x, y, z]| [x, y, z * z_scale])
+                    .collect(),
+                triangles: surface
+                    .triangles
+                    .into_iter()
+                    .map(|[a, b, c]| [a as u16, b as u16, c as u16])
+                    .collect(),
+                color,
+                alpha,
             }
-            let mut triangles = Vec::new();
-            for gy in 0..8 {
-                for gx in 0..8 {
-                    if liquid.get_tile_flag(gx, gy).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    let tl = (gy * 9 + gx) as u16;
-                    let tr = (gy * 9 + gx + 1) as u16;
-                    let bl = ((gy + 1) * 9 + gx) as u16;
-                    let br = ((gy + 1) * 9 + gx + 1) as u16;
-                    triangles.push([tl, tr, br]);
-                    triangles.push([tl, br, bl]);
-                }
-            }
-            if !triangles.is_empty() {
-                let (color, alpha) = LiquidKind::from_mclq(liquid.liquid_type).color_and_alpha();
-                surfaces.push(WaterSurface {
-                    positions,
-                    triangles,
-                    color,
-                    alpha,
-                });
-            }
-        }
-
-        // MH2O liquid (WotLK+).
-        let Some(water) = &root.water_data else {
-            continue;
-        };
-        let ix = chunk.header.index_x as usize;
-        let iy = chunk.header.index_y as usize;
-        let entry = if ix < 16 && iy < 16 {
-            water.entries.get(iy * 16 + ix)
-        } else {
-            None
-        }
-        .or_else(|| water.entries.get(chunk_index));
-        let Some(entry) = entry else {
-            continue;
-        };
-        if !entry.has_liquid() {
-            continue;
-        }
-        for (layer_index, instance) in entry.instances.iter().enumerate() {
-            let (x_offset, y_offset, width, height) = instance.effective_dimensions();
-            if width == 0 || height == 0 {
-                continue;
-            }
-            let vertex_data = entry
-                .vertex_data
-                .get(layer_index)
-                .and_then(|data| data.as_ref());
-            let exists_bitmap = entry
-                .exists_bitmaps
-                .get(layer_index)
-                .and_then(|bitmap| *bitmap);
-            let mut positions = Vec::with_capacity((width as usize + 1) * (height as usize + 1));
-            for gy in 0..=height as usize {
-                for gx in 0..=width as usize {
-                    let grid_x = x_offset as usize + gx;
-                    let grid_y = y_offset as usize + gy;
-                    let absolute_height = match vertex_data {
-                        Some(VertexDataArray::HeightDepth(grid)) => grid
-                            .get(grid_y * 9 + grid_x)
-                            .and_then(|v| *v)
-                            .map_or(instance.min_height_level, |v| {
-                                v.absolute_height(instance.min_height_level)
-                            }),
-                        Some(VertexDataArray::HeightUv(grid)) => grid
-                            .get(grid_y * 9 + grid_x)
-                            .and_then(|v| *v)
-                            .map_or(instance.min_height_level, |v| {
-                                v.absolute_height(instance.min_height_level)
-                            }),
-                        Some(VertexDataArray::HeightUvDepth(grid)) => grid
-                            .get(grid_y * 9 + grid_x)
-                            .and_then(|v| *v)
-                            .map_or(instance.min_height_level, |v| {
-                                v.absolute_height(instance.min_height_level)
-                            }),
-                        // Case 2 (depth-only) is documented as always at world Z 0.0.
-                        Some(VertexDataArray::DepthOnly(_)) => 0.0,
-                        None => instance.min_height_level,
-                    };
-                    let absolute_height = if absolute_height.is_finite() {
-                        absolute_height
-                    } else {
-                        0.0
-                    };
-                    let x = pos[0] - grid_y as f32 * (CHUNK_SIZE / 8.0);
-                    let y = pos[1] - grid_x as f32 * (CHUNK_SIZE / 8.0);
-                    positions.push([x, y, absolute_height * z_scale]);
-                }
-            }
-            let stride = width as usize + 1;
-            let mut triangles = Vec::new();
-            for ty in 0..height as usize {
-                for tx in 0..width as usize {
-                    if let Some(bitmap) = exists_bitmap {
-                        let bit = ty * width as usize + tx;
-                        if (bitmap >> bit) & 1 == 0 {
-                            continue;
-                        }
-                    }
-                    let tl = (ty * stride + tx) as u16;
-                    let tr = (ty * stride + tx + 1) as u16;
-                    let bl = ((ty + 1) * stride + tx) as u16;
-                    let br = ((ty + 1) * stride + tx + 1) as u16;
-                    triangles.push([tl, tr, br]);
-                    triangles.push([tl, br, bl]);
-                }
-            }
-            if !triangles.is_empty() {
-                let (color, alpha) =
-                    LiquidKind::from_mh2o_type(instance.liquid_type).color_and_alpha();
-                surfaces.push(WaterSurface {
-                    positions,
-                    triangles,
-                    color,
-                    alpha,
-                });
-            }
-        }
-    }
-    surfaces
+        })
+        .collect()
 }
-
-const ZEROPOINT: f32 = 17066.666;
 
 struct ModelVertexTemplate {
     position: [f32; 3],
@@ -1083,74 +922,6 @@ struct ModelTemplate {
     bounds_max: [f32; 3],
 }
 
-#[derive(Clone, Copy)]
-struct PlacementTransform {
-    position: [f32; 3],
-    rotation: [f32; 3],
-    scale: f32,
-}
-
-impl PlacementTransform {
-    fn new(position: [f32; 3], rotation: [f32; 3], scale: f32) -> Self {
-        Self {
-            position,
-            rotation,
-            scale,
-        }
-    }
-
-    /// Convert a raw model vertex to ADT world coordinates (x north, y west, z up).
-    ///
-    /// Models are converted to the Y-up placement frame, rotated and translated
-    /// there, then converted to the Z-up ADT world frame.
-    fn transform_point(&self, raw: [f32; 3]) -> [f32; 3] {
-        let v = [
-            raw[0] * self.scale,
-            raw[2] * self.scale,
-            -raw[1] * self.scale,
-        ];
-        let r = rotate_euler_yzx(v, self.rotation);
-        let file = [
-            r[0] + self.position[0],
-            r[1] + self.position[1],
-            r[2] + self.position[2],
-        ];
-        [ZEROPOINT - file[2], ZEROPOINT - file[0], file[1]]
-    }
-
-    fn transform_normal(&self, raw: [f32; 3]) -> [f32; 3] {
-        let v = [raw[0], raw[2], -raw[1]];
-        let r = rotate_euler_yzx(v, self.rotation);
-        let world = [-r[2], -r[0], r[1]];
-        let length = dot(world, world).sqrt();
-        if length > 1e-6 {
-            [world[0] / length, world[1] / length, world[2] / length]
-        } else {
-            [0.0, 0.0, 0.0]
-        }
-    }
-}
-
-/// Rotate by `Ry(rot.y - 90°) * Rz(-rot.x) * Rx(rot.z)`.
-fn rotate_euler_yzx(v: [f32; 3], rotation: [f32; 3]) -> [f32; 3] {
-    let t1 = (rotation[1] - 90.0).to_radians();
-    let t2 = (-rotation[0]).to_radians();
-    let t3 = rotation[2].to_radians();
-
-    let (s3, c3) = (t3.sin(), t3.cos());
-    let x1 = v[0];
-    let y1 = v[1] * c3 - v[2] * s3;
-    let z1 = v[1] * s3 + v[2] * c3;
-
-    let (s2, c2) = (t2.sin(), t2.cos());
-    let x2 = x1 * c2 - y1 * s2;
-    let y2 = x1 * s2 + y1 * c2;
-    let z2 = z1;
-
-    let (s1, c1) = (t1.sin(), t1.cos());
-    [x2 * c1 + z2 * s1, y2, -x2 * s1 + z2 * c1]
-}
-
 fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -1167,59 +938,6 @@ fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Resolve a placement name id through the offset table into the filename list.
-fn resolve_adt_name<'a>(names: &'a [String], indices: &[u32], name_id: u32) -> Option<&'a str> {
-    if let Some(&offset) = indices.get(name_id as usize) {
-        let mut cumulative = 0u32;
-        for name in names {
-            if cumulative == offset {
-                return Some(name.as_str());
-            }
-            cumulative += name.len() as u32 + 1;
-        }
-    }
-    names.get(name_id as usize).map(String::as_str)
-}
-
-fn model_file_candidates(name: &str) -> Vec<String> {
-    let normalized = name.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".mdx") {
-        vec![
-            format!("{}.m2", &normalized[..normalized.len() - 4]),
-            normalized.clone(),
-        ]
-    } else if lower.ends_with(".m2") {
-        vec![normalized.clone(), format!("{}.mdx", &normalized)]
-    } else {
-        vec![normalized]
-    }
-}
-
-fn skin_sibling_name(model_name: &str) -> Option<String> {
-    let lower = model_name.to_ascii_lowercase();
-    if lower.ends_with(".m2") {
-        Some(format!("{}00.skin", &model_name[..model_name.len() - 3]))
-    } else if lower.ends_with(".mdx") {
-        Some(format!("{}00.skin", &model_name[..model_name.len() - 4]))
-    } else {
-        None
-    }
-}
-
-fn wmo_group_name(root_name: &str, index: usize) -> Option<String> {
-    let normalized = root_name.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".wmo") {
-        Some(format!(
-            "{}_{index:03}.wmo",
-            &normalized[..normalized.len() - 4]
-        ))
-    } else {
-        None
-    }
-}
-
 fn texture_fallback(name: Option<&str>, index: usize) -> [u8; 3] {
     match name {
         Some(name) => fallback_color(name, index),
@@ -1228,7 +946,7 @@ fn texture_fallback(name: Option<&str>, index: usize) -> [u8; 3] {
 }
 
 fn read_model_file(loader: &mut TextureLoader, name: &str) -> Option<(Vec<u8>, String)> {
-    for candidate in model_file_candidates(name) {
+    for candidate in model_path_candidates(name) {
         if let Some(bytes) = loader.read_file(&candidate) {
             return Some((bytes, candidate));
         }
@@ -1277,7 +995,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 .next()
         })
     } else {
-        let skin_name = skin_sibling_name(&used_name)?;
+        let skin_name = skin_path_for_model(&used_name, 0)?;
         let skin_bytes = loader.read_file(&skin_name)?;
         parse_skin(&mut Cursor::new(&skin_bytes)).ok()
     };
@@ -1500,7 +1218,7 @@ fn load_wmo_template(
     let mut vertices = Vec::new();
     let mut batches = Vec::new();
     for group_index in 0..group_count {
-        let Some(group_name) = wmo_group_name(name, group_index) else {
+        let Some(group_name) = group_file_name(name, group_index) else {
             break;
         };
         let Some(group_bytes) = loader.read_file(&group_name) else {
@@ -1719,34 +1437,14 @@ struct TileGeometry {
     ribbons: Vec<RibbonSegment>,
 }
 
-fn tile_world_bounds(tile_x: u32, tile_y: u32) -> [f32; 4] {
-    let tx = tile_x as f32;
-    let ty = tile_y as f32;
-    // Matches ViewTransform::fixed_top: world_x maps from tile_y, world_y
-    // maps from tile_x.
-    [
-        (31.0 - ty) * TERRAIN_TILE_SIZE,
-        (32.0 - ty) * TERRAIN_TILE_SIZE,
-        (31.0 - tx) * TERRAIN_TILE_SIZE,
-        (32.0 - tx) * TERRAIN_TILE_SIZE,
-    ]
-}
-
 fn neighbor_tile_paths(path: &Path, tile_x: u32, tile_y: u32) -> Vec<PathBuf> {
     let Some(parent) = path.parent() else {
         return Vec::new();
     };
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
     };
-    let mut parts = stem.rsplitn(3, '_');
-    let Some(_y) = parts.next() else {
-        return Vec::new();
-    };
-    let Some(_x) = parts.next() else {
-        return Vec::new();
-    };
-    let Some(prefix) = parts.next() else {
+    let Some(tile) = parse_adt_tile_name(file_name) else {
         return Vec::new();
     };
     let mut paths = Vec::new();
@@ -1760,7 +1458,7 @@ fn neighbor_tile_paths(path: &Path, tile_x: u32, tile_y: u32) -> Vec<PathBuf> {
             if nx < 0 || ny < 0 {
                 continue;
             }
-            let candidate = parent.join(format!("{prefix}_{nx}_{ny}.adt"));
+            let candidate = parent.join(adt_file_name(tile.map, nx as u32, ny as u32));
             if candidate.is_file() {
                 paths.push(candidate);
             }
@@ -1809,17 +1507,11 @@ fn load_tile_models(
     out: &mut TileGeometry,
 ) {
     for placement in &root.doodad_placements {
-        let Some(name) = resolve_adt_name(&root.models, &root.model_indices, placement.name_id)
-        else {
+        let Some(name) = root.model_name(placement.name_id) else {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        let scale = if placement.scale == 0 {
-            1.0
-        } else {
-            placement.get_scale()
-        };
-        let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+        let transform = placement.placement_transform();
         if let Some(bounds) = tile_bounds
             && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
         {
@@ -1846,16 +1538,11 @@ fn load_tile_models(
     }
 
     for placement in &root.wmo_placements {
-        let Some(name) = resolve_adt_name(&root.wmos, &root.wmo_indices, placement.name_id) else {
+        let Some(name) = root.wmo_name(placement.name_id) else {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        let scale = if placement.scale == 0 {
-            1.0
-        } else {
-            placement.get_scale()
-        };
-        let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+        let transform = placement.placement_transform();
         if let Some(bounds) = tile_bounds
             && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
         {
@@ -2010,15 +1697,12 @@ impl ViewTransform {
     }
 
     fn fixed_top(tile_x: u32, tile_y: u32, width: u32, height: u32) -> Self {
-        let tx = tile_x as f32;
-        let ty = tile_y as f32;
-        // MCNK positions use (x, y) = ((32 - tile_y) * T, (32 - tile_x) * T)
-        // and extend one tile in the negative direction. The top camera maps
-        // h = -world_y and v = world_x.
-        let min_h = (tx - 32.0) * TERRAIN_TILE_SIZE;
-        let max_h = (tx - 31.0) * TERRAIN_TILE_SIZE;
-        let min_v = (31.0 - ty) * TERRAIN_TILE_SIZE;
-        let max_v = (32.0 - ty) * TERRAIN_TILE_SIZE;
+        let [min_x, max_x, min_y, max_y] = tile_world_bounds(tile_x, tile_y);
+        // The top camera maps h = -world_y and v = world_x.
+        let min_h = -max_y;
+        let max_h = -min_y;
+        let min_v = min_x;
+        let max_v = max_x;
         Self {
             camera: Camera::from_degrees(-90.0, 90.0),
             scale: width as f32 / TERRAIN_TILE_SIZE,
@@ -3039,10 +2723,9 @@ fn load_terrain(path: &Path) -> Result<RootAdt, Box<dyn Error>> {
 }
 
 fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
-    let stem = path.file_stem()?.to_str()?;
-    let (prefix, y) = stem.rsplit_once('_')?;
-    let (_, x) = prefix.rsplit_once('_')?;
-    Some((x.parse().ok()?, y.parse().ok()?))
+    let file_name = path.file_name()?.to_str()?;
+    let tile = parse_adt_tile_name(file_name)?;
+    Some((tile.tile_x, tile.tile_y))
 }
 
 fn render_wmo_only_map(
@@ -3058,25 +2741,12 @@ fn render_wmo_only_map(
     if !wdt.is_wmo_only() {
         return Err("WDT is not a WMO-only map".into());
     }
-    let Some(wmo_name) = wdt
-        .mwmo
-        .as_ref()
-        .and_then(|mwmo| mwmo.filenames.first())
-        .cloned()
-    else {
-        return Err("WMO-only WDT has no global WMO filename".into());
+    let Some(global) = wdt.global_wmo() else {
+        return Err("WMO-only WDT has no global WMO placement".into());
     };
-    let placement = wdt
-        .modf
-        .as_ref()
-        .and_then(|modf| modf.entries.first())
-        .copied()
-        .unwrap_or_default();
-    let scale = if placement.scale == 0 {
-        1.0
-    } else {
-        f32::from(placement.scale) / 1024.0
-    };
+    let wmo_name = global.name.to_string();
+    let placement = *global.placement;
+    let transform = placement.placement_transform();
     let Some(texture_loader) = loader.as_mut() else {
         return Err(
             "WMO-only rendering needs archive loading (without --untextured/--mesh-only)".into(),
@@ -3085,7 +2755,6 @@ fn render_wmo_only_map(
     let time_ms = f64::from(options.time) * 1000.0;
     let template = load_wmo_template(&wmo_name, texture_loader, time_ms)
         .ok_or_else(|| format!("failed to load global WMO {wmo_name}"))?;
-    let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
     let mut model_geometry = TileGeometry::default();
     add_template_geometry(
         &template,
@@ -3096,13 +2765,8 @@ fn render_wmo_only_map(
     );
     let mut nav_summary = None;
     if let (Some(nav_loader), Some(profile)) = (nav_loader.as_mut(), nav_profile) {
-        let collision = nav::extract_wmo_collision(
-            &wmo_name,
-            placement.position,
-            placement.rotation,
-            scale,
-            nav_loader,
-        );
+        let collision =
+            nav::extract_wmo_collision(&wmo_name, placement.doodad_set, transform, nav_loader);
         let mask = nav::classify_agent_walkable(&collision, options.nav_cell_size, profile)?;
         let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision, &mask);
         model_geometry.triangles.extend(overlay);

@@ -186,7 +186,34 @@ pub struct RootAdt {
     pub chunk_order: Vec<crate::chunk_id::ChunkId>,
 }
 
+/// Resolve an ADT name-table id through the associated offset table.
+#[must_use]
+pub fn resolve_name<'a>(names: &'a [String], offsets: &[u32], name_id: u32) -> Option<&'a str> {
+    if let Some(&offset) = offsets.get(name_id as usize) {
+        let mut cumulative = 0u32;
+        for name in names {
+            if cumulative == offset {
+                return Some(name.as_str());
+            }
+            cumulative += name.len() as u32 + 1;
+        }
+    }
+    names.get(name_id as usize).map(String::as_str)
+}
+
 impl RootAdt {
+    /// Resolve an MDDF model name id through MMDX/MMID.
+    #[must_use]
+    pub fn model_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.models, &self.model_indices, name_id)
+    }
+
+    /// Resolve a MODF WMO name id through MWMO/MWID.
+    #[must_use]
+    pub fn wmo_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.wmos, &self.wmo_indices, name_id)
+    }
+
     /// Check if this ADT has water data.
     #[must_use]
     pub fn has_water(&self) -> bool {
@@ -726,6 +753,18 @@ pub struct Obj0Adt {
 }
 
 impl Obj0Adt {
+    /// Resolve an MDDF model name id through MMDX/MMID.
+    #[must_use]
+    pub fn model_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.models, &self.model_indices, name_id)
+    }
+
+    /// Resolve a MODF WMO name id through MWMO/MWID.
+    #[must_use]
+    pub fn wmo_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.wmos, &self.wmo_indices, name_id)
+    }
+
     /// Serialize this split object file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut output = std::io::Cursor::new(Vec::new());

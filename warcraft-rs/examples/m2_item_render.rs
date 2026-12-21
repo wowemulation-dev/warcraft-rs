@@ -25,7 +25,9 @@ use wow_m2::effects::{
     BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch, sample_particles,
     sample_ribbons, sphere_map_uv,
 };
-use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2};
+use wow_m2::{
+    AnimationManagerBuilder, M2Model, SkinFile, parse_m2, skin_model_stem, skin_path_for_model,
+};
 
 const BACKGROUND: [f32; 3] = [18.0, 18.0, 22.0];
 const TEXTURE_CACHE_CAPACITY: usize = 512;
@@ -138,7 +140,7 @@ impl AssetIndex {
     fn find_skin(&self, model_rel: &str) -> Option<PathBuf> {
         let normalized = normalize_rel(model_rel);
         let without_ext = normalized.strip_suffix(".m2")?;
-        let preferred = format!("{without_ext}00.skin");
+        let preferred = normalize_rel(&skin_path_for_model(model_rel, 0)?);
         if let Some(path) = self.files.get(&preferred) {
             return Some(path.clone());
         }
@@ -170,11 +172,7 @@ fn collect_files(
             continue;
         };
         let key = normalize_rel(&relative.to_string_lossy());
-        if key.ends_with(".skin") {
-            let model_prefix = key.strip_suffix(".skin").unwrap_or(&key);
-            // Skin filename is <modelstem><profile digits>.skin; strip the
-            // trailing digits to map model stem -> skin path.
-            let stem = model_prefix.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if let Some(stem) = skin_model_stem(&key) {
             skins.entry(stem.to_string()).or_default().push(key.clone());
         }
         files.insert(key, path);

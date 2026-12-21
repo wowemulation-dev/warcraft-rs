@@ -600,13 +600,15 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
     if let Some(liquid) = &group.liquid_data {
         nested_chunks.push(("MLIQ".to_string(), liquid.clone()));
     } else if let Some(header) = &group.liquid_header {
-        let mut data = Vec::with_capacity(32);
+        let mut data = Vec::with_capacity(30);
+        push_u32(&mut data, header.x_verts);
+        push_u32(&mut data, header.y_verts);
         push_u32(&mut data, header.x_tiles);
         push_u32(&mut data, header.y_tiles);
         push_f32(&mut data, header.x_corner);
         push_f32(&mut data, header.y_corner);
-        push_u32(&mut data, header.liquid_type);
-        push_u32(&mut data, header.material_id);
+        push_f32(&mut data, header.z_corner);
+        push_u16(&mut data, header.material_id);
         nested_chunks.push(("MLIQ".to_string(), data));
     } else if has_present(&group.present_chunks, "MLIQ") {
         nested_chunks.push(("MLIQ".to_string(), Vec::new()));

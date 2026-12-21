@@ -8,15 +8,10 @@ use landmark::{
     CompactHeightfield, PolyMesh, PolyMeshDetail, RecastBuilder, RecastConfig, erode_walkable_area,
     median_filter_walkable_area,
 };
-use wow_adt::api::RootAdt;
-use wow_m2::{M2CollisionMesh, parse_m2};
+use wow_adt::{PlacementTransform, RootAdt, TERRAIN_TILE_SIZE};
+use wow_m2::{M2CollisionMesh, model_path_candidates, parse_m2};
 use wow_mpq::Archive;
-use wow_wmo::{ParsedWmo, WmoCollisionMesh, parse_wmo};
-
-pub const TERRAIN_TILE_SIZE: f32 = 533.333_3;
-pub const CHUNK_SIZE: f32 = TERRAIN_TILE_SIZE / 16.0;
-pub const GRID_STEP: f32 = CHUNK_SIZE / 16.0;
-pub const ZEROPOINT: f32 = 17066.666;
+use wow_wmo::{ParsedWmo, WmoCollisionMesh, group_file_name, parse_wmo};
 
 pub type CollisionMeshData = (Vec<[f32; 3]>, Vec<[u32; 3]>);
 
@@ -101,7 +96,7 @@ fn agent_recast_config(
     config.walkable_height = height;
     config.walkable_climb = climb;
     config.walkable_radius = radius;
-    config.max_edge_len = (533.3333 / cell_size / 25.0).round() as i32 + 1;
+    config.max_edge_len = (TERRAIN_TILE_SIZE / cell_size / 25.0).round() as i32 + 1;
     config.min_region_area = 3600;
     config.merge_region_area = 2500;
     config.max_simplification_error = 1.8;
@@ -197,159 +192,35 @@ fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<[f32; 3]> {
     Some([n[0] / length, n[1] / length, n[2] / length])
 }
 
-/// Convert a raw model vertex to ADT world coordinates (x north, y west, z up).
-fn transform_point(position: [f32; 3], rotation: [f32; 3], scale: f32, raw: [f32; 3]) -> [f32; 3] {
-    let v = [raw[0] * scale, raw[2] * scale, -raw[1] * scale];
-    let r = rotate_euler_yzx(v, rotation);
-    let file = [r[0] + position[0], r[1] + position[1], r[2] + position[2]];
-    [ZEROPOINT - file[2], ZEROPOINT - file[0], file[1]]
-}
-
-fn rotate_euler_yzx(v: [f32; 3], rotation: [f32; 3]) -> [f32; 3] {
-    let t1 = (rotation[1] - 90.0).to_radians();
-    let t2 = (-rotation[0]).to_radians();
-    let t3 = rotation[2].to_radians();
-
-    let (s3, c3) = (t3.sin(), t3.cos());
-    let x1 = v[0];
-    let y1 = v[1] * c3 - v[2] * s3;
-    let z1 = v[1] * s3 + v[2] * c3;
-
-    let (s2, c2) = (t2.sin(), t2.cos());
-    let x2 = x1 * c2 - y1 * s2;
-    let y2 = x1 * s2 + y1 * c2;
-    let z2 = z1;
-
-    let (s1, c1) = (t1.sin(), t1.cos());
-    [x2 * c1 + z2 * s1, y2, -x2 * s1 + z2 * c1]
-}
-
-fn resolve_adt_name<'a>(names: &'a [String], indices: &[u32], name_id: u32) -> Option<&'a str> {
-    if let Some(&offset) = indices.get(name_id as usize) {
-        let mut cumulative = 0u32;
-        for name in names {
-            if cumulative == offset {
-                return Some(name.as_str());
-            }
-            cumulative += name.len() as u32 + 1;
-        }
-    }
-    names.get(name_id as usize).map(String::as_str)
-}
-
-fn model_file_candidates(name: &str) -> Vec<String> {
-    let normalized = name.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".mdx") {
-        vec![
-            format!("{}.m2", &normalized[..normalized.len() - 4]),
-            normalized,
-        ]
-    } else if lower.ends_with(".m2") {
-        vec![normalized.clone(), format!("{}.mdx", &normalized)]
-    } else {
-        vec![normalized]
-    }
-}
-
-fn wmo_group_name(root_name: &str, index: usize) -> Option<String> {
-    let normalized = root_name.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".wmo") {
-        Some(format!(
-            "{}_{index:03}.wmo",
-            &normalized[..normalized.len() - 4]
-        ))
-    } else {
-        None
-    }
-}
-
 fn add_terrain(root: &RootAdt, out: &mut Vec<CollisionTriangle>) {
-    for chunk in &root.mcnk_chunks {
-        let Some(heights) = &chunk.heights else {
-            continue;
-        };
-        if heights.heights.len() != 145 {
-            continue;
-        }
-        let pos = chunk.header.position;
-        let mut grid = [[u16::MAX; 17]; 17];
-        let mut positions = Vec::with_capacity(145);
-        let mut height_index = 0usize;
-        for (ly, row) in grid.iter_mut().enumerate() {
-            let xs: Vec<usize> = if ly % 2 == 0 {
-                (0..=16).step_by(2).collect()
-            } else {
-                (1..=15).step_by(2).collect()
-            };
-            for lx in xs {
-                let height = heights.heights.get(height_index).copied().unwrap_or(0.0);
-                height_index += 1;
-                let x = pos[0] - ly as f32 * GRID_STEP;
-                let y = pos[1] - lx as f32 * GRID_STEP;
-                let z = pos[2] + if height.is_finite() { height } else { 0.0 };
-                row[lx] = positions.len() as u16;
-                positions.push([x, y, z]);
-            }
-        }
-        let high_res_holes = chunk.header.flags.high_res_holes();
-        for cell_y in 0..8 {
-            for cell_x in 0..8 {
-                let is_hole = if high_res_holes {
-                    chunk.header.is_hole_high_res(cell_x, cell_y)
-                } else {
-                    chunk.header.is_hole_low_res(cell_x / 2, cell_y / 2)
-                };
-                if is_hole {
-                    continue;
-                }
-                let tl = grid[cell_y * 2][cell_x * 2];
-                let tr = grid[cell_y * 2][cell_x * 2 + 2];
-                let bl = grid[cell_y * 2 + 2][cell_x * 2];
-                let br = grid[cell_y * 2 + 2][cell_x * 2 + 2];
-                let center = grid[cell_y * 2 + 1][cell_x * 2 + 1];
-                if [tl, tr, bl, br, center].contains(&u16::MAX) {
-                    continue;
-                }
-                let p = |i: u16| positions[i as usize];
-                // Reverse the visual renderer's winding so terrain faces +Z.
-                for indices in [
-                    [tl, center, tr],
-                    [tr, center, br],
-                    [br, center, bl],
-                    [bl, center, tl],
-                ] {
-                    if let Some(triangle) = CollisionTriangle::from_points([
-                        p(indices[0]),
-                        p(indices[1]),
-                        p(indices[2]),
-                    ]) {
-                        out.push(triangle);
-                    }
-                }
-            }
+    for points in root.terrain_triangles() {
+        if let Some(triangle) = CollisionTriangle::from_points(points) {
+            out.push(triangle);
         }
     }
 }
 
 fn load_wmo_collision(
     name: &str,
+    doodad_set: u16,
     loader: &mut NavArchiveLoader,
-    cache: &mut HashMap<String, Option<CollisionMeshData>>,
+    wmo_cache: &mut HashMap<String, Option<CollisionMeshData>>,
+    m2_cache: &mut HashMap<String, Option<M2CollisionMesh>>,
 ) -> Option<CollisionMeshData> {
-    let key = name.to_ascii_lowercase();
-    if let Some(cached) = cache.get(&key) {
+    let key = format!("{}#{doodad_set}", name.to_ascii_lowercase());
+    if let Some(cached) = wmo_cache.get(&key) {
         return cached.clone();
     }
-    let result = load_wmo_collision_uncached(name, loader);
-    cache.insert(key, result.clone());
+    let result = load_wmo_collision_uncached(name, doodad_set, loader, m2_cache);
+    wmo_cache.insert(key, result.clone());
     result
 }
 
 fn load_wmo_collision_uncached(
     name: &str,
+    doodad_set: u16,
     loader: &mut NavArchiveLoader,
+    m2_cache: &mut HashMap<String, Option<M2CollisionMesh>>,
 ) -> Option<CollisionMeshData> {
     let root_bytes = loader.read_file(name)?;
     let root = match parse_wmo(&mut Cursor::new(&root_bytes)).ok()? {
@@ -360,7 +231,7 @@ fn load_wmo_collision_uncached(
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     for group_index in 0..group_count {
-        let Some(group_name) = wmo_group_name(name, group_index) else {
+        let Some(group_name) = group_file_name(name, group_index) else {
             break;
         };
         let Some(group_bytes) = loader.read_file(&group_name) else {
@@ -385,6 +256,23 @@ fn load_wmo_collision_uncached(
                 .map(|[a, b, c]| [a + base, b + base, c + base]),
         );
     }
+
+    // Include M2 doodads placed inside the WMO. The selected doodad set is
+    // resolved by `wow-wmo`; when absent it falls back to all definitions.
+    for doodad in root.doodad_placements_for_set(doodad_set) {
+        let Some(mesh) = load_m2_collision(&doodad.name, loader, m2_cache) else {
+            continue;
+        };
+        let base = vertices.len() as u32;
+        for vertex in &mesh.vertices {
+            vertices.push(doodad.transform_point(*vertex));
+        }
+        for [a, b, c] in mesh.triangles {
+            // M2 bounding meshes need reversed winding to match WMO collisions.
+            triangles.push([a + base, c + base, b + base]);
+        }
+    }
+
     if triangles.is_empty() {
         None
     } else {
@@ -403,7 +291,7 @@ fn load_m2_collision(
     }
     let result = (|| {
         let mut bytes = None;
-        for candidate in model_file_candidates(name) {
+        for candidate in model_path_candidates(name) {
             if let Some(found) = loader.read_file(&candidate) {
                 bytes = Some(found);
                 break;
@@ -420,19 +308,18 @@ fn load_m2_collision(
 fn add_wmo_collisions(
     root: &RootAdt,
     loader: &mut NavArchiveLoader,
+    wmo_cache: &mut HashMap<String, Option<CollisionMeshData>>,
+    m2_cache: &mut HashMap<String, Option<M2CollisionMesh>>,
     out: &mut Vec<CollisionTriangle>,
 ) {
-    let mut cache = HashMap::new();
     for placement in &root.wmo_placements {
-        let Some(name) = resolve_adt_name(&root.wmos, &root.wmo_indices, placement.name_id) else {
+        let Some(name) = root.wmo_name(placement.name_id) else {
             continue;
         };
-        let scale = if placement.scale == 0 {
-            1.0
-        } else {
-            placement.get_scale()
-        };
-        let Some((vertices, triangles)) = load_wmo_collision(name, loader, &mut cache) else {
+        let transform = placement.placement_transform();
+        let Some((vertices, triangles)) =
+            load_wmo_collision(name, placement.doodad_set, loader, wmo_cache, m2_cache)
+        else {
             continue;
         };
         for [a, b, c] in triangles {
@@ -446,9 +333,9 @@ fn add_wmo_collisions(
                 continue;
             };
             let points = [
-                transform_point(placement.position, placement.rotation, scale, va),
-                transform_point(placement.position, placement.rotation, scale, vb),
-                transform_point(placement.position, placement.rotation, scale, vc),
+                transform.transform_point(va),
+                transform.transform_point(vb),
+                transform.transform_point(vc),
             ];
             if let Some(triangle) = CollisionTriangle::from_points(points) {
                 out.push(triangle);
@@ -460,20 +347,15 @@ fn add_wmo_collisions(
 fn add_m2_collisions(
     root: &RootAdt,
     loader: &mut NavArchiveLoader,
+    m2_cache: &mut HashMap<String, Option<M2CollisionMesh>>,
     out: &mut Vec<CollisionTriangle>,
 ) {
-    let mut cache = HashMap::new();
     for placement in &root.doodad_placements {
-        let Some(name) = resolve_adt_name(&root.models, &root.model_indices, placement.name_id)
-        else {
+        let Some(name) = root.model_name(placement.name_id) else {
             continue;
         };
-        let scale = if placement.scale == 0 {
-            1.0
-        } else {
-            placement.get_scale()
-        };
-        let Some(mesh) = load_m2_collision(name, loader, &mut cache) else {
+        let transform = placement.placement_transform();
+        let Some(mesh) = load_m2_collision(name, loader, m2_cache) else {
             continue;
         };
         for [a, b, c] in mesh.triangles {
@@ -486,9 +368,9 @@ fn add_m2_collisions(
             let Some(&vc) = mesh.vertices.get(c as usize) else {
                 continue;
             };
-            let p0 = transform_point(placement.position, placement.rotation, scale, va);
-            let p1 = transform_point(placement.position, placement.rotation, scale, vb);
-            let p2 = transform_point(placement.position, placement.rotation, scale, vc);
+            let p0 = transform.transform_point(va);
+            let p1 = transform.transform_point(vb);
+            let p2 = transform.transform_point(vc);
             // M2 bounding meshes need reversed winding to match WMO collisions.
             if let Some(triangle) = CollisionTriangle::from_points([p0, p2, p1]) {
                 out.push(triangle);
@@ -500,9 +382,11 @@ fn add_m2_collisions(
 /// Extract sorted collision triangles for an ADT tile.
 pub fn extract_collision(root: &RootAdt, loader: &mut NavArchiveLoader) -> Vec<CollisionTriangle> {
     let mut triangles = Vec::new();
+    let mut wmo_cache = HashMap::new();
+    let mut m2_cache = HashMap::new();
     add_terrain(root, &mut triangles);
-    add_wmo_collisions(root, loader, &mut triangles);
-    add_m2_collisions(root, loader, &mut triangles);
+    add_wmo_collisions(root, loader, &mut wmo_cache, &mut m2_cache, &mut triangles);
+    add_m2_collisions(root, loader, &mut m2_cache, &mut triangles);
     triangles
 }
 
@@ -510,13 +394,15 @@ pub fn extract_collision(root: &RootAdt, loader: &mut NavArchiveLoader) -> Vec<C
 /// dungeon map's global WMO.
 pub fn extract_wmo_collision(
     name: &str,
-    position: [f32; 3],
-    rotation: [f32; 3],
-    scale: f32,
+    doodad_set: u16,
+    transform: PlacementTransform,
     loader: &mut NavArchiveLoader,
 ) -> Vec<CollisionTriangle> {
-    let mut cache = HashMap::new();
-    let Some((vertices, triangles)) = load_wmo_collision(name, loader, &mut cache) else {
+    let mut wmo_cache = HashMap::new();
+    let mut m2_cache = HashMap::new();
+    let Some((vertices, triangles)) =
+        load_wmo_collision(name, doodad_set, loader, &mut wmo_cache, &mut m2_cache)
+    else {
         return Vec::new();
     };
     let mut output = Vec::with_capacity(triangles.len());
@@ -531,9 +417,9 @@ pub fn extract_wmo_collision(
             continue;
         };
         let points = [
-            transform_point(position, rotation, scale, va),
-            transform_point(position, rotation, scale, vb),
-            transform_point(position, rotation, scale, vc),
+            transform.transform_point(va),
+            transform.transform_point(vb),
+            transform.transform_point(vc),
         ];
         if let Some(triangle) = CollisionTriangle::from_points(points) {
             output.push(triangle);

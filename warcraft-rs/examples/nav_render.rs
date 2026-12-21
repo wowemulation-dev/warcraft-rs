@@ -244,30 +244,14 @@ fn extract_wmo_only_map(
     if !wdt.is_wmo_only() {
         return Ok(Vec::new());
     }
-    let Some(wmo_name) = wdt
-        .mwmo
-        .as_ref()
-        .and_then(|mwmo| mwmo.filenames.first())
-        .cloned()
-    else {
+    let Some(global) = wdt.global_wmo() else {
         return Ok(Vec::new());
     };
-    let placement = wdt
-        .modf
-        .as_ref()
-        .and_then(|modf| modf.entries.first())
-        .copied()
-        .unwrap_or_default();
-    let scale = if placement.scale == 0 {
-        1.0
-    } else {
-        f32::from(placement.scale) / 1024.0
-    };
+    let transform = global.placement.placement_transform();
     Ok(nav::extract_wmo_collision(
-        &wmo_name,
-        placement.position,
-        placement.rotation,
-        scale,
+        global.name,
+        global.placement.doodad_set,
+        transform,
         loader,
     ))
 }

@@ -270,16 +270,29 @@ pub struct MocvEntry {
     pub a: u8,
 }
 
-/// MLIQ - Liquid data
-#[derive(Debug, Clone, BinRead)]
+/// MLIQ - Liquid data header (30 bytes).
+#[derive(Debug, Clone, PartialEq, BinRead)]
 #[br(little)]
 pub struct MliqHeader {
+    pub x_verts: u32,
+    pub y_verts: u32,
     pub x_tiles: u32,
     pub y_tiles: u32,
     pub x_corner: f32,
     pub y_corner: f32,
-    pub liquid_type: u32,
-    pub material_id: u32,
+    pub z_corner: f32,
+    pub material_id: u16,
+}
+
+impl MliqHeader {
+    /// Parse an MLIQ header from a chunk payload.
+    #[must_use]
+    pub fn parse_bytes(data: &[u8]) -> Option<Self> {
+        if data.len() < 30 {
+            return None;
+        }
+        Self::read(&mut std::io::Cursor::new(&data[..30])).ok()
+    }
 }
 
 /// MLIQ vertex entry

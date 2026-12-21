@@ -155,6 +155,7 @@ pub mod model;
 pub mod model_animation_resolver;
 pub mod model_enhanced;
 pub mod particles;
+pub mod paths;
 pub mod skin;
 pub mod skinning;
 pub mod version;
@@ -186,6 +187,7 @@ pub use model_enhanced::{
     AnimationInfo, BoneInfo, BoundingBox, EnhancedModelData, MaterialInfo, ModelStats, TextureInfo,
 };
 pub use particles::{EmissionType, EmitterParams, Particle, ParticleEmitter, TEXELS_PER_PARTICLE};
+pub use paths::{model_path_candidates, skin_model_stem, skin_path_for_model};
 pub use skin::{OldSkin, Skin, SkinFile, load_skin, parse_skin};
 pub use skinning::{BoneTransform, M2Skinner, SkinningOptions};
 pub use version::M2Version;

@@ -65,6 +65,20 @@ impl LiquidType {
             Self::Water
         }
     }
+
+    /// Classify an MH2O LiquidType.dbc id into a basic liquid kind.
+    ///
+    /// The DBC `Type` column classifies records as water (0), ocean (1),
+    /// magma (2), or slime (3) across WotLK, Cataclysm, and MoP.
+    #[must_use]
+    pub fn from_liquid_type_id(liquid_type: u16) -> Self {
+        match liquid_type {
+            2 | 6 | 10 | 14 | 100 | 101 | 321 | 324 | 350 | 412 => Self::Ocean,
+            3 | 7 | 11 | 15 | 19 | 121 | 141 | 302 | 303 | 397 | 404 | 671 | 739 => Self::Magma,
+            4 | 8 | 12 | 20 | 21 => Self::Slime,
+            _ => Self::Water,
+        }
+    }
 }
 
 /// Liquid vertex (8 bytes, format varies by liquid type).

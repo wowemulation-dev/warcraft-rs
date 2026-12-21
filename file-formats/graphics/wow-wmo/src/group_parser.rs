@@ -306,9 +306,8 @@ pub fn parse_group_file<R: Read + Seek>(
             }
             "MLIQ" => {
                 let data = read_chunk_data(reader, chunk_info.size)?;
-                if data.len() >= 32 {
-                    group.liquid_header =
-                        Some(MliqHeader::read(&mut std::io::Cursor::new(&data[..32]))?);
+                if data.len() >= 30 {
+                    group.liquid_header = MliqHeader::parse_bytes(&data);
                 }
                 group.liquid_data = Some(data);
             }
@@ -648,9 +647,8 @@ fn parse_nested_chunks<R: Read + Seek>(
             }
             "MLIQ" => {
                 let data = read_chunk_data(reader, chunk_size)?;
-                if data.len() >= 32 {
-                    group.liquid_header =
-                        Some(MliqHeader::read(&mut std::io::Cursor::new(&data[..32]))?);
+                if data.len() >= 30 {
+                    group.liquid_header = MliqHeader::parse_bytes(&data);
                 }
                 group.liquid_data = Some(data);
             }
