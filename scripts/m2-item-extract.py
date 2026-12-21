@@ -5,6 +5,8 @@ The renderer consumes only raw files from this tree; this helper is a one-time
 extraction step from the installed client MPQ archives. It extracts:
 
   - Item/ObjectComponents/**/*.m2, *.skin, *.blp
+  - every .blp referenced by those M2 models (glow/particle/ribbon layers
+    may live outside Item/ObjectComponents)
   - DBFilesClient/ItemDisplayInfo.dbc
 
 Files are resolved in patch priority order (first archive wins) and written
@@ -17,6 +19,7 @@ import argparse
 import concurrent.futures
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -132,6 +135,110 @@ def run_checked(cmd, label):
     return result
 
 
+
+def parse_m2_texture_names(path: Path) -> list[str]:
+    """Read M2 texture filename strings from a legacy MD20 file.
+
+    Only header fields up to the M2 texture array are needed. Layout matches
+    WoW 1.12.1 through 5.4.8 (pre-Legion MD20).
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return []
+    if len(data) < 0x60 or data[:4] != b"MD20":
+        return []
+    version = struct.unpack_from("<I", data, 4)[0]
+    if version >= 274:
+        return []
+    offset = 0x14
+    offset += 8 * 3  # global sequences, animations, animation lookup
+    if version <= 263:
+        offset += 8  # playable animation lookup
+    offset += 8 * 3  # bones, key bone lookup, vertices
+    offset += 8 if version <= 263 else 4  # views / num skin profiles
+    offset += 8  # color animations
+    if offset + 8 > len(data):
+        return []
+    count, array_offset = struct.unpack_from("<II", data, offset)
+    if count == 0 or count > 100_000 or array_offset + count * 16 > len(data):
+        return []
+    names: list[str] = []
+    for index in range(count):
+        entry = array_offset + index * 16
+        _, _, str_count, str_offset = struct.unpack_from("<IIII", data, entry)
+        if str_count == 0 or str_offset >= len(data):
+            continue
+        end = min(len(data), str_offset + min(str_count, 260))
+        raw = data[str_offset:end].split(b"\x00", 1)[0]
+        if raw:
+            names.append(raw.decode("latin1", errors="replace"))
+    return names
+
+
+def extract_referenced_textures(
+    release: str,
+    out_dir: Path,
+    cli: Path,
+    archives: list[Path],
+    all_blp: dict[str, tuple[Path, str]],
+    winners: dict[str, tuple[Path, str]],
+    clean: bool,
+) -> int:
+    """Extract BLP files referenced by extracted item M2 models."""
+    referenced: set[str] = set()
+    for model in out_dir.rglob("*"):
+        if model.is_file() and model.suffix.lower() == ".m2":
+            for name in parse_m2_texture_names(model):
+                normalized = name.replace("/", BS).lstrip(BS).lower()
+                if normalized.endswith(".blp"):
+                    referenced.add(normalized)
+    by_archive: dict[Path, list[str]] = defaultdict(list)
+    resolved = 0
+    for key in sorted(referenced):
+        if key in winners:
+            resolved += 1
+            continue
+        candidate = all_blp.get(key)
+        if candidate is None:
+            basename = key.rsplit(BS, 1)[-1]
+            candidate = all_blp.get(basename)
+        if candidate is None:
+            continue
+        archive, path = candidate
+        winners[key] = (archive, path)
+        resolved += 1
+        target = out_dir / path.replace(BS, "/")
+        if not clean and target.is_file() and target.stat().st_size > 0:
+            continue
+        by_archive[archive].append(path)
+    extracted = 0
+    for archive in archives:
+        paths = by_archive.get(archive)
+        if not paths:
+            continue
+        for index in range(0, len(paths), 2000):
+            batch = paths[index:index + 2000]
+            run_checked(
+                [
+                    str(cli), "mpq", "extract", "--output", str(out_dir),
+                    "--preserve-paths", str(archive), *batch,
+                ],
+                f"extract referenced textures {release} {archive.name}",
+            )
+            extracted += len(batch)
+        print(
+            f"[{release}] extracted {len(paths)} referenced textures "
+            f"from {archive.name}",
+            flush=True,
+        )
+    print(
+        f"[{release}] referenced textures: {len(referenced)} found, "
+        f"{resolved} resolved, {extracted} extracted",
+        flush=True,
+    )
+    return extracted
+
 def extract_release(release: str, root: Path, cli: Path, clean: bool) -> dict:
     cfg = RELEASES[release]
     data_dir = Path(cfg["data_dir"])
@@ -153,6 +260,8 @@ def extract_release(release: str, root: Path, cli: Path, clean: bool) -> dict:
     start = time.perf_counter()
     # Resolve each path to the highest-priority archive that contains it.
     winners: dict[str, tuple[Path, str]] = {}
+    all_blp: dict[str, tuple[Path, str]] = {}
+    all_blp_basenames: dict[str, tuple[Path, str]] = {}
     for archive in archives:
         if archive.name.lower().startswith("wow-update-"):
             continue
@@ -163,15 +272,24 @@ def extract_release(release: str, root: Path, cli: Path, clean: bool) -> dict:
             if not path or path.startswith("("):
                 continue
             normalized = path.replace("/", BS)
+            lower = normalized.lower()
+            if lower.endswith(".blp"):
+                if lower not in all_blp:
+                    all_blp[lower] = (archive, path)
+                basename = lower.rsplit(BS, 1)[-1]
+                if basename not in all_blp_basenames:
+                    all_blp_basenames[basename] = (archive, path)
             if not wants(normalized):
                 continue
-            key = normalized.lower()
+            key = lower
             if key in winners:
                 continue
             winners[key] = (archive, path)
             count += 1
         if count:
             print(f"[{release}] list {archive.name}: {count} new files", flush=True)
+    for basename, entry in all_blp_basenames.items():
+        all_blp.setdefault(basename, entry)
     print(f"[{release}] selected {len(winners)} raw files", flush=True)
 
     by_archive: dict[Path, list[tuple[str, str]]] = defaultdict(list)
@@ -202,6 +320,8 @@ def extract_release(release: str, root: Path, cli: Path, clean: bool) -> dict:
             )
             extracted += len(batch)
         print(f"[{release}] extracted {len(paths)} files from {archive.name}", flush=True)
+
+    extract_referenced_textures(release, out_dir, cli, archives, all_blp, winners, clean)
 
     # ItemDisplayInfo.dbc may live in a patch archive; always resolve it via
     # the base archive + patch chain so binary PTCH files are applied.
