@@ -1039,6 +1039,9 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 continue;
             }
             let resolved = resolve_batch(model, batch, animation.as_ref());
+            if !resolved.is_visible() {
+                continue;
+            }
             let Some(blend) = BlendOp::from_m2(resolved.blend_mode) else {
                 continue;
             };

@@ -458,6 +458,9 @@ fn prepare_model(
                 continue;
             }
             let resolved = resolve_batch(model, batch, animation.as_ref());
+            if !resolved.is_visible() {
+                continue;
+            }
             let Some(blend_mode) = BlendOp::from_m2(resolved.blend_mode) else {
                 continue;
             };

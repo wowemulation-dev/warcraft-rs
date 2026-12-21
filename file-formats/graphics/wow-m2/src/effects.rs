@@ -307,6 +307,19 @@ pub struct ResolvedBatch {
     pub layers: Vec<ResolvedBatchLayer>,
 }
 
+impl ResolvedBatch {
+    /// Minimum alpha for a batch to render, matching the client's visibility
+    /// threshold (`0.0001`).
+    pub const MIN_VISIBLE_ALPHA: f32 = 0.0001;
+
+    /// Whether the batch is visible after evaluating its texture-weight and
+    /// color alpha tracks.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.alpha >= Self::MIN_VISIBLE_ALPHA
+    }
+}
+
 fn animation_first_f32(block: &M2AnimationBlock<f32>) -> Option<f32> {
     block.track.values.data.first().copied()
 }
