@@ -28,6 +28,7 @@
 # stay out of normal git history and travel through Git LFS. The full local
 # corpus remains untracked; see tests/data/extract_test_files.py.
 file-formats/world-data/wow-adt/tests/data/vanilla/Azeroth_28_47.adt filter=lfs diff=lfs merge=lfs -text
+file-formats/world-data/wow-adt/tests/data/vanilla/Azeroth_30_48.adt filter=lfs diff=lfs merge=lfs -text
 file-formats/world-data/wow-adt/tests/data/vanilla/Kalimdor_19_12.adt filter=lfs diff=lfs merge=lfs -text
 file-formats/world-data/wow-adt/tests/data/tbc/Expansion01_29_29.adt filter=lfs diff=lfs merge=lfs -text
 file-formats/world-data/wow-adt/tests/data/wotlk/Northrend_29_29.adt filter=lfs diff=lfs merge=lfs -text
