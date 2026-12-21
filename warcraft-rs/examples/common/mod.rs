@@ -1,5 +1,6 @@
 //! Shared software rasterizer for the PNG model/WMO inspection examples.
 
+pub mod nav;
 pub mod textured;
 
 use image::{Rgb, RgbImage};

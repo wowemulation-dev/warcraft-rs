@@ -4,7 +4,7 @@
 //! Usage:
 //!   cargo run -p warcraft-rs --example adt_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
-//!     [--top-only] [--fixed-tile] [--stats] <root.adt>...
+//!     [--top-only] [--fixed-tile] [--nav-overlay] [--stats] <root.adt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -21,6 +21,11 @@
 //! without auto-fitting, so adjacent tiles align seamlessly when stitched.
 //! `--stats` prints one machine-readable timing line after the render line.
 
+#[allow(dead_code)]
+#[path = "common/mod.rs"]
+mod common;
+
+use common::nav::{self, CollisionTriangle, NavArchiveLoader, SlopeClass};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File};
@@ -64,6 +69,7 @@ struct Options {
     no_models: bool,
     top_only: bool,
     fixed_tile: bool,
+    nav_overlay: bool,
     stats: bool,
     inputs: Vec<PathBuf>,
 }
@@ -84,6 +90,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         no_models: false,
         top_only: false,
         fixed_tile: false,
+        nav_overlay: false,
         stats: false,
         inputs: Vec::new(),
     };
@@ -123,6 +130,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--no-models" => opts.no_models = true,
             "--top-only" => opts.top_only = true,
             "--fixed-tile" => opts.fixed_tile = true,
+            "--nav-overlay" => opts.nav_overlay = true,
             "--stats" => opts.stats = true,
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}").into());
@@ -2360,6 +2368,50 @@ fn sample_surface(
     combine_samples(&samples, shader_id)
 }
 
+fn build_nav_overlay_triangles(
+    triangles: &[CollisionTriangle],
+) -> (Vec<ModelTriangle>, usize, usize) {
+    let mut output = Vec::with_capacity(triangles.len());
+    let mut walkable = 0usize;
+    let mut non_walkable = 0usize;
+    for triangle in triangles {
+        let normal = face_normal(triangle.points[0], triangle.points[1], triangle.points[2]);
+        let lift = if normal[2] > 0.2 { 0.18 } else { 0.03 };
+        let mut points = triangle.points;
+        for point in &mut points {
+            point[2] += lift;
+        }
+        let is_walkable = triangle.class == SlopeClass::Walkable;
+        if is_walkable {
+            walkable += 1;
+        } else {
+            non_walkable += 1;
+        }
+        let color = if is_walkable {
+            [60.0, 240.0, 110.0]
+        } else {
+            [245.0, 55.0, 55.0]
+        };
+        output.push(ModelTriangle {
+            positions: points,
+            normals: [[0.0, 0.0, 1.0]; 3],
+            layers: vec![TriangleTextureLayer {
+                texture_id: None,
+                fallback: [color[0] as u8, color[1] as u8, color[2] as u8],
+                uvs: [[0.0, 0.0]; 3],
+                mapping: TextureMapping::Uv0,
+            }],
+            blend: BlendOp::Alpha,
+            unlit: true,
+            two_sided: true,
+            color: [1.0, 1.0, 1.0],
+            alpha: 0.32,
+            shader_id: 0,
+        });
+    }
+    (output, walkable, non_walkable)
+}
+
 struct RenderScene<'a> {
     chunks: &'a [ChunkMesh],
     models: &'a [ModelTriangle],
@@ -2956,6 +3008,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Some(TextureLoader::new(&options.mpqs)?)
     };
+    let mut nav_loader = if options.nav_overlay {
+        Some(NavArchiveLoader::new(&options.mpqs)?)
+    } else {
+        None
+    };
 
     for path in &options.inputs {
         let tile_start = Instant::now();
@@ -3042,6 +3099,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+        }
+
+        let mut nav_summary = None;
+        if let Some(nav_loader) = nav_loader.as_mut() {
+            let collision = nav::extract_collision(&root, nav_loader);
+            let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision);
+            model_geometry.triangles.extend(overlay);
+            nav_summary = Some((collision.len(), walkable, non_walkable));
         }
 
         let skip_untextured = !options.mesh_only
@@ -3140,6 +3205,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             height_layers,
             output.display()
         );
+        if let Some((total, walkable, non_walkable)) = nav_summary {
+            println!(
+                "nav overlay: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
+            );
+        }
         if options.stats {
             println!(
                 "STATS {{\"prepare_ms\":{prepare_ms:.3},\"render_ms\":{render_ms:.3},\"save_ms\":{save_ms:.3},\"total_ms\":{total_ms:.3},\"width\":{},\"height\":{},\"chunks\":{},\"triangles\":{},\"water_triangles\":{},\"textures_loaded\":{},\"textures_total\":{}}}",

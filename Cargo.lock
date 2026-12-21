@@ -1288,6 +1288,15 @@ dependencies = [
 
 [[package]]
 name = "glam"
+version = "0.30.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "glam"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "556f6b2ea90b8d15a74e0e7bb41671c9bdf38cd9f78c284d750b9ce58a2b5be7"
@@ -1776,6 +1785,18 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "landmark"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "323f29ce78d696b4ce0da4e9a9471c0d2f18cb0af87794073df6a235f8321c09"
+dependencies = [
+ "glam 0.30.10",
+ "log",
+ "thiserror 2.0.18",
+ "web-time",
 ]
 
 [[package]]
@@ -4016,10 +4037,12 @@ dependencies = [
  "console 0.15.11",
  "directories",
  "env_logger",
+ "glam 0.30.10",
  "glob",
  "humansize",
  "image",
  "indicatif 0.18.4",
+ "landmark",
  "log",
  "num-bigint-dig",
  "predicates",
@@ -4644,7 +4667,7 @@ dependencies = [
  "bitflags",
  "criterion",
  "env_logger",
- "glam",
+ "glam 0.31.1",
  "log",
  "memchr",
  "pretty_assertions",
