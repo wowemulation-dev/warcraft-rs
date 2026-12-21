@@ -285,6 +285,54 @@ fn test_blp2_raw3_argb8888_header_roundtrip() {
     assert_eq!(AlphaType::try_from(2).unwrap(), AlphaType::Argb8888);
 }
 
+#[test]
+fn test_blp2_preferred_format_values_are_accepted() {
+    use image::{DynamicImage, RgbaImage};
+    use wow_blp::convert::{Blp2Format, BlpTarget, FilterType, image_to_blp};
+    use wow_blp::types::{AlphaType, BlpFlags, Compression};
+
+    // Issue #71: the BLP2 preferred-format byte carries values beyond the
+    // decoder-relevant set (wowdev.wiki: 3 ARGB1555, 4 ARGB4444, 5 RGB565,
+    // 6 A8, 9 ARGB2565, 11 BC5). Parsing must accept all defined values and
+    // preserve unmapped ones byte-identically.
+    let img = RgbaImage::new(1, 1);
+    let mut blp = image_to_blp(
+        DynamicImage::ImageRgba8(img),
+        false,
+        BlpTarget::Blp2(Blp2Format::Raw3),
+        FilterType::Nearest,
+    )
+    .unwrap();
+    blp.header.flags = BlpFlags::Blp2 {
+        compression: Compression::Raw3,
+        alpha_bits: 0,
+        alpha_type: AlphaType::EightBit,
+        has_mipmaps: 0,
+    };
+    let base = encode_blp(&blp).unwrap();
+    const PREFERRED_FORMAT_OFFSET: usize = 10; // magic(4) + content(4) + compression + alpha_bits
+    assert_eq!(base[PREFERRED_FORMAT_OFFSET], 8);
+
+    for preferred_format in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
+        let mut bytes = base.clone();
+        bytes[PREFERRED_FORMAT_OFFSET] = preferred_format;
+        let reparsed = parse_blp(&bytes)
+            .unwrap_or_else(|e| panic!("preferred format {preferred_format}: {e}"));
+        let expected =
+            AlphaType::try_from(preferred_format).unwrap_or(AlphaType::Unknown(preferred_format));
+        assert_eq!(
+            reparsed.header.alpha_type(),
+            Some(expected),
+            "preferred format {preferred_format}"
+        );
+        let reencoded = encode_blp(&reparsed).unwrap();
+        assert_eq!(
+            reencoded[PREFERRED_FORMAT_OFFSET], preferred_format,
+            "preferred format {preferred_format} did not round-trip"
+        );
+    }
+}
+
 fn collect_blp_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

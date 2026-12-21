@@ -155,6 +155,7 @@ impl Default for BlpHeader {
 /// Alpha channel encoding type for BLP2 format
 /// Based on empirical analysis of WoW versions 1.12.1 through 5.4.8
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum AlphaType {
     /// No alpha channel / DXT1
     None = 0,
@@ -166,6 +167,12 @@ pub enum AlphaType {
     Enhanced = 7,
     /// 8-bit alpha channel / unspecified preferred format
     EightBit = 8,
+    /// Preferred format value without a decoder mapping (issue #71).
+    ///
+    /// wowdev.wiki defines more values than the DXT decoders use, for
+    /// example 3 ARGB1555, 4 ARGB4444, 5 RGB565, 6 A8, 9 ARGB2565 and
+    /// 11 BC5. Parsing keeps the raw value so files round-trip unchanged.
+    Unknown(u8),
 }
 
 impl std::fmt::Display for AlphaType {
@@ -176,6 +183,7 @@ impl std::fmt::Display for AlphaType {
             AlphaType::Argb8888 => write!(f, "ARGB8888 (2)"),
             AlphaType::Enhanced => write!(f, "Enhanced (7)"),
             AlphaType::EightBit => write!(f, "8-bit (8)"),
+            AlphaType::Unknown(value) => write!(f, "Unknown ({value})"),
         }
     }
 }
@@ -186,6 +194,9 @@ impl AlphaType {
         match self {
             AlphaType::None | AlphaType::OneBit | AlphaType::Argb8888 | AlphaType::EightBit => true,
             AlphaType::Enhanced => wow_version >= WowVersion::TBC,
+            // Unknown values are preserved as-is. Version support cannot be
+            // determined, so do not reject parseable files here.
+            AlphaType::Unknown(_) => true,
         }
     }
 
@@ -197,6 +208,8 @@ impl AlphaType {
             AlphaType::Argb8888 => 8,
             AlphaType::Enhanced => 8, // Enhanced uses 8-bit precision
             AlphaType::EightBit => 8,
+            // No decoder mapping, so no alpha assumption.
+            AlphaType::Unknown(_) => 0,
         }
     }
 }
@@ -228,7 +241,14 @@ impl TryFrom<u8> for AlphaType {
 
 impl From<AlphaType> for u8 {
     fn from(val: AlphaType) -> u8 {
-        val as u8
+        match val {
+            AlphaType::None => 0,
+            AlphaType::OneBit => 1,
+            AlphaType::Argb8888 => 2,
+            AlphaType::Enhanced => 7,
+            AlphaType::EightBit => 8,
+            AlphaType::Unknown(value) => value,
+        }
     }
 }
 
@@ -363,11 +383,14 @@ mod tests {
 
     #[test]
     fn test_alpha_type_conversion() {
-        assert_eq!(AlphaType::None as u8, 0);
-        assert_eq!(AlphaType::OneBit as u8, 1);
-        assert_eq!(AlphaType::Argb8888 as u8, 2);
-        assert_eq!(AlphaType::Enhanced as u8, 7);
-        assert_eq!(AlphaType::EightBit as u8, 8);
+        assert_eq!(u8::from(AlphaType::None), 0);
+        assert_eq!(u8::from(AlphaType::OneBit), 1);
+        assert_eq!(u8::from(AlphaType::Argb8888), 2);
+        assert_eq!(u8::from(AlphaType::Enhanced), 7);
+        assert_eq!(u8::from(AlphaType::EightBit), 8);
+        // Unmapped preferred-format values keep their raw byte (issue #71).
+        assert_eq!(u8::from(AlphaType::Unknown(9)), 9);
+        assert_eq!(u8::from(AlphaType::Unknown(11)), 11);
 
         // Test TryFrom conversions
         assert_eq!(AlphaType::try_from(0).unwrap(), AlphaType::None);
@@ -376,8 +399,9 @@ mod tests {
         assert_eq!(AlphaType::try_from(7).unwrap(), AlphaType::Enhanced);
         assert_eq!(AlphaType::try_from(8).unwrap(), AlphaType::EightBit);
 
-        // Test invalid conversion
+        // Values without a decoder mapping stay unmapped in TryFrom
         assert!(AlphaType::try_from(9).is_err());
+        assert!(AlphaType::try_from(11).is_err());
     }
 
     #[test]
