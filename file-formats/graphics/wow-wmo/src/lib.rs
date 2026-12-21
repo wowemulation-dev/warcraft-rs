@@ -143,7 +143,7 @@ mod missing_chunks_test;
 pub use converter::WmoConverter;
 pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
-pub use group_parser::WmoGroupParser;
+pub use group_parser::{WmoCollisionMesh, WmoGroupParser};
 pub use parsed_writer::{
     to_bytes_group_checked as to_bytes_parsed_group_checked,
     to_bytes_root_checked as to_bytes_parsed_root_checked, write_group as write_parsed_group,

@@ -392,6 +392,94 @@ pub fn parse_group_file<R: Read + Seek>(
     Ok(group)
 }
 
+/// Decoded WMO group collision geometry in group-local space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoCollisionMesh {
+    /// Collision vertices as `[x, y, z]` triples.
+    pub vertices: Vec<[f32; 3]>,
+    /// Triangle vertex indices, three per triangle.
+    pub triangles: Vec<[u32; 3]>,
+}
+
+fn collision_triangle_indices(
+    material_flags: &[u8],
+    vertex_indices: &[u16],
+    vertex_count: usize,
+) -> Vec<[u32; 3]> {
+    let triangles_in_group = vertex_indices.len() / 3;
+    let mut triangles = Vec::new();
+    for triangle_index in 0..triangles_in_group {
+        let Some(&flags) = material_flags.get(triangle_index) else {
+            break;
+        };
+        let is_render = (flags & 0x20) != 0 && (flags & 0x04) == 0;
+        let is_collision = (flags & 0x08) != 0 || is_render;
+        if !is_collision {
+            continue;
+        }
+        let base = triangle_index * 3;
+        let Some(&a) = vertex_indices.get(base) else {
+            break;
+        };
+        let Some(&b) = vertex_indices.get(base + 1) else {
+            break;
+        };
+        let Some(&c) = vertex_indices.get(base + 2) else {
+            break;
+        };
+        if usize::from(a) >= vertex_count
+            || usize::from(b) >= vertex_count
+            || usize::from(c) >= vertex_count
+        {
+            continue;
+        }
+        triangles.push([u32::from(a), u32::from(b), u32::from(c)]);
+    }
+    triangles
+}
+
+impl WmoGroup {
+    /// Return collision triangles filtered with the WMO MOPY rules.
+    ///
+    /// Matches the TrinityCore vmap extractor: a triangle participates in
+    /// collision when its MOPY flags mark collision (`0x08`) or render
+    /// (`0x20`) without detail (`0x04`). Groups flagged unreachable (`0x80`)
+    /// or antiportal (`0x0400_0000`) are skipped.
+    #[must_use]
+    pub fn collision_mesh(&self) -> Option<WmoCollisionMesh> {
+        if self.flags & 0x80 != 0 || self.flags & 0x0400_0000 != 0 {
+            return None;
+        }
+        if self.vertex_positions.is_empty()
+            || self.material_info.is_empty()
+            || self.vertex_indices.len() < 3
+        {
+            return None;
+        }
+        let material_flags: Vec<u8> = self
+            .material_info
+            .iter()
+            .map(|material| material.flags)
+            .collect();
+        let triangles = collision_triangle_indices(
+            &material_flags,
+            &self.vertex_indices,
+            self.vertex_positions.len(),
+        );
+        if triangles.is_empty() {
+            return None;
+        }
+        Some(WmoCollisionMesh {
+            vertices: self
+                .vertex_positions
+                .iter()
+                .map(|position| [position.x, position.y, position.z])
+                .collect(),
+            triangles,
+        })
+    }
+}
+
 /// Legacy parser for compatibility
 pub struct WmoGroupParser;
 
@@ -646,4 +734,24 @@ fn parse_nested_chunks<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod collision_tests {
+    use super::collision_triangle_indices;
+
+    #[test]
+    fn filters_by_mopy_collision_and_render_flags() {
+        // collision, render, render+detail, detail-only
+        let material_flags = [0x08, 0x20, 0x24, 0x04];
+        let indices = [0u16, 1, 2, 1, 2, 3, 2, 3, 0, 3, 0, 1];
+        let triangles = collision_triangle_indices(&material_flags, &indices, 4);
+        assert_eq!(triangles, vec![[0, 1, 2], [1, 2, 3]]);
+    }
+
+    #[test]
+    fn skips_out_of_range_indices() {
+        let triangles = collision_triangle_indices(&[0x08], &[0, 1, 9], 4);
+        assert!(triangles.is_empty());
+    }
 }
