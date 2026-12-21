@@ -129,6 +129,16 @@ required-features = ["blp", "m2"]
 name = "wmo_render"
 required-features = ["blp", "m2", "wmo"]
 
+# CLI tests drive feature-gated subcommands through the binary. Skip them
+# when the features they exercise are off.
+[[test]]
+name = "validation"
+required-features = ["adt", "blp", "dbc", "m2", "mpq", "wdt", "wmo"]
+
+[[test]]
+name = "cli_extraction"
+required-features = ["mpq"]
+
 [dev-dependencies]
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
