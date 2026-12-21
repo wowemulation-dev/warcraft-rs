@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `yellowaura.blp` yellow aura texture. Decoding now asserts the aura renders yellow (R ≥ B)
   rather than cyan. Also wires up the missing `tests/lib.rs` entry point so the integration
   tests under `tests/integration/` are actually compiled and run
+
+### Fixed
+
+- `parse_blp` no longer panics on a BLP mip whose `offset + size` overflows `u32` (issue #72).
+  `check_bounds` now computes the end offset in `u64` and returns `Error::OutOfBounds`
+  instead. This covers the RAW1, RAW3 and JPEG content paths
+- DXT mip levels read the full `ceil(width/4) x ceil(height/4)` block grid, so mips whose
+  side is not a multiple of 4 no longer lose blocks (issue #70)
+- BLP2 files with any defined preferred-format value parse. Unmapped values are preserved
+  as raw bytes and round-trip unchanged (issue #71)
+
 ## [0.8.0] - 2026-11-30
 
 ### Changed
