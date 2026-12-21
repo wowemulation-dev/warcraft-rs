@@ -3050,6 +3050,31 @@ fn render_wmo_only_map(
     };
     let oblique_camera = Camera::from_degrees(options.yaw_deg, options.pitch_deg);
     let top_camera = Camera::from_degrees(-90.0, 90.0);
+    if let Some(zone_name) = options.zone_name.as_deref() {
+        let oblique_view =
+            ViewTransform::from_points(oblique_camera, points(), options.width, options.height);
+        let oblique = render_view(
+            &scene,
+            oblique_camera,
+            options.width,
+            options.height,
+            oblique_view,
+        );
+        let top_view =
+            ViewTransform::from_points(top_camera, points(), options.width, options.height);
+        let top = render_view(&scene, top_camera, options.width, options.height, top_view);
+        let oblique_out = options.out_dir.join(format!("{zone_name}_oblique.png"));
+        let top_out = options.out_dir.join(format!("{zone_name}_top.png"));
+        oblique.save(&oblique_out)?;
+        top.save(&top_out)?;
+        println!(
+            "rendered WMO-only map {} ({} triangles) -> {}",
+            wmo_name,
+            model_geometry.triangles.len(),
+            oblique_out.display()
+        );
+        return Ok(());
+    }
     let image = if options.top_only {
         let view = ViewTransform::from_points(top_camera, points(), options.width, options.height);
         render_view(&scene, top_camera, options.width, options.height, view)
@@ -3114,7 +3139,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     if let Some(zone_name) = options.zone_name.clone() {
-        render_zone(&options, &zone_name, &mut loader)?;
+        if options.inputs.iter().all(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wdt"))
+        }) {
+            for path in &options.inputs {
+                render_wmo_only_map(
+                    path,
+                    &options,
+                    nav_profile.as_ref(),
+                    &mut loader,
+                    &mut nav_loader,
+                )?;
+            }
+        } else {
+            render_zone(&options, &zone_name, &mut loader)?;
+        }
         return Ok(());
     }
 
