@@ -21,7 +21,8 @@ use std::rc::Rc;
 use image::{Rgb, RgbImage};
 use wow_blp::convert::blp_to_image;
 use wow_blp::parser::parse_blp;
-use wow_m2::{M2Model, SkinFile, parse_m2};
+use wow_m2::common::M2Array;
+use wow_m2::{AnimationManager, AnimationManagerBuilder, M2Model, SkinFile, parse_m2};
 
 const BACKGROUND: [f32; 3] = [18.0, 18.0, 22.0];
 const TEXTURE_CACHE_CAPACITY: usize = 512;
@@ -33,6 +34,7 @@ struct Options {
     results: Option<PathBuf>,
     size: u32,
     limit: Option<usize>,
+    time: f32,
 }
 
 fn parse_args() -> Result<Options, Box<dyn Error>> {
@@ -42,6 +44,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
     let mut results = None;
     let mut size = 256u32;
     let mut limit = None;
+    let mut time = 0.0f32;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -63,6 +66,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             }
             "--size" => size = args.next().ok_or("--size requires a value")?.parse()?,
             "--limit" => limit = Some(args.next().ok_or("--limit requires a value")?.parse()?),
+            "--time" => time = args.next().ok_or("--time requires a value")?.parse()?,
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
@@ -76,6 +80,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         results,
         size,
         limit,
+        time,
     })
 }
 
@@ -282,16 +287,97 @@ const TOP_VIEW: View = View {
     depth: (2, 1.0),
 };
 
+impl View {
+    fn axis(self, index: usize, sign: f32) -> [f32; 3] {
+        let mut axis = [0.0; 3];
+        axis[index] = sign;
+        axis
+    }
+
+    fn basis(self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        (
+            self.axis(self.horizontal.0, self.horizontal.1),
+            self.axis(self.vertical.0, self.vertical.1),
+            self.axis(self.depth.0, self.depth.1),
+        )
+    }
+
+    fn to_camera(self) -> [f32; 3] {
+        self.basis().2
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UvTransform {
+    scale: [f32; 2],
+    rotation: [f32; 2],
+    translation: [f32; 2],
+}
+
+impl UvTransform {
+    fn identity() -> Self {
+        Self {
+            scale: [1.0, 1.0],
+            rotation: [1.0, 0.0],
+            translation: [0.0, 0.0],
+        }
+    }
+
+    fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        let u = uv[0] * self.scale[0];
+        let v = uv[1] * self.scale[1];
+        let ru = u * self.rotation[0] - v * self.rotation[1];
+        let rv = u * self.rotation[1] + v * self.rotation[0];
+        [ru + self.translation[0], rv + self.translation[1]]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedTextureLayer {
+    texture_slot: usize,
+    uv_transform: UvTransform,
+    env_map: bool,
+    uv_set: u8,
+}
+
 struct PreparedBatch {
     triangles: Vec<[u32; 3]>,
-    texture_slot: usize,
+    layers: Vec<PreparedTextureLayer>,
     blend_mode: u16,
     render_flags: u16,
+    color: [f32; 3],
+    alpha: f32,
+    shader_id: u16,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedParticle {
+    position: [f32; 3],
+    size: f32,
+    color: [f32; 3],
+    alpha: f32,
+    texture_slot: usize,
+    blend_mode: u16,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedRibbon {
+    start: [f32; 3],
+    end: [f32; 3],
+    half_width: f32,
+    uv_start: [f32; 2],
+    uv_end: [f32; 2],
+    color: [f32; 3],
+    alpha: f32,
+    texture_slot: usize,
+    blend_mode: u16,
 }
 
 struct PreparedModel {
     vertices: Vec<PreparedVertex>,
     batches: Vec<PreparedBatch>,
+    particles: Vec<PreparedParticle>,
+    ribbons: Vec<PreparedRibbon>,
     texture_slots: Vec<TextureSlot>,
     primary_texture_slot: usize,
 }
@@ -300,6 +386,7 @@ struct PreparedVertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    uv2: Option<[f32; 2]>,
 }
 
 struct TextureSlot {
@@ -307,9 +394,386 @@ struct TextureSlot {
     fallback: [u8; 3],
 }
 
+struct ParticleRng(u64);
+
+impl ParticleRng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 1 } else { seed })
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as u32) as f32 / u32::MAX as f32
+    }
+
+    fn signed(&mut self) -> f32 {
+        self.unit() * 2.0 - 1.0
+    }
+}
+
+fn animation_first_f32(block: &wow_m2::chunks::animation::M2AnimationBlock<f32>) -> Option<f32> {
+    block.track.values.data.first().copied()
+}
+
+fn curve3(values: [f32; 3], mid_point: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let mid = mid_point.clamp(0.001, 0.999);
+    if t < mid {
+        values[0] + (values[1] - values[0]) * (t / mid)
+    } else {
+        values[1] + (values[2] - values[1]) * ((t - mid) / (1.0 - mid))
+    }
+}
+
+fn curve_color(values: [[u8; 4]; 3], mid_point: f32, t: f32) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    for channel in 0..4 {
+        let v = [
+            f32::from(values[0][channel]),
+            f32::from(values[1][channel]),
+            f32::from(values[2][channel]),
+        ];
+        out[channel] = curve3(v, mid_point, t).clamp(0.0, 255.0) / 255.0;
+    }
+    out
+}
+
+fn lookup_uv_transform(
+    model: &M2Model,
+    animation: Option<&AnimationManager>,
+    combo_index: usize,
+) -> UvTransform {
+    model
+        .raw_data
+        .texture_animation_lookup
+        .get(combo_index)
+        .copied()
+        .filter(|&index| index != u16::MAX)
+        .and_then(|index| {
+            let manager = animation?;
+            let index = index as usize;
+            if index >= manager.texture_animation_count() {
+                return None;
+            }
+            let translation = manager.get_texture_translation(index);
+            let scaling = manager.get_texture_scaling(index);
+            let rotation = manager.get_texture_rotation(index);
+            let angle = 2.0 * rotation.z.atan2(rotation.w);
+            Some(UvTransform {
+                scale: [scaling.x, scaling.y],
+                rotation: [angle.cos(), angle.sin()],
+                translation: [translation.x, translation.y],
+            })
+        })
+        .unwrap_or_else(UvTransform::identity)
+}
+
+fn read_u16_array(bytes: &[u8], array: &M2Array<u16>) -> Vec<u16> {
+    let start = array.offset as usize;
+    let length = array.count as usize * 2;
+    let Some(slice) = bytes.get(start..start.saturating_add(length)) else {
+        return Vec::new();
+    };
+    slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn build_particles(
+    model: &M2Model,
+    model_rel: &str,
+    texture_slots: &[TextureSlot],
+    time_ms: f64,
+) -> Vec<PreparedParticle> {
+    let mut particles = Vec::new();
+    let time_sec = time_ms / 1000.0;
+    for (emitter_index, emitter) in model.particle_emitters.iter().enumerate() {
+        let lifespan = animation_first_f32(&emitter.lifespan_animation)
+            .unwrap_or(emitter.lifetime)
+            .max(0.05);
+        let emission_rate = animation_first_f32(&emitter.emission_rate_animation)
+            .unwrap_or(emitter.emission_rate)
+            .max(0.0);
+        if emission_rate <= 0.0 {
+            continue;
+        }
+        let speed = animation_first_f32(&emitter.emission_speed_animation)
+            .unwrap_or(emitter.emission_velocity);
+        let speed_variation = animation_first_f32(&emitter.speed_variation_animation)
+            .unwrap_or(emitter.speed_variation);
+        let vertical_range = animation_first_f32(&emitter.vertical_range_animation)
+            .unwrap_or(emitter.vertical_range);
+        let gravity = animation_first_f32(&emitter.gravity_animation).unwrap_or(emitter.gravity);
+        let area_length = animation_first_f32(&emitter.emission_area_animation)
+            .unwrap_or(emitter.emission_area_length);
+        let area_width = animation_first_f32(&emitter.z_scale_animation)
+            .unwrap_or(emitter.emission_area_width)
+            .max(0.0);
+        let scales = if emitter.scale_values.iter().all(|&v| v <= 0.0) {
+            [1.0, 1.0, 1.0]
+        } else {
+            emitter.scale_values
+        };
+        let colors = if emitter
+            .color_values
+            .iter()
+            .all(|c| c.iter().all(|&v| v == 0))
+        {
+            [[255, 255, 255, 255]; 3]
+        } else {
+            emitter.color_values
+        };
+        let texture_slot = emitter.texture_index as usize;
+        if texture_slot >= texture_slots.len() {
+            continue;
+        }
+        let blend = u16::from(emitter.blending_type);
+        let alive = emission_rate * lifespan;
+        let count = alive.round().clamp(1.0, 128.0) as usize;
+        let seed = model_rel.bytes().fold(17u64, |acc, b| {
+            acc.wrapping_mul(33).wrapping_add(u64::from(b))
+        }) ^ ((emitter_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = ParticleRng::new(seed);
+        for _ in 0..count {
+            let phase = rng.unit();
+            let age = (time_sec + f64::from(phase) * f64::from(lifespan)) % f64::from(lifespan);
+            let age = age as f32;
+            let life_t = (age / lifespan).clamp(0.0, 1.0);
+            let r0 = rng.unit();
+            let r1 = rng.unit();
+            let r2 = rng.unit();
+            let r3 = rng.unit();
+            let (spawn_offset, direction) = match emitter.emitter_type {
+                wow_m2::M2ParticleEmitterType::Plane => {
+                    let plane_width = if area_width > 0.0 {
+                        area_width
+                    } else {
+                        area_length
+                    };
+                    let x = (r0 - 0.5) * area_length;
+                    let y = (r1 - 0.5) * plane_width;
+                    let azimuth = r2 * std::f32::consts::TAU;
+                    let elevation = r3 * vertical_range;
+                    let dir = [
+                        elevation.sin() * azimuth.cos(),
+                        elevation.sin() * azimuth.sin(),
+                        elevation.cos().abs(),
+                    ];
+                    ([x, y, 0.0], dir)
+                }
+                wow_m2::M2ParticleEmitterType::Sphere => {
+                    let elevation = r0 * vertical_range.max(0.001);
+                    let azimuth = r1 * std::f32::consts::TAU;
+                    let dir = [
+                        elevation.cos() * azimuth.cos(),
+                        elevation.cos() * azimuth.sin(),
+                        elevation.sin(),
+                    ];
+                    let max_radius = area_width.max(area_length);
+                    let radius = if max_radius > 0.0 {
+                        area_length + r2 * (max_radius - area_length)
+                    } else {
+                        0.0
+                    };
+                    ([dir[0] * radius, dir[1] * radius, dir[2] * radius], dir)
+                }
+                _ => {
+                    let azimuth = r0 * std::f32::consts::TAU;
+                    let elevation = r1 * vertical_range;
+                    let dir = [
+                        elevation.sin() * azimuth.cos(),
+                        elevation.sin() * azimuth.sin(),
+                        elevation.cos().abs(),
+                    ];
+                    ([0.0, 0.0, 0.0], dir)
+                }
+            };
+            let speed_scale = 1.0 + speed_variation * rng.signed();
+            let velocity = [
+                direction[0] * speed * speed_scale,
+                direction[1] * speed * speed_scale,
+                direction[2] * speed * speed_scale,
+            ];
+            let position = [
+                emitter.position.x + spawn_offset[0] + velocity[0] * age,
+                emitter.position.y + spawn_offset[1] + velocity[1] * age,
+                emitter.position.z + spawn_offset[2] + velocity[2] * age
+                    - 0.5 * gravity * age * age,
+            ];
+            let size = curve3(scales, emitter.mid_point, life_t).max(0.0);
+            let color = curve_color(colors, emitter.mid_point, life_t);
+            if color[3] <= 0.001 || size <= 0.001 {
+                continue;
+            }
+            particles.push(PreparedParticle {
+                position,
+                size,
+                color: [color[0], color[1], color[2]],
+                alpha: color[3],
+                texture_slot,
+                blend_mode: blend,
+            });
+        }
+    }
+    particles
+}
+
+fn bone_world_position(model: &M2Model, manager: &AnimationManager, bone_index: usize) -> [f32; 3] {
+    let mut position = [0.0, 0.0, 0.0];
+    let mut index = bone_index as i32;
+    let mut guard = 0;
+    while index >= 0 && (index as usize) < model.bones.len() && guard < 32 {
+        let bone = &model.bones[index as usize];
+        let translation = manager.get_bone_translation(index as usize);
+        position[0] += bone.pivot.x + translation.x;
+        position[1] += bone.pivot.y + translation.y;
+        position[2] += bone.pivot.z + translation.z;
+        index = i32::from(bone.parent_bone);
+        guard += 1;
+    }
+    position
+}
+
+fn build_ribbons(
+    model: &M2Model,
+    bytes: &[u8],
+    texture_slots: &[TextureSlot],
+    base_animation: Option<&AnimationManager>,
+    animation: Option<&AnimationManager>,
+    time_ms: f64,
+) -> Vec<PreparedRibbon> {
+    let mut segments = Vec::new();
+    for (index, ribbon) in model.ribbon_emitters.iter().enumerate() {
+        let texture_indices = read_u16_array(bytes, &ribbon.texture_indices);
+        let material_indices = read_u16_array(bytes, &ribbon.material_indices);
+        let texture_slot = texture_indices.first().copied().unwrap_or(0) as usize;
+        if texture_slot >= texture_slots.len() {
+            continue;
+        }
+        let material_index = material_indices.first().copied().unwrap_or(0) as usize;
+        let material = model.materials.get(material_index);
+        let blend = material.map_or(4, |m| m.blend_mode.bits());
+        let (color, alpha, height_above, height_below) =
+            if let (Some(_base), Some(anim)) = (base_animation, animation) {
+                let c = anim.get_ribbon_color(index);
+                let a = anim.get_ribbon_alpha(index) * anim.get_ribbon_visibility(index);
+                let above = anim.get_ribbon_height_above(index);
+                let below = anim.get_ribbon_height_below(index);
+                ([c.r, c.g, c.b], a, above, below)
+            } else {
+                let c = ribbon
+                    .color_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(wow_m2::chunks::color_animation::M2Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                    });
+                let a = ribbon
+                    .alpha_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(1.0);
+                let above = ribbon
+                    .height_above_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0);
+                let below = ribbon
+                    .height_below_animation
+                    .track
+                    .values
+                    .data
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0);
+                ([c.r, c.g, c.b], a, above, below)
+            };
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            continue;
+        }
+        let width = (height_above + height_below).max(0.01);
+        let count =
+            ((ribbon.edges_per_second * ribbon.edge_lifetime).round() as usize).clamp(2, 64);
+        let mut points = Vec::with_capacity(count + 1);
+        for sample in 0..=count {
+            let fraction = sample as f32 / count as f32;
+            let age = fraction * ribbon.edge_lifetime;
+            let sample_time_ms = (time_ms - f64::from(age) * 1000.0).max(0.0);
+            let point = if let Some(base) = base_animation {
+                let mut sample_manager = base.clone();
+                sample_manager.update(sample_time_ms);
+                let mut position =
+                    bone_world_position(model, &sample_manager, ribbon.bone_index as usize);
+                position[0] += ribbon.position.x;
+                position[1] += ribbon.position.y;
+                position[2] += ribbon.position.z - 0.5 * ribbon.gravity * age * age;
+                position
+            } else {
+                let radius = width.max(0.5);
+                let angle = fraction * std::f32::consts::PI;
+                [
+                    ribbon.position.x + angle.cos() * radius,
+                    ribbon.position.y + angle.sin() * radius,
+                    ribbon.position.z,
+                ]
+            };
+            points.push((point, fraction));
+        }
+        let slot = animation.map_or(0, |anim| anim.get_ribbon_texture_slot(index));
+        let rows = ribbon.texture_rows.max(1);
+        let cols = ribbon.texture_cols.max(1);
+        let slot = slot % rows.saturating_mul(cols).max(1);
+        let cell_col = slot % cols;
+        let cell_row = slot / cols;
+        let u_min = cell_col as f32 / cols as f32;
+        let u_max = (cell_col + 1) as f32 / cols as f32;
+        let v_min = cell_row as f32 / rows as f32;
+        let v_max = (cell_row + 1) as f32 / rows as f32;
+        for pair in points.windows(2) {
+            let (start, f0) = pair[0];
+            let (end, f1) = pair[1];
+            let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            if dot(delta, delta).sqrt() < 1e-4 {
+                continue;
+            }
+            segments.push(PreparedRibbon {
+                start,
+                end,
+                half_width: width * 0.5,
+                uv_start: [u_min, v_min + (v_max - v_min) * f0],
+                uv_end: [u_max, v_min + (v_max - v_min) * f1],
+                color,
+                alpha,
+                texture_slot,
+                blend_mode: blend,
+            });
+        }
+    }
+    segments
+}
+
 fn prepare_model(
     model_rel: &str,
     cache: &TextureCache,
+    time_ms: f64,
 ) -> Result<Option<(PreparedModel, usize, usize)>, String> {
     let index = &cache.index;
     let model_path = index
@@ -319,26 +783,6 @@ fn prepare_model(
     let format =
         parse_m2(&mut Cursor::new(&data)).map_err(|error| format!("parse {model_rel}: {error}"))?;
     let model: &M2Model = format.model();
-    let skin = if model.header.version <= 263 {
-        model
-            .parse_embedded_skin(&data, 0)
-            .ok()
-            .or_else(|| {
-                model
-                    .parse_all_embedded_skins(&data)
-                    .ok()?
-                    .into_iter()
-                    .next()
-            })
-            .ok_or_else(|| format!("no embedded skin: {model_rel}"))?
-    } else {
-        let skin_path = index
-            .find_skin(model_rel)
-            .ok_or_else(|| format!("no external skin: {model_rel}"))?;
-        let skin_data = fs::read(&skin_path).map_err(|error| format!("read skin: {error}"))?;
-        SkinFile::parse(&mut Cursor::new(&skin_data))
-            .map_err(|error| format!("parse skin for {model_rel}: {error}"))?
-    };
     let vertices: Vec<PreparedVertex> = model
         .vertices
         .iter()
@@ -346,11 +790,9 @@ fn prepare_model(
             position: [vertex.position.x, vertex.position.y, vertex.position.z],
             normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
             uv: [vertex.tex_coords.x, vertex.tex_coords.y],
+            uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
         })
         .collect();
-    if vertices.is_empty() {
-        return Ok(None);
-    }
     let texture_slots: Vec<TextureSlot> = model
         .textures
         .iter()
@@ -375,79 +817,181 @@ fn prepare_model(
                 .position(|texture| texture.filename.string.to_string_lossy().is_empty())
         })
         .unwrap_or(0);
-    let lookup = &model.raw_data.texture_lookup_table;
-    let tri_indices = skin.triangles();
+    let base_animation = AnimationManagerBuilder::from_model(model, &data).ok();
+    let mut animation = base_animation.clone();
+    if let Some(manager) = animation.as_mut() {
+        manager.update(time_ms);
+    }
+    let cover_layer_count = model.textures.len();
     let mut batches = Vec::new();
-    let mut saw_batch = false;
-    for batch in skin.batches() {
-        saw_batch = true;
-        let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
-            continue;
+    if !vertices.is_empty() {
+        let skin = if model.header.version <= 263 {
+            model
+                .parse_embedded_skin(&data, 0)
+                .ok()
+                .or_else(|| {
+                    model
+                        .parse_all_embedded_skins(&data)
+                        .ok()?
+                        .into_iter()
+                        .next()
+                })
+                .ok_or_else(|| format!("no embedded skin: {model_rel}"))?
+        } else {
+            let skin_path = index
+                .find_skin(model_rel)
+                .ok_or_else(|| format!("no external skin: {model_rel}"))?;
+            let skin_data = fs::read(&skin_path).map_err(|error| format!("read skin: {error}"))?;
+            SkinFile::parse(&mut Cursor::new(&skin_data))
+                .map_err(|error| format!("parse skin for {model_rel}: {error}"))?
         };
-        let start = submesh.triangle_start as usize;
-        let count = submesh.triangle_count as usize;
-        if start + count > tri_indices.len() {
-            continue;
-        }
-        let texture_slot = lookup
-            .get(batch.texture_combo_index as usize)
-            .copied()
-            .unwrap_or(batch.texture_combo_index) as usize;
-        let (blend_mode, render_flags) = model
-            .materials
-            .get(batch.material_index as usize)
-            .map_or((0, 0), |material| {
+        let lookup = &model.raw_data.texture_lookup_table;
+        let tri_indices = skin.triangles();
+        let mut saw_batch = false;
+        for batch in skin.batches() {
+            saw_batch = true;
+            let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
+                continue;
+            };
+            let start = submesh.triangle_start as usize;
+            let count = submesh.triangle_count as usize;
+            if start + count > tri_indices.len() {
+                continue;
+            }
+            let material = model.materials.get(batch.material_index as usize);
+            let (blend_mode, render_flags) = material.map_or((0, 0), |material| {
                 (material.blend_mode.bits(), material.flags.bits())
             });
-        let mut triangles = Vec::new();
-        for chunk in tri_indices[start..start + count].as_chunks::<3>().0 {
-            let a = chunk[0] as usize;
-            let b = chunk[1] as usize;
-            let c = chunk[2] as usize;
-            if a < vertices.len() && b < vertices.len() && c < vertices.len() {
-                triangles.push([a as u32, b as u32, c as u32]);
+            let texture_weight = model
+                .raw_data
+                .transparency_lookup_table
+                .get(batch.texture_weight_combo_index as usize)
+                .copied()
+                .filter(|&index| index != u16::MAX)
+                .map(|index| {
+                    if let Some(manager) = animation.as_ref() {
+                        manager.get_transparency_alpha(index as usize)
+                    } else {
+                        model
+                            .transparency_animations
+                            .get(index as usize)
+                            .and_then(|anim| anim.alpha.track.values.data.first())
+                            .map_or(1.0, |&value| f32::from(value) / 32767.0)
+                    }
+                })
+                .unwrap_or(1.0);
+            let (color, color_alpha) = if batch.color_index != u16::MAX
+                && let Some(manager) = animation.as_ref()
+            {
+                let color = manager.get_color(batch.color_index as usize);
+                (
+                    [color.r, color.g, color.b],
+                    manager.get_color_alpha(batch.color_index as usize),
+                )
+            } else {
+                ([1.0, 1.0, 1.0], 1.0)
+            };
+            let layer_count = (batch.texture_count as usize).max(1);
+            let mut layers = Vec::with_capacity(layer_count);
+            for layer_index in 0..layer_count {
+                let combo_index = batch.texture_combo_index as usize + layer_index;
+                let texture_slot = lookup
+                    .get(combo_index)
+                    .copied()
+                    .unwrap_or(combo_index as u16) as usize;
+                if texture_slot >= cover_layer_count {
+                    continue;
+                }
+                let mapping = model
+                    .raw_data
+                    .texture_units
+                    .get(batch.texture_coord_combo_index as usize + layer_index)
+                    .copied()
+                    .map(|value| value as i16);
+                layers.push(PreparedTextureLayer {
+                    texture_slot,
+                    uv_transform: lookup_uv_transform(
+                        model,
+                        animation.as_ref(),
+                        batch.texture_transform_combo_index as usize + layer_index,
+                    ),
+                    env_map: mapping == Some(-1),
+                    uv_set: if mapping == Some(1) { 1 } else { 0 },
+                });
+            }
+            let mut triangles = Vec::new();
+            for chunk in tri_indices[start..start + count].as_chunks::<3>().0 {
+                let a = chunk[0] as usize;
+                let b = chunk[1] as usize;
+                let c = chunk[2] as usize;
+                if a < vertices.len() && b < vertices.len() && c < vertices.len() {
+                    triangles.push([a as u32, b as u32, c as u32]);
+                }
+            }
+            if !triangles.is_empty() && !layers.is_empty() {
+                batches.push(PreparedBatch {
+                    triangles,
+                    layers,
+                    blend_mode,
+                    render_flags,
+                    color,
+                    alpha: (texture_weight * color_alpha).clamp(0.0, 1.0),
+                    shader_id: batch.shader_id,
+                });
             }
         }
-        if !triangles.is_empty() {
-            batches.push(PreparedBatch {
-                triangles,
-                texture_slot,
-                blend_mode,
-                render_flags,
-            });
-        }
-    }
-    if batches.is_empty() && !saw_batch {
-        let mut triangles = Vec::new();
-        for chunk in tri_indices.as_chunks::<3>().0 {
-            let a = chunk[0] as usize;
-            let b = chunk[1] as usize;
-            let c = chunk[2] as usize;
-            if a < vertices.len() && b < vertices.len() && c < vertices.len() {
-                triangles.push([a as u32, b as u32, c as u32]);
+        if batches.is_empty() && !saw_batch {
+            let mut triangles = Vec::new();
+            for chunk in tri_indices.as_chunks::<3>().0 {
+                let a = chunk[0] as usize;
+                let b = chunk[1] as usize;
+                let c = chunk[2] as usize;
+                if a < vertices.len() && b < vertices.len() && c < vertices.len() {
+                    triangles.push([a as u32, b as u32, c as u32]);
+                }
+            }
+            if !triangles.is_empty() && !texture_slots.is_empty() {
+                batches.push(PreparedBatch {
+                    triangles,
+                    layers: vec![PreparedTextureLayer {
+                        texture_slot: 0,
+                        uv_transform: UvTransform::identity(),
+                        env_map: false,
+                        uv_set: 0,
+                    }],
+                    blend_mode: 0,
+                    render_flags: 0,
+                    color: [1.0, 1.0, 1.0],
+                    alpha: 1.0,
+                    shader_id: 0,
+                });
             }
         }
-        if !triangles.is_empty() {
-            batches.push(PreparedBatch {
-                triangles,
-                texture_slot: 0,
-                blend_mode: 0,
-                render_flags: 0,
-            });
-        }
     }
-    if batches.is_empty() {
+    let particles = build_particles(model, model_rel, &texture_slots, time_ms);
+    let ribbons = build_ribbons(
+        model,
+        &data,
+        &texture_slots,
+        base_animation.as_ref(),
+        animation.as_ref(),
+        time_ms,
+    );
+    if batches.is_empty() && particles.is_empty() && ribbons.is_empty() {
         return Ok(None);
     }
+    let batch_count = batches.len();
     Ok(Some((
         PreparedModel {
             vertices,
             batches,
+            particles,
+            ribbons,
             texture_slots,
             primary_texture_slot,
         },
         model.textures.len(),
-        skin.batches().len(),
+        batch_count,
     )))
 }
 
@@ -502,21 +1046,125 @@ fn sample_texture(texture: &Texture, u: f32, v: f32) -> [f32; 4] {
     out
 }
 
-struct RenderBatch<'a> {
-    triangles: &'a [[u32; 3]],
+struct RenderLayer {
     texture: Option<Rc<Texture>>,
     fallback: [u8; 3],
+    uv_transform: UvTransform,
+    env_map: bool,
+    uv_set: u8,
+}
+
+struct RenderBatch<'a> {
+    triangles: &'a [[u32; 3]],
+    layers: Vec<RenderLayer>,
     blend_mode: u16,
     render_flags: u16,
+    color: [f32; 3],
+    alpha: f32,
+    shader_id: u16,
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn env_map_uv(view: View, normal: [f32; 3]) -> [f32; 2] {
+    let (right, up, to_camera) = view.basis();
+    let mut n = [dot(normal, right), dot(normal, up), dot(normal, to_camera)];
+    let len = dot(n, n).sqrt().max(1e-6);
+    n = [n[0] / len, n[1] / len, n[2] / len];
+    let axis = -n[2];
+    let r = [
+        -2.0 * axis * n[0],
+        -2.0 * axis * n[1],
+        -1.0 - 2.0 * axis * n[2],
+    ];
+    let temp = [r[0], r[1], r[2] + 1.0];
+    let tlen = dot(temp, temp).sqrt().max(1e-6);
+    [temp[0] / tlen * 0.5 + 0.5, temp[1] / tlen * 0.5 + 0.5]
+}
+
+fn blend_color(
+    old: [f32; 3],
+    src: [f32; 3],
+    texture_alpha: f32,
+    element_alpha: f32,
+    blend_mode: u16,
+) -> [f32; 3] {
+    let src_alpha = (texture_alpha * element_alpha).clamp(0.0, 1.0);
+    let out = match blend_mode {
+        2 => [
+            old[0] * (1.0 - src_alpha) + src[0] * src_alpha,
+            old[1] * (1.0 - src_alpha) + src[1] * src_alpha,
+            old[2] * (1.0 - src_alpha) + src[2] * src_alpha,
+        ],
+        3 => [old[0] + src[0], old[1] + src[1], old[2] + src[2]],
+        4 => [
+            old[0] + src[0] * src_alpha,
+            old[1] + src[1] * src_alpha,
+            old[2] + src[2] * src_alpha,
+        ],
+        5 => [
+            old[0] * src[0] / 255.0,
+            old[1] * src[1] / 255.0,
+            old[2] * src[2] / 255.0,
+        ],
+        6 => [
+            old[0] * src[0] / 255.0 * 2.0,
+            old[1] * src[1] / 255.0 * 2.0,
+            old[2] * src[2] / 255.0 * 2.0,
+        ],
+        7 => [
+            src[0] + old[0] * (1.0 - src_alpha),
+            src[1] + old[1] * (1.0 - src_alpha),
+            src[2] + old[2] * (1.0 - src_alpha),
+        ],
+        _ => [
+            old[0] * (1.0 - src_alpha) + src[0] * src_alpha,
+            old[1] * (1.0 - src_alpha) + src[1] * src_alpha,
+            old[2] * (1.0 - src_alpha) + src[2] * src_alpha,
+        ],
+    };
+    [
+        out[0].clamp(0.0, 255.0),
+        out[1].clamp(0.0, 255.0),
+        out[2].clamp(0.0, 255.0),
+    ]
+}
+
+fn rasterize_triangle(
+    points: [(f32, f32, f32); 3],
+    size: u32,
+    mut visit: impl FnMut(u32, u32, f32, [f32; 3]),
+) {
+    let [p0, p1, p2] = points;
+    let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0);
+    if area.abs() < 1e-5 {
+        return;
+    }
+    let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
+    let max_x = p0.0.max(p1.0).max(p2.0).ceil().min(size as f32 - 1.0) as i32;
+    let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32;
+    let max_y = p0.1.max(p1.1).max(p2.1).ceil().min(size as f32 - 1.0) as i32;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let w0 = ((p1.0 - px) * (p2.1 - py) - (p1.1 - py) * (p2.0 - px)) / area;
+            let w1 = ((p2.0 - px) * (p0.1 - py) - (p2.1 - py) * (p0.0 - px)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
+                let depth = w0 * p0.2 + w1 * p1.2 + w2 * p2.2;
+                visit(x as u32, y as u32, depth, [w0, w1, w2]);
+            }
+        }
+    }
+}
+
 fn render_view(
     model: &PreparedModel,
     batches: &[RenderBatch<'_>],
+    loaded_textures: &[Option<Rc<Texture>>],
     view: View,
     size: u32,
 ) -> RgbImage {
@@ -532,12 +1180,39 @@ fn render_view(
     let mut max_h = f32::NEG_INFINITY;
     let mut min_v = f32::INFINITY;
     let mut max_v = f32::NEG_INFINITY;
-    for vertex in &model.vertices {
-        let (h, v, _) = project_raw(vertex.position);
+    let mut visit = |point: [f32; 3]| {
+        let (h, v, _) = project_raw(point);
         min_h = min_h.min(h);
         max_h = max_h.max(h);
         min_v = min_v.min(v);
         max_v = max_v.max(v);
+    };
+    for vertex in &model.vertices {
+        visit(vertex.position);
+    }
+    for particle in &model.particles {
+        let half = particle.size * 0.5;
+        for corner in [
+            [
+                particle.position[0] - half,
+                particle.position[1] - half,
+                particle.position[2] - half,
+            ],
+            [
+                particle.position[0] + half,
+                particle.position[1] + half,
+                particle.position[2] + half,
+            ],
+        ] {
+            visit(corner);
+        }
+    }
+    for ribbon in &model.ribbons {
+        visit(ribbon.start);
+        visit(ribbon.end);
+    }
+    if !min_h.is_finite() {
+        return image;
     }
     let span_h = (max_h - min_h).max(1e-4);
     let span_v = (max_v - min_v).max(1e-4);
@@ -545,17 +1220,18 @@ fn render_view(
     let scale = ((size as f32 - 2.0 * margin) / span_h).min((size as f32 - 2.0 * margin) / span_v);
     let center_h = (min_h + max_h) * 0.5;
     let center_v = (min_v + max_v) * 0.5;
+    let project_screen = |point: [f32; 3]| -> (f32, f32, f32) {
+        let (h, v, d) = project_raw(point);
+        (
+            (h - center_h) * scale + size as f32 * 0.5,
+            -(v - center_v) * scale + size as f32 * 0.5,
+            d,
+        )
+    };
     let screen: Vec<(f32, f32, f32)> = model
         .vertices
         .iter()
-        .map(|vertex| {
-            let (h, v, d) = project_raw(vertex.position);
-            (
-                (h - center_h) * scale + size as f32 * 0.5,
-                -(v - center_v) * scale + size as f32 * 0.5,
-                d,
-            )
-        })
+        .map(|vertex| project_screen(vertex.position))
         .collect();
     let pixel_count = (size * size) as usize;
     let mut depth_buffer = vec![f32::NEG_INFINITY; pixel_count];
@@ -567,6 +1243,7 @@ fn render_view(
         light[1] / light_len,
         light[2] / light_len,
     ];
+    let camera_forward = view.to_camera();
 
     // Opaque and alpha-tested batches first, then blended batches.
     let mut passes: [Vec<&RenderBatch<'_>>; 2] = [Vec::new(), Vec::new()];
@@ -580,6 +1257,11 @@ fn render_view(
     for (pass_index, pass) in passes.iter().enumerate() {
         for batch in pass {
             let opaque = pass_index == 0;
+            // Effect planes often rely on bone billboards that are not
+            // simulated in static item vignettes. Keep transparent batches
+            // double-sided so static culling does not drop their glow layers.
+            let two_sided = batch.render_flags & 0x04 != 0 || batch.blend_mode > 1;
+            let unlit = batch.render_flags & 0x01 != 0 || matches!(batch.blend_mode, 5 | 6);
             for triangle in batch.triangles {
                 let (a, b, c) = (
                     triangle[0] as usize,
@@ -589,123 +1271,292 @@ fn render_view(
                 if a >= screen.len() || b >= screen.len() || c >= screen.len() {
                     continue;
                 }
-                let sp0 = screen[a];
-                let sp1 = screen[b];
-                let sp2 = screen[c];
-                let area = (sp1.0 - sp0.0) * (sp2.1 - sp0.1) - (sp1.1 - sp0.1) * (sp2.0 - sp0.0);
-                if area.abs() < 1e-5 {
-                    continue;
-                }
-                let min_x = sp0.0.min(sp1.0).min(sp2.0).floor().max(0.0) as i32;
-                let max_x = sp0.0.max(sp1.0).max(sp2.0).ceil().min(size as f32 - 1.0) as i32;
-                let min_y = sp0.1.min(sp1.1).min(sp2.1).floor().max(0.0) as i32;
-                let max_y = sp0.1.max(sp1.1).max(sp2.1).ceil().min(size as f32 - 1.0) as i32;
                 let vertices = [&model.vertices[a], &model.vertices[b], &model.vertices[c]];
                 let face_normal = normal_of(
                     vertices[0].position,
                     vertices[1].position,
                     vertices[2].position,
                 );
-                for y in min_y..=max_y {
-                    let py = y as f32 + 0.5;
-                    for x in min_x..=max_x {
-                        let px = x as f32 + 0.5;
-                        let w0 = ((sp1.0 - px) * (sp2.1 - py) - (sp1.1 - py) * (sp2.0 - px)) / area;
-                        let w1 = ((sp2.0 - px) * (sp0.1 - py) - (sp2.1 - py) * (sp0.0 - px)) / area;
-                        let w2 = 1.0 - w0 - w1;
-                        if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
-                            continue;
+                if !two_sided && dot(face_normal, camera_forward) <= 0.0 {
+                    continue;
+                }
+                if !vertices
+                    .iter()
+                    .all(|vertex| vertex.position.iter().all(|value| value.is_finite()))
+                {
+                    continue;
+                }
+                let sp0 = screen[a];
+                let sp1 = screen[b];
+                let sp2 = screen[c];
+                let layer_uvs: Vec<[[f32; 2]; 3]> = batch
+                    .layers
+                    .iter()
+                    .map(|layer| {
+                        let mut uvs = [[0.0f32; 2]; 3];
+                        for (i, vertex) in vertices.iter().enumerate() {
+                            uvs[i] = if layer.env_map {
+                                env_map_uv(view, vertex.normal)
+                            } else {
+                                let base_uv = if layer.uv_set == 1 {
+                                    vertex.uv2.unwrap_or(vertex.uv)
+                                } else {
+                                    vertex.uv
+                                };
+                                layer.uv_transform.apply(base_uv)
+                            };
                         }
-                        let depth = w0 * sp0.2 + w1 * sp1.2 + w2 * sp2.2;
-                        let pixel = (y as u32 * size + x as u32) as usize;
-                        if depth <= depth_buffer[pixel] {
-                            continue;
-                        }
-                        let u = w0 * vertices[0].uv[0]
-                            + w1 * vertices[1].uv[0]
-                            + w2 * vertices[2].uv[0];
-                        let v = w0 * vertices[0].uv[1]
-                            + w1 * vertices[1].uv[1]
-                            + w2 * vertices[2].uv[1];
-                        let mut sample = if let Some(texture) = &batch.texture {
+                        uvs
+                    })
+                    .collect();
+                rasterize_triangle([sp0, sp1, sp2], size, |x, y, depth, weights| {
+                    let pixel = (y * size + x) as usize;
+                    if if opaque {
+                        depth <= depth_buffer[pixel]
+                    } else {
+                        // Overlay/env-map passes share geometry with the
+                        // opaque base pass and therefore the exact depth.
+                        depth + 1e-4 < depth_buffer[pixel]
+                    } {
+                        return;
+                    }
+                    let sample_layer = |layer_index: usize| -> [f32; 4] {
+                        let layer = &batch.layers[layer_index];
+                        let uvs = &layer_uvs[layer_index];
+                        let u = weights[0] * uvs[0][0]
+                            + weights[1] * uvs[1][0]
+                            + weights[2] * uvs[2][0];
+                        let v = weights[0] * uvs[0][1]
+                            + weights[1] * uvs[1][1]
+                            + weights[2] * uvs[2][1];
+                        if let Some(texture) = &layer.texture {
                             sample_texture(texture, u, v)
                         } else {
                             [
-                                f32::from(batch.fallback[0]),
-                                f32::from(batch.fallback[1]),
-                                f32::from(batch.fallback[2]),
+                                f32::from(layer.fallback[0]),
+                                f32::from(layer.fallback[1]),
+                                f32::from(layer.fallback[2]),
                                 255.0,
                             ]
-                        };
-                        if batch.blend_mode == 1 && sample[3] < 127.5 {
-                            continue;
                         }
-                        let normal = [
-                            w0 * vertices[0].normal[0]
-                                + w1 * vertices[1].normal[0]
-                                + w2 * vertices[2].normal[0],
-                            w0 * vertices[0].normal[1]
-                                + w1 * vertices[1].normal[1]
-                                + w2 * vertices[2].normal[1],
-                            w0 * vertices[0].normal[2]
-                                + w1 * vertices[1].normal[2]
-                                + w2 * vertices[2].normal[2],
-                        ];
-                        let normal_len = dot(normal, normal).sqrt();
-                        let normal = if normal_len > 0.01 {
-                            [
-                                normal[0] / normal_len,
-                                normal[1] / normal_len,
-                                normal[2] / normal_len,
-                            ]
+                    };
+                    if batch.layers.is_empty() {
+                        return;
+                    }
+                    let mut acc = sample_layer(0);
+                    let mut texture_alpha = acc[3] / 255.0;
+                    for layer_index in 1..batch.layers.len() {
+                        let sample = sample_layer(layer_index);
+                        let code = if batch.shader_id & 0x8000 != 0 {
+                            batch.shader_id & 0x7
                         } else {
-                            face_normal
+                            (batch.shader_id >> (4 * (layer_index - 1).min(3))) & 0x7
                         };
-                        let unlit = batch.render_flags & 0x0001 != 0;
-                        let shade = if unlit {
-                            1.0
-                        } else {
-                            0.55 + 0.45 * dot(normal, light).abs().min(1.0)
-                        };
-                        for value in &mut sample[..3] {
-                            *value *= shade;
-                        }
-                        let alpha = (sample[3] / 255.0).clamp(0.0, 1.0);
-                        let dst = &mut color_buffer[pixel];
-                        if opaque {
-                            dst[0] = sample[0].clamp(0.0, 255.0);
-                            dst[1] = sample[1].clamp(0.0, 255.0);
-                            dst[2] = sample[2].clamp(0.0, 255.0);
-                            depth_buffer[pixel] = depth;
-                        } else if batch.blend_mode == 2 || batch.blend_mode == 3 {
-                            for channel in 0..3 {
-                                dst[channel] =
-                                    dst[channel] * (1.0 - alpha) + sample[channel] * alpha;
+                        match code {
+                            2 => {
+                                let t = texture_alpha.clamp(0.0, 1.0);
+                                for channel in 0..3 {
+                                    acc[channel] = acc[channel] * (1.0 - t) + sample[channel] * t;
+                                }
                             }
-                        } else if batch.blend_mode == 4 || batch.blend_mode == 7 {
-                            for channel in 0..3 {
-                                dst[channel] = (dst[channel] + sample[channel] * alpha).min(255.0);
+                            3 => {
+                                for channel in 0..3 {
+                                    acc[channel] += sample[channel];
+                                }
+                                texture_alpha = (texture_alpha + sample[3] / 255.0).min(1.0);
                             }
-                        } else if batch.blend_mode == 5 {
-                            for channel in 0..3 {
-                                dst[channel] = dst[channel] * sample[channel] / 255.0;
+                            4 => {
+                                for channel in 0..3 {
+                                    acc[channel] = acc[channel] * sample[channel] / 255.0 * 2.0;
+                                }
+                                texture_alpha = (texture_alpha * sample[3] / 255.0 * 2.0).min(1.0);
                             }
-                        } else if batch.blend_mode == 6 {
-                            for channel in 0..3 {
-                                dst[channel] =
-                                    (dst[channel] * sample[channel] * 2.0 / 255.0).min(255.0);
+                            5 => {
+                                let t = texture_alpha.clamp(0.0, 1.0);
+                                for channel in 0..3 {
+                                    acc[channel] = sample[channel] * (1.0 - t) + acc[channel] * t;
+                                }
                             }
-                        } else {
-                            for channel in 0..3 {
-                                dst[channel] =
-                                    dst[channel] * (1.0 - alpha) + sample[channel] * alpha;
+                            6 => {
+                                for channel in 0..3 {
+                                    acc[channel] = acc[channel] * sample[channel] / 255.0 * 2.0;
+                                }
+                            }
+                            7 => {
+                                for channel in 0..3 {
+                                    acc[channel] += sample[channel];
+                                }
+                            }
+                            1 => {
+                                for channel in 0..3 {
+                                    acc[channel] = acc[channel] * sample[channel] / 255.0;
+                                }
+                                texture_alpha *= sample[3] / 255.0;
+                            }
+                            _ => {
+                                for channel in 0..3 {
+                                    acc[channel] = acc[channel] * sample[channel] / 255.0;
+                                }
                             }
                         }
                     }
-                }
+                    if batch.blend_mode == 1 && texture_alpha < 0.5 {
+                        return;
+                    }
+                    let normal = [
+                        weights[0] * vertices[0].normal[0]
+                            + weights[1] * vertices[1].normal[0]
+                            + weights[2] * vertices[2].normal[0],
+                        weights[0] * vertices[0].normal[1]
+                            + weights[1] * vertices[1].normal[1]
+                            + weights[2] * vertices[2].normal[1],
+                        weights[0] * vertices[0].normal[2]
+                            + weights[1] * vertices[1].normal[2]
+                            + weights[2] * vertices[2].normal[2],
+                    ];
+                    let normal_len = dot(normal, normal).sqrt();
+                    let normal = if normal_len > 0.01 {
+                        [
+                            normal[0] / normal_len,
+                            normal[1] / normal_len,
+                            normal[2] / normal_len,
+                        ]
+                    } else {
+                        face_normal
+                    };
+                    let shade = if unlit {
+                        1.0
+                    } else {
+                        0.55 + 0.45 * dot(normal, light).abs().min(1.0)
+                    };
+                    let mut color = [
+                        acc[0] * shade * batch.color[0],
+                        acc[1] * shade * batch.color[1],
+                        acc[2] * shade * batch.color[2],
+                    ];
+                    for value in &mut color {
+                        *value = value.clamp(0.0, 255.0);
+                    }
+                    if opaque {
+                        color_buffer[pixel] = color;
+                        depth_buffer[pixel] = depth;
+                    } else {
+                        let old = color_buffer[pixel];
+                        color_buffer[pixel] =
+                            blend_color(old, color, texture_alpha, batch.alpha, batch.blend_mode);
+                    }
+                });
             }
         }
     }
+
+    // Ribbon emitters.
+    for ribbon in &model.ribbons {
+        let Some(texture) = loaded_textures
+            .get(ribbon.texture_slot)
+            .and_then(|texture| texture.clone())
+        else {
+            continue;
+        };
+        let start = project_screen(ribbon.start);
+        let end = project_screen(ribbon.end);
+        let dx = end.0 - start.0;
+        let dy = end.1 - start.1;
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < 1e-4 {
+            continue;
+        }
+        let nx = -dy / length;
+        let ny = dx / length;
+        let hw = ribbon.half_width * scale;
+        let p0 = (start.0 + nx * hw, start.1 + ny * hw, start.2);
+        let p1 = (start.0 - nx * hw, start.1 - ny * hw, start.2);
+        let p2 = (end.0 + nx * hw, end.1 + ny * hw, end.2);
+        let p3 = (end.0 - nx * hw, end.1 - ny * hw, end.2);
+        let uv0 = ribbon.uv_start;
+        let uv1 = [ribbon.uv_end[0], ribbon.uv_start[1]];
+        let uv2 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv3 = ribbon.uv_end;
+        for (points, uvs) in [
+            ([p0, p1, p2], [uv0, uv1, uv2]),
+            ([p1, p3, p2], [uv1, uv3, uv2]),
+        ] {
+            rasterize_triangle(points, size, |x, y, depth, weights| {
+                let pixel = (y * size + x) as usize;
+                if depth + 1e-4 < depth_buffer[pixel] {
+                    return;
+                }
+                let u = weights[0] * uvs[0][0] + weights[1] * uvs[1][0] + weights[2] * uvs[2][0];
+                let v = weights[0] * uvs[0][1] + weights[1] * uvs[1][1] + weights[2] * uvs[2][1];
+                let sample = sample_texture(&texture, u, v);
+                if ribbon.blend_mode == 1 && sample[3] < 127.5 {
+                    return;
+                }
+                let color = [
+                    sample[0] * ribbon.color[0],
+                    sample[1] * ribbon.color[1],
+                    sample[2] * ribbon.color[2],
+                ];
+                let old = color_buffer[pixel];
+                color_buffer[pixel] = blend_color(
+                    old,
+                    color,
+                    sample[3] / 255.0,
+                    ribbon.alpha,
+                    ribbon.blend_mode,
+                );
+            });
+        }
+    }
+
+    // Particle emitters.
+    for particle in &model.particles {
+        let Some(texture) = loaded_textures
+            .get(particle.texture_slot)
+            .and_then(|texture| texture.clone())
+        else {
+            continue;
+        };
+        let center = project_screen(particle.position);
+        let px = (particle.size * scale).max(1.0);
+        let left = center.0 - px * 0.5;
+        let top = center.1 - px * 0.5;
+        let min_x = left.floor().max(0.0) as i32;
+        let max_x = ((left + px).ceil().min(size as f32) as i32 - 1).max(min_x);
+        let min_y = top.floor().max(0.0) as i32;
+        let max_y = ((top + px).ceil().min(size as f32) as i32 - 1).max(min_y);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let u = (x as f32 + 0.5 - left) / px;
+                let v = (y as f32 + 0.5 - top) / px;
+                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                    continue;
+                }
+                let pixel = (y as u32 * size + x as u32) as usize;
+                if center.2 + 1e-4 < depth_buffer[pixel] {
+                    continue;
+                }
+                let sample = sample_texture(&texture, u, v);
+                if particle.blend_mode == 1 && sample[3] < 127.5 {
+                    continue;
+                }
+                let color = [
+                    sample[0] * particle.color[0],
+                    sample[1] * particle.color[1],
+                    sample[2] * particle.color[2],
+                ];
+                let old = color_buffer[pixel];
+                color_buffer[pixel] = blend_color(
+                    old,
+                    color,
+                    sample[3] / 255.0,
+                    particle.alpha,
+                    particle.blend_mode,
+                );
+            }
+        }
+    }
+
     for (index, color) in color_buffer.iter().enumerate() {
         let x = (index % size as usize) as u32;
         let y = (index / size as usize) as u32;
@@ -787,7 +1638,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let (out_rel, model_rel, override_0, override_1) =
             (fields[0], fields[1], fields[2], fields[3]);
         if model_rel != last_model_rel {
-            match prepare_model(model_rel, &texture_cache) {
+            match prepare_model(model_rel, &texture_cache, f64::from(options.time) * 1000.0) {
                 Ok(Some((prepared, _textures, _batches))) => {
                     last_prepared = Some(prepared);
                     last_model_rel = model_rel.to_string();
@@ -857,25 +1708,58 @@ fn main() -> Result<(), Box<dyn Error>> {
             .count();
         let mut render_batches = Vec::with_capacity(prepared.batches.len());
         for batch in &prepared.batches {
-            let texture = loaded.get(batch.texture_slot).cloned().flatten();
-            // Missing effect textures (glow/flame/particle layers) must be
-            // skipped; drawing an opaque fallback plane hides the item.
-            if texture.is_none() && (!matches!(batch.blend_mode, 0 | 1) || batch.texture_slot != 0)
-            {
+            let mut layers = Vec::with_capacity(batch.layers.len());
+            let mut skip_batch = false;
+            for (layer_index, layer) in batch.layers.iter().enumerate() {
+                let texture = loaded.get(layer.texture_slot).cloned().flatten();
+                let fallback = prepared
+                    .texture_slots
+                    .get(layer.texture_slot)
+                    .map_or([130, 130, 130], |slot| slot.fallback);
+                if texture.is_none() {
+                    // Missing auxiliary/effect textures must not hide the
+                    // base item. Keep a fallback only for the base opaque
+                    // layer on slot 0; drop missing effect layers.
+                    if layer_index == 0 {
+                        if matches!(batch.blend_mode, 0 | 1) && layer.texture_slot == 0 {
+                            layers.push(RenderLayer {
+                                texture: None,
+                                fallback,
+                                uv_transform: layer.uv_transform,
+                                env_map: layer.env_map,
+                                uv_set: layer.uv_set,
+                            });
+                        } else {
+                            skip_batch = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                layers.push(RenderLayer {
+                    texture,
+                    fallback,
+                    uv_transform: layer.uv_transform,
+                    env_map: layer.env_map,
+                    uv_set: layer.uv_set,
+                });
+            }
+            if skip_batch || layers.is_empty() {
                 continue;
             }
-            let slot = prepared.texture_slots.get(batch.texture_slot);
             render_batches.push(RenderBatch {
                 triangles: &batch.triangles,
-                texture,
-                fallback: slot.map_or([130, 130, 130], |slot| slot.fallback),
+                layers,
                 blend_mode: batch.blend_mode,
                 render_flags: batch.render_flags,
+                color: batch.color,
+                alpha: batch.alpha,
+                shader_id: batch.shader_id,
             });
         }
-        let front = render_view(prepared, &render_batches, FRONT_VIEW, options.size);
-        let side = render_view(prepared, &render_batches, SIDE_VIEW, options.size);
-        let top = render_view(prepared, &render_batches, TOP_VIEW, options.size);
+        let front = render_view(prepared, &render_batches, &loaded, FRONT_VIEW, options.size);
+        let side = render_view(prepared, &render_batches, &loaded, SIDE_VIEW, options.size);
+        let top = render_view(prepared, &render_batches, &loaded, TOP_VIEW, options.size);
         let combined = combine_views(front, side, top);
         let out_path = options.out_dir.join(out_rel);
         if let Some(parent) = out_path.parent() {

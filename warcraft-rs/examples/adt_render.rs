@@ -3383,7 +3383,9 @@ fn render_view(
         let shader_id = triangle.shader_id;
         rasterize_triangle(sp, width, height, |x, y, depth, weights| {
             let index = (y * width + x) as usize;
-            if depth <= z_buffer[index] {
+            // Overlay passes (e.g. env-map details on the same mesh) sit at
+            // the same depth as the opaque base pass.
+            if depth + 1e-4 < z_buffer[index] {
                 return;
             }
             let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
@@ -3460,7 +3462,7 @@ fn render_view(
         for (points, uvs) in triangles {
             rasterize_triangle(points, width, height, |x, y, depth, weights| {
                 let index = (y * width + x) as usize;
-                if depth <= z_buffer[index] {
+                if depth + 1e-4 < z_buffer[index] {
                     return;
                 }
                 let u = weights[0] * uvs[0][0] + weights[1] * uvs[1][0] + weights[2] * uvs[2][0];
@@ -3520,7 +3522,7 @@ fn render_view(
                     continue;
                 }
                 let index = (y as u32 * width + x as u32) as usize;
-                if center[2] <= z_buffer[index] {
+                if center[2] + 1e-4 < z_buffer[index] {
                     continue;
                 }
                 let (sample, texture_alpha) = if let Some(texture_id) = sprite.texture_id
