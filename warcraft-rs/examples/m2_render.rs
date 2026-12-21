@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use common::textured::{
     MeshBatch, MeshLayer, MeshParticle, MeshRibbon, MeshVertex, TexturedMesh, load_texture,
-    render_textured_two_views, texture_source,
+    render_textured_model_views, texture_source,
 };
 use wow_m2::effects::{BlendOp, resolve_batch, sample_particles, sample_ribbons};
 use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2, skin_path_for_model};
@@ -274,7 +274,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             continue;
         }
-        let image = render_textured_two_views(&mesh, options.width, options.height);
+        let image = render_textured_model_views(&mesh, options.width, options.height);
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())

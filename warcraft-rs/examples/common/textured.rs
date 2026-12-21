@@ -685,7 +685,37 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
     image
 }
 
+/// Render a model side view and a true front view, then combine them.
+///
+/// M2 models face +X with +Z up. The left panel is the side profile; the
+/// right panel looks from +X so the creature faces the camera.
+#[allow(dead_code)]
+pub fn render_textured_model_views(mesh: &TexturedMesh, width: u32, height: u32) -> RgbImage {
+    let side = render_textured_view(
+        mesh,
+        View {
+            horizontal: (0, 1.0),
+            vertical: (2, 1.0),
+            depth: (1, 1.0),
+        },
+        width,
+        height,
+    );
+    let front = render_textured_view(
+        mesh,
+        View {
+            horizontal: (1, 1.0),
+            vertical: (2, 1.0),
+            depth: (0, 1.0),
+        },
+        width,
+        height,
+    );
+    combine_side_by_side(&side, &front)
+}
+
 /// Render front and side views of a textured mesh and combine them.
+#[allow(dead_code)]
 pub fn render_textured_two_views(mesh: &TexturedMesh, width: u32, height: u32) -> RgbImage {
     let front = render_textured_view(
         mesh,
