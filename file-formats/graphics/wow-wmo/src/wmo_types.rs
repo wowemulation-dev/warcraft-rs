@@ -134,6 +134,72 @@ bitflags! {
     }
 }
 
+/// WMO blend mode mapped from the client's `EGxBlend` index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoBlendMode {
+    /// Opaque
+    Opaque,
+    /// Alpha-key cutout
+    AlphaKey,
+    /// Standard alpha blending
+    Alpha,
+    /// Additive
+    Add,
+    /// Modulate
+    Mod,
+    /// Modulate 2x
+    Mod2x,
+    /// Modulate add
+    ModAdd,
+    /// Inverse source-alpha add
+    InvSrcAlphaAdd,
+    /// Inverse source-alpha opaque
+    InvSrcAlphaOpaque,
+    /// Source-alpha opaque
+    SrcAlphaOpaque,
+    /// Add without alpha weighting
+    NoAlphaAdd,
+    /// Constant-alpha blend
+    ConstantAlpha,
+    /// Screen blend
+    Screen,
+    /// Blend add
+    BlendAdd,
+}
+
+impl WmoBlendMode {
+    /// Decode the raw `MOMT.blend_mode` value.
+    pub fn from_raw(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Opaque),
+            1 => Some(Self::AlphaKey),
+            2 => Some(Self::Alpha),
+            3 => Some(Self::Add),
+            4 => Some(Self::Mod),
+            5 => Some(Self::Mod2x),
+            6 => Some(Self::ModAdd),
+            7 => Some(Self::InvSrcAlphaAdd),
+            8 => Some(Self::InvSrcAlphaOpaque),
+            9 => Some(Self::SrcAlphaOpaque),
+            10 => Some(Self::NoAlphaAdd),
+            11 => Some(Self::ConstantAlpha),
+            12 => Some(Self::Screen),
+            13 => Some(Self::BlendAdd),
+            _ => None,
+        }
+    }
+
+    /// Decode the raw value, falling back to opaque for unknown indices.
+    pub fn from_raw_or_opaque(value: u32) -> Self {
+        Self::from_raw(value).unwrap_or(Self::Opaque)
+    }
+
+    /// Whether this blend mode requires the transparent render pass.
+    pub fn is_transparent(self) -> bool {
+        !matches!(self, Self::Opaque | Self::AlphaKey)
+    }
+}
+
 /// Represents a WMO material
 #[derive(Debug, Clone)]
 pub struct WmoMaterial {
@@ -212,6 +278,21 @@ bitflags! {
 }
 
 impl WmoMaterial {
+    /// Resolve the material's blend mode.
+    pub fn blend_mode_kind(&self) -> WmoBlendMode {
+        WmoBlendMode::from_raw_or_opaque(self.blend_mode)
+    }
+
+    /// Whether lighting is disabled for this material.
+    pub fn is_unlit(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::UNLIT)
+    }
+
+    /// Whether this material is two-sided.
+    pub fn is_two_sided(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::TWO_SIDED)
+    }
+
     pub fn get_texture1_index(&self, texture_offset_index_map: &HashMap<u32, u32>) -> u32 {
         texture_offset_index_map
             .get(&self.texture1)

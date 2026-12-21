@@ -23,6 +23,21 @@ pub struct MomtEntry {
 }
 
 impl MomtEntry {
+    /// Resolve the material's blend mode.
+    pub fn blend_mode_kind(&self) -> crate::wmo_types::WmoBlendMode {
+        crate::wmo_types::WmoBlendMode::from_raw_or_opaque(self.blend_mode)
+    }
+
+    /// Whether lighting is disabled for this material.
+    pub fn is_unlit(&self) -> bool {
+        self.flags & 0x01 != 0
+    }
+
+    /// Whether this material is two-sided.
+    pub fn is_two_sided(&self) -> bool {
+        self.flags & 0x04 != 0
+    }
+
     pub fn get_texture1_index(&self, texture_offset_index_map: &HashMap<u32, u32>) -> u32 {
         texture_offset_index_map
             .get(&self.texture_1)
@@ -403,6 +418,30 @@ pub struct Mom3Entry {
 #[br(little)]
 pub struct MouvEntry {
     pub translation_speed: [[f32; 2]; 2], // 2 C2Vectors per material
+}
+
+impl MouvEntry {
+    /// Evaluate the UV translation offsets for the two WMO texture layers at
+    /// `time_ms`.
+    pub fn offsets_at(&self, time_ms: f64) -> [[f32; 2]; 2] {
+        let mut offsets = [[0.0_f32; 2]; 2];
+        for layer in 0..2 {
+            for axis in 0..2 {
+                let speed = f64::from(self.translation_speed[layer][axis]);
+                if speed == 0.0 {
+                    continue;
+                }
+                let period = 1000.0 / speed.abs();
+                let phase = time_ms.rem_euclid(period) / period;
+                offsets[layer][axis] = if speed > 0.0 {
+                    phase as f32
+                } else {
+                    (1.0 - phase) as f32
+                };
+            }
+        }
+        offsets
+    }
 }
 
 /// MOPE - Portal extra information (WarWithin+)

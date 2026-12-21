@@ -57,6 +57,17 @@ pub struct RawStringChunks {
     pub mosb: Option<RawValueChunk>,
 }
 
+/// Return UV translation offsets for `material_index` at `time_ms`.
+impl WmoRoot {
+    /// Evaluate MOUV translation offsets for the two texture layers of a
+    /// material.
+    pub fn material_uv_offsets(&self, material_index: usize, time_ms: f64) -> [[f32; 2]; 2] {
+        self.uv_transforms
+            .get(material_index)
+            .map_or([[0.0; 2]; 2], |entry| entry.offsets_at(time_ms))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WmoRoot {
     /// Version (always 17 for supported versions)

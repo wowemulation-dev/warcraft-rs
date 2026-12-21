@@ -144,6 +144,7 @@ pub mod chunks;
 pub mod common;
 pub mod converter;
 pub mod coordinate;
+pub mod effects;
 pub mod embedded_skin;
 pub mod error;
 pub mod file_resolver;
@@ -169,6 +170,11 @@ pub use chunks::vertex::ValidationMode;
 pub use converter::M2Converter;
 pub use coordinate::{
     CoordinateSystem, CoordinateTransformer, transform_position, transform_quaternion,
+};
+pub use effects::{
+    BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,
+    TextureMapping, UvTransform, combine_samples, lookup_uv_transform, resolve_batch,
+    sample_particles, sample_ribbons, sphere_map_uv,
 };
 pub use error::{M2Error, Result};
 pub use file_resolver::{FileResolver, ListfileResolver, PathResolver};
