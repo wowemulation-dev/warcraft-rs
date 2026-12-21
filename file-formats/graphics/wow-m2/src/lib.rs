@@ -141,6 +141,7 @@
 pub mod anim;
 pub mod animation;
 pub mod chunks;
+pub mod collision;
 pub mod common;
 pub mod converter;
 pub mod coordinate;
@@ -167,6 +168,7 @@ pub use animation::{
 };
 pub use chunks::particle_emitter::{M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags};
 pub use chunks::vertex::ValidationMode;
+pub use collision::{M2CollisionMesh, decode_collision_mesh};
 pub use converter::M2Converter;
 pub use coordinate::{
     CoordinateSystem, CoordinateTransformer, transform_position, transform_quaternion,
