@@ -15,8 +15,9 @@
 mod common;
 
 use std::error::Error;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 
 use common::View;
 use common::nav::{self, CollisionTriangle, NavArchiveLoader, SlopeClass};
@@ -25,6 +26,8 @@ use image::RgbImage;
 use landmark::{MESH_NULL_IDX, PolyMesh};
 use wow_adt::adt_set::AdtSet;
 use wow_m2::effects::{BlendOp, TextureMapping, UvTransform};
+use wow_wdt::WdtReader;
+use wow_wdt::version::WowVersion;
 
 struct Options {
     out_dir: PathBuf,
@@ -169,7 +172,14 @@ fn render_navmesh_map(
     let bmin = poly_mesh.bmin();
     let cs = poly_mesh.cs();
     let ch = poly_mesh.ch();
-    let lift = 0.25;
+    // Lift the top-down overlay above all collision geometry so roofs and
+    // ceilings do not hide interior floors.
+    let max_collision_z = triangles
+        .iter()
+        .flat_map(|triangle| triangle.points)
+        .map(|point| point[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let lift = max_collision_z + 10.0;
     let mut nav_triangles = Vec::new();
     for poly_index in 0..poly_mesh.poly_count() {
         let base = poly_index * nvp * 2;
@@ -217,14 +227,59 @@ fn top_view() -> View {
     }
 }
 
+fn extract_wmo_only_map(
+    path: &Path,
+    loader: &mut NavArchiveLoader,
+) -> Result<Vec<CollisionTriangle>, Box<dyn Error>> {
+    let file = File::open(path)?;
+    let mut reader = WdtReader::new(BufReader::new(file), WowVersion::MoP);
+    let wdt = reader.read()?;
+    if !wdt.is_wmo_only() {
+        return Ok(Vec::new());
+    }
+    let Some(wmo_name) = wdt
+        .mwmo
+        .as_ref()
+        .and_then(|mwmo| mwmo.filenames.first())
+        .cloned()
+    else {
+        return Ok(Vec::new());
+    };
+    let placement = wdt
+        .modf
+        .as_ref()
+        .and_then(|modf| modf.entries.first())
+        .copied()
+        .unwrap_or_default();
+    let scale = if placement.scale == 0 {
+        1.0
+    } else {
+        f32::from(placement.scale) / 1024.0
+    };
+    Ok(nav::extract_wmo_collision(
+        &wmo_name,
+        placement.position,
+        placement.rotation,
+        scale,
+        loader,
+    ))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args()?;
     fs::create_dir_all(&options.out_dir)?;
     let mut loader = NavArchiveLoader::new(&options.mpqs)?;
     for path in &options.inputs {
-        let set = AdtSet::load_from_path(path)?;
-        let root = set.merge_primary()?;
-        let triangles = nav::extract_collision(&root, &mut loader);
+        let triangles = if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wdt"))
+        {
+            extract_wmo_only_map(path, &mut loader)?
+        } else {
+            let set = AdtSet::load_from_path(path)?;
+            let root = set.merge_primary()?;
+            nav::extract_collision(&root, &mut loader)
+        };
         if triangles.is_empty() {
             eprintln!("skipping {}: no collision geometry", path.display());
             continue;

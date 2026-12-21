@@ -391,6 +391,42 @@ pub fn extract_collision(root: &RootAdt, loader: &mut NavArchiveLoader) -> Vec<C
     triangles
 }
 
+/// Extract collision triangles for a single placed WMO, such as a WMO-only
+/// dungeon map's global WMO.
+pub fn extract_wmo_collision(
+    name: &str,
+    position: [f32; 3],
+    rotation: [f32; 3],
+    scale: f32,
+    loader: &mut NavArchiveLoader,
+) -> Vec<CollisionTriangle> {
+    let mut cache = HashMap::new();
+    let Some((vertices, triangles)) = load_wmo_collision(name, loader, &mut cache) else {
+        return Vec::new();
+    };
+    let mut output = Vec::with_capacity(triangles.len());
+    for [a, b, c] in triangles {
+        let Some(&va) = vertices.get(a as usize) else {
+            continue;
+        };
+        let Some(&vb) = vertices.get(b as usize) else {
+            continue;
+        };
+        let Some(&vc) = vertices.get(c as usize) else {
+            continue;
+        };
+        let points = [
+            transform_point(position, rotation, scale, va),
+            transform_point(position, rotation, scale, vb),
+            transform_point(position, rotation, scale, vc),
+        ];
+        if let Some(triangle) = CollisionTriangle::from_points(points) {
+            output.push(triangle);
+        }
+    }
+    output
+}
+
 pub fn world_to_recast(point: [f32; 3]) -> [f32; 3] {
     [point[0], point[2], -point[1]]
 }

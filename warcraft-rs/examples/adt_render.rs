@@ -1921,6 +1921,39 @@ struct ViewTransform {
 }
 
 impl ViewTransform {
+    fn from_points(
+        camera: Camera,
+        points: impl Iterator<Item = [f32; 3]>,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for point in points {
+            let (h, v, _) = camera.project_raw(point);
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        if !min_h.is_finite() {
+            return None;
+        }
+        let span_h = (max_h - min_h).max(1e-3);
+        let span_v = (max_v - min_v).max(1e-3);
+        let scale = ((width as f32 - 30.0) / span_h).min((height as f32 - 30.0) / span_v);
+        Some(Self {
+            camera,
+            scale,
+            center_h: (min_h + max_h) * 0.5,
+            center_v: (min_v + max_v) * 0.5,
+            width,
+            height,
+        })
+    }
+
     fn new(
         camera: Camera,
         chunks: &[ChunkMesh],
@@ -3000,6 +3033,125 @@ fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
     Some((x.parse().ok()?, y.parse().ok()?))
 }
 
+fn render_wmo_only_map(
+    path: &Path,
+    options: &Options,
+    loader: &mut Option<TextureLoader>,
+    nav_loader: &mut Option<NavArchiveLoader>,
+) -> Result<(), Box<dyn Error>> {
+    let file = File::open(path)?;
+    let mut reader = WdtReader::new(BufReader::new(file), WowVersion::MoP);
+    let wdt = reader.read()?;
+    if !wdt.is_wmo_only() {
+        return Err("WDT is not a WMO-only map".into());
+    }
+    let Some(wmo_name) = wdt
+        .mwmo
+        .as_ref()
+        .and_then(|mwmo| mwmo.filenames.first())
+        .cloned()
+    else {
+        return Err("WMO-only WDT has no global WMO filename".into());
+    };
+    let placement = wdt
+        .modf
+        .as_ref()
+        .and_then(|modf| modf.entries.first())
+        .copied()
+        .unwrap_or_default();
+    let scale = if placement.scale == 0 {
+        1.0
+    } else {
+        f32::from(placement.scale) / 1024.0
+    };
+    let Some(texture_loader) = loader.as_mut() else {
+        return Err(
+            "WMO-only rendering needs archive loading (without --untextured/--mesh-only)".into(),
+        );
+    };
+    let time_ms = f64::from(options.time) * 1000.0;
+    let template = load_wmo_template(&wmo_name, texture_loader, time_ms)
+        .ok_or_else(|| format!("failed to load global WMO {wmo_name}"))?;
+    let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+    let mut model_geometry = TileGeometry::default();
+    add_template_geometry(
+        &template,
+        transform,
+        &mut model_geometry.triangles,
+        &mut model_geometry.particles,
+        &mut model_geometry.ribbons,
+    );
+    let mut nav_summary = None;
+    if let Some(nav_loader) = nav_loader.as_mut() {
+        let collision = nav::extract_wmo_collision(
+            &wmo_name,
+            placement.position,
+            placement.rotation,
+            scale,
+            nav_loader,
+        );
+        let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision);
+        model_geometry.triangles.extend(overlay);
+        nav_summary = Some((collision.len(), walkable, non_walkable));
+    }
+    let chunks: Vec<ChunkMesh> = Vec::new();
+    let water: Vec<WaterSurface> = Vec::new();
+    let textures = texture_loader.textures.as_slice();
+    let scene = RenderScene {
+        chunks: &chunks,
+        models: &model_geometry.triangles,
+        particles: &model_geometry.particles,
+        ribbons: &model_geometry.ribbons,
+        water: &water,
+        textures,
+        mesh_only: options.mesh_only,
+    };
+    let points = || {
+        model_geometry
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.positions)
+    };
+    let oblique_camera = Camera::from_degrees(options.yaw_deg, options.pitch_deg);
+    let top_camera = Camera::from_degrees(-90.0, 90.0);
+    let image = if options.top_only {
+        let view = ViewTransform::from_points(top_camera, points(), options.width, options.height);
+        render_view(&scene, top_camera, options.width, options.height, view)
+    } else {
+        let oblique_view =
+            ViewTransform::from_points(oblique_camera, points(), options.width, options.height);
+        let oblique = render_view(
+            &scene,
+            oblique_camera,
+            options.width,
+            options.height,
+            oblique_view,
+        );
+        let top_view =
+            ViewTransform::from_points(top_camera, points(), options.height, options.height);
+        let top = render_view(&scene, top_camera, options.height, options.height, top_view);
+        combine_side_by_side(&oblique, &top)
+    };
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "map".to_string());
+    let output = options.out_dir.join(format!("{stem}.png"));
+    image.save(&output)?;
+    println!(
+        "rendered WMO-only map {} ({} triangles) -> {}",
+        wmo_name,
+        model_geometry.triangles.len(),
+        output.display()
+    );
+    if let Some((total, walkable, non_walkable)) = nav_summary {
+        println!(
+            "nav overlay: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_args()?;
     fs::create_dir_all(&options.out_dir)?;
@@ -3015,6 +3167,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     for path in &options.inputs {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wdt"))
+        {
+            render_wmo_only_map(path, &options, &mut loader, &mut nav_loader)?;
+            continue;
+        }
         let tile_start = Instant::now();
         let root = load_terrain(path)?;
         let big_alpha = detect_big_alpha(path, &root);
