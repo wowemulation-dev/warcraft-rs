@@ -1017,6 +1017,7 @@ fn encode_nested_arrays(arrays: &[Vec<u8>], element_size: usize) -> Vec<u8> {
 fn convert_track_layout(
     source_version: u32,
     target_version: u32,
+    sequence_starts: &[u32],
     num_sequences: u32,
     num_global_sequences: u32,
     global_sequence: i16,
@@ -1105,11 +1106,11 @@ fn convert_track_layout(
                 let end =
                     u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
                         as usize;
-                if start < end && end <= ts_count && end <= val_count && start <= val_count {
-                    seq_timestamps.push(source_timestamps[start * 4..end * 4].to_vec());
-                    seq_values.push(
-                        source_values[start * source_value_size..end * source_value_size].to_vec(),
-                    );
+                // Ranges are inclusive [first, last] key indices.
+                if start <= end && end < ts_count && end < val_count {
+                    seq_timestamps.push(source_timestamps[start * 4..(end + 1) * 4].to_vec());
+                    let value_end = (end + 1) * source_value_size;
+                    seq_values.push(source_values[start * source_value_size..value_end].to_vec());
                 } else {
                     seq_timestamps.push(Vec::new());
                     seq_values.push(Vec::new());
@@ -1124,6 +1125,16 @@ fn convert_track_layout(
     for values in &mut seq_values {
         if quat_transform != QuaternionTransform::None {
             *values = transform_track_values(values, quat_transform);
+        }
+    }
+
+    if source_version < 264 && target_version >= 264 && !is_global {
+        for (i, timestamps) in seq_timestamps.iter_mut().enumerate() {
+            let offset = sequence_starts.get(i).copied().unwrap_or(0);
+            for timestamp in timestamps.as_chunks_mut::<4>().0 {
+                let value = u32::from_le_bytes(*timestamp);
+                *timestamp = value.saturating_sub(offset).to_le_bytes();
+            }
         }
     }
 
@@ -1163,12 +1174,13 @@ fn convert_track_layout(
             .unwrap_or(ts_count);
         if ts_count > 0 && ts_count == val_count {
             let start = (flat_timestamps.len() / 4) as u32;
-            let end = start + ts_count as u32;
+            let end = start + ts_count as u32 - 1;
             flat_timestamps.extend_from_slice(ts);
             flat_values.extend_from_slice(vals);
             range_pairs.push((start, end));
         } else {
-            range_pairs.push((0, 0));
+            // An inverted range (start > end) denotes an empty sequence.
+            range_pairs.push((1, 0));
         }
     }
 
@@ -1287,6 +1299,7 @@ struct ConvertedEventLayout {
 fn convert_event_layout(
     source_version: u32,
     target_version: u32,
+    sequence_starts: &[u32],
     num_sequences: u32,
     num_global_sequences: u32,
     global_sequence: i16,
@@ -1326,13 +1339,23 @@ fn convert_event_layout(
                 let end =
                     u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
                         as usize;
-                if start < end && end <= ts_count {
-                    seqs.push(source_timestamps[start * 4..end * 4].to_vec());
+                if start <= end && end < ts_count {
+                    seqs.push(source_timestamps[start * 4..(end + 1) * 4].to_vec());
                 } else {
                     seqs.push(Vec::new());
                 }
             } else {
                 seqs.push(Vec::new());
+            }
+        }
+    }
+
+    if source_version < 264 && target_version >= 264 && !is_global {
+        for (i, timestamps) in seqs.iter_mut().enumerate() {
+            let offset = sequence_starts.get(i).copied().unwrap_or(0);
+            for timestamp in timestamps.as_chunks_mut::<4>().0 {
+                let value = u32::from_le_bytes(*timestamp);
+                *timestamp = value.saturating_sub(offset).to_le_bytes();
             }
         }
     }
@@ -1360,9 +1383,10 @@ fn convert_event_layout(
         if count > 0 {
             let start = (flat.len() / 4) as u32;
             flat.extend_from_slice(seq);
-            range_pairs.push((start, start + count as u32));
+            range_pairs.push((start, start + count as u32 - 1));
         } else {
-            range_pairs.push((0, 0));
+            // An inverted range (start > end) denotes an empty sequence.
+            range_pairs.push((1, 0));
         }
     }
     if !is_global {
@@ -6567,7 +6591,7 @@ impl M2Model {
         new_model.lights = lights;
 
         new_model.convert_embedded_skin_submeshes(source_num, target_num)?;
-        new_model.convert_raw_animation_data(source_num, target_num)?;
+        new_model.convert_raw_animation_data(&self.animations, source_num, target_num)?;
 
         // Chunked format fields are preserved for compatibility
         // They will be None for legacy format conversions
@@ -6685,6 +6709,7 @@ impl M2Model {
     /// nested WotLK+ track layouts, and convert Vanilla float quaternions.
     fn convert_raw_animation_data(
         &mut self,
+        source_animations: &[M2Animation],
         source_version: u32,
         target_version: u32,
     ) -> Result<()> {
@@ -6726,6 +6751,14 @@ impl M2Model {
 
         let num_sequences = self.animations.len() as u32;
         let num_global_sequences = self.global_sequences.len() as u32;
+        let sequence_starts: Vec<u32> = if source_version < 264 && target_version >= 264 {
+            source_animations
+                .iter()
+                .map(|animation| animation.start_timestamp)
+                .collect()
+        } else {
+            vec![0; num_sequences as usize]
+        };
         let mut next_synth_offset = 0x7000_0000u32;
         let mut alloc_synth = || {
             let value = next_synth_offset;
@@ -6742,6 +6775,7 @@ impl M2Model {
                     let converted = convert_track_layout(
                         source_version,
                         target_version,
+                        &sequence_starts,
                         num_sequences,
                         num_global_sequences,
                         global,
@@ -6793,6 +6827,7 @@ impl M2Model {
                 let converted = convert_track_layout(
                     source_version,
                     target_version,
+                    &sequence_starts,
                     num_sequences,
                     num_global_sequences,
                     global,
@@ -7212,6 +7247,7 @@ impl M2Model {
             let converted = convert_event_layout(
                 source_version,
                 target_version,
+                &sequence_starts,
                 num_sequences,
                 num_global_sequences,
                 global,

@@ -58,8 +58,14 @@ impl M2TrackResolver {
                 return Ok(Some(Vec::new()));
             }
 
-            // Read ranges as raw u32 values (pairs of start/end)
-            let range_data = read_array(reader, ranges, |r| Ok(r.read_u32_le()?))?;
+            // Each range is a (first, last) pair; M2Array.count counts ranges,
+            // not individual u32 values.
+            reader.seek(SeekFrom::Start(ranges.offset as u64))?;
+            let mut range_data = Vec::with_capacity(ranges.count as usize * 2);
+            for _ in 0..ranges.count {
+                range_data.push(reader.read_u32_le()?);
+                range_data.push(reader.read_u32_le()?);
+            }
 
             Ok(Some(range_data))
         } else {
@@ -362,5 +368,30 @@ mod tests {
                 z: 9.0
             }
         );
+    }
+
+    #[test]
+    fn test_resolve_ranges_reads_first_last_pairs() {
+        let mut data = vec![0u8; 64];
+        let range_offset = 16usize;
+        for (i, value) in [0u32, 2, 4, 6].into_iter().enumerate() {
+            data[range_offset + i * 4..range_offset + i * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        let track = M2TrackVec3 {
+            base: M2TrackBase {
+                interpolation_type: crate::chunks::animation::M2InterpolationType::Linear,
+                global_sequence: 0xFFFF,
+            },
+            ranges: Some(M2Array::new(2, range_offset as u32)),
+            timestamps: M2Array::new(0, 0),
+            values: M2Array::new(0, 0),
+        };
+
+        let mut cursor = Cursor::new(data);
+        let ranges = M2TrackResolver::resolve_ranges(&mut cursor, &track)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ranges, vec![0, 2, 4, 6]);
     }
 }

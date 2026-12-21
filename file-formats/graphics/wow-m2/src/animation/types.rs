@@ -77,7 +77,7 @@ impl Quat {
         let sin_theta = theta.sin();
         let sin_theta_0 = theta_0.sin();
 
-        let s0 = (theta_0 - theta).cos() - dot * sin_theta / sin_theta_0;
+        let s0 = theta.cos() - dot * sin_theta / sin_theta_0;
         let s1 = sin_theta / sin_theta_0;
 
         Self {
@@ -322,6 +322,21 @@ mod tests {
             + normalized.w.powi(2))
         .sqrt();
         assert!((len - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_quat_slerp_endpoints_stay_unit_length() {
+        let a = Quat::new(0.0, 0.0, 0.0, 1.0);
+        let angle = std::f32::consts::FRAC_PI_3;
+        let b = Quat::new(angle.sin(), 0.0, 0.0, angle.cos());
+        let start = a.slerp(&b, 0.0);
+        assert!((start.w - 1.0).abs() < 1e-4);
+        let end = a.slerp(&b, 1.0);
+        assert!((end.x - b.x).abs() < 1e-4 && (end.w - b.w).abs() < 1e-4);
+        let mid = a.slerp(&b, 0.5);
+        let len = (mid.x * mid.x + mid.y * mid.y + mid.z * mid.z + mid.w * mid.w).sqrt();
+        assert!((len - 1.0).abs() < 1e-4, "mid length {len}");
+        assert!((mid.x - (angle / 2.0).sin()).abs() < 1e-4);
     }
 
     #[test]

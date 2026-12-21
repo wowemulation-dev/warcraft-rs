@@ -40,6 +40,10 @@ pub struct AnimSequence {
     pub variation_next: i16,
     /// Index of aliased animation
     pub alias_next: u16,
+    /// Offset added to sequence-local playback time before sampling tracks.
+    /// Pre-WotLK tracks store timestamps on an absolute timeline, so this is
+    /// the sequence start timestamp; WotLK+ tracks start at zero.
+    pub timeline_offset: u32,
 }
 
 impl AnimSequence {
@@ -458,12 +462,28 @@ impl AnimationManager {
             return default;
         };
 
+        let track_offset = |idx: usize| -> f64 {
+            if track.uses_global_sequence() {
+                0.0
+            } else {
+                self.sequences
+                    .get(idx)
+                    .map(|sequence| sequence.timeline_offset as f64)
+                    .unwrap_or(0.0)
+            }
+        };
+        let current_time = self.current_animation.animation_time + track_offset(current_idx);
+        let next_time = self
+            .next_animation
+            .animation_index
+            .map(|idx| (idx, self.next_animation.animation_time + track_offset(idx)));
+
         interpolate_with_blend(
             track,
             current_idx,
-            self.current_animation.animation_time,
-            self.next_animation.animation_index,
-            self.next_animation.animation_time,
+            current_time,
+            next_time.map(|(idx, _)| idx),
+            next_time.map(|(_, time)| time).unwrap_or(0.0),
             self.blend_factor,
             &self.global_sequence_times,
             default,
@@ -784,6 +804,11 @@ impl AnimationManagerBuilder {
                     blend_time: seq.blend_time,
                     variation_next: seq.next_animation.unwrap_or(-1),
                     alias_next: seq.aliasing.unwrap_or(0),
+                    timeline_offset: if seq.end_timestamp.is_some() {
+                        seq.start_timestamp
+                    } else {
+                        0
+                    },
                 }
             })
             .collect();
@@ -1312,9 +1337,10 @@ impl AnimationManagerBuilder {
                     let start = ranges[range_idx] as usize;
                     let end = ranges[range_idx + 1] as usize;
 
-                    if start <= end && end <= timestamps_flat.len() && end <= values_flat.len() {
-                        timestamps.push(timestamps_flat[start..end].to_vec());
-                        values.push(values_flat[start..end].to_vec());
+                    // Ranges are inclusive [first, last] key indices.
+                    if start <= end && end < timestamps_flat.len() && end < values_flat.len() {
+                        timestamps.push(timestamps_flat[start..=end].to_vec());
+                        values.push(values_flat[start..=end].to_vec());
                     } else {
                         timestamps.push(Vec::new());
                         values.push(Vec::new());
@@ -1365,6 +1391,7 @@ mod tests {
             blend_time: 0,
             variation_next: -1,
             alias_next: 0,
+            timeline_offset: 0,
         }
     }
 
@@ -1468,6 +1495,45 @@ mod tests {
         manager.update(50.0);
         let trans = manager.get_bone_translation(0);
         assert!((trans.x - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_classic_absolute_timeline_offset() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![3333, 3433]],
+                values: vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::ZERO,
+        };
+        let mut sequence = create_test_sequence(0, 100);
+        sequence.timeline_offset = 3333;
+        let mut manager = AnimationManager::new(vec![], vec![sequence], vec![bone]);
+
+        manager.update(50.0);
+        let trans = manager.get_bone_translation(0);
+        assert!((trans.x - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_split_by_ranges_includes_last_key() {
+        let timestamps_flat = vec![100, 200, 300, 400];
+        let values_flat = vec![1u32, 2, 3, 4];
+        let (timestamps, values) = AnimationManagerBuilder::split_by_ranges(
+            timestamps_flat,
+            values_flat,
+            Some(&[1, 2]),
+            1,
+        );
+        assert_eq!(timestamps, vec![vec![200, 300]]);
+        assert_eq!(values, vec![vec![2, 3]]);
     }
 
     fn put_u32(data: &mut [u8], offset: usize, value: u32) {
