@@ -225,6 +225,19 @@ pub struct MampChunk {
     pub amplifier: u32,
 }
 
+impl MampChunk {
+    /// Terrain alpha/shadow map resolution selected by the amplifier.
+    ///
+    /// Cataclysm/MoP store the effective value in the low byte. The client
+    /// formula is `64 / 2^mamp_value`, so Cataclysm `_tex0` (0) uses 64x64
+    /// maps and `_tex1` (1) uses 32x32 maps.
+    #[must_use]
+    pub fn texture_size(&self) -> u32 {
+        let shift = (self.amplifier & 0xFF).min(6);
+        (64u32 >> shift).max(1)
+    }
+}
+
 /// MTXP - Texture height parameters (MoP+)
 ///
 /// Defines height blending parameters for each texture in the MTEX chunk.
@@ -511,6 +524,9 @@ mod tests {
         let mut cursor = Cursor::new(data);
         let mamp = MampChunk::read_le(&mut cursor).unwrap();
         assert_eq!(mamp.amplifier, 2);
+        assert_eq!(mamp.texture_size(), 16);
+        assert_eq!(MampChunk { amplifier: 0 }.texture_size(), 64);
+        assert_eq!(MampChunk { amplifier: 1 }.texture_size(), 32);
     }
 
     #[test]
