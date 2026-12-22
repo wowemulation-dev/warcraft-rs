@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional particle, light, and texture-animation chunks now degrade to an empty list (with a
   warning) instead of aborting the whole model parse. Classic (v256) models with malformed cosmetic
   chunks still load their geometry, skin, and textures (#57, closes #56)
+- Parse the complete legacy MD20 model inside the MD21 chunk using chunk-relative offsets instead
+  of returning a stub model
 
 ## [0.8.0] - 2026-11-30
 
