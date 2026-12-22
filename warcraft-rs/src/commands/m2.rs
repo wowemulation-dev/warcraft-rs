@@ -1652,8 +1652,10 @@ fn handle_anim_info(path: PathBuf, detailed: bool) -> Result<()> {
                 file_size,
                 animation_count,
                 structure_hints,
+                raw_data,
             } => {
                 println!("File Size: {} bytes", file_size);
+                println!("Raw Payload: {} bytes", raw_data.len());
                 println!("Animation Count (metadata): {}", animation_count);
                 println!("Structure Valid: {}", structure_hints.appears_valid);
                 println!("Estimated Blocks: {}", structure_hints.estimated_blocks);

@@ -38,6 +38,7 @@
 mod bone_transform;
 mod interpolation;
 mod manager;
+mod skinner;
 mod state;
 mod types;
 
@@ -46,6 +47,9 @@ pub use interpolation::{find_timestamp_index, interpolate_track, interpolate_wit
 pub use manager::{
     AnimSequence, AnimationManager, AnimationManagerBuilder, ResolvedBone, ResolvedColorAnimation,
     ResolvedLight, ResolvedRibbon, ResolvedTextureAnimation, ResolvedTransparencyAnimation,
+};
+pub use skinner::{
+    AnimationSkinner, BillboardInfluence, BillboardMode, SkinnedBillboardVertex, SkinnedVertex,
 };
 pub use state::{AnimationState, LcgRng};
 pub use types::{Fixedi16, Lerp, Quat, ResolvedTrack, Vec3};

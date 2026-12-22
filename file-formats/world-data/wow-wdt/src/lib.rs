@@ -83,7 +83,24 @@ pub struct WdtFile {
     pub unknown_chunks: Vec<UnknownChunk>,
 }
 
+/// Resolved global WMO placement for a WMO-only map.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalWmo<'a> {
+    /// Global WMO archive path.
+    pub name: &'a str,
+    /// Global MODF placement.
+    pub placement: &'a chunks::ModfEntry,
+}
+
 impl WdtFile {
+    /// Resolve the global WMO and placement for a WMO-only map.
+    #[must_use]
+    pub fn global_wmo(&self) -> Option<GlobalWmo<'_>> {
+        let name = self.mwmo.as_ref()?.filenames.first()?.as_str();
+        let placement = self.modf.as_ref()?.entries.first()?;
+        Some(GlobalWmo { name, placement })
+    }
+
     /// Create a new empty WDT file
     pub fn new(version: WowVersion) -> Self {
         Self {

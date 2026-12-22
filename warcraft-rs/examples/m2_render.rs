@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 
 use common::textured::{
     MeshBatch, MeshLayer, MeshParticle, MeshRibbon, MeshVertex, TexturedMesh, load_texture,
-    render_textured_two_views, texture_source,
+    render_textured_model_views, texture_source,
 };
-use wow_m2::effects::{BlendOp, resolve_batch, sample_particles, sample_ribbons};
-use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2};
+use wow_m2::effects::{BlendOp, resolve_batch, sample_particles_animated, sample_ribbons};
+use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2, skin_path_for_model};
 
 struct Options {
     out_dir: PathBuf,
@@ -89,18 +89,19 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
 
 fn find_skin(path: &Path) -> Option<PathBuf> {
     let directory = path.parent()?;
+    let file_name = path.file_name()?.to_string_lossy();
+    let preferred = Path::new(&skin_path_for_model(&file_name, 0)?)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
     let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
     let mut fallback = None;
     for entry in fs::read_dir(directory).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if !name.starts_with(&stem) || !name.ends_with(".skin") {
-            continue;
-        }
-        let suffix = &name[stem.len()..];
-        if suffix.starts_with("00") {
+        if name == preferred {
             return Some(entry.path());
         }
-        if fallback.is_none() {
+        if name.starts_with(&stem) && name.ends_with(".skin") && fallback.is_none() {
             fallback = Some(entry.path());
         }
     }
@@ -153,7 +154,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .collect(),
             ..TexturedMesh::default()
         };
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         for batch in skin.batches() {
             let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
                 continue;
@@ -164,6 +165,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 continue;
             }
             let resolved = resolve_batch(model, batch, animation.as_ref());
+            if !resolved.is_visible() {
+                continue;
+            }
             let Some(blend) = BlendOp::from_m2(resolved.blend_mode) else {
                 continue;
             };
@@ -212,7 +216,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let seed = path.to_string_lossy().bytes().fold(17u64, |acc, byte| {
             acc.wrapping_mul(33).wrapping_add(u64::from(byte))
         });
-        for particle in sample_particles(model, seed, time_ms, 128) {
+        for particle in sample_particles_animated(model, animation.as_ref(), seed, time_ms, 128) {
             let Some(blend) = BlendOp::from_m2(particle.blend_mode) else {
                 continue;
             };
@@ -226,6 +230,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             mesh.particles.push(MeshParticle {
                 position: particle.position,
                 size: particle.size,
+                size_y: particle.size_y,
+                rotation: particle.rotation,
+                uv_min: particle.uv_min,
+                uv_max: particle.uv_max,
                 color: particle.color,
                 alpha: particle.alpha,
                 texture,
@@ -254,6 +262,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start: ribbon.start,
                 end: ribbon.end,
                 half_width: ribbon.half_width,
+                height_above: ribbon.height_above,
+                height_below: ribbon.height_below,
                 uv_start: ribbon.uv_start,
                 uv_end: ribbon.uv_end,
                 color: ribbon.color,
@@ -270,7 +280,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             continue;
         }
-        let image = render_textured_two_views(&mesh, options.width, options.height);
+        let image = render_textured_model_views(&mesh, options.width, options.height);
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())

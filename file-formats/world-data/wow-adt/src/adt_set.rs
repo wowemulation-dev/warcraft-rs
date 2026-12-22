@@ -726,6 +726,7 @@ mod tests {
             textures: vec!["texture1.blp".to_string()],
             texture_amplifier: None,
             texture_params: None,
+            texture_flags: None,
             mcnk_textures: vec![],
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),

@@ -314,16 +314,15 @@ impl M2Model {
             let (name, is_looping) = self.get_animation_info(i as u16, &animation);
 
             // Handle version differences in animation format
-            let duration_ms = if self.header.version <= 256 {
-                // Vanilla (version 256) uses start/end timestamps
+            let duration_ms = if self.header.version < 264 {
+                // Pre-WotLK uses absolute start/end timestamps.
                 if let Some(end_timestamp) = animation.end_timestamp {
                     end_timestamp.saturating_sub(animation.start_timestamp)
                 } else {
-                    // Fallback if no end timestamp
                     animation.start_timestamp
                 }
             } else {
-                // BC+ (version 260+) uses duration in start_timestamp field
+                // Wrath+ stores the duration in the first timestamp field.
                 animation.start_timestamp
             };
 

@@ -10,6 +10,17 @@ pub const BLP_MAX_WIDTH: u32 = 65535;
 /// of mipmaping storage.
 pub const BLP_MAX_HEIGHT: u32 = 65535;
 
+/// Return the cube-map face size when `width` and `height` describe a
+/// horizontal six-face cube map strip.
+#[must_use]
+pub fn cube_face_size(width: u32, height: u32) -> Option<u32> {
+    if height > 0 && width == height.saturating_mul(6) {
+        Some(height)
+    } else {
+        None
+    }
+}
+
 /// Parsed information from BLP file. The structure of the type
 /// strictly follows how the file is stored on the disk for
 /// easy encoding/decoding and further transformations.
@@ -79,6 +90,21 @@ impl BlpImage {
     /// Get the alpha bit depth for this BLP image
     pub fn alpha_bit_depth(&self) -> u8 {
         self.header.alpha_bits() as u8
+    }
+
+    /// Size of one face when this BLP stores a cube map.
+    ///
+    /// Cube maps are stored as a horizontal strip of six equal square faces,
+    /// so the image width is six times its height.
+    #[must_use]
+    pub fn cube_face_size(&self) -> Option<u32> {
+        cube_face_size(self.header.width, self.header.height)
+    }
+
+    /// Whether this BLP stores a six-face cube map strip.
+    #[must_use]
+    pub fn is_cube_map(&self) -> bool {
+        self.cube_face_size().is_some()
     }
 
     /// Find the best mipmap level for a target resolution.
@@ -317,5 +343,19 @@ impl BlpContent {
             BlpContent::Dxt5(v) => Some(v),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_horizontal_cube_map_strips() {
+        assert_eq!(cube_face_size(768, 128), Some(128));
+        assert_eq!(cube_face_size(384, 64), Some(64));
+        assert_eq!(cube_face_size(128, 128), None);
+        assert_eq!(cube_face_size(0, 0), None);
+        assert_eq!(cube_face_size(127, 128), None);
     }
 }

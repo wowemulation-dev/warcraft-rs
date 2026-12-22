@@ -933,7 +933,7 @@ fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u
                 let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
                 let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
                 let q = M2CompQuat::from_float_quaternion(x, y, z, w);
-                out.extend_from_slice(&q.x.wrapping_neg().to_le_bytes());
+                out.extend_from_slice(&q.x.to_le_bytes());
                 out.extend_from_slice(&q.y.to_le_bytes());
                 out.extend_from_slice(&q.z.to_le_bytes());
                 out.extend_from_slice(&q.w.to_le_bytes());
@@ -944,15 +944,11 @@ fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u
             let mut out = Vec::with_capacity((bytes.len() / 8) * 16);
             let (chunks, _) = bytes.as_chunks::<8>();
             for chunk in chunks {
-                let raw_x = i16::from_le_bytes(chunk[0..2].try_into().unwrap());
-                let y = i16::from_le_bytes(chunk[2..4].try_into().unwrap());
-                let z = i16::from_le_bytes(chunk[4..6].try_into().unwrap());
-                let w = i16::from_le_bytes(chunk[6..8].try_into().unwrap());
                 let q = M2CompQuat {
-                    x: raw_x.wrapping_neg(),
-                    y,
-                    z,
-                    w,
+                    x: i16::from_le_bytes(chunk[0..2].try_into().unwrap()),
+                    y: i16::from_le_bytes(chunk[2..4].try_into().unwrap()),
+                    z: i16::from_le_bytes(chunk[4..6].try_into().unwrap()),
+                    w: i16::from_le_bytes(chunk[6..8].try_into().unwrap()),
                 };
                 let (fx, fy, fz, fw) = q.to_float_quaternion();
                 out.extend_from_slice(&fx.to_le_bytes());
@@ -1017,6 +1013,7 @@ fn encode_nested_arrays(arrays: &[Vec<u8>], element_size: usize) -> Vec<u8> {
 fn convert_track_layout(
     source_version: u32,
     target_version: u32,
+    sequence_starts: &[u32],
     num_sequences: u32,
     num_global_sequences: u32,
     global_sequence: i16,
@@ -1105,11 +1102,11 @@ fn convert_track_layout(
                 let end =
                     u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
                         as usize;
-                if start < end && end <= ts_count && end <= val_count && start <= val_count {
-                    seq_timestamps.push(source_timestamps[start * 4..end * 4].to_vec());
-                    seq_values.push(
-                        source_values[start * source_value_size..end * source_value_size].to_vec(),
-                    );
+                // Ranges are inclusive [first, last] key indices.
+                if start <= end && end < ts_count && end < val_count {
+                    seq_timestamps.push(source_timestamps[start * 4..(end + 1) * 4].to_vec());
+                    let value_end = (end + 1) * source_value_size;
+                    seq_values.push(source_values[start * source_value_size..value_end].to_vec());
                 } else {
                     seq_timestamps.push(Vec::new());
                     seq_values.push(Vec::new());
@@ -1124,6 +1121,16 @@ fn convert_track_layout(
     for values in &mut seq_values {
         if quat_transform != QuaternionTransform::None {
             *values = transform_track_values(values, quat_transform);
+        }
+    }
+
+    if source_version < 264 && target_version >= 264 && !is_global {
+        for (i, timestamps) in seq_timestamps.iter_mut().enumerate() {
+            let offset = sequence_starts.get(i).copied().unwrap_or(0);
+            for timestamp in timestamps.as_chunks_mut::<4>().0 {
+                let value = u32::from_le_bytes(*timestamp);
+                *timestamp = value.saturating_sub(offset).to_le_bytes();
+            }
         }
     }
 
@@ -1163,12 +1170,13 @@ fn convert_track_layout(
             .unwrap_or(ts_count);
         if ts_count > 0 && ts_count == val_count {
             let start = (flat_timestamps.len() / 4) as u32;
-            let end = start + ts_count as u32;
+            let end = start + ts_count as u32 - 1;
             flat_timestamps.extend_from_slice(ts);
             flat_values.extend_from_slice(vals);
             range_pairs.push((start, end));
         } else {
-            range_pairs.push((0, 0));
+            // An inverted range (start > end) denotes an empty sequence.
+            range_pairs.push((1, 0));
         }
     }
 
@@ -1287,6 +1295,7 @@ struct ConvertedEventLayout {
 fn convert_event_layout(
     source_version: u32,
     target_version: u32,
+    sequence_starts: &[u32],
     num_sequences: u32,
     num_global_sequences: u32,
     global_sequence: i16,
@@ -1326,13 +1335,23 @@ fn convert_event_layout(
                 let end =
                     u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
                         as usize;
-                if start < end && end <= ts_count {
-                    seqs.push(source_timestamps[start * 4..end * 4].to_vec());
+                if start <= end && end < ts_count {
+                    seqs.push(source_timestamps[start * 4..(end + 1) * 4].to_vec());
                 } else {
                     seqs.push(Vec::new());
                 }
             } else {
                 seqs.push(Vec::new());
+            }
+        }
+    }
+
+    if source_version < 264 && target_version >= 264 && !is_global {
+        for (i, timestamps) in seqs.iter_mut().enumerate() {
+            let offset = sequence_starts.get(i).copied().unwrap_or(0);
+            for timestamp in timestamps.as_chunks_mut::<4>().0 {
+                let value = u32::from_le_bytes(*timestamp);
+                *timestamp = value.saturating_sub(offset).to_le_bytes();
             }
         }
     }
@@ -1360,9 +1379,10 @@ fn convert_event_layout(
         if count > 0 {
             let start = (flat.len() / 4) as u32;
             flat.extend_from_slice(seq);
-            range_pairs.push((start, start + count as u32));
+            range_pairs.push((start, start + count as u32 - 1));
         } else {
-            range_pairs.push((0, 0));
+            // An inverted range (start > end) denotes an empty sequence.
+            range_pairs.push((1, 0));
         }
     }
     if !is_global {
@@ -3477,16 +3497,11 @@ impl M2Model {
 
             match &header.magic {
                 b"MD21" => {
-                    // We need to take the reader to avoid borrowing issues
-                    // First, get the current position for the chunk reader
-                    let current_pos = reader.stream_position()?;
-
-                    // Skip the chunk for now and store the position for later parsing
-                    reader.seek(SeekFrom::Current(header.size as i64))?;
-
-                    // For now, store the header and position info for later processing
-                    // This is a simplified approach to avoid complex borrowing
-                    md21_chunk = Some(Self::parse_md21_simple(current_pos, &header)?);
+                    // MD21 contains a complete legacy MD20-style model whose
+                    // offsets are relative to the start of this chunk's data.
+                    let mut data = vec![0u8; header.size as usize];
+                    reader.read_exact(&mut data)?;
+                    md21_chunk = Some(Self::parse(&mut std::io::Cursor::new(&data))?);
                 }
                 b"SFID" => {
                     // Parse SFID (Skin File IDs) chunk
@@ -3950,313 +3965,6 @@ impl M2Model {
         model.raw_data.unknown_chunks = unknown_chunks;
 
         Ok(model)
-    }
-
-    /// Parse the MD21 chunk containing legacy M2 data (simplified version)
-    fn parse_md21_simple(_chunk_pos: u64, _header: &ChunkHeader) -> Result<Self> {
-        // Simplified implementation for P0-003 basic functionality
-        // This creates a minimal model structure without full parsing
-        Ok(Self {
-            header: M2Header::new(M2Version::Legion),
-            name: None,
-            global_sequences: Vec::new(),
-            animations: Vec::new(),
-            animation_lookup: Vec::new(),
-            bones: Vec::new(),
-            key_bone_lookup: Vec::new(),
-            vertices: Vec::new(),
-            textures: Vec::new(),
-            materials: Vec::new(),
-            particle_emitters: Vec::new(),
-            ribbon_emitters: Vec::new(),
-            texture_animations: Vec::new(),
-            color_animations: Vec::new(),
-            transparency_animations: Vec::new(),
-            events: Vec::new(),
-            attachments: Vec::new(),
-            cameras: Vec::new(),
-            lights: Vec::new(),
-            raw_data: M2RawData::default(),
-            skin_file_ids: None,
-            animation_file_ids: None,
-            texture_file_ids: None,
-            physics_file_id: None,
-            skeleton_file_id: None,
-            bone_file_ids: None,
-            lod_data: None,
-            extended_particle_data: None,
-            parent_animation_blacklist: None,
-            parent_animation_data: None,
-            waterfall_effect: None,
-            edge_fade_data: None,
-            model_alpha_data: None,
-            lighting_details: None,
-            recursive_particle_ids: None,
-            geometry_particle_ids: None,
-            texture_animation_chunk: None,
-            particle_geoset_data: None,
-            dboc_chunk: None,
-            afra_chunk: None,
-            dpiv_chunk: None,
-            parent_sequence_bounds: None,
-            parent_event_data: None,
-            collision_mesh_data: None,
-            physics_file_data: None,
-        })
-    }
-
-    /// Parse the MD21 chunk containing legacy M2 data (full implementation - TODO)
-    fn _parse_md21_chunk<R: Read + Seek>(mut reader: ChunkReader<R>) -> Result<Self> {
-        // The MD21 chunk contains the legacy M2 structure with chunk-relative offsets
-        // We need to parse it similar to the legacy format but handle offset resolution differently
-
-        // Parse the header from within the chunk (this doesn't include the "MD21" magic)
-        // The MD21 chunk contains the full legacy M2 structure starting with "MD20" magic
-        let chunk_inner = reader.inner();
-
-        // Read magic and version (should be MD20 within the chunk)
-        let mut magic = [0u8; 4];
-        chunk_inner.read_exact(&mut magic)?;
-
-        if magic != M2_MAGIC_LEGACY {
-            return Err(M2Error::InvalidMagic {
-                expected: String::from_utf8_lossy(&M2_MAGIC_LEGACY).to_string(),
-                actual: String::from_utf8_lossy(&magic).to_string(),
-            });
-        }
-
-        // Read version
-        let version = chunk_inner.read_u32_le()?;
-
-        // Check if version is supported
-        if M2Version::from_header_version(version).is_none() {
-            return Err(M2Error::UnsupportedVersion(version.to_string()));
-        }
-
-        // Parse the rest of the header using the existing logic
-        // But we need to construct it manually since we already read magic and version
-        let name = M2Array::parse(chunk_inner)?;
-        let flags = M2ModelFlags::from_bits_retain(chunk_inner.read_u32_le()?);
-
-        let global_sequences = M2Array::parse(chunk_inner)?;
-        let animations = M2Array::parse(chunk_inner)?;
-        let animation_lookup = M2Array::parse(chunk_inner)?;
-
-        // Vanilla/TBC versions have playable animation lookup
-        let playable_animation_lookup = if version <= 263 {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let bones = M2Array::parse(chunk_inner)?;
-        let key_bone_lookup = M2Array::parse(chunk_inner)?;
-
-        let vertices = M2Array::parse(chunk_inner)?;
-
-        // Views field changes between versions
-        let (views, num_skin_profiles) = if version <= 263 {
-            // BC and earlier: views is M2Array
-            (M2Array::parse(chunk_inner)?, None)
-        } else {
-            // WotLK+: views becomes a count (num_skin_profiles)
-            let count = chunk_inner.read_u32_le()?;
-            (M2Array::new(0, 0), Some(count))
-        };
-
-        let color_animations = M2Array::parse(chunk_inner)?;
-
-        let textures = M2Array::parse(chunk_inner)?;
-        let transparency_lookup = M2Array::parse(chunk_inner)?;
-
-        // Texture flipbooks only exist in BC and earlier
-        let texture_flipbooks = if version <= 263 {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let texture_animations = M2Array::parse(chunk_inner)?;
-
-        let color_replacements = M2Array::parse(chunk_inner)?;
-        let render_flags = M2Array::parse(chunk_inner)?;
-        let bone_lookup_table = M2Array::parse(chunk_inner)?;
-        let texture_lookup_table = M2Array::parse(chunk_inner)?;
-        let texture_units = M2Array::parse(chunk_inner)?;
-        let transparency_lookup_table = M2Array::parse(chunk_inner)?;
-        let mut texture_animation_lookup = M2Array::parse(chunk_inner)?;
-
-        // Workaround for corrupted texture_animation_lookup fields
-        if texture_animation_lookup.count > 1_000_000 {
-            texture_animation_lookup = M2Array::new(0, 0);
-        }
-
-        // Read bounding box data
-        let mut bounding_box_min = [0.0; 3];
-        let mut bounding_box_max = [0.0; 3];
-
-        for item in &mut bounding_box_min {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        for item in &mut bounding_box_max {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        let bounding_sphere_radius = chunk_inner.read_f32_le()?;
-
-        // Read collision box
-        let mut collision_box_min = [0.0; 3];
-        let mut collision_box_max = [0.0; 3];
-
-        for item in &mut collision_box_min {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        for item in &mut collision_box_max {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        let collision_sphere_radius = chunk_inner.read_f32_le()?;
-
-        let bounding_triangles = M2Array::parse(chunk_inner)?;
-        let bounding_vertices = M2Array::parse(chunk_inner)?;
-        let bounding_normals = M2Array::parse(chunk_inner)?;
-
-        let attachments = M2Array::parse(chunk_inner)?;
-        let attachment_lookup_table = M2Array::parse(chunk_inner)?;
-        let events = M2Array::parse(chunk_inner)?;
-        let lights = M2Array::parse(chunk_inner)?;
-        let cameras = M2Array::parse(chunk_inner)?;
-        let camera_lookup_table = M2Array::parse(chunk_inner)?;
-
-        let ribbon_emitters = M2Array::parse(chunk_inner)?;
-        let particle_emitters = M2Array::parse(chunk_inner)?;
-
-        // Version-specific fields
-        let m2_version = M2Version::from_header_version(version).unwrap();
-
-        let blend_map_overrides = if version >= 260 && (flags.bits() & 0x8000000 != 0) {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let texture_combiner_combos = if flags.contains(M2ModelFlags::USE_TEXTURE_COMBINERS) {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let texture_transforms = if m2_version >= M2Version::Legion {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        // Create the header structure
-        let header = M2Header {
-            magic: M2_MAGIC_LEGACY,
-            version,
-            name,
-            flags,
-            global_sequences,
-            animations,
-            animation_lookup,
-            playable_animation_lookup,
-            bones,
-            key_bone_lookup,
-            vertices,
-            views,
-            num_skin_profiles,
-            color_animations,
-            textures,
-            transparency_lookup,
-            texture_flipbooks,
-            texture_animations,
-            color_replacements,
-            render_flags,
-            bone_lookup_table,
-            texture_lookup_table,
-            texture_units,
-            transparency_lookup_table,
-            texture_animation_lookup,
-            bounding_box_min,
-            bounding_box_max,
-            bounding_sphere_radius,
-            collision_box_min,
-            collision_box_max,
-            collision_sphere_radius,
-            bounding_triangles,
-            bounding_vertices,
-            bounding_normals,
-            attachments,
-            attachment_lookup_table,
-            events,
-            lights,
-            cameras,
-            camera_lookup_table,
-            ribbon_emitters,
-            particle_emitters,
-            blend_map_overrides,
-            texture_combiner_combos,
-            texture_transforms,
-        };
-
-        // Now parse the actual data arrays using chunk-relative offsets
-        // This is simplified for the basic implementation - we'll reuse the legacy parsing logic
-        // but with the understanding that all offsets are now chunk-relative
-
-        // For now, we'll create a basic model structure and defer full array parsing
-        // to maintain compatibility while implementing the chunked infrastructure
-
-        Ok(Self {
-            header,
-            name: None,                     // TODO: Parse name from chunk-relative offset
-            global_sequences: Vec::new(),   // TODO: Parse from chunk
-            animations: Vec::new(),         // TODO: Parse from chunk
-            animation_lookup: Vec::new(),   // TODO: Parse from chunk
-            bones: Vec::new(),              // TODO: Parse from chunk
-            key_bone_lookup: Vec::new(),    // TODO: Parse from chunk
-            vertices: Vec::new(),           // TODO: Parse from chunk
-            textures: Vec::new(),           // TODO: Parse from chunk
-            materials: Vec::new(),          // TODO: Parse from chunk
-            particle_emitters: Vec::new(),  // TODO: Parse from chunk
-            ribbon_emitters: Vec::new(),    // TODO: Parse from chunk
-            texture_animations: Vec::new(), // TODO: Parse from chunk
-            color_animations: Vec::new(),   // TODO: Parse from chunk
-            transparency_animations: Vec::new(), // TODO: Parse from chunk
-            events: Vec::new(),             // TODO: Parse from chunk
-            attachments: Vec::new(),
-            cameras: Vec::new(),
-            lights: Vec::new(), // TODO: Parse from chunk
-            raw_data: M2RawData::default(),
-            skin_file_ids: None,              // Will be populated from SFID chunk
-            animation_file_ids: None,         // Will be populated from AFID chunk
-            texture_file_ids: None,           // Will be populated from TXID chunk
-            physics_file_id: None,            // Will be populated from PFID chunk
-            skeleton_file_id: None,           // Will be populated from SKID chunk
-            bone_file_ids: None,              // Will be populated from BFID chunk
-            lod_data: None,                   // Will be populated from LDV1 chunk
-            extended_particle_data: None,     // Will be populated from EXPT/EXP2 chunks
-            parent_animation_blacklist: None, // Will be populated from PABC chunk
-            parent_animation_data: None,      // Will be populated from PADC chunk
-            waterfall_effect: None,           // Will be populated from WFV1/2/3 chunks
-            edge_fade_data: None,             // Will be populated from EDGF chunk
-            model_alpha_data: None,           // Will be populated from NERF chunk
-            lighting_details: None,           // Will be populated from DETL chunk
-            recursive_particle_ids: None,     // Will be populated from RPID chunk
-            geometry_particle_ids: None,      // Will be populated from GPID chunk
-            texture_animation_chunk: None,    // Will be populated from TXAC chunk
-            particle_geoset_data: None,       // Will be populated from PGD1 chunk
-            dboc_chunk: None,                 // Will be populated from DBOC chunk
-            afra_chunk: None,                 // Will be populated from AFRA chunk
-            dpiv_chunk: None,                 // Will be populated from DPIV chunk
-            parent_sequence_bounds: None,     // Will be populated from PSBC chunk
-            parent_event_data: None,          // Will be populated from PEDC chunk
-            collision_mesh_data: None,        // Will be populated from PCOL chunk
-            physics_file_data: None,          // Will be populated from PFDC chunk
-        })
     }
 
     /// Parse an M2 model from a reader
@@ -6567,7 +6275,7 @@ impl M2Model {
         new_model.lights = lights;
 
         new_model.convert_embedded_skin_submeshes(source_num, target_num)?;
-        new_model.convert_raw_animation_data(source_num, target_num)?;
+        new_model.convert_raw_animation_data(&self.animations, source_num, target_num)?;
 
         // Chunked format fields are preserved for compatibility
         // They will be None for legacy format conversions
@@ -6685,6 +6393,7 @@ impl M2Model {
     /// nested WotLK+ track layouts, and convert Vanilla float quaternions.
     fn convert_raw_animation_data(
         &mut self,
+        source_animations: &[M2Animation],
         source_version: u32,
         target_version: u32,
     ) -> Result<()> {
@@ -6726,6 +6435,14 @@ impl M2Model {
 
         let num_sequences = self.animations.len() as u32;
         let num_global_sequences = self.global_sequences.len() as u32;
+        let sequence_starts: Vec<u32> = if source_version < 264 && target_version >= 264 {
+            source_animations
+                .iter()
+                .map(|animation| animation.start_timestamp)
+                .collect()
+        } else {
+            vec![0; num_sequences as usize]
+        };
         let mut next_synth_offset = 0x7000_0000u32;
         let mut alloc_synth = || {
             let value = next_synth_offset;
@@ -6742,6 +6459,7 @@ impl M2Model {
                     let converted = convert_track_layout(
                         source_version,
                         target_version,
+                        &sequence_starts,
                         num_sequences,
                         num_global_sequences,
                         global,
@@ -6793,6 +6511,7 @@ impl M2Model {
                 let converted = convert_track_layout(
                     source_version,
                     target_version,
+                    &sequence_starts,
                     num_sequences,
                     num_global_sequences,
                     global,
@@ -7212,6 +6931,7 @@ impl M2Model {
             let converted = convert_event_layout(
                 source_version,
                 target_version,
+                &sequence_starts,
                 num_sequences,
                 num_global_sequences,
                 global,
@@ -7798,17 +7518,25 @@ mod tests {
     use crate::header::{M2_MAGIC_CHUNKED, M2_MAGIC_LEGACY};
     use std::io::Cursor;
 
+    fn minimal_md20_payload(version: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&M2_MAGIC_LEGACY);
+        payload.extend_from_slice(&version.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 400]);
+        payload
+    }
+
+    fn chunked_file(payload: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&M2_MAGIC_CHUNKED);
+        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(payload);
+        data
+    }
+
     #[test]
     fn test_m2_format_detection_legacy() {
-        // Create minimal MD20 format data
-        let mut data = Vec::new();
-        data.extend_from_slice(&M2_MAGIC_LEGACY); // MD20 magic
-        data.extend_from_slice(&256u32.to_le_bytes()); // Version
-        // Add minimal header data to prevent parse errors
-        for _ in 0..100 {
-            data.extend_from_slice(&0u32.to_le_bytes());
-        }
-
+        let data = minimal_md20_payload(256);
         let mut cursor = Cursor::new(data);
         let result = parse_m2(&mut cursor);
 
@@ -7820,48 +7548,41 @@ mod tests {
 
     #[test]
     fn test_m2_format_detection_chunked() {
-        // Create minimal MD21 format data with MD21 chunk
-        let mut data = Vec::new();
-        data.extend_from_slice(&M2_MAGIC_CHUNKED); // MD21 magic
-        data.extend_from_slice(&8u32.to_le_bytes()); // Chunk size
-
-        // MD21 chunk containing MD20 data
-        data.extend_from_slice(b"MD21"); // Chunk magic
-        data.extend_from_slice(&400u32.to_le_bytes()); // Large chunk size for MD20 data
-
-        // MD20 data within the chunk
-        data.extend_from_slice(&M2_MAGIC_LEGACY); // MD20 magic
-        data.extend_from_slice(&276u32.to_le_bytes()); // Legion version
-        // Add minimal header data
-        for _ in 0..100 {
-            data.extend_from_slice(&0u32.to_le_bytes());
-        }
-
+        let payload = minimal_md20_payload(276);
+        let data = chunked_file(&payload);
         let mut cursor = Cursor::new(data);
-        let result = parse_m2(&mut cursor);
+        let format = parse_m2(&mut cursor).expect("parse chunked M2");
+        assert!(format.is_chunked());
+        assert!(!format.is_legacy());
+        assert_eq!(format.model().header.version, 276);
+        assert_eq!(format.model().header.magic, M2_MAGIC_LEGACY);
+    }
 
-        // This will currently fail because our chunked parser is incomplete
-        // but we can test the format detection part
-        match result {
-            Ok(format) => {
-                assert!(format.is_chunked());
-                assert!(!format.is_legacy());
-            }
-            Err(M2Error::ParseError(msg)) => {
-                // Expected for incomplete implementation
-                assert!(
-                    msg.contains("TODO") || msg.contains("not yet") || msg.contains("incomplete")
-                );
-            }
-            Err(other) => panic!("Unexpected error: {:?}", other),
-        }
+    #[test]
+    fn test_m2_chunked_parses_md20_payload_with_chunk_relative_offsets() {
+        let original = M2Model {
+            header: M2Header::new(M2Version::Cataclysm),
+            name: Some("chunked_test.m2".to_string()),
+            ..Default::default()
+        };
+        let mut payload_cursor = Cursor::new(Vec::new());
+        original.write(&mut payload_cursor).unwrap();
+        let payload = payload_cursor.into_inner();
+        assert!(payload.len() > 8);
+        assert_eq!(&payload[..4], &M2_MAGIC_LEGACY);
+
+        let data = chunked_file(&payload);
+        let format = parse_m2(&mut Cursor::new(data)).expect("parse chunked model");
+        assert!(format.is_chunked());
+        let parsed = format.model();
+        assert_eq!(parsed.name.as_deref(), Some("chunked_test.m2"));
+        assert_eq!(parsed.header.version, 272);
     }
 
     #[test]
     fn test_m2_chunked_unknown_chunk_preserved() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&M2_MAGIC_CHUNKED);
-        data.extend_from_slice(&0u32.to_le_bytes());
+        let payload = minimal_md20_payload(256);
+        let mut data = chunked_file(&payload);
         data.extend_from_slice(b"UNKN");
         data.extend_from_slice(&4u32.to_le_bytes());
         data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
@@ -8240,37 +7961,34 @@ mod tests {
             lod_data: None,
             extended_particle_data: Some(ExtendedParticleData {
                 version: 1,
-                enhanced_emitters: Vec::new(),
-                particle_systems: Vec::new(),
+                particles: Vec::new(),
             }),
             parent_animation_blacklist: Some(ParentAnimationBlacklist {
                 blacklisted_sequences: vec![1, 5, 10],
             }),
             parent_animation_data: Some(ParentAnimationData {
                 texture_weights: Vec::new(),
-                blending_modes: Vec::new(),
+                trailing_data: Vec::new(),
             }),
             waterfall_effect: Some(WaterfallEffect {
                 version: 1,
-                parameters: WaterfallParameters {
-                    flow_velocity: 1.0,
-                    turbulence: 0.5,
-                    foam_intensity: 0.75,
-                    additional_params: Vec::new(),
-                },
+                raw_data: vec![0x00, 0x00, 0x80, 0x3F],
             }),
             edge_fade_data: Some(EdgeFadeData {
-                fade_distances: vec![10.0, 20.0],
-                fade_factors: vec![0.5, 0.8],
+                entries: vec![EdgeFadeEntry {
+                    values: [10.0, 20.0, 0.5],
+                    tail: [0u8; 12],
+                }],
             }),
-            model_alpha_data: Some(ModelAlphaData {
-                alpha_test_threshold: 0.5,
-                blend_mode: AlphaBlendMode::Normal,
-            }),
+            model_alpha_data: Some(ModelAlphaData { coefs: [0.5, 0.2] }),
             lighting_details: Some(LightingDetails {
-                ambient_factor: 0.2,
-                diffuse_factor: 0.8,
-                specular_factor: 0.3,
+                records: vec![DetlRecord {
+                    flags: 1,
+                    scale_half: 0x3C00,
+                    diffuse_color_multiplier_half: 0x3800,
+                    unknown0: 0,
+                    unknown1: 0,
+                }],
             }),
             recursive_particle_ids: Some(RecursiveParticleIds {
                 model_ids: vec![123456, 789012],
@@ -8320,23 +8038,19 @@ mod tests {
         // Test waterfall effect version
         let waterfall = model.get_waterfall_effect().unwrap();
         assert_eq!(waterfall.version, 1);
-        assert_eq!(waterfall.parameters.flow_velocity, 1.0);
+        assert_eq!(waterfall.raw_data, vec![0x00, 0x00, 0x80, 0x3F]);
 
         // Test edge fade data
         let edge_fade = model.get_edge_fade_data().unwrap();
-        assert_eq!(edge_fade.fade_distances, vec![10.0, 20.0]);
-        assert_eq!(edge_fade.fade_factors, vec![0.5, 0.8]);
+        assert_eq!(edge_fade.entries[0].values, [10.0, 20.0, 0.5]);
 
         // Test model alpha data
         let alpha_data = model.get_model_alpha_data().unwrap();
-        assert_eq!(alpha_data.alpha_test_threshold, 0.5);
-        assert_eq!(alpha_data.blend_mode, AlphaBlendMode::Normal);
+        assert_eq!(alpha_data.coefs, [0.5, 0.2]);
 
         // Test lighting details
         let lighting = model.get_lighting_details().unwrap();
-        assert_eq!(lighting.ambient_factor, 0.2);
-        assert_eq!(lighting.diffuse_factor, 0.8);
-        assert_eq!(lighting.specular_factor, 0.3);
+        assert_eq!(lighting.records[0].flags, 1);
 
         // Test particle model loading (will fail since we don't have real resolver)
         let resolver = ListfileResolver::new();

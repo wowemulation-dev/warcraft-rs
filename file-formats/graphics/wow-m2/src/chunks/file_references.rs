@@ -3,10 +3,13 @@
 //! These chunks contain FileDataID references to external files that are
 //! loaded separately from the main M2 model.
 
-use std::io::{Read, Seek};
+use std::io::{Cursor, Read, Seek};
 
+use crate::chunks::animation::M2Animation;
+use crate::chunks::attachment::M2Attachment;
+use crate::chunks::bone::M2Bone;
 use crate::chunks::infrastructure::ChunkReader;
-use crate::error::Result;
+use crate::error::{M2Error, Result};
 use crate::io_ext::ReadExt;
 
 /// SFID chunk - Skin File References
@@ -141,92 +144,66 @@ pub struct LodData {
     pub unknown_4: u32,
 }
 
-/// Basic physics data structure for .phys files
-#[derive(Debug, Clone)]
-pub struct PhysicsData {
-    /// Collision mesh data (if present)
-    pub collision_mesh: Option<CollisionMesh>,
-    /// Physics material properties
-    pub material_properties: Vec<PhysicsMaterial>,
+/// Entry from a `.skel` file's `AFID` chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkeletonAnimFileId {
+    /// Animation ID
+    pub animation_id: u16,
+    /// Sub-animation / variation ID
+    pub sub_animation_id: u16,
+    /// Animation FileDataID
+    pub file_data_id: u32,
 }
 
-/// Collision mesh for physics calculations
-#[derive(Debug, Clone)]
-pub struct CollisionMesh {
-    /// Collision vertices
-    pub vertices: Vec<[f32; 3]>,
-    /// Collision triangles (vertex indices)
-    pub triangles: Vec<[u16; 3]>,
-}
-
-/// Physics material properties
-#[derive(Debug, Clone)]
-pub struct PhysicsMaterial {
-    /// Material identifier
-    pub material_id: u32,
-    /// Friction coefficient
-    pub friction: f32,
-    /// Restitution (bounciness)
-    pub restitution: f32,
-    /// Density
-    pub density: f32,
-}
-
-/// Basic skeleton data structure for .skel files
+/// Parsed `.skel` file contents.
+///
+/// `.skel` files are chunk streams with forward FourCC tags (`SKL1`, `SKA1`,
+/// `SKB1`, `SKS1`, `SKPD`, `AFID`, `BFID`). Offsets in the fixed chunk
+/// headers are relative to the start of that chunk's payload.
 #[derive(Debug, Clone)]
 pub struct SkeletonData {
-    /// Bone hierarchy nodes
-    pub bone_hierarchy: Vec<BoneNode>,
-    /// Root bone indices
-    pub root_bones: Vec<u16>,
+    /// `SKL1` flags (0x100 in 7.3.2+ files)
+    pub flags: u32,
+    /// `SKL1` model name
+    pub name: String,
+    /// `SKS1` global loop lengths
+    pub global_loops: Vec<u32>,
+    /// `SKS1` animation sequences
+    pub sequences: Vec<M2Animation>,
+    /// `SKS1` sequence lookup table
+    pub sequence_lookups: Vec<u16>,
+    /// `SKB1` bone records
+    pub bones: Vec<M2Bone>,
+    /// `SKB1` key bone lookup table
+    pub key_bone_lookup: Vec<u16>,
+    /// `SKA1` attachment records
+    pub attachments: Vec<M2Attachment>,
+    /// `SKA1` attachment lookup table
+    pub attachment_lookup: Vec<u16>,
+    /// `SKPD` parent skeleton FileDataID
+    pub parent_skel_file_id: Option<u32>,
+    /// `AFID` animation file references
+    pub animation_file_ids: Vec<SkeletonAnimFileId>,
+    /// `BFID` bone file FileDataIDs
+    pub bone_file_ids: Vec<u32>,
+    /// Unrecognized chunks preserved verbatim
+    pub unknown_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
-/// Bone node in skeleton hierarchy
-#[derive(Debug, Clone)]
-pub struct BoneNode {
-    /// Bone index in the model
-    pub bone_index: u16,
-    /// Parent bone index (-1 if root)
-    pub parent_index: i16,
-    /// Children bone indices
-    pub children: Vec<u16>,
-    /// Local transform relative to parent
-    pub local_transform: [f32; 16], // 4x4 matrix
-}
-
-/// Basic bone data structure for .bone files
+/// Parsed `.bone` file contents.
+///
+/// `.bone` files start with a four-byte header (normally 1) followed by
+/// `BIDA` bone ID and `BOMT` bone offset matrix chunks.
 #[derive(Debug, Clone)]
 pub struct BoneData {
-    /// Bone index this data applies to
-    pub bone_index: u16,
-    /// Translation animation track
-    pub translation_track: AnimationTrack<[f32; 3]>,
-    /// Rotation animation track (quaternion)
-    pub rotation_track: AnimationTrack<[f32; 4]>,
-    /// Scale animation track
-    pub scale_track: AnimationTrack<[f32; 3]>,
-}
-
-/// Animation track for bone data
-#[derive(Debug, Clone)]
-pub struct AnimationTrack<T> {
-    /// Keyframe timestamps
-    pub timestamps: Vec<u32>,
-    /// Keyframe values
-    pub values: Vec<T>,
-    /// Interpolation type
-    pub interpolation: InterpolationType,
-}
-
-/// Animation interpolation types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InterpolationType {
-    /// No interpolation (step)
-    None,
-    /// Linear interpolation
-    Linear,
-    /// Bezier curve interpolation
-    Bezier,
+    /// Leading four-byte value (normally 1)
+    pub version: u32,
+    /// Bone IDs from `BIDA`
+    pub bone_ids: Vec<u16>,
+    /// 4x4 bone offset matrices from `BOMT`
+    pub bone_offset_matrices: Vec<[[f32; 4]; 4]>,
+    /// Unrecognized chunks preserved verbatim
+    pub unknown_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 impl TextureFileIds {
@@ -363,243 +340,375 @@ impl LodData {
     }
 }
 
-impl PhysicsData {
-    /// Parse physics data from raw .phys file contents
-    /// .phys files are chunked format with PHYS header chunk followed by data chunks
-    pub fn parse(data: &[u8]) -> Result<Self> {
-        use std::io::Cursor;
+fn skel_slice<'a>(
+    payload: &'a [u8],
+    offset: u32,
+    count: u32,
+    element_size: usize,
+    label: &str,
+) -> Result<&'a [u8]> {
+    let length = (count as usize)
+        .checked_mul(element_size)
+        .ok_or_else(|| M2Error::ParseError(format!("{label} array size overflow")))?;
+    let start = offset as usize;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| M2Error::ParseError(format!("{label} array offset overflow")))?;
+    payload.get(start..end).ok_or_else(|| {
+        M2Error::ParseError(format!(
+            "{label} range {start}..{end} exceeds chunk size {}",
+            payload.len()
+        ))
+    })
+}
 
-        if data.len() < 8 {
-            return Err(crate::error::M2Error::ParseError(
-                "PHYS file too small for header".to_string(),
-            ));
+fn split_skel_chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
+    let mut chunks = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let magic: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+        if magic == [0u8; 4] {
+            break;
         }
-
-        let mut cursor = Cursor::new(data);
-
-        // Read main PHYS chunk header
-        let mut magic = [0u8; 4];
-        cursor.read_exact(&mut magic).map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read PHYS magic: {}", e))
-        })?;
-
-        if &magic != b"PHYS" {
-            return Err(crate::error::M2Error::ParseError(format!(
-                "Invalid PHYS magic: {:?}, expected PHYS",
-                magic
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let start = pos + 8;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| M2Error::ParseError("Invalid .skel chunk size overflow".to_string()))?;
+        if end > data.len() {
+            return Err(M2Error::ParseError(format!(
+                "Chunk {} at offset {} exceeds file size {}",
+                String::from_utf8_lossy(&magic),
+                pos,
+                data.len()
             )));
         }
-
-        let _chunk_size = cursor.read_u32_le().map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read PHYS chunk size: {}", e))
-        })?;
-
-        // Basic physics data - for now, parse minimal structure
-        // TODO: Implement full chunked parsing for BODY, SHAP, JOIN chunks
-
-        // Try to read basic collision data if present
-        let mut collision_mesh = None;
-        let mut material_properties = Vec::new();
-
-        // If there's data after the header, try to parse basic collision info
-        if cursor.position() < data.len() as u64 {
-            // For now, create a basic collision mesh placeholder
-            // Real implementation would parse BODY, SHAP chunks
-            collision_mesh = Some(CollisionMesh {
-                vertices: Vec::new(),
-                triangles: Vec::new(),
-            });
-
-            // Add default physics material
-            material_properties.push(PhysicsMaterial {
-                material_id: 0,
-                friction: 0.5,
-                restitution: 0.0,
-                density: 1.0,
-            });
-        }
-
-        Ok(PhysicsData {
-            collision_mesh,
-            material_properties,
-        })
+        chunks.push((magic, &data[start..end]));
+        pos = end;
     }
+    if pos < data.len() && data[pos..].iter().any(|&byte| byte != 0) {
+        return Err(M2Error::ParseError(
+            "Trailing non-zero bytes after final .skel chunk".to_string(),
+        ));
+    }
+    Ok(chunks)
 }
 
 impl SkeletonData {
-    /// Parse skeleton data from raw .skel file contents
-    /// .skel files contain SKB1 chunk with bone hierarchy information
+    /// Parse `.skel` file contents.
     pub fn parse(data: &[u8]) -> Result<Self> {
-        use std::io::Cursor;
-
         if data.len() < 8 {
-            return Err(crate::error::M2Error::ParseError(
+            return Err(M2Error::ParseError(
                 "SKEL file too small for header".to_string(),
             ));
         }
 
-        let mut cursor = Cursor::new(data);
-        let mut bone_hierarchy = Vec::new();
-        let mut root_bones = Vec::new();
+        let mut flags = 0u32;
+        let mut name = String::new();
+        let mut global_loops = Vec::new();
+        let mut sequences = Vec::new();
+        let mut sequence_lookups = Vec::new();
+        let mut bones = Vec::new();
+        let mut key_bone_lookup = Vec::new();
+        let mut attachments = Vec::new();
+        let mut attachment_lookup = Vec::new();
+        let mut parent_skel_file_id = None;
+        let mut animation_file_ids = Vec::new();
+        let mut bone_file_ids = Vec::new();
+        let mut unknown_chunks = Vec::new();
 
-        // Parse chunks until end of file
-        while (cursor.position() as usize) < data.len() {
-            if data.len() - (cursor.position() as usize) < 8 {
-                break; // Not enough data for chunk header
-            }
-
-            let mut magic = [0u8; 4];
-            cursor.read_exact(&mut magic).map_err(|e| {
-                crate::error::M2Error::ParseError(format!("Failed to read chunk magic: {}", e))
-            })?;
-
-            let chunk_size = cursor.read_u32_le().map_err(|e| {
-                crate::error::M2Error::ParseError(format!("Failed to read chunk size: {}", e))
-            })?;
-
+        for (magic, payload) in split_skel_chunks(data)? {
             match &magic {
+                b"SKL1" => {
+                    if payload.len() < 16 {
+                        return Err(M2Error::ParseError(
+                            "SKL1 chunk too small for header".to_string(),
+                        ));
+                    }
+                    flags = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let name_count = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    let name_offset = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                    let bytes = skel_slice(payload, name_offset, name_count, 1, "SKL1 name")?;
+                    let end = bytes
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .unwrap_or(bytes.len());
+                    name = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                }
+                b"SKS1" => {
+                    if payload.len() < 32 {
+                        return Err(M2Error::ParseError(
+                            "SKS1 chunk too small for header".to_string(),
+                        ));
+                    }
+                    let loops_count = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let loops_offset = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    let animations_count = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                    let animations_offset = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+                    let lookups_count = u32::from_le_bytes(payload[16..20].try_into().unwrap());
+                    let lookups_offset = u32::from_le_bytes(payload[20..24].try_into().unwrap());
+
+                    let loop_bytes =
+                        skel_slice(payload, loops_offset, loops_count, 4, "SKS1 loops")?;
+                    global_loops = loop_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| u32::from_le_bytes(*bytes))
+                        .collect();
+
+                    let sequence_bytes = skel_slice(
+                        payload,
+                        animations_offset,
+                        animations_count,
+                        64,
+                        "SKS1 sequences",
+                    )?;
+                    let mut cursor = Cursor::new(sequence_bytes);
+                    for _ in 0..animations_count {
+                        sequences.push(M2Animation::parse(&mut cursor, 264)?);
+                    }
+
+                    let lookup_bytes =
+                        skel_slice(payload, lookups_offset, lookups_count, 2, "SKS1 lookups")?;
+                    sequence_lookups = lookup_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_le_bytes(*bytes))
+                        .collect();
+                }
                 b"SKB1" => {
-                    // SKB1 contains skeleton bone data
-                    // For now, create basic bone hierarchy
-                    // TODO: Implement full SKB1 parsing with M2Array<M2CompBone>
+                    if payload.len() < 16 {
+                        return Err(M2Error::ParseError(
+                            "SKB1 chunk too small for header".to_string(),
+                        ));
+                    }
+                    let bones_count = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let bones_offset = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    let lookup_count = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                    let lookup_offset = u32::from_le_bytes(payload[12..16].try_into().unwrap());
 
-                    if chunk_size >= 16 {
-                        // Minimum size for one bone entry
-                        // Parse basic bone data - simplified for now
-                        let bone_count = std::cmp::min(chunk_size / 16, 64) as usize; // Limit bones
+                    let bone_bytes =
+                        skel_slice(payload, bones_offset, bones_count, 88, "SKB1 bones")?;
+                    let mut cursor = Cursor::new(bone_bytes);
+                    for _ in 0..bones_count {
+                        bones.push(M2Bone::parse(&mut cursor, 264)?);
+                    }
 
-                        for i in 0..bone_count {
-                            let bone_node = BoneNode {
-                                bone_index: i as u16,
-                                parent_index: if i == 0 { -1 } else { (i - 1) as i16 },
-                                children: Vec::new(),
-                                local_transform: [
-                                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-                                    0.0, 0.0, 0.0, 1.0,
-                                ], // Identity matrix
-                            };
-                            bone_hierarchy.push(bone_node);
-                        }
+                    let lookup_bytes = skel_slice(
+                        payload,
+                        lookup_offset,
+                        lookup_count,
+                        2,
+                        "SKB1 key bone lookup",
+                    )?;
+                    key_bone_lookup = lookup_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_le_bytes(*bytes))
+                        .collect();
+                }
+                b"SKA1" => {
+                    if payload.len() < 16 {
+                        return Err(M2Error::ParseError(
+                            "SKA1 chunk too small for header".to_string(),
+                        ));
+                    }
+                    let attachments_count = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let attachments_offset = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    let lookup_count = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                    let lookup_offset = u32::from_le_bytes(payload[12..16].try_into().unwrap());
 
-                        if !bone_hierarchy.is_empty() {
-                            root_bones.push(0); // First bone is root
-                        }
+                    let attachment_bytes = skel_slice(
+                        payload,
+                        attachments_offset,
+                        attachments_count,
+                        40,
+                        "SKA1 attachments",
+                    )?;
+                    let mut cursor = Cursor::new(attachment_bytes);
+                    for _ in 0..attachments_count {
+                        attachments.push(M2Attachment::parse(&mut cursor, 264)?);
+                    }
+
+                    let lookup_bytes = skel_slice(
+                        payload,
+                        lookup_offset,
+                        lookup_count,
+                        2,
+                        "SKA1 attachment lookup",
+                    )?;
+                    attachment_lookup = lookup_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_le_bytes(*bytes))
+                        .collect();
+                }
+                b"SKPD" => {
+                    if payload.len() < 16 {
+                        return Err(M2Error::ParseError(
+                            "SKPD chunk too small for header".to_string(),
+                        ));
+                    }
+                    parent_skel_file_id =
+                        Some(u32::from_le_bytes(payload[8..12].try_into().unwrap()));
+                }
+                b"AFID" => {
+                    if !payload.len().is_multiple_of(8) {
+                        return Err(M2Error::ParseError(format!(
+                            "AFID chunk size {} is not a multiple of 8",
+                            payload.len()
+                        )));
+                    }
+                    for record in payload.as_chunks::<8>().0 {
+                        animation_file_ids.push(SkeletonAnimFileId {
+                            animation_id: u16::from_le_bytes(record[0..2].try_into().unwrap()),
+                            sub_animation_id: u16::from_le_bytes(record[2..4].try_into().unwrap()),
+                            file_data_id: u32::from_le_bytes(record[4..8].try_into().unwrap()),
+                        });
                     }
                 }
-                _ => {
-                    // Skip unknown chunks
-                    cursor.set_position(cursor.position() + chunk_size as u64);
+                b"BFID" => {
+                    if !payload.len().is_multiple_of(4) {
+                        return Err(M2Error::ParseError(format!(
+                            "BFID chunk size {} is not a multiple of 4",
+                            payload.len()
+                        )));
+                    }
+                    bone_file_ids = payload
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| u32::from_le_bytes(*bytes))
+                        .collect();
                 }
+                _ => unknown_chunks.push((magic, payload.to_vec())),
             }
         }
 
-        Ok(SkeletonData {
-            bone_hierarchy,
-            root_bones,
+        Ok(Self {
+            flags,
+            name,
+            global_loops,
+            sequences,
+            sequence_lookups,
+            bones,
+            key_bone_lookup,
+            attachments,
+            attachment_lookup,
+            parent_skel_file_id,
+            animation_file_ids,
+            bone_file_ids,
+            unknown_chunks,
         })
     }
 }
 
 impl BoneData {
-    /// Parse bone data from raw .bone file contents
-    /// .bone files contain bone animation tracks with keyframes
+    /// Parse `.bone` file contents.
     pub fn parse(data: &[u8]) -> Result<Self> {
-        use std::io::Cursor;
-
-        if data.len() < 12 {
-            // Minimum: header(4) + bone_count(4) + bone_id(2) + matrix(64)
-            return Err(crate::error::M2Error::ParseError(
-                "BONE file too small".to_string(),
+        if data.len() < 4 {
+            return Err(M2Error::ParseError(
+                "BONE file too small for header".to_string(),
             ));
         }
-
-        let mut cursor = Cursor::new(data);
-
-        // Read .bone file header
-        let version = cursor.read_u32_le().map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read .bone version: {}", e))
-        })?;
-
-        // Version should be 1 according to wowdev.wiki
+        let version = u32::from_le_bytes(data[0..4].try_into().unwrap());
         if version != 1 {
-            return Err(crate::error::M2Error::ParseError(format!(
+            return Err(M2Error::ParseError(format!(
                 "Unsupported .bone version: {}, expected 1",
                 version
             )));
         }
 
-        // Read bone ID array count
-        let bone_count = cursor.read_u32_le().map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read bone count: {}", e))
-        })?;
-
-        if bone_count == 0 || bone_count > 1024 {
-            // Reasonable limit
-            return Err(crate::error::M2Error::ParseError(format!(
-                "Invalid bone count: {}",
-                bone_count
+        let mut bone_ids = Vec::new();
+        let mut bone_offset_matrices = Vec::new();
+        let mut unknown_chunks = Vec::new();
+        let mut seen_bida = false;
+        let mut seen_bomt = false;
+        let mut pos = 4usize;
+        while pos + 8 <= data.len() {
+            let magic: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+            if magic == [0u8; 4] {
+                break;
+            }
+            let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let start = pos + 8;
+            let end = start.checked_add(size).ok_or_else(|| {
+                M2Error::ParseError("Invalid .bone chunk size overflow".to_string())
+            })?;
+            if end > data.len() {
+                return Err(M2Error::ParseError(format!(
+                    "Chunk {} at offset {} exceeds file size {}",
+                    String::from_utf8_lossy(&magic),
+                    pos,
+                    data.len()
+                )));
+            }
+            let payload = &data[start..end];
+            match &magic {
+                b"BIDA" | b"ADIB" => {
+                    if !payload.len().is_multiple_of(2) {
+                        return Err(M2Error::ParseError(format!(
+                            "BIDA chunk size {} is not a multiple of 2",
+                            payload.len()
+                        )));
+                    }
+                    bone_ids = payload
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_le_bytes(*bytes))
+                        .collect();
+                    seen_bida = true;
+                }
+                b"BOMT" | b"TMOB" => {
+                    if !payload.len().is_multiple_of(64) {
+                        return Err(M2Error::ParseError(format!(
+                            "BOMT chunk size {} is not a multiple of 64",
+                            payload.len()
+                        )));
+                    }
+                    bone_offset_matrices.clear();
+                    for record in payload.as_chunks::<64>().0 {
+                        let mut matrix = [[0.0f32; 4]; 4];
+                        for (row_index, row) in matrix.iter_mut().enumerate() {
+                            for (col_index, value) in row.iter_mut().enumerate() {
+                                let offset = (row_index * 4 + col_index) * 4;
+                                *value = f32::from_le_bytes(
+                                    record[offset..offset + 4].try_into().unwrap(),
+                                );
+                            }
+                        }
+                        bone_offset_matrices.push(matrix);
+                    }
+                    seen_bomt = true;
+                }
+                _ => unknown_chunks.push((magic, payload.to_vec())),
+            }
+            pos = end;
+        }
+        if !seen_bida || !seen_bomt {
+            return Err(M2Error::ParseError(
+                ".bone file is missing BIDA or BOMT chunk".to_string(),
+            ));
+        }
+        if bone_ids.len() != bone_offset_matrices.len() {
+            return Err(M2Error::ParseError(format!(
+                ".bone BIDA count {} does not match BOMT count {}",
+                bone_ids.len(),
+                bone_offset_matrices.len()
             )));
         }
 
-        // Read first bone ID (we'll process just the first bone for now)
-        let bone_index = cursor.read_u16_le().map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read bone ID: {}", e))
-        })?;
-
-        // Skip remaining bone IDs for now
-        cursor.set_position(cursor.position() + (bone_count as u64 - 1) * 2);
-
-        // Read bone offset matrices (skip for now as they're complex)
-        // Each matrix is 16 floats (64 bytes)
-        cursor.set_position(cursor.position() + bone_count as u64 * 64);
-
-        // Create basic animation tracks
-        // TODO: Parse actual keyframe data from the file
-        let translation_track = AnimationTrack {
-            timestamps: vec![0, 1000],                      // Basic 1-second animation
-            values: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], // No translation
-            interpolation: InterpolationType::Linear,
-        };
-
-        let rotation_track = AnimationTrack {
-            timestamps: vec![0, 1000],
-            values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], // Identity quaternion
-            interpolation: InterpolationType::Linear,
-        };
-
-        let scale_track = AnimationTrack {
-            timestamps: vec![0, 1000],
-            values: vec![[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], // Unity scale
-            interpolation: InterpolationType::Linear,
-        };
-
-        Ok(BoneData {
-            bone_index,
-            translation_track,
-            rotation_track,
-            scale_track,
+        Ok(Self {
+            version,
+            bone_ids,
+            bone_offset_matrices,
+            unknown_chunks,
         })
-    }
-}
-
-impl<T> AnimationTrack<T> {
-    /// Create a new empty animation track
-    pub fn new(interpolation: InterpolationType) -> Self {
-        AnimationTrack {
-            timestamps: Vec::new(),
-            values: Vec::new(),
-            interpolation,
-        }
-    }
-
-    /// Get the number of keyframes
-    pub fn len(&self) -> usize {
-        self.timestamps.len()
-    }
-
-    /// Check if the track has no keyframes
-    pub fn is_empty(&self) -> bool {
-        self.timestamps.is_empty()
     }
 }
 
@@ -811,177 +920,183 @@ mod tests {
         assert_eq!(sfid.len(), 0);
     }
 
-    #[test]
-    fn test_physics_data_parsing_valid() {
-        // Create valid PHYS chunk data
-        let data = vec![
-            b'P', b'H', b'Y', b'S', // PHYS magic
-            0x04, 0x00, 0x00, 0x00, // Chunk size: 4 bytes
-            0x01, 0x00, 0x00, 0x00, // Some physics data
-        ];
-
-        let result = PhysicsData::parse(&data).unwrap();
-        assert!(result.collision_mesh.is_some());
-        assert_eq!(result.material_properties.len(), 1);
-        assert_eq!(result.material_properties[0].material_id, 0);
-        assert_eq!(result.material_properties[0].friction, 0.5);
+    fn chunk(magic: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
     }
 
     #[test]
-    fn test_physics_data_parsing_invalid_magic() {
-        let data = vec![
-            b'B', b'A', b'D', b'!', // Invalid magic
-            0x04, 0x00, 0x00, 0x00, // Chunk size
-        ];
+    fn test_skeleton_data_parses_skb1_and_other_chunks() {
+        let mut data = Vec::new();
 
-        let result = PhysicsData::parse(&data);
-        assert!(result.is_err());
+        // SKL1: flags 0x100, name "Test\0" at offset 16.
+        let mut skl1 = vec![0u8; 16];
+        skl1[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+        skl1[4..8].copy_from_slice(&5u32.to_le_bytes());
+        skl1[8..12].copy_from_slice(&16u32.to_le_bytes());
+        skl1.extend_from_slice(b"Test\0");
+        data.extend(chunk(b"SKL1", &skl1));
+
+        // SKS1: one loop, one sequence, one lookup.
+        let mut sks1 = vec![0u8; 32];
+        sks1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sks1[4..8].copy_from_slice(&32u32.to_le_bytes());
+        sks1[8..12].copy_from_slice(&0u32.to_le_bytes());
+        sks1[16..20].copy_from_slice(&1u32.to_le_bytes());
+        sks1[20..24].copy_from_slice(&36u32.to_le_bytes());
+        sks1.extend_from_slice(&1500u32.to_le_bytes());
+        sks1.extend_from_slice(&7u16.to_le_bytes());
+        data.extend(chunk(b"SKS1", &sks1));
+
+        // SKB1: one 88-byte bone record and one key-bone lookup entry.
+        let mut skb1 = vec![0u8; 16];
+        skb1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        skb1[4..8].copy_from_slice(&16u32.to_le_bytes());
+        skb1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        skb1[12..16].copy_from_slice(&104u32.to_le_bytes());
+        let mut bone = [0u8; 88];
+        bone[0..4].copy_from_slice(&3i32.to_le_bytes());
+        bone[4..8].copy_from_slice(&0x200u32.to_le_bytes());
+        bone[8..10].copy_from_slice(&(-1i16).to_le_bytes());
+        bone[12..16].copy_from_slice(&0x12345678u32.to_le_bytes());
+        bone[76..80].copy_from_slice(&1.0f32.to_le_bytes());
+        bone[80..84].copy_from_slice(&2.0f32.to_le_bytes());
+        bone[84..88].copy_from_slice(&3.0f32.to_le_bytes());
+        skb1.extend_from_slice(&bone);
+        skb1.extend_from_slice(&9u16.to_le_bytes());
+        data.extend(chunk(b"SKB1", &skb1));
+
+        // SKA1: one 40-byte attachment and lookup.
+        let mut ska1 = vec![0u8; 16];
+        ska1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ska1[4..8].copy_from_slice(&16u32.to_le_bytes());
+        ska1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        ska1[12..16].copy_from_slice(&56u32.to_le_bytes());
+        let mut attachment = [0u8; 40];
+        attachment[0..4].copy_from_slice(&5u32.to_le_bytes());
+        attachment[4..6].copy_from_slice(&7u16.to_le_bytes());
+        attachment[8..12].copy_from_slice(&0.5f32.to_le_bytes());
+        attachment[12..16].copy_from_slice(&1.5f32.to_le_bytes());
+        attachment[16..20].copy_from_slice(&2.5f32.to_le_bytes());
+        ska1.extend_from_slice(&attachment);
+        ska1.extend_from_slice(&2u16.to_le_bytes());
+        data.extend(chunk(b"SKA1", &ska1));
+
+        // SKPD: parent skeleton ID at offset 8.
+        let mut skpd = [0u8; 16];
+        skpd[8..12].copy_from_slice(&0xAABBCCDDu32.to_le_bytes());
+        data.extend(chunk(b"SKPD", &skpd));
+
+        // AFID: one 8-byte animation file reference.
+        let mut afid = Vec::new();
+        afid.extend_from_slice(&4u16.to_le_bytes());
+        afid.extend_from_slice(&2u16.to_le_bytes());
+        afid.extend_from_slice(&0x11223344u32.to_le_bytes());
+        data.extend(chunk(b"AFID", &afid));
+
+        // BFID: two FileDataIDs.
+        let mut bfid = Vec::new();
+        bfid.extend_from_slice(&111u32.to_le_bytes());
+        bfid.extend_from_slice(&222u32.to_le_bytes());
+        data.extend(chunk(b"BFID", &bfid));
+
+        let parsed = SkeletonData::parse(&data).unwrap();
+        assert_eq!(parsed.flags, 0x100);
+        assert_eq!(parsed.name, "Test");
+        assert_eq!(parsed.global_loops, vec![1500]);
+        assert_eq!(parsed.sequence_lookups, vec![7]);
+        assert_eq!(parsed.bones.len(), 1);
+        assert_eq!(parsed.bones[0].bone_id, 3);
+        assert_eq!(parsed.bones[0].flags.bits(), 0x200);
+        assert_eq!(parsed.bones[0].parent_bone, -1);
+        assert_eq!(parsed.bones[0].bone_name_crc, Some(0x12345678));
+        assert_eq!(parsed.bones[0].pivot.x, 1.0);
+        assert_eq!(parsed.bones[0].pivot.z, 3.0);
+        assert_eq!(parsed.key_bone_lookup, vec![9]);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].id, 5);
+        assert_eq!(parsed.attachments[0].bone_index, 7);
+        assert_eq!(parsed.attachment_lookup, vec![2]);
+        assert_eq!(parsed.parent_skel_file_id, Some(0xAABBCCDD));
+        assert_eq!(parsed.animation_file_ids.len(), 1);
+        assert_eq!(parsed.animation_file_ids[0].animation_id, 4);
+        assert_eq!(parsed.animation_file_ids[0].sub_animation_id, 2);
+        assert_eq!(parsed.animation_file_ids[0].file_data_id, 0x11223344);
+        assert_eq!(parsed.bone_file_ids, vec![111, 222]);
+    }
+
+    #[test]
+    fn test_skeleton_data_rejects_out_of_bounds_chunk_offsets() {
+        let mut skb1 = vec![0u8; 16];
+        skb1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        skb1[4..8].copy_from_slice(&16u32.to_le_bytes());
+        skb1[8..12].copy_from_slice(&0u32.to_le_bytes());
+        skb1[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let data = chunk(b"SKB1", &skb1);
+        assert!(SkeletonData::parse(&data).is_err());
+    }
+
+    #[test]
+    fn test_bone_data_parses_bida_and_bomt() {
+        let mut data = 1u32.to_le_bytes().to_vec();
+        let mut bida = Vec::new();
+        bida.extend_from_slice(&3u16.to_le_bytes());
+        bida.extend_from_slice(&7u16.to_le_bytes());
+        data.extend(chunk(b"BIDA", &bida));
+
+        let mut bomt = Vec::new();
+        for i in 0..2 {
+            let mut matrix = [0.0f32; 16];
+            matrix[0] = 1.0;
+            matrix[5] = 1.0;
+            matrix[10] = 1.0;
+            matrix[15] = 1.0;
+            matrix[12] = i as f32;
+            for value in matrix {
+                bomt.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        data.extend(chunk(b"BOMT", &bomt));
+
+        let parsed = BoneData::parse(&data).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.bone_ids, vec![3, 7]);
+        assert_eq!(parsed.bone_offset_matrices.len(), 2);
+        assert_eq!(parsed.bone_offset_matrices[1][0][0], 1.0);
+        assert_eq!(parsed.bone_offset_matrices[1][3][0], 1.0);
+
+        // Reversed chunk tags are accepted for generic WoW chunk tooling.
+        let mut reversed = 1u32.to_le_bytes().to_vec();
+        let mut bida_rev = b"ADIB".to_vec();
+        bida_rev.extend_from_slice(&(bida.len() as u32).to_le_bytes());
+        bida_rev.extend_from_slice(&bida);
+        reversed.extend_from_slice(&bida_rev);
+        let mut bomt_rev = b"TMOB".to_vec();
+        bomt_rev.extend_from_slice(&(bomt.len() as u32).to_le_bytes());
+        bomt_rev.extend_from_slice(&bomt);
+        reversed.extend_from_slice(&bomt_rev);
+        assert_eq!(BoneData::parse(&reversed).unwrap().bone_ids, vec![3, 7]);
+    }
+
+    #[test]
+    fn test_bone_data_rejects_mismatched_and_unsupported() {
+        assert!(BoneData::parse(&[0u8; 3]).is_err());
+        let bad_version = 2u32.to_le_bytes().to_vec();
         assert!(
-            result
+            BoneData::parse(&bad_version)
                 .unwrap_err()
                 .to_string()
-                .contains("Invalid PHYS magic")
+                .contains("Unsupported .bone version")
         );
-    }
 
-    #[test]
-    fn test_physics_data_parsing_too_small() {
-        let data = vec![b'P', b'H', b'Y']; // Too small for header
-
-        let result = PhysicsData::parse(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("too small"));
-    }
-
-    #[test]
-    fn test_skeleton_data_parsing_valid() {
-        // Create valid SKB1 chunk data
-        let data = vec![
-            b'S', b'K', b'B', b'1', // SKB1 magic
-            0x10, 0x00, 0x00, 0x00, // Chunk size: 16 bytes
-            0x01, 0x00, 0x00, 0x00, // Bone data (simplified)
-            0x02, 0x00, 0x00, 0x00, // More bone data
-            0x03, 0x00, 0x00, 0x00, // More bone data
-            0x04, 0x00, 0x00, 0x00, // More bone data
-        ];
-
-        let result = SkeletonData::parse(&data).unwrap();
-        assert!(!result.bone_hierarchy.is_empty());
-        assert!(!result.root_bones.is_empty());
-        assert_eq!(result.root_bones[0], 0); // First bone is root
-    }
-
-    #[test]
-    fn test_skeleton_data_parsing_empty() {
-        let data = vec![
-            b'U', b'N', b'K', b'N', // Unknown chunk
-            0x04, 0x00, 0x00, 0x00, // Chunk size
-            0x00, 0x00, 0x00, 0x00, // Data
-        ];
-
-        let result = SkeletonData::parse(&data).unwrap();
-        assert!(result.bone_hierarchy.is_empty());
-        assert!(result.root_bones.is_empty());
-    }
-
-    #[test]
-    fn test_skeleton_data_parsing_too_small() {
-        let data = vec![b'S', b'K', b'B']; // Too small
-
-        let result = SkeletonData::parse(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("too small"));
-    }
-
-    #[test]
-    fn test_bone_data_parsing_valid() {
-        // Create valid .bone file data
-        let data = vec![
-            0x01, 0x00, 0x00, 0x00, // Version: 1
-            0x01, 0x00, 0x00, 0x00, // Bone count: 1
-            0x05, 0x00, // Bone ID: 5
-            // 64 bytes for bone offset matrix (identity matrix as floats)
-            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,
-        ];
-
-        let result = BoneData::parse(&data).unwrap();
-        assert_eq!(result.bone_index, 5);
-        assert_eq!(result.translation_track.timestamps.len(), 2);
-        assert_eq!(result.rotation_track.timestamps.len(), 2);
-        assert_eq!(result.scale_track.timestamps.len(), 2);
-        assert_eq!(
-            result.translation_track.interpolation,
-            InterpolationType::Linear
-        );
-    }
-
-    #[test]
-    fn test_bone_data_parsing_invalid_version() {
-        // Create data large enough to pass size check but with invalid version
-        let mut data = vec![
-            0x02, 0x00, 0x00, 0x00, // Version: 2 (unsupported)
-            0x01, 0x00, 0x00, 0x00, // Bone count: 1
-            0x05, 0x00, // Bone ID: 5
-        ];
-        // Add 64 bytes for bone offset matrix
-        data.extend(vec![0u8; 64]);
-
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend(chunk(b"BIDA", &3u16.to_le_bytes()));
+        data.extend(chunk(b"BOMT", &[0u8; 64]));
+        data.extend(chunk(b"BIDA", &[]));
         let result = BoneData::parse(&data);
         assert!(result.is_err());
-        let error_msg = result.unwrap_err().to_string();
-        assert!(error_msg.contains("Unsupported .bone version"));
-    }
-
-    #[test]
-    fn test_bone_data_parsing_invalid_bone_count() {
-        // Create data large enough to pass size check but with invalid bone count
-        let mut data = vec![
-            0x01, 0x00, 0x00, 0x00, // Version: 1
-            0x00, 0x00, 0x00, 0x00, // Bone count: 0 (invalid)
-        ];
-        // Add extra bytes to meet minimum size requirement
-        data.extend(vec![0u8; 64]);
-
-        let result = BoneData::parse(&data);
-        assert!(result.is_err());
-        let error_msg = result.unwrap_err().to_string();
-        assert!(error_msg.contains("Invalid bone count"));
-    }
-
-    #[test]
-    fn test_bone_data_parsing_too_small() {
-        let data = vec![0x01, 0x00, 0x00]; // Too small
-
-        let result = BoneData::parse(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("too small"));
-    }
-
-    #[test]
-    fn test_animation_track_properties() {
-        let track = AnimationTrack::<[f32; 3]>::new(InterpolationType::Bezier);
-        assert!(track.is_empty());
-        assert_eq!(track.len(), 0);
-        assert_eq!(track.interpolation, InterpolationType::Bezier);
-
-        let track_with_data = AnimationTrack {
-            timestamps: vec![0, 500, 1000],
-            values: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]],
-            interpolation: InterpolationType::Linear,
-        };
-        assert!(!track_with_data.is_empty());
-        assert_eq!(track_with_data.len(), 3);
-    }
-
-    #[test]
-    fn test_interpolation_type_equality() {
-        assert_eq!(InterpolationType::None, InterpolationType::None);
-        assert_eq!(InterpolationType::Linear, InterpolationType::Linear);
-        assert_eq!(InterpolationType::Bezier, InterpolationType::Bezier);
-        assert_ne!(InterpolationType::None, InterpolationType::Linear);
     }
 }

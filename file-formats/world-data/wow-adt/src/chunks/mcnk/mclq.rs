@@ -65,6 +65,33 @@ impl LiquidType {
             Self::Water
         }
     }
+
+    /// Convert a normalized LiquidType.dbc kind (`0` water, `1` ocean,
+    /// `2` magma, `3` slime) into a liquid type. Unknown values default to
+    /// water.
+    #[must_use]
+    pub fn from_kind(value: u8) -> Self {
+        match value {
+            1 => Self::Ocean,
+            2 => Self::Magma,
+            3 => Self::Slime,
+            _ => Self::Water,
+        }
+    }
+
+    /// Classify an MH2O LiquidType.dbc id into a basic liquid kind.
+    ///
+    /// The DBC `Type` column classifies records as water (0), ocean (1),
+    /// magma (2), or slime (3) across WotLK, Cataclysm, and MoP.
+    #[must_use]
+    pub fn from_liquid_type_id(liquid_type: u16) -> Self {
+        match liquid_type {
+            2 | 6 | 10 | 14 | 100 | 101 | 321 | 324 | 350 | 412 => Self::Ocean,
+            3 | 7 | 11 | 15 | 19 | 121 | 141 | 302 | 303 | 397 | 404 | 671 | 739 => Self::Magma,
+            4 | 8 | 12 | 20 | 21 => Self::Slime,
+            _ => Self::Water,
+        }
+    }
 }
 
 /// Liquid vertex (8 bytes, format varies by liquid type).
@@ -116,6 +143,26 @@ impl LiquidVertex {
     pub fn relative_depth(&self, base_height: f32) -> f32 {
         self.height - base_height
     }
+}
+
+/// Typed MCLQ flow vector from the trailing `SWFlowv` array.
+///
+/// The legacy chunk stores `nFlowvs` followed by two 40-byte records. The
+/// original bytes remain available in [`MclqChunk::extra`] for round-trips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MclqFlowVector {
+    /// Sphere center in chunk-local coordinates.
+    pub position: [f32; 3],
+    /// Sphere radius.
+    pub radius: f32,
+    /// Flow direction vector.
+    pub direction: [f32; 3],
+    /// Flow velocity.
+    pub velocity: f32,
+    /// Wave amplitude.
+    pub amplitude: f32,
+    /// Wave frequency.
+    pub frequency: f32,
 }
 
 /// MCLQ chunk - Legacy liquid data (pre-WotLK).
@@ -233,6 +280,44 @@ impl MclqChunk {
         }
         let index = y * 8 + x;
         self.tile_flags.get(index).copied()
+    }
+
+    /// Parse the trailing MCLQ flow vectors from [`Self::extra`].
+    ///
+    /// Returns at most the two records defined by the format. Missing or
+    /// truncated trailing data yields an empty vector.
+    #[must_use]
+    pub fn flow_vectors(&self) -> Vec<MclqFlowVector> {
+        const RECORD_SIZE: usize = 40;
+        let extra = &self.extra;
+        if extra.len() < 4 + RECORD_SIZE {
+            return Vec::new();
+        }
+        let declared = u32::from_le_bytes([extra[0], extra[1], extra[2], extra[3]]) as usize;
+        let available = (extra.len() - 4) / RECORD_SIZE;
+        let count = declared.min(2).min(available);
+        let read = |data: &[u8], offset: usize| -> f32 {
+            let bytes = [
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ];
+            f32::from_le_bytes(bytes)
+        };
+        let mut vectors = Vec::with_capacity(count);
+        for index in 0..count {
+            let record = &extra[4 + index * RECORD_SIZE..4 + (index + 1) * RECORD_SIZE];
+            vectors.push(MclqFlowVector {
+                position: [read(record, 0), read(record, 4), read(record, 8)],
+                radius: read(record, 12),
+                direction: [read(record, 16), read(record, 20), read(record, 24)],
+                velocity: read(record, 28),
+                amplitude: read(record, 32),
+                frequency: read(record, 36),
+            });
+        }
+        vectors
     }
 }
 
@@ -435,5 +520,36 @@ mod tests {
         assert_eq!(MclqChunk::MIN_SIZE, 720);
         assert_eq!(MclqChunk::GRID_WIDTH, 9);
         assert_eq!(MclqChunk::GRID_HEIGHT, 9);
+    }
+
+    #[test]
+    fn parses_trailing_flow_vectors() {
+        let mut extra = vec![0u8; 4 + 40 * 2];
+        extra[..4].copy_from_slice(&2u32.to_le_bytes());
+        for (base, value) in [(4usize, 1.0f32), (44usize, 2.0f32)] {
+            for index in 0..10 {
+                let offset = base + index * 4;
+                extra[offset..offset + 4].copy_from_slice(&(value + index as f32).to_le_bytes());
+            }
+        }
+        let chunk = MclqChunk {
+            extra,
+            ..MclqChunk::default()
+        };
+        let flows = chunk.flow_vectors();
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(flows[0].radius, 4.0);
+        assert_eq!(flows[0].direction, [5.0, 6.0, 7.0]);
+        assert_eq!(flows[0].velocity, 8.0);
+        assert_eq!(flows[0].amplitude, 9.0);
+        assert_eq!(flows[0].frequency, 10.0);
+        assert_eq!(flows[1].position, [2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn flow_vectors_ignore_missing_extra() {
+        let chunk = MclqChunk::default();
+        assert!(chunk.flow_vectors().is_empty());
     }
 }

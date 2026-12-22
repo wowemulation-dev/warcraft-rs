@@ -24,7 +24,7 @@ use common::textured::{
     texture_source,
 };
 use wow_m2::effects::{BlendOp, TextureMapping, UvTransform};
-use wow_wmo::{ParsedWmo, parse_wmo};
+use wow_wmo::{ParsedWmo, group_index_from_file_name, parse_wmo};
 
 struct Options {
     out_dir: PathBuf,
@@ -86,13 +86,9 @@ fn sibling_groups(root: &Path) -> Vec<PathBuf> {
     let Some(directory) = root.parent() else {
         return Vec::new();
     };
-    let Some(stem) = root
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-    else {
+    let Some(root_name) = root.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
     };
-    let prefix = format!("{stem}_");
     let mut groups: Vec<PathBuf> = fs::read_dir(directory)
         .ok()
         .into_iter()
@@ -100,19 +96,9 @@ fn sibling_groups(root: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase());
-            match name {
-                Some(name) => {
-                    name.ends_with(".wmo")
-                        && name.starts_with(&prefix)
-                        && name[prefix.len()..prefix.len() + 3]
-                            .chars()
-                            .all(|c| c.is_ascii_digit())
-                }
-                None => false,
-            }
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| group_index_from_file_name(root_name, name).is_some())
         })
         .collect();
     groups.sort();

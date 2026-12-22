@@ -72,13 +72,32 @@ pub struct ResolvedWmoMaterial {
     pub unlit: bool,
     /// Material is two-sided.
     pub two_sided: bool,
+    /// Raw MOMT material flags.
+    pub flags: u32,
     /// WMO shader type.
     pub shader: u32,
+    /// Material diffuse color as normalized RGBA.
+    ///
+    /// MOMT stores colors as BGRA bytes; this field converts them to
+    /// engine-neutral RGBA order.
+    pub diffuse_color: [f32; 4],
+    /// Material emissive color as normalized RGBA.
+    pub emissive_color: [f32; 4],
+    /// Window/SIDN color (`frame_emissive_color` in MOMT) as normalized RGBA.
+    pub sidn_color: [f32; 4],
     /// MOUV translation offsets for both texture layers.
     pub uv_offsets: [[f32; 2]; 2],
 }
 
 impl WmoRoot {
+    /// WMO ambient color as normalized RGBA.
+    ///
+    /// MOHD stores ambient color as BGRA bytes; this converts it to RGBA.
+    #[must_use]
+    pub fn ambient_color_rgba(&self) -> [f32; 4] {
+        normalize_bgra(self.ambient_color)
+    }
+
     /// Evaluate MOUV translation offsets for the two texture layers of a
     /// material.
     pub fn material_uv_offsets(&self, material_index: usize, time_ms: f64) -> [[f32; 2]; 2] {
@@ -94,7 +113,7 @@ impl WmoRoot {
             .cloned()
     }
 
-    /// Resolve material flags, textures, shader, and UV offsets for a
+    /// Resolve material flags, textures, colors, shader, and UV offsets for a
     /// material index.
     pub fn resolve_material(
         &self,
@@ -109,10 +128,23 @@ impl WmoRoot {
             blend_mode: material.blend_mode_kind(),
             unlit: material.is_unlit(),
             two_sided: material.is_two_sided(),
+            flags: material.flags,
             shader: material.shader,
+            diffuse_color: normalize_bgra(material.diff_color),
+            emissive_color: normalize_bgra(material.emissive_color),
+            sidn_color: normalize_bgra(material.frame_emissive_color),
             uv_offsets: self.material_uv_offsets(material_id, time_ms),
         })
     }
+}
+
+fn normalize_bgra(raw: [u8; 4]) -> [f32; 4] {
+    [
+        f32::from(raw[2]) / 255.0,
+        f32::from(raw[1]) / 255.0,
+        f32::from(raw[0]) / 255.0,
+        f32::from(raw[3]) / 255.0,
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -524,8 +556,11 @@ pub fn parse_root_file<R: Read + Seek>(
                 root.new_materials.push(Mom3Entry { data });
             }
             "MOMO" => {
-                // Alpha version container chunk (version 14 only)
-                // Skip - this is a container chunk with no data
+                // Alpha version container chunk (version 14 only). Preserve its
+                // payload verbatim; there is no typed structure for it.
+                let mut data = vec![0u8; chunk_info.size as usize];
+                reader.read_exact(&mut data)?;
+                root.raw_extra_chunks.push(("MOMO".to_string(), data));
             }
             "GFID" => {
                 // Read group file IDs (modern WoW versions)
@@ -546,4 +581,18 @@ pub fn parse_root_file<R: Read + Seek>(
     }
 
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_bgra;
+
+    #[test]
+    fn converts_bgra_material_colors_to_rgba() {
+        let color = normalize_bgra([0, 77, 173, 255]);
+        assert!((color[0] - 173.0 / 255.0).abs() < 1e-6);
+        assert!((color[1] - 77.0 / 255.0).abs() < 1e-6);
+        assert_eq!(color[2], 0.0);
+        assert_eq!(color[3], 1.0);
+    }
 }

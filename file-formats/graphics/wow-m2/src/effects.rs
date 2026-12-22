@@ -6,12 +6,12 @@
 //! the `wow-m2` crate. Rendering frontends only need to turn the resolved
 //! values into pixels.
 
-use crate::animation::AnimationManager;
+use crate::animation::{AnimationManager, AnimationSkinner};
 use crate::chunks::animation::M2AnimationBlock;
 use crate::chunks::color_animation::M2Color;
 use crate::chunks::material::{M2BlendMode, M2RenderFlags};
 use crate::chunks::particle_emitter::M2ParticleEmitterType;
-use crate::common::M2Array;
+use crate::common::{C3Vector, M2Array};
 use crate::model::{M2Model, ParticleAnimationRaw, ParticleTrackType};
 use crate::skin::SkinBatch;
 
@@ -307,6 +307,19 @@ pub struct ResolvedBatch {
     pub layers: Vec<ResolvedBatchLayer>,
 }
 
+impl ResolvedBatch {
+    /// Minimum alpha for a batch to render, matching the client's visibility
+    /// threshold (`0.0001`).
+    pub const MIN_VISIBLE_ALPHA: f32 = 0.0001;
+
+    /// Whether the batch is visible after evaluating its texture-weight and
+    /// color alpha tracks.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.alpha >= Self::MIN_VISIBLE_ALPHA
+    }
+}
+
 fn animation_first_f32(block: &M2AnimationBlock<f32>) -> Option<f32> {
     block.track.values.data.first().copied()
 }
@@ -396,15 +409,16 @@ fn decode_color_ramp(bytes: &[u8]) -> Vec<[f32; 3]> {
         .collect()
 }
 
-fn decode_scale_ramp(bytes: &[u8]) -> Vec<f32> {
+fn decode_scale_ramp(bytes: &[u8]) -> Vec<[f32; 2]> {
     bytes
         .as_chunks::<8>()
         .0
         .iter()
         .map(|chunk| {
-            let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
-            (x + y) * 0.5
+            [
+                f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+            ]
         })
         .collect()
 }
@@ -416,6 +430,7 @@ fn ramp_position(timestamps: &[u16], index: usize) -> f32 {
 }
 
 fn sample_ramp_scalar(timestamps: &[u16], keys: &[f32], life_t: f32) -> Option<f32> {
+    let sample = |index: usize| -> f32 { keys.get(index).copied().unwrap_or(0.0) };
     if keys.is_empty() {
         return None;
     }
@@ -429,7 +444,7 @@ fn sample_ramp_scalar(timestamps: &[u16], keys: &[f32], life_t: f32) -> Option<f
         } else {
             0.0
         };
-        return Some(keys[0] + (keys[keys.len() - 1] - keys[0]) * t);
+        return Some(sample(0) + (sample(keys.len() - 1) - sample(0)) * t);
     }
     for i in 0..keys.len().saturating_sub(1) {
         let t0 = ramp_position(timestamps, i);
@@ -441,10 +456,22 @@ fn sample_ramp_scalar(timestamps: &[u16], keys: &[f32], life_t: f32) -> Option<f
             } else {
                 ((life_t - t0) / span).clamp(0.0, 1.0)
             };
-            return Some(keys[i] + (keys[i + 1] - keys[i]) * local);
+            return Some(sample(i) + (sample(i + 1) - sample(i)) * local);
         }
     }
-    Some(keys[keys.len() - 1])
+    Some(sample(keys.len() - 1))
+}
+
+fn sample_ramp_vec2(timestamps: &[u16], keys: &[[f32; 2]], life_t: f32) -> Option<[f32; 2]> {
+    if keys.is_empty() {
+        return None;
+    }
+    let x: Vec<f32> = keys.iter().map(|key| key[0]).collect();
+    let y: Vec<f32> = keys.iter().map(|key| key[1]).collect();
+    Some([
+        sample_ramp_scalar(timestamps, &x, life_t).unwrap_or(keys[0][0]),
+        sample_ramp_scalar(timestamps, &y, life_t).unwrap_or(keys[0][1]),
+    ])
 }
 
 fn sample_ramp_color(timestamps: &[u16], keys: &[[f32; 3]], life_t: f32) -> Option<[f32; 3]> {
@@ -472,6 +499,70 @@ fn sample_ramp_color(timestamps: &[u16], keys: &[[f32; 3]], life_t: f32) -> Opti
         }
     }
     Some(keys[keys.len() - 1])
+}
+
+fn sample_ramp_cell(timestamps: &[u16], keys: &[u16], life_t: f32) -> Option<u16> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || timestamps.len() < 2 {
+        return Some(keys[0]);
+    }
+    let values: Vec<f32> = keys.iter().map(|&key| f32::from(key)).collect();
+    sample_ramp_scalar(timestamps, &values, life_t).map(|value| value.max(0.0).floor() as u16)
+}
+
+fn particle_uv_cell(rows: u16, cols: u16, cell: u16) -> ([f32; 2], [f32; 2]) {
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    let cells = u32::from(rows) * u32::from(cols);
+    let cell = u32::from(cell).min(cells.saturating_sub(1));
+    let col = cell % u32::from(cols);
+    let row = cell / u32::from(cols);
+    let u0 = col as f32 / f32::from(cols);
+    let v0 = row as f32 / f32::from(rows);
+    (
+        [u0, v0],
+        [u0 + 1.0 / f32::from(cols), v0 + 1.0 / f32::from(rows)],
+    )
+}
+
+fn transform_particle_point(
+    skinner: Option<&AnimationSkinner>,
+    bone_index: u16,
+    point: [f32; 3],
+) -> [f32; 3] {
+    let Some(skinner) = skinner else {
+        return point;
+    };
+    let transformed = skinner.transform_bone_point(
+        bone_index as usize,
+        C3Vector {
+            x: point[0],
+            y: point[1],
+            z: point[2],
+        },
+    );
+    [transformed.x, transformed.y, transformed.z]
+}
+
+fn transform_particle_direction(
+    skinner: Option<&AnimationSkinner>,
+    bone_index: u16,
+    direction: [f32; 3],
+) -> [f32; 3] {
+    let Some(skinner) = skinner else {
+        return direction;
+    };
+    let transformed = skinner.transform_bone_direction(
+        bone_index as usize,
+        C3Vector {
+            x: direction[0],
+            y: direction[1],
+            z: direction[2],
+        },
+    );
+    [transformed.x, transformed.y, transformed.z]
 }
 
 /// Evaluate an M2 texture-transform lookup entry at the manager's current time.
@@ -679,13 +770,21 @@ pub fn sphere_map_uv(
     [temp[0] / tlen * 0.5 + 0.5, temp[1] / tlen * 0.5 + 0.5]
 }
 
-/// One sampled particle from a legacy/pre-WotLK style M2 particle emitter.
+/// One sampled particle from an M2 particle emitter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleSample {
     /// Position in model space.
     pub position: [f32; 3],
-    /// Billboard diameter in model units.
+    /// Billboard width (X diameter) in model units.
     pub size: f32,
+    /// Billboard height (Y diameter) in model units.
+    pub size_y: f32,
+    /// In-plane rotation in radians.
+    pub rotation: f32,
+    /// Lower-left UV of the sampled texture cell.
+    pub uv_min: [f32; 2],
+    /// Upper-right UV of the sampled texture cell.
+    pub uv_max: [f32; 2],
     /// RGB tint in the 0..1 range.
     pub color: [f32; 3],
     /// Opacity in the 0..1 range.
@@ -741,10 +840,26 @@ fn curve_color(values: [[u8; 4]; 3], mid_point: f32, t: f32) -> [f32; 4] {
 
 /// Deterministically sample M2 particle emitters at `time_ms`.
 ///
-/// Particle emitters use the legacy start/mid/end color and scale curves used
-/// by the supported 1.12.1-5.4.8 clients.
+/// Particle emitters use the legacy start/mid/end color and scale curves or
+/// the WotLK+ FBlock ramps used by the supported 1.12.1-5.4.8 clients.
+/// Emitters are sampled in the model bind pose without bone transforms.
 pub fn sample_particles(
     model: &M2Model,
+    seed: u64,
+    time_ms: f64,
+    max_particles: usize,
+) -> Vec<ParticleSample> {
+    sample_particles_animated(model, None, seed, time_ms, max_particles)
+}
+
+/// Deterministically sample M2 particle emitters with an animation pose.
+///
+/// Emitter positions, spawn offsets, and velocities are transformed by the
+/// sampled emitter bone hierarchy. Texture-atlas cells, per-particle rotation,
+/// and axis scale variation are resolved for each particle.
+pub fn sample_particles_animated(
+    model: &M2Model,
+    animation: Option<&AnimationManager>,
     seed: u64,
     time_ms: f64,
     max_particles: usize,
@@ -752,6 +867,7 @@ pub fn sample_particles(
     let mut particles = Vec::new();
     let time_sec = time_ms / 1000.0;
     let cap = max_particles.max(1);
+    let skinner = animation.map(AnimationSkinner::from_animation);
     for (emitter_index, emitter) in model.particle_emitters.iter().enumerate() {
         let track_scalar =
             |track_type: ParticleTrackType| particle_track_f32(model, emitter_index, track_type);
@@ -833,6 +949,26 @@ pub fn sample_particles(
             emitter_index,
             ParticleTrackType::ScaleRampKeys,
         ));
+        let head_uv_timestamps = decode_u16_ramp(particle_ramp_array(
+            model,
+            emitter_index,
+            ParticleTrackType::HeadUvRampTimestamps,
+        ));
+        let head_uv_keys = decode_u16_ramp(particle_ramp_array(
+            model,
+            emitter_index,
+            ParticleTrackType::HeadUvRampKeys,
+        ));
+        let rows = emitter.texture_rows.max(1);
+        let cols = emitter.texture_columns.max(1);
+        let cells = u32::from(rows) * u32::from(cols);
+        let random_cell = cells > 1 && emitter.flags.bits() & 0x10000 != 0;
+        let legacy_uv_lifespan = emitter.lifespan_uv_anim;
+        let legacy_uv_decay = emitter.decay_uv_anim;
+        let has_legacy_cells = cells > 1
+            && (legacy_uv_lifespan.iter().any(|&cell| cell != 0)
+                || legacy_uv_decay.iter().any(|&cell| cell != 0));
+        let independent_scale_variation = emitter.flags.bits() & 0x80000 != 0;
         let blend_mode = M2BlendMode::from_bits_retain(u16::from(emitter.blending_type));
         let alive = emission_rate * lifespan;
         let count = (alive.round() as usize).clamp(1, cap);
@@ -898,18 +1034,73 @@ pub fn sample_particles(
                 direction[1] * speed * speed_scale,
                 direction[2] * speed * speed_scale,
             ];
+            let base_position = transform_particle_point(
+                skinner.as_ref(),
+                emitter.bone_index,
+                [emitter.position.x, emitter.position.y, emitter.position.z],
+            );
+            let spawn_offset =
+                transform_particle_direction(skinner.as_ref(), emitter.bone_index, spawn_offset);
+            let velocity =
+                transform_particle_direction(skinner.as_ref(), emitter.bone_index, velocity);
             let position = [
-                emitter.position.x + spawn_offset[0] + velocity[0] * age,
-                emitter.position.y + spawn_offset[1] + velocity[1] * age,
-                emitter.position.z + spawn_offset[2] + velocity[2] * age
-                    - 0.5 * gravity * age * age,
+                base_position[0] + spawn_offset[0] + velocity[0] * age,
+                base_position[1] + spawn_offset[1] + velocity[1] * age,
+                base_position[2] + spawn_offset[2] + velocity[2] * age - 0.5 * gravity * age * age,
             ];
-            let size = if !scale_ramp_keys.is_empty() {
-                sample_ramp_scalar(&scale_ramp_timestamps, &scale_ramp_keys, life_t).unwrap_or(0.0)
+            let (mut size_x, mut size_y) = if !scale_ramp_keys.is_empty() {
+                let [sx, sy] = sample_ramp_vec2(&scale_ramp_timestamps, &scale_ramp_keys, life_t)
+                    .unwrap_or([0.0, 0.0]);
+                (sx, sy)
             } else {
-                curve3(legacy_scales, emitter.mid_point, life_t)
+                let scale = curve3(legacy_scales, emitter.mid_point, life_t);
+                (scale, scale)
+            };
+            if emitter.scale_vary.x != 0.0 || emitter.scale_vary.y != 0.0 {
+                if independent_scale_variation {
+                    size_x *= 1.0 + emitter.scale_vary.x * rng.signed();
+                    size_y *= 1.0 + emitter.scale_vary.y * rng.signed();
+                } else {
+                    let scale = 1.0 + emitter.scale_vary.x * rng.signed();
+                    size_x *= scale;
+                    size_y *= scale;
+                }
             }
-            .max(0.0);
+            let (size, size_y) = (size_x.max(0.0), size_y.max(0.0));
+            let mut rotation = emitter.base_spin;
+            if emitter.base_spin_variation != 0.0 {
+                rotation += emitter.base_spin_variation * rng.signed();
+            }
+            let mut spin_speed = emitter.spin_speed;
+            if emitter.spin_speed_variation != 0.0 {
+                spin_speed += emitter.spin_speed_variation * rng.signed();
+            }
+            rotation += spin_speed * age;
+            let cell = if !head_uv_keys.is_empty() {
+                sample_ramp_cell(&head_uv_timestamps, &head_uv_keys, life_t).unwrap_or(0)
+            } else if has_legacy_cells {
+                let mid = emitter.mid_point.clamp(0.001, 0.999);
+                let decay_used = legacy_uv_decay[0] != 0 || legacy_uv_decay[1] != 0;
+                let cell = if !decay_used {
+                    f32::from(legacy_uv_lifespan[0])
+                        + (f32::from(legacy_uv_lifespan[1]) - f32::from(legacy_uv_lifespan[0]))
+                            * life_t
+                } else if life_t <= mid {
+                    let t = life_t / mid;
+                    f32::from(legacy_uv_lifespan[0])
+                        + (f32::from(legacy_uv_lifespan[1]) - f32::from(legacy_uv_lifespan[0])) * t
+                } else {
+                    let t = (life_t - mid) / (1.0 - mid);
+                    f32::from(legacy_uv_decay[0])
+                        + (f32::from(legacy_uv_decay[1]) - f32::from(legacy_uv_decay[0])) * t
+                };
+                cell.max(0.0).floor() as u16
+            } else if random_cell {
+                (rng.unit() * cells as f32).floor() as u16
+            } else {
+                0
+            };
+            let (uv_min, uv_max) = particle_uv_cell(rows, cols, cell);
             let (color_rgb, alpha) = if !color_ramp_keys.is_empty() {
                 let rgb = sample_ramp_color(&color_ramp_timestamps, &color_ramp_keys, life_t)
                     .unwrap_or([255.0, 255.0, 255.0]);
@@ -929,15 +1120,20 @@ pub fn sample_particles(
                 };
                 (rgb, alpha.clamp(0.0, 1.0))
             } else {
+                // Pre-WotLK particle color keys are stored as BGRA bytes.
                 let color = curve_color(legacy_colors, emitter.mid_point, life_t);
-                ([color[0], color[1], color[2]], color[3])
+                ([color[2], color[1], color[0]], color[3])
             };
-            if alpha <= 0.001 || size <= 0.001 {
+            if alpha <= 0.001 || size <= 0.001 || size_y <= 0.001 {
                 continue;
             }
             particles.push(ParticleSample {
                 position,
                 size,
+                size_y,
+                rotation,
+                uv_min,
+                uv_max,
                 color: color_rgb,
                 alpha,
                 texture_slot,
@@ -962,34 +1158,22 @@ fn read_u16_array(data: &[u8], array: &M2Array<u16>) -> Vec<u16> {
         .collect()
 }
 
-fn bone_world_position(model: &M2Model, manager: &AnimationManager, bone_index: usize) -> [f32; 3] {
-    let mut position = [0.0, 0.0, 0.0];
-    let mut index = bone_index as i32;
-    let mut guard = 0;
-    while index >= 0 && (index as usize) < model.bones.len() && guard < 32 {
-        let bone = &model.bones[index as usize];
-        let translation = manager.get_bone_translation(index as usize);
-        position[0] += bone.pivot.x + translation.x;
-        position[1] += bone.pivot.y + translation.y;
-        position[2] += bone.pivot.z + translation.z;
-        index = i32::from(bone.parent_bone);
-        guard += 1;
-    }
-    position
-}
-
 /// One sampled segment of an M2 ribbon emitter trail.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RibbonSample {
-    /// Trail start point in model space.
+    /// Newest trail point in model space.
     pub start: [f32; 3],
-    /// Trail end point in model space.
+    /// Oldest trail point in model space.
     pub end: [f32; 3],
-    /// Half width in model units.
+    /// Maximum half width in model units.
     pub half_width: f32,
-    /// UV at the start edge.
+    /// Distance above the trail centerline in model units.
+    pub height_above: f32,
+    /// Distance below the trail centerline in model units.
+    pub height_below: f32,
+    /// UV at the trail start: `[U_start, V_min]`.
     pub uv_start: [f32; 2],
-    /// UV at the end edge.
+    /// UV at the trail end: `[U_end, V_max]`.
     pub uv_end: [f32; 2],
     /// RGB tint.
     pub color: [f32; 3],
@@ -1074,7 +1258,10 @@ pub fn sample_ribbons(
         if alpha <= 0.001 {
             continue;
         }
+        let height_above = height_above.abs().max(0.0);
+        let height_below = height_below.abs().max(0.0);
         let width = (height_above + height_below).max(0.01);
+        let reticle_radius = width.max(0.5);
         let count =
             ((ribbon.edges_per_second * ribbon.edge_lifetime).round() as usize).clamp(2, 64);
         let mut points = Vec::with_capacity(count + 1);
@@ -1085,22 +1272,29 @@ pub fn sample_ribbons(
             let point = if let Some(base) = base_animation {
                 let mut sample_manager = base.clone();
                 sample_manager.update(sample_time_ms);
-                let mut position =
-                    bone_world_position(model, &sample_manager, ribbon.bone_index as usize);
-                position[0] += ribbon.position.x;
-                position[1] += ribbon.position.y;
-                position[2] += ribbon.position.z - 0.5 * ribbon.gravity * age * age;
-                position
+                let skinner = AnimationSkinner::from_animation(&sample_manager);
+                let transformed = skinner.transform_bone_point(
+                    ribbon.bone_index as usize,
+                    C3Vector {
+                        x: ribbon.position.x,
+                        y: ribbon.position.y,
+                        z: ribbon.position.z,
+                    },
+                );
+                [
+                    transformed.x,
+                    transformed.y,
+                    transformed.z - 0.5 * ribbon.gravity * age * age,
+                ]
             } else {
-                let radius = width.max(0.5);
                 let angle = fraction * std::f32::consts::PI;
                 [
-                    ribbon.position.x + angle.cos() * radius,
-                    ribbon.position.y + angle.sin() * radius,
+                    ribbon.position.x + angle.cos() * reticle_radius,
+                    ribbon.position.y + angle.sin() * reticle_radius,
                     ribbon.position.z,
                 ]
             };
-            points.push((point, fraction));
+            points.push(point);
         }
         let slot = animation.map_or(0, |anim| anim.get_ribbon_texture_slot(index));
         let rows = ribbon.texture_rows.max(1);
@@ -1113,8 +1307,8 @@ pub fn sample_ribbons(
         let v_min = cell_row as f32 / rows as f32;
         let v_max = (cell_row + 1) as f32 / rows as f32;
         for pair in points.windows(2) {
-            let (start, f0) = pair[0];
-            let (end, f1) = pair[1];
+            let start = pair[0];
+            let end = pair[1];
             let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
             let length_squared = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
             if length_squared.sqrt() < 1e-4 {
@@ -1124,8 +1318,10 @@ pub fn sample_ribbons(
                 start,
                 end,
                 half_width: width * 0.5,
-                uv_start: [u_min, v_min + (v_max - v_min) * f0],
-                uv_end: [u_max, v_min + (v_max - v_min) * f1],
+                height_above,
+                height_below,
+                uv_start: [u_min, v_min],
+                uv_end: [u_max, v_max],
                 color,
                 alpha,
                 texture_slot,
@@ -1196,6 +1392,34 @@ mod tests {
         )
         .unwrap();
         assert!((colors[0] - 50.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn particle_atlas_cells_map_to_uv_rectangles() {
+        assert_eq!(particle_uv_cell(4, 4, 5), ([0.25, 0.25], [0.5, 0.5]));
+        assert_eq!(particle_uv_cell(4, 4, 0), ([0.0, 0.0], [0.25, 0.25]));
+        assert_eq!(particle_uv_cell(4, 4, u16::MAX), ([0.75, 0.75], [1.0, 1.0]));
+        assert_eq!(particle_uv_cell(0, 0, 0), ([0.0, 0.0], [1.0, 1.0]));
+    }
+
+    #[test]
+    fn particle_cell_ramp_interpolates_and_floors() {
+        let timestamps = [0u16, 16384, 16384, 32767];
+        let keys = [0u16, 7, 8, 16];
+        assert_eq!(sample_ramp_cell(&timestamps, &keys, 0.25), Some(3));
+        assert_eq!(sample_ramp_cell(&timestamps, &keys, 0.5), Some(6));
+        assert_eq!(sample_ramp_cell(&timestamps, &keys, 0.75), Some(11));
+        assert_eq!(sample_ramp_cell(&timestamps, &keys, 1.0), Some(16));
+        assert_eq!(sample_ramp_cell(&[], &[], 0.5), None);
+    }
+
+    #[test]
+    fn particle_scale_ramp_keeps_both_axes() {
+        let timestamps = [0u16, 32767];
+        let keys = [[1.0f32, 2.0], [3.0, 4.0]];
+        let mid = sample_ramp_vec2(&timestamps, &keys, 0.5).unwrap();
+        assert!((mid[0] - 2.0).abs() < 1e-5);
+        assert!((mid[1] - 3.0).abs() < 1e-5);
     }
 
     #[test]

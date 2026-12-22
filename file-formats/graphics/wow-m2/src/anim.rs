@@ -1,10 +1,12 @@
 use crate::io_ext::{ReadExt, WriteExt};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::chunks::m2_track::M2CompQuat;
 use crate::common::{C3Vector, Quaternion};
 use crate::error::{M2Error, Result};
+use crate::model::M2Model;
 use crate::version::M2Version;
 
 /// Magic signature for Modern Anim files ("MAOF")
@@ -510,6 +512,12 @@ pub enum AnimMetadata {
         animation_count: u32,
         /// Detected structure hints for validation
         structure_hints: LegacyStructureHints,
+        /// Exact legacy file payload, preserved for lossless round-trips.
+        ///
+        /// Legacy `.anim` files have no header; their arrays are addressed by
+        /// track descriptors in the associated M2 model. Preserving the raw
+        /// payload is therefore the only self-contained representation.
+        raw_data: Vec<u8>,
     },
     Modern {
         /// Original MAOF header
@@ -591,6 +599,140 @@ pub struct AnimFile {
     pub metadata: AnimMetadata,
 }
 
+fn read_sequence_descriptor(
+    m2_data: &[u8],
+    outer_count: u32,
+    outer_offset: u32,
+    sequence_index: usize,
+    label: &str,
+) -> Result<Option<(u32, u32)>> {
+    if outer_count == 0 || sequence_index >= outer_count as usize {
+        return Ok(None);
+    }
+    let array_offset = sequence_index
+        .checked_mul(8)
+        .and_then(|v| (outer_offset as usize).checked_add(v))
+        .ok_or_else(|| {
+            M2Error::ParseError(format!("Legacy ANIM {label} descriptor offset overflow"))
+        })?;
+    let bytes = m2_data.get(array_offset..array_offset + 8).ok_or_else(|| {
+        M2Error::ParseError(format!(
+            "Legacy ANIM {label} descriptor at M2 offset {array_offset} is out of bounds"
+        ))
+    })?;
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let offset = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if count == 0 {
+        return Ok(None);
+    }
+    Ok(Some((count, offset)))
+}
+
+fn legacy_slice<'a>(
+    anim_data: &'a [u8],
+    offset: u32,
+    count: u32,
+    element_size: usize,
+    label: &str,
+) -> Result<&'a [u8]> {
+    let length = (count as usize)
+        .checked_mul(element_size)
+        .ok_or_else(|| M2Error::ParseError(format!("Legacy ANIM {label} size overflow")))?;
+    let start = offset as usize;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| M2Error::ParseError(format!("Legacy ANIM {label} offset overflow")))?;
+    anim_data.get(start..end).ok_or_else(|| {
+        M2Error::ParseError(format!(
+            "Legacy ANIM {label} range {start}..{end} exceeds file size {}",
+            anim_data.len()
+        ))
+    })
+}
+
+fn parse_legacy_timestamps(
+    anim_data: &[u8],
+    offset: u32,
+    count: u32,
+    label: &str,
+) -> Result<Vec<u32>> {
+    let bytes = legacy_slice(anim_data, offset, count, 4, label)?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect())
+}
+
+struct LegacyTrackOuter {
+    timestamps: (u32, u32),
+    values: (u32, u32),
+}
+
+struct LegacyAnimResolver<'a> {
+    m2_data: &'a [u8],
+    anim_data: &'a [u8],
+    sequence_index: usize,
+    array_count: u32,
+    has_timestamps: bool,
+}
+
+impl LegacyAnimResolver<'_> {
+    fn resolve_track<T>(
+        &mut self,
+        outer: LegacyTrackOuter,
+        value_size: usize,
+        label: &str,
+        mut parse_value: impl FnMut(&mut Cursor<&[u8]>) -> Result<T>,
+    ) -> Result<Option<(Vec<u32>, Vec<T>)>> {
+        let timestamps = read_sequence_descriptor(
+            self.m2_data,
+            outer.timestamps.0,
+            outer.timestamps.1,
+            self.sequence_index,
+            &format!("{label} timestamps"),
+        )?;
+        let values = read_sequence_descriptor(
+            self.m2_data,
+            outer.values.0,
+            outer.values.1,
+            self.sequence_index,
+            &format!("{label} values"),
+        )?;
+        let (Some((timestamp_count, timestamp_offset)), Some((value_count, value_offset))) =
+            (timestamps, values)
+        else {
+            if timestamps.is_some() || values.is_some() {
+                return Err(M2Error::ParseError(format!(
+                    "Legacy ANIM {label} has mismatched timestamp/value descriptors"
+                )));
+            }
+            return Ok(None);
+        };
+        if timestamp_count != value_count {
+            return Err(M2Error::ParseError(format!(
+                "Legacy ANIM {label} timestamp count {timestamp_count} does not match value count {value_count}"
+            )));
+        }
+
+        let times =
+            parse_legacy_timestamps(self.anim_data, timestamp_offset, timestamp_count, label)?;
+        let value_bytes =
+            legacy_slice(self.anim_data, value_offset, value_count, value_size, label)?;
+        let mut cursor = Cursor::new(value_bytes);
+        let mut parsed_values = Vec::with_capacity(value_count as usize);
+        for _ in 0..value_count {
+            parsed_values.push(parse_value(&mut cursor)?);
+        }
+        self.array_count = self.array_count.saturating_add(2);
+        if !times.is_empty() {
+            self.has_timestamps = true;
+        }
+        Ok(Some((times, parsed_values)))
+    }
+}
+
 /// ANIM parser factory for format-specific parsing
 pub struct AnimParser;
 
@@ -617,148 +759,168 @@ impl AnimParser {
     }
 
     /// Parse legacy format ANIM file
+    ///
+    /// A legacy ANIM file is a raw buffer of timestamp and value arrays whose
+    /// layout is described by the M2 model that owns the sequence. Without a
+    /// model context only the exact payload can be preserved; use
+    /// [`AnimParser::parse_legacy_with_model`] to also decode bone tracks.
     fn parse_legacy<R: Read + Seek>(reader: &mut R) -> Result<AnimFile> {
-        // Get file size for metadata
-        let file_size = reader.seek(SeekFrom::End(0))? as u32;
-        reader.seek(SeekFrom::Start(0))?;
-
-        // Legacy format analysis:
-        // Based on examination of real Cataclysm ANIM files, they appear to start
-        // with raw animation data rather than a count. The structure seems to be:
-        // 1. Header/offset information (variable size)
-        // 2. Raw animation timeline and value data
-
-        // For legacy ANIM files, we'll attempt to parse as raw animation data
-        // Since the exact structure varies, we'll create a minimal representation
-
-        // Try to detect if this looks like legacy animation data
-        let mut header_bytes = [0u8; 16];
-        reader.read_exact(&mut header_bytes)?;
-        reader.seek(SeekFrom::Start(0))?;
-
-        // Check if this looks like raw animation data (starts with zeros or small values)
-        let _first_value = u32::from_le_bytes([
-            header_bytes[0],
-            header_bytes[1],
-            header_bytes[2],
-            header_bytes[3],
-        ]);
-
-        // For legacy files, create a placeholder animation section
-        // Real parsing would require understanding the specific M2 model this ANIM belongs to
-        let animation_id = Self::extract_anim_id_from_legacy_data(&header_bytes);
-
-        // Analyze the structure for better metadata
-        let structure_hints = Self::analyze_legacy_structure(reader, file_size)?;
-
-        // Create a single animation section representing this legacy ANIM file
-        // In practice, legacy ANIM files contain raw data for a single animation
-        let sections = vec![Self::create_legacy_animation_section(
-            reader,
-            animation_id,
-            file_size,
-        )?];
+        let mut raw_data = Vec::new();
+        reader.read_to_end(&mut raw_data)?;
+        if raw_data.is_empty() {
+            return Err(M2Error::ParseError("Legacy ANIM file is empty".to_string()));
+        }
+        let file_size = u32::try_from(raw_data.len())
+            .map_err(|_| M2Error::ParseError("Legacy ANIM file exceeds 4 GiB".to_string()))?;
 
         Ok(AnimFile {
             format: AnimFormat::Legacy,
-            sections,
+            sections: Vec::new(),
             metadata: AnimMetadata::Legacy {
                 file_size,
-                animation_count: 1, // Legacy files typically contain one animation
-                structure_hints,
+                animation_count: 1,
+                structure_hints: LegacyStructureHints {
+                    appears_valid: true,
+                    estimated_blocks: 0,
+                    has_timestamps: false,
+                },
+                raw_data,
             },
         })
     }
 
-    /// Extract animation ID from legacy data (heuristic)
-    fn extract_anim_id_from_legacy_data(_header_bytes: &[u8; 16]) -> u32 {
-        // Since legacy files don't have a clear header with ID,
-        // we'll use a default or try to extract from context
-        // In practice, this would come from the filename pattern
-        // For now, return a default animation ID
-        1
-    }
-
-    /// Create a legacy animation section from raw data
-    fn create_legacy_animation_section<R: Read + Seek>(
+    /// Parse a legacy `.anim` file with its owning M2 model as context.
+    ///
+    /// `m2_data` must be the original bytes of the M2 file that produced
+    /// `model`; the track descriptors that point into the `.anim` buffer live
+    /// in that file, not in the `.anim` payload itself. `sequence_index` is the
+    /// index into `model.animations` whose external animation file this is.
+    pub fn parse_legacy_with_model<R: Read + Seek>(
         reader: &mut R,
-        animation_id: u32,
-        _file_size: u32,
-    ) -> Result<AnimSection> {
-        // Reset to beginning
-        reader.seek(SeekFrom::Start(0))?;
-
-        // For legacy files, we create a placeholder section since the exact
-        // structure varies and requires context from the associated M2 model
-        let header = AnimSectionHeader {
-            magic: *b"AFID",
-            id: animation_id,
-            start: 0,
-            end: 0, // Would need to be extracted from actual data
-        };
-
-        // Legacy files contain raw animation data that would need to be
-        // parsed with knowledge of the bone structure from the M2 file
-        // For now, we create an empty placeholder
-        let bone_animations = Vec::new();
-
-        Ok(AnimSection {
-            header,
-            bone_animations,
-        })
-    }
-
-    /// Analyze legacy ANIM structure to provide better metadata
-    fn analyze_legacy_structure<R: Read + Seek>(
-        reader: &mut R,
-        file_size: u32,
-    ) -> Result<LegacyStructureHints> {
-        reader.seek(SeekFrom::Start(0))?;
-
-        let mut appears_valid = true;
-        let mut estimated_blocks = 0;
-        let mut has_timestamps = false;
-
-        // Read the first 1KB to analyze structure
-        let mut buffer = vec![0u8; (file_size as usize).min(1024)];
-        let bytes_read = reader.read(&mut buffer)?;
-
-        if bytes_read < 16 {
-            appears_valid = false;
-        } else {
-            // Look for patterns that suggest this is animation data
-            // Check for sequences of increasing numbers (timestamps)
-            let u32_values: Vec<u32> = buffer
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-
-            for window in u32_values.windows(3) {
-                if window.len() == 3 {
-                    let (val1, val2, val3) = (window[0], window[1], window[2]);
-
-                    // Check for increasing sequence (possible timestamps)
-                    if val1 < val2 && val2 < val3 && val1 < 100000 {
-                        has_timestamps = true;
-                        estimated_blocks += 1;
-                    }
-                }
-            }
-
-            // Estimate blocks based on file size and patterns
-            if estimated_blocks == 0 {
-                estimated_blocks = (file_size / 1000).max(1); // Rough estimate
-            }
+        model: &M2Model,
+        m2_data: &[u8],
+        sequence_index: usize,
+    ) -> Result<AnimFile> {
+        let mut raw_data = Vec::new();
+        reader.read_to_end(&mut raw_data)?;
+        if raw_data.is_empty() {
+            return Err(M2Error::ParseError("Legacy ANIM file is empty".to_string()));
+        }
+        let file_size = u32::try_from(raw_data.len())
+            .map_err(|_| M2Error::ParseError("Legacy ANIM file exceeds 4 GiB".to_string()))?;
+        let sequence = model.animations.get(sequence_index).ok_or_else(|| {
+            M2Error::ParseError(format!(
+                "Sequence index {} is out of range (model has {} animations)",
+                sequence_index,
+                model.animations.len()
+            ))
+        })?;
+        if (sequence.flags & 0x130) != 0 {
+            return Err(M2Error::ParseError(format!(
+                "Sequence {} (flags {:#x}) is not stored in an external legacy .anim file",
+                sequence_index, sequence.flags
+            )));
         }
 
-        reader.seek(SeekFrom::Start(0))?; // Reset for subsequent operations
+        let mut bone_animations = Vec::with_capacity(model.bones.len());
+        let mut resolver = LegacyAnimResolver {
+            m2_data,
+            anim_data: &raw_data,
+            sequence_index,
+            array_count: 0,
+            has_timestamps: false,
+        };
 
-        Ok(LegacyStructureHints {
-            appears_valid,
-            estimated_blocks,
-            has_timestamps,
+        for (bone_index, bone) in model.bones.iter().enumerate() {
+            let translation = resolver
+                .resolve_track(
+                    LegacyTrackOuter {
+                        timestamps: (
+                            bone.translation.timestamps.count,
+                            bone.translation.timestamps.offset,
+                        ),
+                        values: (
+                            bone.translation.values.count,
+                            bone.translation.values.offset,
+                        ),
+                    },
+                    12,
+                    &format!("bone {bone_index} translation"),
+                    |cursor| C3Vector::parse(cursor),
+                )?
+                .map(|(timestamps, translations)| AnimTranslation {
+                    timestamps,
+                    translations,
+                });
+
+            let rotation = resolver
+                .resolve_track(
+                    LegacyTrackOuter {
+                        timestamps: (
+                            bone.rotation.timestamps.count,
+                            bone.rotation.timestamps.offset,
+                        ),
+                        values: (bone.rotation.values.count, bone.rotation.values.offset),
+                    },
+                    8,
+                    &format!("bone {bone_index} rotation"),
+                    |cursor| {
+                        let q = M2CompQuat::parse(cursor)?;
+                        let (x, y, z, w) = q.to_float_quaternion();
+                        Ok(Quaternion { x, y, z, w })
+                    },
+                )?
+                .map(|(timestamps, rotations)| AnimRotation {
+                    timestamps,
+                    rotations,
+                });
+
+            let scaling = resolver
+                .resolve_track(
+                    LegacyTrackOuter {
+                        timestamps: (bone.scale.timestamps.count, bone.scale.timestamps.offset),
+                        values: (bone.scale.values.count, bone.scale.values.offset),
+                    },
+                    12,
+                    &format!("bone {bone_index} scaling"),
+                    |cursor| C3Vector::parse(cursor),
+                )?
+                .map(|(timestamps, scalings)| AnimScaling {
+                    timestamps,
+                    scalings,
+                });
+
+            bone_animations.push(AnimBoneAnimation {
+                bone_id: bone_index as u32,
+                translation,
+                rotation,
+                scaling,
+            });
+        }
+
+        let section = AnimSection {
+            header: AnimSectionHeader {
+                magic: *b"AFID",
+                id: sequence.animation_id as u32,
+                start: 0,
+                end: sequence.end_timestamp.unwrap_or(sequence.start_timestamp),
+            },
+            bone_animations,
+        };
+
+        Ok(AnimFile {
+            format: AnimFormat::Legacy,
+            sections: vec![section],
+            metadata: AnimMetadata::Legacy {
+                file_size,
+                animation_count: 1,
+                structure_hints: LegacyStructureHints {
+                    appears_valid: true,
+                    estimated_blocks: resolver.array_count,
+                    has_timestamps: resolver.has_timestamps,
+                },
+                raw_data,
+            },
         })
     }
 
@@ -806,19 +968,15 @@ impl AnimFile {
 
     /// Validate the parsed ANIM file structure
     pub fn validate(&self) -> Result<()> {
-        // Validate sections
-        if self.sections.is_empty() {
-            return Err(M2Error::ValidationError(
-                "ANIM file must contain at least one section".to_string(),
-            ));
-        }
-
         // Format-specific validation
         match (&self.format, &self.metadata) {
             (
                 AnimFormat::Legacy,
                 AnimMetadata::Legacy {
-                    structure_hints, ..
+                    structure_hints,
+                    raw_data,
+                    file_size,
+                    ..
                 },
             ) => {
                 if !structure_hints.appears_valid {
@@ -826,8 +984,25 @@ impl AnimFile {
                         "Legacy ANIM file structure appears invalid".to_string(),
                     ));
                 }
+                if raw_data.is_empty() && self.sections.is_empty() {
+                    return Err(M2Error::ValidationError(
+                        "Legacy ANIM file must contain raw payload or sections".to_string(),
+                    ));
+                }
+                if !raw_data.is_empty() && raw_data.len() != *file_size as usize {
+                    return Err(M2Error::ValidationError(format!(
+                        "Legacy ANIM raw payload size {} does not match file_size {}",
+                        raw_data.len(),
+                        file_size
+                    )));
+                }
             }
             (AnimFormat::Modern, AnimMetadata::Modern { header, entries }) => {
+                if self.sections.is_empty() {
+                    return Err(M2Error::ValidationError(
+                        "ANIM file must contain at least one section".to_string(),
+                    ));
+                }
                 if header.id_count as usize != entries.len() {
                     return Err(M2Error::ValidationError(format!(
                         "Header ID count ({}) doesn't match entries count ({})",
@@ -870,6 +1045,16 @@ impl AnimFile {
     /// Parse ANIM file with explicit format specification
     pub fn parse_with_format<R: Read + Seek>(reader: &mut R, format: AnimFormat) -> Result<Self> {
         AnimParser::parse_with_format(reader, format)
+    }
+
+    /// Parse a legacy ANIM file with its owning M2 model as context
+    pub fn parse_legacy_with_model<R: Read + Seek>(
+        reader: &mut R,
+        model: &M2Model,
+        m2_data: &[u8],
+        sequence_index: usize,
+    ) -> Result<Self> {
+        AnimParser::parse_legacy_with_model(reader, model, m2_data, sequence_index)
     }
 
     /// Save an ANIM file to a file
@@ -944,93 +1129,23 @@ impl AnimFile {
     }
 
     /// Write legacy format ANIM file
+    ///
+    /// A legacy file has no self-describing layout: its array offsets are
+    /// owned by the M2 track descriptors. The writer therefore emits the
+    /// preserved raw payload byte-for-byte and refuses files that have none.
     fn write_legacy<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
-        // Legacy format writing is more complex due to raw data layout
-        // For now, implement a basic structure
-
-        // Write animation count
-        writer.write_u32_le(self.sections.len() as u32)?;
-
-        // Write offset placeholders
-        let offsets_pos = writer.stream_position()?;
-        for _ in 0..self.sections.len() {
-            writer.write_u32_le(0)?; // Placeholder
-        }
-
-        // Write animation data and collect offsets
-        let mut offsets = Vec::with_capacity(self.sections.len());
-
-        for section in &self.sections {
-            let offset = writer.stream_position()? as u32;
-            offsets.push(offset);
-
-            // Write animation header data
-            writer.write_u32_le(section.header.id)?;
-            writer.write_u32_le(section.header.start)?;
-            writer.write_u32_le(section.header.end)?;
-
-            // Write bone count
-            writer.write_u32_le(section.bone_animations.len() as u32)?;
-
-            // Write bone animation data
-            for bone_anim in &section.bone_animations {
-                writer.write_u32_le(bone_anim.bone_id)?;
-
-                // Calculate flags
-                let mut flags = 0u32;
-                if bone_anim.translation.is_some() {
-                    flags |= 0x1;
-                }
-                if bone_anim.rotation.is_some() {
-                    flags |= 0x2;
-                }
-                if bone_anim.scaling.is_some() {
-                    flags |= 0x4;
-                }
-                writer.write_u32_le(flags)?;
-
-                // Write animation data
-                if let Some(ref translation) = bone_anim.translation {
-                    writer.write_u32_le(translation.timestamps.len() as u32)?;
-                    for &timestamp in &translation.timestamps {
-                        writer.write_u32_le(timestamp)?;
-                    }
-                    for translation in &translation.translations {
-                        translation.write(writer)?;
-                    }
-                }
-
-                if let Some(ref rotation) = bone_anim.rotation {
-                    writer.write_u32_le(rotation.timestamps.len() as u32)?;
-                    for &timestamp in &rotation.timestamps {
-                        writer.write_u32_le(timestamp)?;
-                    }
-                    for rotation in &rotation.rotations {
-                        rotation.write(writer)?;
-                    }
-                }
-
-                if let Some(ref scaling) = bone_anim.scaling {
-                    writer.write_u32_le(scaling.timestamps.len() as u32)?;
-                    for &timestamp in &scaling.timestamps {
-                        writer.write_u32_le(timestamp)?;
-                    }
-                    for scaling in &scaling.scalings {
-                        scaling.write(writer)?;
-                    }
-                }
+        match &self.metadata {
+            AnimMetadata::Legacy { raw_data, .. } if !raw_data.is_empty() => {
+                writer.write_all(raw_data)?;
+                Ok(())
             }
+            AnimMetadata::Legacy { .. } => Err(M2Error::InternalError(
+                "Legacy ANIM file has no preserved raw payload to write".to_string(),
+            )),
+            _ => Err(M2Error::InternalError(
+                "Attempting to write legacy format with modern metadata".to_string(),
+            )),
         }
-
-        // Update offsets
-        let current_pos = writer.stream_position()?;
-        writer.seek(SeekFrom::Start(offsets_pos))?;
-        for offset in offsets {
-            writer.write_u32_le(offset)?;
-        }
-        writer.seek(SeekFrom::Start(current_pos))?;
-
-        Ok(())
     }
 
     /// Convert this ANIM file to a different version
@@ -1085,6 +1200,7 @@ impl AnimFile {
                             estimated_blocks: self.sections.len() as u32,
                             has_timestamps: false, // Unknown during conversion
                         },
+                        raw_data: Vec::new(),
                     },
                 }
             }
@@ -1094,7 +1210,20 @@ impl AnimFile {
 
     /// Get the number of animation sections
     pub fn animation_count(&self) -> u32 {
-        self.sections.len() as u32
+        match &self.metadata {
+            AnimMetadata::Legacy {
+                animation_count, ..
+            } => *animation_count,
+            AnimMetadata::Modern { .. } => self.sections.len() as u32,
+        }
+    }
+
+    /// Get the preserved raw payload of a legacy ANIM file
+    pub fn legacy_raw_data(&self) -> Option<&[u8]> {
+        match &self.metadata {
+            AnimMetadata::Legacy { raw_data, .. } => Some(raw_data),
+            AnimMetadata::Modern { .. } => None,
+        }
     }
 
     /// Check if this ANIM file uses legacy format
@@ -1166,63 +1295,6 @@ impl AnimFile {
                     scaling.scalings.shrink_to_fit();
                 }
             }
-        }
-    }
-}
-
-/// Legacy ANIM parsing utilities
-mod legacy_utils {
-    use super::*;
-
-    /// Validate legacy ANIM file structure
-    pub fn validate_legacy_structure<R: Read + Seek>(
-        reader: &mut R,
-        animation_count: u32,
-    ) -> Result<bool> {
-        if animation_count == 0 || animation_count > 10000 {
-            return Ok(false);
-        }
-
-        let file_size = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
-
-        // Minimum size check: count + offsets + minimal data
-        let min_size = 4 + (animation_count * 4) + (animation_count * 16);
-        if file_size < min_size as u64 {
-            return Ok(false);
-        }
-
-        // Skip animation count
-        reader.seek(SeekFrom::Start(4))?;
-
-        // Check that offsets are reasonable
-        for _ in 0..animation_count {
-            let offset = reader.read_u32_le()?;
-            if offset > 0 && (offset as u64) >= file_size {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
-    }
-
-    /// Estimate animation count from file structure heuristics
-    #[allow(dead_code)]
-    pub fn estimate_animation_count<R: Read + Seek>(reader: &mut R) -> Result<u32> {
-        let file_size = reader.seek(SeekFrom::End(0))? as u32;
-        reader.seek(SeekFrom::Start(0))?;
-
-        let potential_count = reader.read_u32_le()?;
-
-        // Validate using file size heuristics
-        if validate_legacy_structure(reader, potential_count)? {
-            Ok(potential_count)
-        } else {
-            // Fallback: try to estimate based on file size patterns
-            // This is a simplified heuristic - real implementation may need
-            // more sophisticated analysis
-            let estimated = file_size / 1000; // Rough estimate
-            Ok(estimated.clamp(1, 100))
         }
     }
 }
@@ -1314,12 +1386,13 @@ mod tests {
                     estimated_blocks: 5,
                     has_timestamps: false,
                 },
+                raw_data: Vec::new(),
             },
         };
 
         assert!(legacy_file.is_legacy_format());
         assert!(!legacy_file.is_modern_format());
-        assert_eq!(legacy_file.animation_count(), 0); // Based on sections count
+        assert_eq!(legacy_file.animation_count(), 5);
 
         let modern_file = AnimFile {
             format: AnimFormat::Modern,
@@ -1381,6 +1454,7 @@ mod tests {
                     estimated_blocks: 1,
                     has_timestamps: false,
                 },
+                raw_data: Vec::new(),
             },
         };
 
@@ -1395,6 +1469,155 @@ mod tests {
         assert_eq!(legacy_again.format, AnimFormat::Legacy);
         assert_eq!(legacy_again.sections.len(), 1);
         assert_eq!(legacy_again.sections[0].header.id, 1);
+    }
+
+    #[test]
+    fn test_legacy_raw_parse_and_write_roundtrip() {
+        let raw = vec![
+            0u8, 0, 0, 0, 34, 0, 0, 0, 67, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let parsed = AnimFile::parse(&mut Cursor::new(raw.clone())).unwrap();
+        assert_eq!(parsed.format, AnimFormat::Legacy);
+        assert_eq!(parsed.legacy_raw_data(), Some(raw.as_slice()));
+        assert_eq!(parsed.animation_count(), 1);
+        assert!(parsed.sections.is_empty());
+        parsed.validate().unwrap();
+
+        let mut out = Cursor::new(Vec::new());
+        parsed.write(&mut out).unwrap();
+        assert_eq!(out.into_inner(), raw);
+
+        let reparsed = AnimFile::parse(&mut Cursor::new(&raw)).unwrap();
+        assert_eq!(reparsed.legacy_raw_data(), Some(raw.as_slice()));
+    }
+
+    #[test]
+    fn test_legacy_write_without_raw_payload_fails() {
+        let legacy = AnimFile {
+            format: AnimFormat::Legacy,
+            sections: vec![AnimSection {
+                header: AnimSectionHeader {
+                    magic: *b"AFID",
+                    id: 1,
+                    start: 0,
+                    end: 100,
+                },
+                bone_animations: Vec::new(),
+            }],
+            metadata: AnimMetadata::Legacy {
+                file_size: 0,
+                animation_count: 1,
+                structure_hints: LegacyStructureHints {
+                    appears_valid: true,
+                    estimated_blocks: 0,
+                    has_timestamps: false,
+                },
+                raw_data: Vec::new(),
+            },
+        };
+        let mut out = Cursor::new(Vec::new());
+        assert!(legacy.write(&mut out).is_err());
+    }
+
+    #[test]
+    fn test_legacy_parse_with_model_context() {
+        use crate::chunks::animation::{M2Animation, M2InterpolationType};
+        use crate::chunks::bone::{M2Bone, M2BoneFlags};
+        use crate::chunks::m2_track::{M2CompQuat, M2TrackBase, M2TrackQuat, M2TrackVec3};
+        use crate::common::M2Array;
+
+        let mut anim_data = Vec::new();
+        // Timestamps: 0, 100 at offset 0.
+        anim_data.extend_from_slice(&0u32.to_le_bytes());
+        anim_data.extend_from_slice(&100u32.to_le_bytes());
+        // 16-byte alignment padding.
+        anim_data.resize(16, 0);
+        // Two compressed rotation keys at offset 16.
+        M2CompQuat {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: -1,
+        }
+        .write(&mut anim_data)
+        .unwrap();
+        M2CompQuat {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: -1,
+        }
+        .write(&mut anim_data)
+        .unwrap();
+
+        // M2 bytes hold the per-sequence descriptors:
+        // timestamps: count 2, offset 0; values: count 2, offset 16.
+        let mut m2_data = Vec::new();
+        m2_data.extend_from_slice(&2u32.to_le_bytes());
+        m2_data.extend_from_slice(&0u32.to_le_bytes());
+        m2_data.extend_from_slice(&2u32.to_le_bytes());
+        m2_data.extend_from_slice(&16u32.to_le_bytes());
+
+        let empty_track = M2TrackVec3::default();
+        let rotation_track = M2TrackQuat {
+            base: M2TrackBase {
+                interpolation_type: M2InterpolationType::Linear,
+                global_sequence: 0xFFFF,
+            },
+            ranges: None,
+            timestamps: M2Array::new(1, 0),
+            values: M2Array::new(1, 8),
+        };
+        let mut model = M2Model::default();
+        model.animations.push(M2Animation {
+            animation_id: 60,
+            sub_animation_id: 0,
+            start_timestamp: 100,
+            end_timestamp: None,
+            movement_speed: 0.0,
+            flags: 0,
+            frequency: 0,
+            padding: 0,
+            replay: None,
+            blend_time: 0,
+            minimum_extent: None,
+            maximum_extent: None,
+            extent_radius: None,
+            next_animation: None,
+            aliasing: None,
+        });
+        model.bones.push(M2Bone {
+            bone_id: 0,
+            flags: M2BoneFlags::empty(),
+            parent_bone: -1,
+            submesh_id: 0,
+            unknown: [0, 0],
+            bone_name_crc: None,
+            translation: empty_track.clone(),
+            rotation: rotation_track,
+            scale: empty_track,
+            pivot: C3Vector::default(),
+        });
+
+        let parsed =
+            AnimFile::parse_legacy_with_model(&mut Cursor::new(&anim_data), &model, &m2_data, 0)
+                .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].header.id, 60);
+        assert_eq!(parsed.sections[0].header.end, 100);
+        let bone = &parsed.sections[0].bone_animations[0];
+        assert_eq!(bone.bone_id, 0);
+        assert!(bone.translation.is_none());
+        assert!(bone.scaling.is_none());
+        let rotation = bone.rotation.as_ref().unwrap();
+        assert_eq!(rotation.timestamps, vec![0, 100]);
+        assert_eq!(rotation.rotations.len(), 2);
+        assert!((rotation.rotations[0].w - 1.0).abs() < 0.001);
+
+        let mut out = Cursor::new(Vec::new());
+        parsed.write(&mut out).unwrap();
+        assert_eq!(out.into_inner(), anim_data);
     }
 }
 
@@ -1418,8 +1641,8 @@ mod integration_tests {
                         anim_file.format
                     );
                     assert!(
-                        !anim_file.sections.is_empty(),
-                        "ANIM file should have at least one section"
+                        anim_file.legacy_raw_data().is_some(),
+                        "Legacy ANIM file should preserve its raw payload"
                     );
                 }
                 Err(e) => {
@@ -1565,6 +1788,7 @@ mod integration_tests {
                     estimated_blocks: 0,
                     has_timestamps: false,
                 },
+                raw_data: Vec::new(),
             },
         };
 
@@ -1583,6 +1807,7 @@ mod integration_tests {
                     estimated_blocks: 1,
                     has_timestamps: false,
                 },
+                raw_data: Vec::new(),
             },
         };
 
@@ -1591,45 +1816,5 @@ mod integration_tests {
             result.is_err(),
             "Format/metadata mismatch should fail validation"
         );
-    }
-}
-
-#[cfg(test)]
-mod legacy_tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn test_legacy_animation_count_validation() {
-        // Test valid animation count
-        let mut data = vec![2u8, 0, 0, 0]; // count = 2
-        data.extend_from_slice(&[100u8, 0, 0, 0]); // offset 1
-        data.extend_from_slice(&[200u8, 0, 0, 0]); // offset 2
-        // Add some dummy data to reach minimum size
-        data.resize(300, 0);
-
-        let mut cursor = Cursor::new(data);
-        let result = legacy_utils::validate_legacy_structure(&mut cursor, 2);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_legacy_invalid_animation_count() {
-        let data = vec![0u8, 0, 0, 0]; // count = 0 (invalid)
-        let mut cursor = Cursor::new(data);
-
-        let result = legacy_utils::validate_legacy_structure(&mut cursor, 0);
-        assert!(result.is_ok());
-        assert!(!result.unwrap()); // Should be false for invalid count
-    }
-
-    #[test]
-    fn test_legacy_file_too_small() {
-        let data = vec![10u8, 0, 0, 0]; // count = 10, but file too small
-        let mut cursor = Cursor::new(data);
-
-        let result = legacy_utils::validate_legacy_structure(&mut cursor, 10);
-        assert!(result.is_ok());
-        assert!(!result.unwrap()); // Should be false for too small file
     }
 }

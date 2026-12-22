@@ -186,7 +186,34 @@ pub struct RootAdt {
     pub chunk_order: Vec<crate::chunk_id::ChunkId>,
 }
 
+/// Resolve an ADT name-table id through the associated offset table.
+#[must_use]
+pub fn resolve_name<'a>(names: &'a [String], offsets: &[u32], name_id: u32) -> Option<&'a str> {
+    if let Some(&offset) = offsets.get(name_id as usize) {
+        let mut cumulative = 0u32;
+        for name in names {
+            if cumulative == offset {
+                return Some(name.as_str());
+            }
+            cumulative += name.len() as u32 + 1;
+        }
+    }
+    names.get(name_id as usize).map(String::as_str)
+}
+
 impl RootAdt {
+    /// Resolve an MDDF model name id through MMDX/MMID.
+    #[must_use]
+    pub fn model_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.models, &self.model_indices, name_id)
+    }
+
+    /// Resolve a MODF WMO name id through MWMO/MWID.
+    #[must_use]
+    pub fn wmo_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.wmos, &self.wmo_indices, name_id)
+    }
+
     /// Check if this ADT has water data.
     #[must_use]
     pub fn has_water(&self) -> bool {
@@ -604,6 +631,9 @@ pub struct Tex0Adt {
     /// MTXP - Texture parameters (MoP+)
     pub texture_params: Option<MtxpChunk>,
 
+    /// MTXF - Texture flags (Cataclysm split texture files)
+    pub texture_flags: Option<MtxfChunk>,
+
     /// Per-chunk texture data (256 chunks in 16x16 grid)
     pub mcnk_textures: Vec<McnkChunkTexture>,
 
@@ -652,6 +682,16 @@ impl Tex0Adt {
                     }
                 }
             }
+        }
+        if let Some(flags) = &self.texture_flags
+            && !self.textures.is_empty()
+            && flags.flags.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MTXF flag count {} does not match texture count {}",
+                flags.flags.len(),
+                self.textures.len()
+            ));
         }
         errors
     }
@@ -726,6 +766,18 @@ pub struct Obj0Adt {
 }
 
 impl Obj0Adt {
+    /// Resolve an MDDF model name id through MMDX/MMID.
+    #[must_use]
+    pub fn model_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.models, &self.model_indices, name_id)
+    }
+
+    /// Resolve a MODF WMO name id through MWMO/MWID.
+    #[must_use]
+    pub fn wmo_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.wmos, &self.wmo_indices, name_id)
+    }
+
     /// Serialize this split object file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut output = std::io::Cursor::new(Vec::new());
@@ -1220,6 +1272,7 @@ mod tests {
             textures: vec![],
             texture_amplifier: None,
             texture_params: None,
+            texture_flags: None,
             mcnk_textures: vec![],
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),

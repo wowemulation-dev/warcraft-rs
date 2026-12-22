@@ -348,6 +348,19 @@ pub struct ModfEntry {
 }
 
 impl ModfEntry {
+    /// Build the placement transform for this WDT global WMO.
+    #[must_use]
+    pub fn placement_transform(&self) -> wow_adt::PlacementTransform {
+        let scale = if self.scale == 0 {
+            1.0
+        } else {
+            f32::from(self.scale) / 1024.0
+        };
+        wow_adt::PlacementTransform::new(self.position, self.rotation, scale)
+    }
+}
+
+impl ModfEntry {
     pub fn new() -> Self {
         Self {
             id: 0,

@@ -16,7 +16,12 @@ fn write_chunk<W: Write>(writer: &mut W, id: ChunkId, data: &[u8]) -> Result<()>
 fn is_known_tex_chunk(id: ChunkId) -> bool {
     matches!(
         id,
-        ChunkId::MVER | ChunkId::MAMP | ChunkId::MTEX | ChunkId::MTXP | ChunkId::MCNK
+        ChunkId::MVER
+            | ChunkId::MAMP
+            | ChunkId::MTEX
+            | ChunkId::MTXP
+            | ChunkId::MTXF
+            | ChunkId::MCNK
     )
 }
 
@@ -185,6 +190,15 @@ pub(crate) fn write_tex_adt<W: Write + Seek>(writer: &mut W, adt: &Tex0Adt) -> R
     for chunk in &adt.mcnk_textures {
         extras.before(writer, ChunkId::MCNK)?;
         serialize_mcnk_texture(writer, chunk)?;
+    }
+
+    if let Some(mtxf) = &adt.texture_flags {
+        extras.before(writer, ChunkId::MTXF)?;
+        let mut data = Vec::with_capacity(mtxf.flags.len() * 4);
+        for flag in &mtxf.flags {
+            data.extend_from_slice(&flag.to_le_bytes());
+        }
+        write_chunk(writer, ChunkId::MTXF, &data)?;
     }
 
     if let Some(mtxp) = &adt.texture_params {

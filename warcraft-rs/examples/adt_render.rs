@@ -4,13 +4,17 @@
 //! Usage:
 //!   cargo run -p warcraft-rs --example adt_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
-//!     [--top-only] [--fixed-tile] [--stats] <root.adt>...
+//!     [--top-only] [--fixed-tile] [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... \
+//!     [--zone NAME] [--tile-pixels N] [--nav-overlay] [--nav-agent PROFILE] \
+//!     [--nav-cs F] [--stats] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
 //! loaded automatically by `AdtSet`. Textures are resolved from the supplied
 //! MPQ archives, including their stored mipmaps; missing textures fall back to
-//! colors derived from their names. Placed M2 doodads and WMO buildings are
+//! colors derived from their names. Liquid surfaces use `LiquidType.dbc`
+//! texture frames, depth, and UV metadata when the archives provide them, with
+//! fallback colors otherwise. Placed M2 doodads and WMO buildings are
 //! rendered with their model textures when model archives are supplied.
 //! `--mesh-only` renders only neutral shaded terrain geometry, without
 //! textures, models, liquids, or per-chunk effects; `--no-models` disables
@@ -21,33 +25,39 @@
 //! without auto-fitting, so adjacent tiles align seamlessly when stitched.
 //! `--stats` prints one machine-readable timing line after the render line.
 
-use std::collections::HashMap;
+#[allow(dead_code)]
+#[path = "common/mod.rs"]
+mod common;
+
+use common::nav::{self, AgentProfile, CollisionTriangle, NavArchiveLoader};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wow_adt::adt_set::AdtSet;
-use wow_adt::api::RootAdt;
 use wow_adt::chunks::mcnk::mclq::LiquidType;
-use wow_adt::chunks::mh2o::VertexDataArray;
-use wow_adt::McnkChunk;
+use wow_adt::{
+    BlendMeshInstance, McnkChunk, PlacementTransform, RootAdt, TERRAIN_GRID_STEP as GRID_STEP,
+    TERRAIN_TILE_SIZE, adt_file_name, parse_adt_tile_name, tile_world_bounds,
+};
 use wow_blp::convert::blp_to_image;
 use wow_blp::parser::parse_blp;
 use wow_m2::effects::{
-    BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch, sample_particles,
-    sample_ribbons, sphere_map_uv,
+    BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch,
+    sample_particles_animated, sample_ribbons, sphere_map_uv,
 };
-use wow_m2::{AnimationManagerBuilder, parse_m2, parse_skin};
+use wow_m2::{
+    AnimationManagerBuilder, AnimationSkinner, BillboardMode, model_path_candidates, parse_m2,
+    parse_skin, skin_path_for_model,
+};
 use wow_mpq::Archive;
+use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES};
 use wow_wdt::chunks::MphdFlags;
-use wow_wmo::{ParsedWmo, parse_wmo};
+use wow_wmo::{ParsedWmo, group_file_name, parse_wmo};
 use wow_wdt::version::WowVersion;
 use wow_wdt::WdtReader;
-
-const TERRAIN_TILE_SIZE: f32 = 533.333_3;
-const CHUNK_SIZE: f32 = TERRAIN_TILE_SIZE / 16.0;
-const GRID_STEP: f32 = CHUNK_SIZE / 16.0;
 
 struct Options {
     out_dir: PathBuf,
@@ -64,6 +74,13 @@ struct Options {
     no_models: bool,
     top_only: bool,
     fixed_tile: bool,
+    focus: Option<(f32, f32, f32, f32)>,
+    zone_name: Option<String>,
+    tile_pixels: u32,
+    hide_models: Vec<String>,
+    nav_overlay: bool,
+    nav_agent: String,
+    nav_cell_size: f32,
     stats: bool,
     inputs: Vec<PathBuf>,
 }
@@ -84,6 +101,13 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         no_models: false,
         top_only: false,
         fixed_tile: false,
+        focus: None,
+        zone_name: None,
+        tile_pixels: 768,
+        hide_models: Vec::new(),
+        nav_overlay: false,
+        nav_agent: "human".to_string(),
+        nav_cell_size: 0.266_666_6,
         stats: false,
         inputs: Vec::new(),
     };
@@ -123,6 +147,44 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--no-models" => opts.no_models = true,
             "--top-only" => opts.top_only = true,
             "--fixed-tile" => opts.fixed_tile = true,
+            "--focus" => {
+                let raw = args.next().ok_or("--focus requires X,Y,Z,RADIUS")?;
+                let values: Vec<f32> = raw
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "--focus expects four numbers: X,Y,Z,RADIUS")?;
+                let [x, y, z, radius] = values.as_slice() else {
+                    return Err("--focus expects four numbers: X,Y,Z,RADIUS".into());
+                };
+                if *radius <= 0.0 {
+                    return Err("--focus radius must be positive".into());
+                }
+                opts.focus = Some((*x, *y, *z, *radius));
+            }
+            "--hide-model" => {
+                opts.hide_models.push(
+                    args.next()
+                        .ok_or("--hide-model requires a pattern")?
+                        .to_ascii_lowercase(),
+                );
+            }
+            "--zone" => {
+                opts.zone_name = Some(args.next().ok_or("--zone requires a name")?);
+            }
+            "--tile-pixels" => {
+                opts.tile_pixels = args
+                    .next()
+                    .ok_or("--tile-pixels requires a value")?
+                    .parse()?;
+            }
+            "--nav-overlay" => opts.nav_overlay = true,
+            "--nav-agent" => {
+                opts.nav_agent = args.next().ok_or("--nav-agent requires a profile name")?;
+            }
+            "--nav-cs" => {
+                opts.nav_cell_size = args.next().ok_or("--nav-cs requires a value")?.parse()?;
+            }
             "--stats" => opts.stats = true,
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}").into());
@@ -138,6 +200,9 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
     }
     if opts.width == 0 || opts.height == 0 {
         return Err("width and height must be nonzero".into());
+    }
+    if opts.tile_pixels == 0 {
+        return Err("tile-pixels must be nonzero".into());
     }
     if opts.fixed_tile && opts.width != opts.height {
         return Err("--fixed-tile requires square --width and --height".into());
@@ -158,6 +223,7 @@ struct MipLevel {
 #[derive(Clone)]
 struct Texture {
     mips: Vec<MipLevel>,
+    cube_map: bool,
 }
 
 impl Texture {
@@ -235,7 +301,10 @@ impl TextureLoader {
                 let next = downsample_level(last);
                 mips.push(next);
             }
-            self.textures.push(Texture { mips });
+            self.textures.push(Texture {
+                mips,
+                cube_map: blp.is_cube_map(),
+            });
             result = Some(self.textures.len() - 1);
             break;
         }
@@ -253,6 +322,13 @@ impl TextureLoader {
             }
         }
         None
+    }
+
+    /// Check whether any open archive contains the path without decoding it.
+    fn has_file(&self, name: &str) -> bool {
+        self.archives
+            .iter()
+            .any(|archive| matches!(archive.find_file(name), Ok(Some(_))))
     }
 }
 
@@ -308,6 +384,7 @@ struct LayerMaterial {
     uv_scale: f32,
     uv_offset: [f32; 2],
     overbright: bool,
+    reflection: bool,
     height_scale: f32,
     height_offset: f32,
 }
@@ -329,8 +406,18 @@ struct ChunkMesh {
 
 struct WaterSurface {
     positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    depths: Vec<f32>,
     triangles: Vec<[u16; 3]>,
+    affects_bounds: bool,
+    texture_id: Option<usize>,
+    overlay_texture: bool,
+    liquid_type: LiquidType,
+    uv_scale: f32,
+    uv_rotation_deg: f32,
+    uv_offset: [f32; 2],
     color: [u8; 3],
+    deep_color: [u8; 3],
     alpha: f32,
 }
 
@@ -730,13 +817,19 @@ fn build_chunk_mesh(
                 angle.sin() * speed * options.time,
             ];
         }
+        let reflection = layer.flags.use_cube_map_reflection();
         materials.push(LayerMaterial {
             texture_id: info.and_then(|info| info.loaded_id),
-            height_texture_id: info.and_then(|info| info.height_id),
+            height_texture_id: if reflection {
+                None
+            } else {
+                info.and_then(|info| info.height_id)
+            },
             fallback: info.map_or([120.0, 120.0, 110.0], |info| info.fallback.map(f32::from)),
             uv_scale: options.uv_repeat / texture_scale.max(1e-3),
             uv_offset,
             overbright: layer.flags.overbright(),
+            reflection,
             height_scale: info.map_or(0.0, |info| info.height_scale),
             height_offset: info.map_or(1.0, |info| info.height_offset),
         });
@@ -754,6 +847,7 @@ fn build_chunk_mesh(
             uv_scale: options.uv_repeat,
             uv_offset: [0.0, 0.0],
             overbright: false,
+            reflection: false,
             height_scale: 0.0,
             height_offset: 1.0,
         });
@@ -781,203 +875,393 @@ fn build_chunk_mesh(
     })
 }
 
-#[derive(Clone, Copy)]
-enum LiquidKind {
-    Water,
-    Ocean,
-    Magma,
-    Slime,
-}
-
-impl LiquidKind {
-    /// Map an MH2O `liquid_type` LiquidType.dbc ID to the basic liquid kind.
-    /// The DBC `Type` column classifies every record as water (0), ocean (1),
-    /// magma (2), or slime (3) across WotLK, Cataclysm, and MoP.
-    fn from_mh2o_type(liquid_type: u16) -> Self {
-        match liquid_type {
-            2 | 6 | 10 | 14 | 100 | 101 | 321 | 324 | 350 | 412 => Self::Ocean,
-            3 | 7 | 11 | 15 | 19 | 121 | 141 | 302 | 303 | 397 | 404 | 671 | 739 => Self::Magma,
-            4 | 8 | 12 | 20 | 21 => Self::Slime,
-            _ => Self::Water,
-        }
-    }
-
-    fn from_mclq(liquid_type: LiquidType) -> Self {
-        match liquid_type {
-            LiquidType::Water => Self::Water,
-            LiquidType::Ocean => Self::Ocean,
-            LiquidType::Magma => Self::Magma,
-            LiquidType::Slime => Self::Slime,
-        }
-    }
-
-    fn color_and_alpha(self) -> ([u8; 3], f32) {
-        match self {
-            Self::Ocean => ([45, 92, 150], 0.62),
-            Self::Magma => ([210, 92, 32], 0.78),
-            Self::Slime => ([86, 140, 54], 0.60),
-            Self::Water => ([62, 122, 186], 0.55),
-        }
+fn liquid_style(liquid_type: LiquidType) -> ([u8; 3], [u8; 3], f32) {
+    match liquid_type {
+        LiquidType::Ocean => ([45, 92, 150], [31, 64, 108], 0.62),
+        LiquidType::Magma => ([210, 92, 32], [128, 40, 12], 0.78),
+        LiquidType::Slime => ([86, 140, 54], [60, 105, 38], 0.60),
+        LiquidType::Water => ([62, 122, 186], [43, 87, 137], 0.55),
     }
 }
 
-fn build_water_surfaces(root: &RootAdt, z_scale: f32) -> Vec<WaterSurface> {
-    let mut surfaces = Vec::new();
-    for (chunk_index, chunk) in root.mcnk_chunks.iter().enumerate() {
-        let pos = chunk.header.position;
+fn fallback_liquid_texture(liquid_type: LiquidType) -> &'static str {
+    match liquid_type {
+        LiquidType::Ocean => "Environments\\Ocean\\OceanSkin.blp",
+        LiquidType::Magma => "Dungeons\\Textures\\LAVA\\MM_MOLTEN_01.blp",
+        LiquidType::Slime => "Dungeons\\Textures\\LAVA\\JLO_UNDEADZIGG_SLIME.blp",
+        LiquidType::Water => "Tileset\\Generic\\WaterBlue.blp",
+    }
+}
 
-        // Legacy MCLQ liquid (Vanilla/TBC).
-        if let Some(liquid) = &chunk.liquid
-            && liquid.vertices.len() == 81
-        {
-            let mut positions = Vec::with_capacity(81);
-            for gy in 0..9 {
-                for gx in 0..9 {
-                    let vertex = liquid.get_vertex(gx, gy).copied();
-                    // Unused MCLQ vertices store FLT_MAX; ignore implausible heights.
-                    let height = vertex
-                        .map(|v| v.height)
-                        .filter(|h| h.is_finite() && h.abs() <= 10000.0)
-                        .unwrap_or(liquid.base_height());
-                    let x = pos[0] - gy as f32 * (CHUNK_SIZE / 8.0);
-                    let y = pos[1] - gx as f32 * (CHUNK_SIZE / 8.0);
-                    positions.push([x, y, height * z_scale]);
-                }
-            }
-            let mut triangles = Vec::new();
-            for gy in 0..8 {
-                for gx in 0..8 {
-                    if liquid.get_tile_flag(gx, gy).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    let tl = (gy * 9 + gx) as u16;
-                    let tr = (gy * 9 + gx + 1) as u16;
-                    let bl = ((gy + 1) * 9 + gx) as u16;
-                    let br = ((gy + 1) * 9 + gx + 1) as u16;
-                    triangles.push([tl, tr, br]);
-                    triangles.push([tl, br, bl]);
-                }
-            }
-            if !triangles.is_empty() {
-                let (color, alpha) = LiquidKind::from_mclq(liquid.liquid_type).color_and_alpha();
-                surfaces.push(WaterSurface {
-                    positions,
-                    triangles,
-                    color,
-                    alpha,
-                });
-            }
+#[derive(Clone)]
+struct LiquidMaterial {
+    kind: LiquidType,
+    frame_paths: Vec<String>,
+    overlay_texture: bool,
+    uv_scale: f32,
+    uv_rotation_deg: f32,
+    uv_scroll: [f32; 2],
+}
+
+struct LiquidLibrary {
+    table: Option<LiquidTypeTable>,
+    materials: HashMap<u32, LiquidMaterial>,
+}
+
+impl LiquidLibrary {
+    fn new(loader: Option<&mut TextureLoader>) -> Self {
+        let table = loader
+            .and_then(|loader| loader.read_file("DBFilesClient\\LiquidType.dbc"))
+            .and_then(|bytes| LiquidTypeTable::parse_bytes(&bytes).ok());
+        Self {
+            table,
+            materials: HashMap::new(),
         }
+    }
 
-        // MH2O liquid (WotLK+).
-        let Some(water) = &root.water_data else {
-            continue;
-        };
-        let ix = chunk.header.index_x as usize;
-        let iy = chunk.header.index_y as usize;
-        let entry = if ix < 16 && iy < 16 {
-            water.entries.get(iy * 16 + ix)
+    fn material(
+        &mut self,
+        surface: &wow_adt::LiquidSurface,
+        loader: Option<&mut TextureLoader>,
+    ) -> LiquidMaterial {
+        let key = surface
+            .liquid_type_id
+            .map(u32::from)
+            .unwrap_or(0x1_0000 | surface.liquid_type as u32);
+        let id = surface
+            .liquid_type_id
+            .map(u32::from)
+            .unwrap_or(surface.liquid_type as u32 + 1);
+        self.resolve_material(
+            key,
+            id,
+            surface.liquid_type_id.is_some(),
+            surface.liquid_type,
+            loader,
+        )
+    }
+
+    fn material_for_id(
+        &mut self,
+        id: u32,
+        fallback_kind: LiquidType,
+        loader: Option<&mut TextureLoader>,
+    ) -> LiquidMaterial {
+        self.resolve_material(id, id, true, fallback_kind, loader)
+    }
+
+    fn resolve_material(
+        &mut self,
+        key: u32,
+        record_id: u32,
+        prefer_record_kind: bool,
+        fallback_kind: LiquidType,
+        loader: Option<&mut TextureLoader>,
+    ) -> LiquidMaterial {
+        if let Some(material) = self.materials.get(&key) {
+            return material.clone();
+        }
+        let record = self.table.as_ref().and_then(|table| table.get(record_id));
+        let kind = if prefer_record_kind {
+            record
+                .map(|record| LiquidType::from_kind(record.liquid_type))
+                .unwrap_or(fallback_kind)
         } else {
-            None
-        }
-        .or_else(|| water.entries.get(chunk_index));
-        let Some(entry) = entry else {
-            continue;
+            fallback_kind
         };
-        if !entry.has_liquid() {
-            continue;
+        let (frame_paths, overlay_texture) = {
+            let file_exists = |path: &str| {
+                loader
+                    .as_deref()
+                    .is_some_and(|loader| loader.has_file(path))
+            };
+            if let Some(record) = record {
+                let paths = record.expand_primary_frames(MAX_LIQUID_ANIMATION_FRAMES, file_exists);
+                if paths.is_empty() && record.primary_texture().is_none() {
+                    (fallback_liquid_frames(kind, loader.as_deref()), false)
+                } else {
+                    (paths, matches!(kind, LiquidType::Water | LiquidType::Ocean))
+                }
+            } else {
+                (fallback_liquid_frames(kind, loader.as_deref()), false)
+            }
+        };
+        let (uv_scale, uv_rotation_deg, uv_scroll) = liquid_shader_params(record, kind);
+        let material = LiquidMaterial {
+            kind,
+            frame_paths,
+            overlay_texture,
+            uv_scale,
+            uv_rotation_deg,
+            uv_scroll,
+        };
+        self.materials.insert(key, material.clone());
+        material
+    }
+}
+
+fn fallback_liquid_frames(kind: LiquidType, loader: Option<&TextureLoader>) -> Vec<String> {
+    let path = fallback_liquid_texture(kind);
+    if loader.is_some_and(|loader| loader.has_file(path)) {
+        vec![path.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn liquid_shader_params(
+    record: Option<&LiquidTypeRecord>,
+    kind: LiquidType,
+) -> (f32, f32, [f32; 2]) {
+    let Some(record) = record else {
+        return (1.0, 0.0, [0.0, 0.0]);
+    };
+    let first = record.floats[0];
+    let second = record.floats[1];
+    match kind {
+        LiquidType::Magma | LiquidType::Slime => (1.0, 0.0, [first, second]),
+        LiquidType::Water | LiquidType::Ocean => {
+            let scale = if first > 0.0 { first } else { 1.0 };
+            (scale, second, [0.0, 0.0])
         }
-        for (layer_index, instance) in entry.instances.iter().enumerate() {
-            let (x_offset, y_offset, width, height) = instance.effective_dimensions();
-            if width == 0 || height == 0 {
-                continue;
+    }
+}
+
+fn build_water_surfaces(
+    root: &RootAdt,
+    z_scale: f32,
+    liquid_library: &mut LiquidLibrary,
+    mut loader: Option<&mut TextureLoader>,
+    time: f32,
+) -> Vec<WaterSurface> {
+    root.liquid_surfaces()
+        .into_iter()
+        .map(|surface| {
+            let material = liquid_library.material(&surface, loader.as_deref_mut());
+            let (color, deep_color, alpha) = liquid_style(material.kind);
+            let frame_index = if material.frame_paths.is_empty() {
+                0
+            } else {
+                ((time.max(0.0) * 16.0) as usize) % material.frame_paths.len()
+            };
+            let texture_id = material
+                .frame_paths
+                .get(frame_index)
+                .and_then(|path| loader.as_deref_mut().and_then(|loader| loader.get(path)));
+            let uv_offset = [-material.uv_scroll[0] * time, material.uv_scroll[1] * time];
+            let uvs = surface
+                .vertex_attributes
+                .iter()
+                .map(|info| info.uv.unwrap_or([0.0, 0.0]))
+                .collect();
+            let depths = surface
+                .vertex_attributes
+                .iter()
+                .map(|info| info.depth.clamp(0.0, 1.0))
+                .collect();
+            WaterSurface {
+                positions: surface
+                    .positions
+                    .into_iter()
+                    .map(|[x, y, z]| [x, y, z * z_scale])
+                    .collect(),
+                uvs,
+                depths,
+                triangles: surface
+                    .triangles
+                    .into_iter()
+                    .map(|[a, b, c]| [a as u16, b as u16, c as u16])
+                    .collect(),
+                affects_bounds: true,
+                texture_id,
+                overlay_texture: material.overlay_texture,
+                liquid_type: material.kind,
+                uv_scale: material.uv_scale,
+                uv_rotation_deg: material.uv_rotation_deg,
+                uv_offset,
+                color,
+                deep_color,
+                alpha,
             }
-            let vertex_data = entry
-                .vertex_data
-                .get(layer_index)
-                .and_then(|data| data.as_ref());
-            let exists_bitmap = entry
-                .exists_bitmaps
-                .get(layer_index)
-                .and_then(|bitmap| *bitmap);
-            let mut positions = Vec::with_capacity((width as usize + 1) * (height as usize + 1));
-            for gy in 0..=height as usize {
-                for gx in 0..=width as usize {
-                    let grid_x = x_offset as usize + gx;
-                    let grid_y = y_offset as usize + gy;
-                    let absolute_height = match vertex_data {
-                        Some(VertexDataArray::HeightDepth(grid)) => grid
-                            .get(grid_y * 9 + grid_x)
-                            .and_then(|v| *v)
-                            .map_or(instance.min_height_level, |v| {
-                                v.absolute_height(instance.min_height_level)
-                            }),
-                        Some(VertexDataArray::HeightUv(grid)) => grid
-                            .get(grid_y * 9 + grid_x)
-                            .and_then(|v| *v)
-                            .map_or(instance.min_height_level, |v| {
-                                v.absolute_height(instance.min_height_level)
-                            }),
-                        Some(VertexDataArray::HeightUvDepth(grid)) => grid
-                            .get(grid_y * 9 + grid_x)
-                            .and_then(|v| *v)
-                            .map_or(instance.min_height_level, |v| {
-                                v.absolute_height(instance.min_height_level)
-                            }),
-                        // Case 2 (depth-only) is documented as always at world Z 0.0.
-                        Some(VertexDataArray::DepthOnly(_)) => 0.0,
-                        None => instance.min_height_level,
-                    };
-                    let absolute_height = if absolute_height.is_finite() {
-                        absolute_height
+        })
+        .collect()
+}
+
+fn wmo_liquid_kind(id: u32) -> LiquidType {
+    match id {
+        14 | 6 | 10 => LiquidType::Ocean,
+        15 | 19 | 7 | 11 | 3 | 121 | 141 => LiquidType::Magma,
+        20 | 8 | 12 => LiquidType::Slime,
+        _ => LiquidType::Water,
+    }
+}
+
+fn build_wmo_water_surfaces(
+    liquids: &[WmoLiquidPlacement],
+    z_scale: f32,
+    liquid_library: &mut LiquidLibrary,
+    mut loader: Option<&mut TextureLoader>,
+    time: f32,
+) -> Vec<WaterSurface> {
+    liquids
+        .iter()
+        .map(|liquid| {
+            let material = liquid_library.material_for_id(
+                liquid.liquid_type_id,
+                wmo_liquid_kind(liquid.liquid_type_id),
+                loader.as_deref_mut(),
+            );
+            let (color, deep_color, alpha) = liquid_style(material.kind);
+            let frame_index = if material.frame_paths.is_empty() {
+                0
+            } else {
+                ((time.max(0.0) * 16.0) as usize) % material.frame_paths.len()
+            };
+            let texture_id = material
+                .frame_paths
+                .get(frame_index)
+                .and_then(|path| loader.as_deref_mut().and_then(|loader| loader.get(path)));
+            let uv_offset = [-material.uv_scroll[0] * time, material.uv_scroll[1] * time];
+            let magma_like = matches!(material.kind, LiquidType::Magma | LiquidType::Slime);
+            let x_verts = liquid.x_verts.max(1);
+            let mut uvs = Vec::with_capacity(liquid.positions.len());
+            let mut depths = Vec::with_capacity(liquid.positions.len());
+            for index in 0..liquid.positions.len() {
+                if let Some(vertex) = liquid.vertices.get(index) {
+                    if magma_like {
+                        let [s, t] = vertex.magma_uv();
+                        uvs.push([f32::from(s) / 255.0, f32::from(t) / 255.0]);
+                        depths.push(1.0);
                     } else {
-                        0.0
-                    };
-                    let x = pos[0] - grid_y as f32 * (CHUNK_SIZE / 8.0);
-                    let y = pos[1] - grid_x as f32 * (CHUNK_SIZE / 8.0);
-                    positions.push([x, y, absolute_height * z_scale]);
-                }
-            }
-            let stride = width as usize + 1;
-            let mut triangles = Vec::new();
-            for ty in 0..height as usize {
-                for tx in 0..width as usize {
-                    if let Some(bitmap) = exists_bitmap {
-                        let bit = ty * width as usize + tx;
-                        if (bitmap >> bit) & 1 == 0 {
-                            continue;
-                        }
+                        let x = (index % x_verts) as f32;
+                        let y = (index / x_verts) as f32;
+                        uvs.push([x / 4.0, y / 4.0]);
+                        depths.push(vertex.depth().clamp(0.0, 1.0));
                     }
-                    let tl = (ty * stride + tx) as u16;
-                    let tr = (ty * stride + tx + 1) as u16;
-                    let bl = ((ty + 1) * stride + tx) as u16;
-                    let br = ((ty + 1) * stride + tx + 1) as u16;
-                    triangles.push([tl, tr, br]);
-                    triangles.push([tl, br, bl]);
+                } else {
+                    uvs.push([0.0, 0.0]);
+                    depths.push(1.0);
                 }
             }
-            if !triangles.is_empty() {
-                let (color, alpha) =
-                    LiquidKind::from_mh2o_type(instance.liquid_type).color_and_alpha();
-                surfaces.push(WaterSurface {
-                    positions,
-                    triangles,
-                    color,
-                    alpha,
-                });
+            WaterSurface {
+                positions: liquid
+                    .positions
+                    .iter()
+                    .map(|[x, y, z]| [*x, *y, *z * z_scale])
+                    .collect(),
+                uvs,
+                depths,
+                triangles: liquid.triangles.clone(),
+                affects_bounds: false,
+                texture_id,
+                overlay_texture: material.overlay_texture,
+                liquid_type: material.kind,
+                uv_scale: material.uv_scale,
+                uv_rotation_deg: material.uv_rotation_deg,
+                uv_offset,
+                color,
+                deep_color,
+                alpha,
+            }
+        })
+        .collect()
+}
+
+fn shade_water_pixel(
+    surface: &WaterSurface,
+    textures: &[Texture],
+    u: f32,
+    v: f32,
+    depth: f32,
+) -> ([u8; 3], f32) {
+    let depth = depth.clamp(0.0, 1.0);
+    let mut uv = [
+        u * surface.uv_scale + surface.uv_offset[0],
+        v * surface.uv_scale + surface.uv_offset[1],
+    ];
+    if surface.uv_rotation_deg != 0.0 {
+        let angle = surface.uv_rotation_deg.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        uv = [uv[0] * cos - uv[1] * sin, uv[0] * sin + uv[1] * cos];
+    }
+    let mut color = [0.0_f32; 3];
+    for (channel, value) in color.iter_mut().enumerate() {
+        let shallow = f32::from(surface.color[channel]);
+        let deep = f32::from(surface.deep_color[channel]);
+        *value = shallow * (1.0 - depth) + deep * depth;
+    }
+    let mut alpha = surface.alpha * (0.7 + 0.3 * depth);
+    if let Some(sample) = surface
+        .texture_id
+        .and_then(|id| textures.get(id))
+        .map(|texture| sample_texture(texture, uv[0], uv[1], 0.0))
+    {
+        match surface.liquid_type {
+            LiquidType::Magma | LiquidType::Slime => {
+                color = [sample[0], sample[1], sample[2]];
+                alpha = 1.0;
+            }
+            LiquidType::Water | LiquidType::Ocean => {
+                if surface.overlay_texture {
+                    // `lake_a`/`ocean_h` frames are dark ripple masks. Add
+                    // their highlights over the depth-tinted base color.
+                    for channel in 0..3 {
+                        color[channel] += sample[channel] * 1.25;
+                    }
+                } else {
+                    // Vanilla/TBC fallback textures are already coloured.
+                    let shade = 1.0 - 0.25 * depth;
+                    for channel in 0..3 {
+                        color[channel] = sample[channel] * shade;
+                    }
+                }
             }
         }
     }
-    surfaces
+    (
+        [
+            color[0].clamp(0.0, 255.0) as u8,
+            color[1].clamp(0.0, 255.0) as u8,
+            color[2].clamp(0.0, 255.0) as u8,
+        ],
+        alpha.clamp(0.0, 1.0),
+    )
 }
 
-const ZEROPOINT: f32 = 17066.666;
+#[derive(Clone)]
+struct BillboardPartTemplate {
+    mode: BillboardMode,
+    weight: f32,
+    anchor: [f32; 3],
+    offset: [f32; 3],
+    normal: [f32; 3],
+}
 
 struct ModelVertexTemplate {
     position: [f32; 3],
     normal: [f32; 3],
+    base_position: [f32; 3],
+    base_normal: [f32; 3],
+    billboards: Vec<BillboardPartTemplate>,
     uv: [f32; 2],
     uv2: Option<[f32; 2]>,
+    color: [f32; 4],
+}
+
+#[derive(Clone)]
+struct BillboardPart {
+    mode: BillboardMode,
+    weight: f32,
+    anchor: [f32; 3],
+    offset: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[derive(Clone)]
+struct BillboardVertex {
+    base_position: [f32; 3],
+    base_normal: [f32; 3],
+    parts: Vec<BillboardPart>,
 }
 
 #[derive(Clone, Copy)]
@@ -988,6 +1272,16 @@ struct BatchTextureLayer {
     uv_transform: UvTransform,
 }
 
+#[derive(Clone, Copy)]
+struct WmoLighting {
+    ambient: [f32; 3],
+    exterior: bool,
+    exterior_lit: bool,
+    indoor: bool,
+    window_light: bool,
+    sidn: [f32; 3],
+}
+
 struct ModelBatchTemplate {
     triangles: Vec<[u32; 3]>,
     layers: Vec<BatchTextureLayer>,
@@ -996,7 +1290,10 @@ struct ModelBatchTemplate {
     two_sided: bool,
     color: [f32; 3],
     alpha: f32,
+    emissive: [f32; 3],
     shader_id: u16,
+    wmo_shader: Option<u16>,
+    wmo_lighting: Option<WmoLighting>,
 }
 
 #[derive(Clone, Copy)]
@@ -1010,19 +1307,36 @@ struct TriangleTextureLayer {
 struct ModelTriangle {
     positions: [[f32; 3]; 3],
     normals: [[f32; 3]; 3],
+    billboard_vertices: Option<Box<[BillboardVertex; 3]>>,
     layers: Vec<TriangleTextureLayer>,
     blend: BlendOp,
     unlit: bool,
     two_sided: bool,
     color: [f32; 3],
     alpha: f32,
+    vertex_colors: [[f32; 4]; 3],
+    emissive: [f32; 3],
     shader_id: u16,
+    wmo_shader: Option<u16>,
+    wmo_lighting: Option<WmoLighting>,
+}
+
+struct BlendMeshTriangle {
+    positions: [[f32; 3]; 3],
+    uvs: [[f32; 2]; 3],
+    colors: [[f32; 4]; 3],
+    texture_id: Option<usize>,
+    fallback: [u8; 3],
 }
 
 #[derive(Clone, Copy)]
 struct ParticleTemplate {
     position: [f32; 3],
     size: f32,
+    size_y: f32,
+    rotation: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
     color: [f32; 3],
     alpha: f32,
     texture_id: Option<usize>,
@@ -1034,6 +1348,10 @@ struct ParticleTemplate {
 struct ParticleSprite {
     position: [f32; 3],
     size: f32,
+    size_y: f32,
+    rotation: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
     color: [f32; 3],
     alpha: f32,
     texture_id: Option<usize>,
@@ -1046,6 +1364,8 @@ struct RibbonSegment {
     start: [f32; 3],
     end: [f32; 3],
     half_width: f32,
+    height_above: f32,
+    height_below: f32,
     uv_start: [f32; 2],
     uv_end: [f32; 2],
     color: [f32; 3],
@@ -1055,81 +1375,29 @@ struct RibbonSegment {
     blend: BlendOp,
 }
 
+struct WmoLiquidTemplate {
+    mesh: wow_wmo::WmoLiquidMesh,
+    vertices: Vec<wow_wmo::MliqVertex>,
+    x_verts: usize,
+    liquid_type_id: u32,
+}
+
+struct WmoLiquidPlacement {
+    positions: Vec<[f32; 3]>,
+    triangles: Vec<[u16; 3]>,
+    vertices: Vec<wow_wmo::MliqVertex>,
+    x_verts: usize,
+    liquid_type_id: u32,
+}
+
 struct ModelTemplate {
     vertices: Vec<ModelVertexTemplate>,
     batches: Vec<ModelBatchTemplate>,
     particles: Vec<ParticleTemplate>,
     ribbons: Vec<RibbonSegment>,
+    liquids: Vec<WmoLiquidTemplate>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
-}
-
-#[derive(Clone, Copy)]
-struct PlacementTransform {
-    position: [f32; 3],
-    rotation: [f32; 3],
-    scale: f32,
-}
-
-impl PlacementTransform {
-    fn new(position: [f32; 3], rotation: [f32; 3], scale: f32) -> Self {
-        Self {
-            position,
-            rotation,
-            scale,
-        }
-    }
-
-    /// Convert a raw model vertex to ADT world coordinates (x north, y west, z up).
-    ///
-    /// Models are converted to the Y-up placement frame, rotated and translated
-    /// there, then converted to the Z-up ADT world frame.
-    fn transform_point(&self, raw: [f32; 3]) -> [f32; 3] {
-        let v = [
-            raw[0] * self.scale,
-            raw[2] * self.scale,
-            -raw[1] * self.scale,
-        ];
-        let r = rotate_euler_yzx(v, self.rotation);
-        let file = [
-            r[0] + self.position[0],
-            r[1] + self.position[1],
-            r[2] + self.position[2],
-        ];
-        [ZEROPOINT - file[2], ZEROPOINT - file[0], file[1]]
-    }
-
-    fn transform_normal(&self, raw: [f32; 3]) -> [f32; 3] {
-        let v = [raw[0], raw[2], -raw[1]];
-        let r = rotate_euler_yzx(v, self.rotation);
-        let world = [-r[2], -r[0], r[1]];
-        let length = dot(world, world).sqrt();
-        if length > 1e-6 {
-            [world[0] / length, world[1] / length, world[2] / length]
-        } else {
-            [0.0, 0.0, 0.0]
-        }
-    }
-}
-
-/// Rotate by `Ry(rot.y - 90°) * Rz(-rot.x) * Rx(rot.z)`.
-fn rotate_euler_yzx(v: [f32; 3], rotation: [f32; 3]) -> [f32; 3] {
-    let t1 = (rotation[1] - 90.0).to_radians();
-    let t2 = (-rotation[0]).to_radians();
-    let t3 = rotation[2].to_radians();
-
-    let (s3, c3) = (t3.sin(), t3.cos());
-    let x1 = v[0];
-    let y1 = v[1] * c3 - v[2] * s3;
-    let z1 = v[1] * s3 + v[2] * c3;
-
-    let (s2, c2) = (t2.sin(), t2.cos());
-    let x2 = x1 * c2 - y1 * s2;
-    let y2 = x1 * s2 + y1 * c2;
-    let z2 = z1;
-
-    let (s1, c1) = (t1.sin(), t1.cos());
-    [x2 * c1 + z2 * s1, y2, -x2 * s1 + z2 * c1]
 }
 
 fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
@@ -1148,59 +1416,6 @@ fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Resolve a placement name id through the offset table into the filename list.
-fn resolve_adt_name<'a>(names: &'a [String], indices: &[u32], name_id: u32) -> Option<&'a str> {
-    if let Some(&offset) = indices.get(name_id as usize) {
-        let mut cumulative = 0u32;
-        for name in names {
-            if cumulative == offset {
-                return Some(name.as_str());
-            }
-            cumulative += name.len() as u32 + 1;
-        }
-    }
-    names.get(name_id as usize).map(String::as_str)
-}
-
-fn model_file_candidates(name: &str) -> Vec<String> {
-    let normalized = name.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".mdx") {
-        vec![
-            format!("{}.m2", &normalized[..normalized.len() - 4]),
-            normalized.clone(),
-        ]
-    } else if lower.ends_with(".m2") {
-        vec![normalized.clone(), format!("{}.mdx", &normalized)]
-    } else {
-        vec![normalized]
-    }
-}
-
-fn skin_sibling_name(model_name: &str) -> Option<String> {
-    let lower = model_name.to_ascii_lowercase();
-    if lower.ends_with(".m2") {
-        Some(format!("{}00.skin", &model_name[..model_name.len() - 3]))
-    } else if lower.ends_with(".mdx") {
-        Some(format!("{}00.skin", &model_name[..model_name.len() - 4]))
-    } else {
-        None
-    }
-}
-
-fn wmo_group_name(root_name: &str, index: usize) -> Option<String> {
-    let normalized = root_name.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".wmo") {
-        Some(format!(
-            "{}_{index:03}.wmo",
-            &normalized[..normalized.len() - 4]
-        ))
-    } else {
-        None
-    }
-}
-
 fn texture_fallback(name: Option<&str>, index: usize) -> [u8; 3] {
     match name {
         Some(name) => fallback_color(name, index),
@@ -1209,7 +1424,7 @@ fn texture_fallback(name: Option<&str>, index: usize) -> [u8; 3] {
 }
 
 fn read_model_file(loader: &mut TextureLoader, name: &str) -> Option<(Vec<u8>, String)> {
-    for candidate in model_file_candidates(name) {
+    for candidate in model_path_candidates(name) {
         if let Some(bytes) = loader.read_file(&candidate) {
             return Some((bytes, candidate));
         }
@@ -1237,14 +1452,22 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     let (bytes, used_name) = read_model_file(loader, name)?;
     let format = parse_m2(&mut Cursor::new(&bytes)).ok()?;
     let model = format.model();
-    let vertices: Vec<ModelVertexTemplate> = model
+    let mut vertices: Vec<ModelVertexTemplate> = model
         .vertices
         .iter()
-        .map(|vertex| ModelVertexTemplate {
-            position: [vertex.position.x, vertex.position.y, vertex.position.z],
-            normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
-            uv: [vertex.tex_coords.x, vertex.tex_coords.y],
-            uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
+        .map(|vertex| {
+            let position = [vertex.position.x, vertex.position.y, vertex.position.z];
+            let normal = [vertex.normal.x, vertex.normal.y, vertex.normal.z];
+            ModelVertexTemplate {
+                position,
+                normal,
+                base_position: position,
+                base_normal: normal,
+                billboards: Vec::new(),
+                uv: [vertex.tex_coords.x, vertex.tex_coords.y],
+                uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
+                color: [1.0; 4],
+            }
         })
         .collect();
     let skin = if vertices.is_empty() {
@@ -1258,7 +1481,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 .next()
         })
     } else {
-        let skin_name = skin_sibling_name(&used_name)?;
+        let skin_name = skin_path_for_model(&used_name, 0)?;
         let skin_bytes = loader.read_file(&skin_name)?;
         parse_skin(&mut Cursor::new(&skin_bytes)).ok()
     };
@@ -1286,11 +1509,61 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     if let Some(manager) = animation.as_mut() {
         manager.update(time_ms);
     }
+    if let Some(manager) = animation.as_ref() {
+        let skinner = AnimationSkinner::from_animation(manager);
+        for (vertex, source) in vertices.iter_mut().zip(&model.vertices) {
+            let skinned = skinner.skin_vertex_detailed(source);
+            let base_position = [
+                skinned.base_position.x,
+                skinned.base_position.y,
+                skinned.base_position.z,
+            ];
+            let base_normal = [
+                skinned.base_normal.x,
+                skinned.base_normal.y,
+                skinned.base_normal.z,
+            ];
+            let mut approximate_position = base_position;
+            let mut approximate_normal = base_normal;
+            vertex.base_position = base_position;
+            vertex.base_normal = base_normal;
+            vertex.billboards = skinned
+                .billboards
+                .iter()
+                .map(|influence| {
+                    let anchor = [influence.anchor.x, influence.anchor.y, influence.anchor.z];
+                    let offset = [influence.offset.x, influence.offset.y, influence.offset.z];
+                    for axis in 0..3 {
+                        approximate_position[axis] +=
+                            influence.weight * (anchor[axis] + offset[axis]);
+                    }
+                    approximate_normal[0] += influence.weight * influence.normal.x;
+                    approximate_normal[1] += influence.weight * influence.normal.y;
+                    approximate_normal[2] += influence.weight * influence.normal.z;
+                    BillboardPartTemplate {
+                        mode: influence.mode,
+                        weight: influence.weight,
+                        anchor,
+                        offset,
+                        normal: [influence.normal.x, influence.normal.y, influence.normal.z],
+                    }
+                })
+                .collect();
+            let normal_length = dot(approximate_normal, approximate_normal).sqrt();
+            if normal_length > 1e-6 {
+                for value in &mut approximate_normal {
+                    *value /= normal_length;
+                }
+            }
+            vertex.position = approximate_position;
+            vertex.normal = approximate_normal;
+        }
+    }
 
     let mut batches = Vec::new();
     let mut saw_batch = false;
     if let Some(skin) = skin.as_ref() {
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         for batch in skin.batches() {
             let Some(submesh) = skin.submeshes().get(batch.skin_section_index as usize) else {
                 continue;
@@ -1302,6 +1575,9 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 continue;
             }
             let resolved = resolve_batch(model, batch, animation.as_ref());
+            if !resolved.is_visible() {
+                continue;
+            }
             let Some(blend) = BlendOp::from_m2(resolved.blend_mode) else {
                 continue;
             };
@@ -1338,7 +1614,10 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                     two_sided: resolved.two_sided,
                     color: resolved.color,
                     alpha: resolved.alpha,
+                    emissive: [0.0; 3],
                     shader_id: resolved.shader_id,
+                    wmo_shader: None,
+                    wmo_lighting: None,
                 });
             }
         }
@@ -1348,7 +1627,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
         && !vertices.is_empty()
         && let Some(skin) = skin.as_ref()
     {
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         let texture_id = texture_ids.first().copied().flatten();
         let fallback = texture_fallback(texture_names.first().map(String::as_str), 0);
         let mut triangles = Vec::new();
@@ -1374,33 +1653,41 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 two_sided: false,
                 color: [1.0, 1.0, 1.0],
                 alpha: 1.0,
+                emissive: [0.0; 3],
                 shader_id: 0,
+                wmo_shader: None,
+                wmo_lighting: None,
             });
         }
     }
     let particle_seed = name.bytes().fold(17u64, |acc, byte| {
         acc.wrapping_mul(33).wrapping_add(u64::from(byte))
     });
-    let particles: Vec<ParticleTemplate> = sample_particles(model, particle_seed, time_ms, 256)
-        .into_iter()
-        .filter_map(|particle| {
-            let texture_index = particle.texture_slot;
-            let texture_id = texture_ids.get(texture_index).copied().flatten();
-            let fallback = texture_fallback(
-                texture_names.get(texture_index).map(String::as_str),
-                texture_index,
-            );
-            Some(ParticleTemplate {
-                position: particle.position,
-                size: particle.size,
-                color: particle.color,
-                alpha: particle.alpha,
-                texture_id,
-                fallback,
-                blend: BlendOp::from_m2(particle.blend_mode)?,
+    let particles: Vec<ParticleTemplate> =
+        sample_particles_animated(model, animation.as_ref(), particle_seed, time_ms, 256)
+            .into_iter()
+            .filter_map(|particle| {
+                let texture_index = particle.texture_slot;
+                let texture_id = texture_ids.get(texture_index).copied().flatten();
+                let fallback = texture_fallback(
+                    texture_names.get(texture_index).map(String::as_str),
+                    texture_index,
+                );
+                Some(ParticleTemplate {
+                    position: particle.position,
+                    size: particle.size,
+                    size_y: particle.size_y,
+                    rotation: particle.rotation,
+                    uv_min: particle.uv_min,
+                    uv_max: particle.uv_max,
+                    color: particle.color,
+                    alpha: particle.alpha,
+                    texture_id,
+                    fallback,
+                    blend: BlendOp::from_m2(particle.blend_mode)?,
+                })
             })
-        })
-        .collect();
+            .collect();
     let ribbons: Vec<RibbonSegment> = sample_ribbons(
         model,
         &bytes,
@@ -1420,6 +1707,8 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
             start: ribbon.start,
             end: ribbon.end,
             half_width: ribbon.half_width,
+            height_above: ribbon.height_above,
+            height_below: ribbon.height_below,
             uv_start: ribbon.uv_start,
             uv_end: ribbon.uv_end,
             color: ribbon.color,
@@ -1439,7 +1728,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
         bounds_max = [f32::NEG_INFINITY; 3];
     }
     for particle in &particles {
-        let half = particle.size * 0.5;
+        let half = particle.size.max(particle.size_y) * 0.5;
         for axis in 0..3 {
             bounds_min[axis] = bounds_min[axis].min(particle.position[axis] - half);
             bounds_max[axis] = bounds_max[axis].max(particle.position[axis] + half);
@@ -1462,6 +1751,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
         batches,
         particles,
         ribbons,
+        liquids: Vec::new(),
         bounds_min,
         bounds_max,
     })
@@ -1478,10 +1768,13 @@ fn load_wmo_template(
         ParsedWmo::Group(_) => return None,
     };
     let group_count = root.n_groups.max(root.group_info.len() as u32) as usize;
+    let root_ambient = root.ambient_color_rgba();
+    let ambient = [root_ambient[0], root_ambient[1], root_ambient[2]];
     let mut vertices = Vec::new();
     let mut batches = Vec::new();
+    let mut liquids = Vec::new();
     for group_index in 0..group_count {
-        let Some(group_name) = wmo_group_name(name, group_index) else {
+        let Some(group_name) = group_file_name(name, group_index) else {
             break;
         };
         let Some(group_bytes) = loader.read_file(&group_name) else {
@@ -1491,6 +1784,22 @@ fn load_wmo_template(
             ParsedWmo::Group(group) => group,
             ParsedWmo::Root(_) => continue,
         };
+        if let Some(surface) = group.liquid_surface()
+            && let Some(liquid_type_id) = group.liquid_type_id(root.flags)
+        {
+            let mesh = surface.height_mesh();
+            if !mesh.triangles.is_empty() {
+                liquids.push(WmoLiquidTemplate {
+                    x_verts: surface.header.x_verts as usize,
+                    vertices: surface.vertices,
+                    liquid_type_id,
+                    mesh,
+                });
+            }
+        }
+        let exterior = group.is_exterior();
+        let exterior_lit = group.uses_exterior_lighting() || exterior;
+        let indoor = group.is_indoor();
         let base = vertices.len() as u32;
         for (index, position) in group.vertex_positions.iter().enumerate() {
             let normal = group
@@ -1501,11 +1810,26 @@ fn load_wmo_template(
                 .texture_coords
                 .get(index)
                 .map_or([0.0, 0.0], |t| [t.u, t.v]);
+            let color = group
+                .vertex_colors
+                .get(index)
+                .map_or([0.0, 0.0, 0.0, 1.0], |color| {
+                    [
+                        f32::from(color.r) / 255.0,
+                        f32::from(color.g) / 255.0,
+                        f32::from(color.b) / 255.0,
+                        f32::from(color.a) / 255.0,
+                    ]
+                });
             vertices.push(ModelVertexTemplate {
                 position: [position.x, position.y, position.z],
                 normal,
+                base_position: [position.x, position.y, position.z],
+                base_normal: normal,
+                billboards: Vec::new(),
                 uv,
                 uv2: None,
+                color,
             });
         }
 
@@ -1528,36 +1852,80 @@ fn load_wmo_template(
                     return None;
                 }
                 let resolved = root.resolve_material(material_id, time_ms);
-                let blend = resolved
-                    .as_ref()
+                let material = resolved.as_ref();
+                let blend = material
                     .and_then(|material| BlendOp::from_egx_index(material.blend_mode.egx_index()))
                     .unwrap_or(BlendOp::Opaque);
-                let texture_name = resolved
-                    .as_ref()
-                    .and_then(|material| material.texture_name.as_deref());
+                let shader = material.map_or(0, |material| material.shader);
+                let mut layers = Vec::new();
+                let texture_name = material.and_then(|material| material.texture_name.as_deref());
                 let texture_id = texture_name.and_then(|name| loader.get(name));
-                let fallback = texture_fallback(texture_name, material_id);
-                Some(ModelBatchTemplate {
-                    triangles,
-                    layers: vec![BatchTextureLayer {
-                        texture_id,
-                        fallback,
-                        mapping: TextureMapping::Uv0,
+                layers.push(BatchTextureLayer {
+                    texture_id,
+                    fallback: texture_fallback(texture_name, material_id),
+                    mapping: TextureMapping::Uv0,
+                    uv_transform: UvTransform {
+                        translation: material.map_or([0.0; 2], |material| material.uv_offsets[0]),
+                        ..UvTransform::identity()
+                    },
+                });
+                // WMO shader types 3/5 (environment), 6/8 (two-layer), and
+                // 9 (diffuse + emissive) sample a second texture.
+                if matches!(shader, 3 | 5 | 6 | 8 | 9)
+                    && let Some(texture2) =
+                        material.and_then(|material| material.texture2_name.as_deref())
+                {
+                    let mapping = if matches!(shader, 3 | 5) {
+                        TextureMapping::EnvironmentMap
+                    } else {
+                        TextureMapping::Uv0
+                    };
+                    layers.push(BatchTextureLayer {
+                        texture_id: loader.get(texture2),
+                        fallback: texture_fallback(Some(texture2), material_id),
+                        mapping,
                         uv_transform: UvTransform {
-                            translation: resolved
-                                .as_ref()
-                                .map_or([0.0; 2], |material| material.uv_offsets[0]),
+                            translation: material
+                                .map_or([0.0; 2], |material| material.uv_offsets[1]),
                             ..UvTransform::identity()
                         },
-                    }],
+                    });
+                }
+                let diffuse = material.map_or([1.0; 4], |material| material.diffuse_color);
+                let emissive = material.map_or([0.0; 4], |material| material.emissive_color);
+                let sidn = material.map_or([0.0; 3], |material| {
+                    [
+                        material.sidn_color[0] * material.sidn_color[3],
+                        material.sidn_color[1] * material.sidn_color[3],
+                        material.sidn_color[2] * material.sidn_color[3],
+                    ]
+                });
+                let window_light = material.is_some_and(|material| material.flags & 0x10 != 0);
+                let exterior_lit =
+                    exterior_lit || material.is_some_and(|material| material.flags & 0x08 != 0);
+                Some(ModelBatchTemplate {
+                    triangles,
+                    layers,
                     blend,
-                    unlit: resolved.as_ref().is_some_and(|material| material.unlit),
-                    two_sided: resolved.as_ref().is_some_and(|material| material.two_sided),
-                    color: [1.0, 1.0, 1.0],
-                    alpha: 1.0,
-                    shader_id: resolved
-                        .as_ref()
-                        .map_or(0, |material| material.shader as u16),
+                    unlit: material.is_some_and(|material| material.unlit),
+                    two_sided: material.is_some_and(|material| material.two_sided),
+                    color: [diffuse[0], diffuse[1], diffuse[2]],
+                    alpha: diffuse[3],
+                    emissive: [
+                        emissive[0] * emissive[3],
+                        emissive[1] * emissive[3],
+                        emissive[2] * emissive[3],
+                    ],
+                    shader_id: shader as u16,
+                    wmo_shader: Some(shader as u16),
+                    wmo_lighting: Some(WmoLighting {
+                        ambient,
+                        exterior,
+                        exterior_lit,
+                        indoor,
+                        window_light,
+                        sidn,
+                    }),
                 })
             };
 
@@ -1586,9 +1954,78 @@ fn load_wmo_template(
         batches,
         particles: Vec::new(),
         ribbons: Vec::new(),
+        liquids,
         bounds_min,
         bounds_max,
     })
+}
+
+fn load_wmo_texture_names(name: &str, loader: &mut TextureLoader) -> Option<Vec<String>> {
+    let root_bytes = loader.read_file(name)?;
+    let root = match parse_wmo(&mut Cursor::new(&root_bytes)).ok()? {
+        ParsedWmo::Root(root) => root,
+        ParsedWmo::Group(_) => return None,
+    };
+    Some(root.textures)
+}
+
+fn add_blend_mesh_instances(
+    instances: &[BlendMeshInstance],
+    wmo_name: &str,
+    placement: PlacementTransform,
+    loader: &mut TextureLoader,
+    cache: &mut ModelCache,
+    out: &mut Vec<BlendMeshTriangle>,
+) {
+    let key = wmo_name.to_ascii_lowercase();
+    if !cache.wmo_textures.contains_key(&key) {
+        let textures = load_wmo_texture_names(wmo_name, loader);
+        cache.wmo_textures.insert(key.clone(), textures);
+    }
+    let texture_names = cache
+        .wmo_textures
+        .get(&key)
+        .and_then(|entry| entry.as_ref());
+    for instance in instances {
+        let texture_name = texture_names
+            .and_then(|names| names.get(instance.texture_id as usize))
+            .cloned();
+        let texture_id = texture_name.as_deref().and_then(|name| loader.get(name));
+        let fallback = texture_fallback(texture_name.as_deref(), instance.texture_id as usize);
+        let transformed: Vec<[f32; 3]> = instance
+            .vertices
+            .iter()
+            .map(|vertex| placement.transform_point(vertex.position))
+            .collect();
+        for triangle in &instance.triangles {
+            let [a, b, c] = triangle.map(usize::from);
+            let (Some(&pa), Some(&pb), Some(&pc)) =
+                (transformed.get(a), transformed.get(b), transformed.get(c))
+            else {
+                continue;
+            };
+            let vertex_color = |index: usize| -> [f32; 4] {
+                let [r, g, b, a] = instance.vertices[index].colors[0];
+                [
+                    f32::from(r) / 255.0,
+                    f32::from(g) / 255.0,
+                    f32::from(b) / 255.0,
+                    f32::from(a) / 255.0,
+                ]
+            };
+            out.push(BlendMeshTriangle {
+                positions: [pa, pb, pc],
+                uvs: [
+                    instance.vertices[a].uv,
+                    instance.vertices[b].uv,
+                    instance.vertices[c].uv,
+                ],
+                colors: [vertex_color(a), vertex_color(b), vertex_color(c)],
+                texture_id,
+                fallback,
+            });
+        }
+    }
 }
 
 fn add_template_geometry(
@@ -1597,6 +2034,7 @@ fn add_template_geometry(
     out_triangles: &mut Vec<ModelTriangle>,
     out_particles: &mut Vec<ParticleSprite>,
     out_ribbons: &mut Vec<RibbonSegment>,
+    out_liquids: &mut Vec<WmoLiquidPlacement>,
 ) {
     let transformed: Vec<([f32; 3], [f32; 3])> = template
         .vertices
@@ -1606,6 +2044,49 @@ fn add_template_geometry(
                 placement.transform_point(vertex.position),
                 placement.transform_normal(vertex.normal),
             )
+        })
+        .collect();
+    let placement_origin = placement.transform_point([0.0, 0.0, 0.0]);
+    let world_billboards: Vec<Option<BillboardVertex>> = template
+        .vertices
+        .iter()
+        .map(|vertex| {
+            if vertex.billboards.is_empty() {
+                return None;
+            }
+            let billboard_weight: f32 = vertex.billboards.iter().map(|part| part.weight).sum();
+            let transformed_base = placement.transform_point(vertex.base_position);
+            let base_position = [
+                transformed_base[0] - placement_origin[0] * billboard_weight,
+                transformed_base[1] - placement_origin[1] * billboard_weight,
+                transformed_base[2] - placement_origin[2] * billboard_weight,
+            ];
+            let base_normal_length = dot(vertex.base_normal, vertex.base_normal).sqrt();
+            let transformed_normal = placement.transform_normal(vertex.base_normal);
+            let base_normal = [
+                transformed_normal[0] * base_normal_length,
+                transformed_normal[1] * base_normal_length,
+                transformed_normal[2] * base_normal_length,
+            ];
+            Some(BillboardVertex {
+                base_position,
+                base_normal,
+                parts: vertex
+                    .billboards
+                    .iter()
+                    .map(|part| BillboardPart {
+                        mode: part.mode,
+                        weight: part.weight,
+                        anchor: placement.transform_point(part.anchor),
+                        offset: [
+                            part.offset[0] * placement.scale,
+                            part.offset[1] * placement.scale,
+                            part.offset[2] * placement.scale,
+                        ],
+                        normal: part.normal,
+                    })
+                    .collect(),
+            })
         })
         .collect();
     for batch in &template.batches {
@@ -1627,6 +2108,26 @@ fn add_template_geometry(
                 let face = face_normal(pa, pb, pc);
                 normals = [face; 3];
             }
+            let has_billboards = [a, b, c].iter().any(|index| {
+                world_billboards
+                    .get(*index as usize)
+                    .is_some_and(Option::is_some)
+            });
+            let billboard_vertices = has_billboards.then(|| {
+                Box::new([a, b, c].map(|index| {
+                    world_billboards
+                        .get(index as usize)
+                        .and_then(Clone::clone)
+                        .unwrap_or_else(|| {
+                            let (position, normal) = transformed[index as usize];
+                            BillboardVertex {
+                                base_position: position,
+                                base_normal: normal,
+                                parts: Vec::new(),
+                            }
+                        })
+                }))
+            });
             let layers = batch
                 .layers
                 .iter()
@@ -1650,20 +2151,52 @@ fn add_template_geometry(
             out_triangles.push(ModelTriangle {
                 positions,
                 normals,
+                billboard_vertices,
                 layers,
                 blend: batch.blend,
                 unlit: batch.unlit,
                 two_sided: batch.two_sided,
                 color: batch.color,
                 alpha: batch.alpha,
+                vertex_colors: [
+                    template.vertices[a as usize].color,
+                    template.vertices[b as usize].color,
+                    template.vertices[c as usize].color,
+                ],
+                emissive: batch.emissive,
                 shader_id: batch.shader_id,
+                wmo_shader: batch.wmo_shader,
+                wmo_lighting: batch.wmo_lighting,
             });
         }
+    }
+    for liquid in &template.liquids {
+        out_liquids.push(WmoLiquidPlacement {
+            positions: liquid
+                .mesh
+                .vertices
+                .iter()
+                .map(|&position| placement.transform_point(position))
+                .collect(),
+            triangles: liquid
+                .mesh
+                .triangles
+                .iter()
+                .map(|[a, b, c]| [*a as u16, *b as u16, *c as u16])
+                .collect(),
+            vertices: liquid.vertices.clone(),
+            x_verts: liquid.x_verts,
+            liquid_type_id: liquid.liquid_type_id,
+        });
     }
     for particle in &template.particles {
         out_particles.push(ParticleSprite {
             position: placement.transform_point(particle.position),
             size: particle.size * placement.scale,
+            size_y: particle.size_y * placement.scale,
+            rotation: particle.rotation,
+            uv_min: particle.uv_min,
+            uv_max: particle.uv_max,
             color: particle.color,
             alpha: particle.alpha,
             texture_id: particle.texture_id,
@@ -1676,6 +2209,8 @@ fn add_template_geometry(
             start: placement.transform_point(ribbon.start),
             end: placement.transform_point(ribbon.end),
             half_width: ribbon.half_width * placement.scale,
+            height_above: ribbon.height_above * placement.scale,
+            height_below: ribbon.height_below * placement.scale,
             uv_start: ribbon.uv_start,
             uv_end: ribbon.uv_end,
             color: ribbon.color,
@@ -1691,43 +2226,26 @@ fn add_template_geometry(
 struct ModelCache {
     m2: HashMap<String, Option<ModelTemplate>>,
     wmo: HashMap<String, Option<ModelTemplate>>,
+    wmo_textures: HashMap<String, Option<Vec<String>>>,
 }
 
 #[derive(Default)]
 struct TileGeometry {
     triangles: Vec<ModelTriangle>,
+    blend_meshes: Vec<BlendMeshTriangle>,
     particles: Vec<ParticleSprite>,
     ribbons: Vec<RibbonSegment>,
-}
-
-fn tile_world_bounds(tile_x: u32, tile_y: u32) -> [f32; 4] {
-    let tx = tile_x as f32;
-    let ty = tile_y as f32;
-    // Matches ViewTransform::fixed_top: world_x maps from tile_y, world_y
-    // maps from tile_x.
-    [
-        (31.0 - ty) * TERRAIN_TILE_SIZE,
-        (32.0 - ty) * TERRAIN_TILE_SIZE,
-        (31.0 - tx) * TERRAIN_TILE_SIZE,
-        (32.0 - tx) * TERRAIN_TILE_SIZE,
-    ]
+    wmo_liquids: Vec<WmoLiquidPlacement>,
 }
 
 fn neighbor_tile_paths(path: &Path, tile_x: u32, tile_y: u32) -> Vec<PathBuf> {
     let Some(parent) = path.parent() else {
         return Vec::new();
     };
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
     };
-    let mut parts = stem.rsplitn(3, '_');
-    let Some(_y) = parts.next() else {
-        return Vec::new();
-    };
-    let Some(_x) = parts.next() else {
-        return Vec::new();
-    };
-    let Some(prefix) = parts.next() else {
+    let Some(tile) = parse_adt_tile_name(file_name) else {
         return Vec::new();
     };
     let mut paths = Vec::new();
@@ -1741,7 +2259,7 @@ fn neighbor_tile_paths(path: &Path, tile_x: u32, tile_y: u32) -> Vec<PathBuf> {
             if nx < 0 || ny < 0 {
                 continue;
             }
-            let candidate = parent.join(format!("{prefix}_{nx}_{ny}.adt"));
+            let candidate = parent.join(adt_file_name(tile.map, nx as u32, ny as u32));
             if candidate.is_file() {
                 paths.push(candidate);
             }
@@ -1781,26 +2299,31 @@ fn placement_near_tile(placement: PlacementTransform, bounds: [f32; 4], margin: 
         && origin[1] <= bounds[3] + margin
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_tile_models(
     root: &RootAdt,
     loader: &mut TextureLoader,
     time_ms: f64,
     cache: &mut ModelCache,
     tile_bounds: Option<[f32; 4]>,
+    hide_models: &[String],
+    mut seen_placements: Option<&mut HashSet<(u8, u32)>>,
     out: &mut TileGeometry,
 ) {
     for placement in &root.doodad_placements {
-        let Some(name) = resolve_adt_name(&root.models, &root.model_indices, placement.name_id)
-        else {
+        let Some(name) = root.model_name(placement.name_id) else {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        let scale = if placement.scale == 0 {
-            1.0
-        } else {
-            placement.get_scale()
-        };
-        let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+        if hide_models.iter().any(|pattern| key.contains(pattern)) {
+            continue;
+        }
+        if let Some(seen) = seen_placements.as_deref_mut()
+            && !seen.insert((0, placement.unique_id))
+        {
+            continue;
+        }
+        let transform = placement.placement_transform();
         if let Some(bounds) = tile_bounds
             && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
         {
@@ -1822,21 +2345,30 @@ fn load_tile_models(
                 &mut out.triangles,
                 &mut out.particles,
                 &mut out.ribbons,
+                &mut out.wmo_liquids,
             );
         }
     }
 
+    let mut blend_by_object: HashMap<u32, Vec<BlendMeshInstance>> = HashMap::new();
+    for instance in root.blend_mesh_instances() {
+        blend_by_object
+            .entry(instance.map_object_id)
+            .or_default()
+            .push(instance);
+    }
+
     for placement in &root.wmo_placements {
-        let Some(name) = resolve_adt_name(&root.wmos, &root.wmo_indices, placement.name_id) else {
+        let Some(name) = root.wmo_name(placement.name_id) else {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        let scale = if placement.scale == 0 {
-            1.0
-        } else {
-            placement.get_scale()
-        };
-        let transform = PlacementTransform::new(placement.position, placement.rotation, scale);
+        if let Some(seen) = seen_placements.as_deref_mut()
+            && !seen.insert((1, placement.unique_id))
+        {
+            continue;
+        }
+        let transform = placement.placement_transform();
         if let Some(bounds) = tile_bounds
             && !placement_near_tile(transform, bounds, TERRAIN_TILE_SIZE * 2.0)
         {
@@ -1858,6 +2390,17 @@ fn load_tile_models(
                 &mut out.triangles,
                 &mut out.particles,
                 &mut out.ribbons,
+                &mut out.wmo_liquids,
+            );
+        }
+        if let Some(instances) = blend_by_object.get(&placement.unique_id) {
+            add_blend_mesh_instances(
+                instances,
+                name,
+                transform,
+                loader,
+                cache,
+                &mut out.blend_meshes,
             );
         }
     }
@@ -1913,6 +2456,39 @@ struct ViewTransform {
 }
 
 impl ViewTransform {
+    fn from_points(
+        camera: Camera,
+        points: impl Iterator<Item = [f32; 3]>,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for point in points {
+            let (h, v, _) = camera.project_raw(point);
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        if !min_h.is_finite() {
+            return None;
+        }
+        let span_h = (max_h - min_h).max(1e-3);
+        let span_v = (max_v - min_v).max(1e-3);
+        let scale = ((width as f32 - 30.0) / span_h).min((height as f32 - 30.0) / span_v);
+        Some(Self {
+            camera,
+            scale,
+            center_h: (min_h + max_h) * 0.5,
+            center_v: (min_v + max_v) * 0.5,
+            width,
+            height,
+        })
+    }
+
     fn new(
         camera: Camera,
         chunks: &[ChunkMesh],
@@ -1937,6 +2513,9 @@ impl ViewTransform {
             }
         }
         for surface in water {
+            if !surface.affects_bounds {
+                continue;
+            }
             for &point in &surface.positions {
                 visit(point);
             }
@@ -1957,16 +2536,27 @@ impl ViewTransform {
         })
     }
 
+    fn from_focus(camera: Camera, center: [f32; 3], radius: f32, width: u32, height: u32) -> Self {
+        let (h, v, _) = camera.project_raw(center);
+        let min_dim = width.min(height) as f32;
+        let scale = ((min_dim * 0.5 - 16.0).max(1.0)) / radius.max(0.1);
+        Self {
+            camera,
+            scale,
+            center_h: h,
+            center_v: v,
+            width,
+            height,
+        }
+    }
+
     fn fixed_top(tile_x: u32, tile_y: u32, width: u32, height: u32) -> Self {
-        let tx = tile_x as f32;
-        let ty = tile_y as f32;
-        // MCNK positions use (x, y) = ((32 - tile_y) * T, (32 - tile_x) * T)
-        // and extend one tile in the negative direction. The top camera maps
-        // h = -world_y and v = world_x.
-        let min_h = (tx - 32.0) * TERRAIN_TILE_SIZE;
-        let max_h = (tx - 31.0) * TERRAIN_TILE_SIZE;
-        let min_v = (31.0 - ty) * TERRAIN_TILE_SIZE;
-        let max_v = (32.0 - ty) * TERRAIN_TILE_SIZE;
+        let [min_x, max_x, min_y, max_y] = tile_world_bounds(tile_x, tile_y);
+        // The top camera maps h = -world_y and v = world_x.
+        let min_h = -max_y;
+        let max_h = -min_y;
+        let min_v = min_x;
+        let max_v = max_x;
         Self {
             camera: Camera::from_degrees(-90.0, 90.0),
             scale: width as f32 / TERRAIN_TILE_SIZE,
@@ -1974,6 +2564,35 @@ impl ViewTransform {
             center_v: (min_v + max_v) * 0.5,
             width,
             height,
+        }
+    }
+
+    fn from_tile_grid(
+        camera: Camera,
+        min_tile_x: u32,
+        max_tile_x: u32,
+        min_tile_y: u32,
+        max_tile_y: u32,
+        tile_pixels: u32,
+    ) -> Self {
+        let tile_size = TERRAIN_TILE_SIZE;
+        let min_x = (31.0 - max_tile_y as f32) * tile_size;
+        let max_x = (32.0 - min_tile_y as f32) * tile_size;
+        let min_y = (31.0 - max_tile_x as f32) * tile_size;
+        let max_y = (32.0 - min_tile_x as f32) * tile_size;
+        let min_h = -max_y;
+        let max_h = -min_y;
+        let min_v = min_x;
+        let max_v = max_x;
+        let tiles_x = max_tile_x - min_tile_x + 1;
+        let tiles_y = max_tile_y - min_tile_y + 1;
+        Self {
+            camera,
+            scale: tile_pixels as f32 / tile_size,
+            center_h: (min_h + max_h) * 0.5,
+            center_v: (min_v + max_v) * 0.5,
+            width: tiles_x * tile_pixels,
+            height: tiles_y * tile_pixels,
         }
     }
 
@@ -2038,6 +2657,77 @@ fn sample_chain(mips: &[MipLevel], u: f32, v: f32, lod: f32) -> [f32; 4] {
 
 fn sample_texture(tex: &Texture, u: f32, v: f32, lod: f32) -> [f32; 4] {
     sample_chain(&tex.mips, u, v, lod)
+}
+
+fn sample_cube_map(tex: &Texture, reflection: [f32; 3]) -> [f32; 4] {
+    let Some(mip) = tex.mips.first() else {
+        return [0.0, 0.0, 0.0, 255.0];
+    };
+    if mip.width == 0 || mip.height == 0 || mip.width != mip.height.saturating_mul(6) {
+        return [0.0, 0.0, 0.0, 255.0];
+    }
+    // Terrain normals and view vectors use Z-up world coordinates. Cube-map
+    // faces use the API convention with +Y up, matching the stored BLP strip.
+    let d = [reflection[0], reflection[2], -reflection[1]];
+    let abs = [d[0].abs(), d[1].abs(), d[2].abs()];
+    let (face, sc, tc, ma) = if abs[0] >= abs[1] && abs[0] >= abs[2] {
+        if d[0] >= 0.0 {
+            (0usize, -d[2], -d[1], abs[0])
+        } else {
+            (1usize, d[2], -d[1], abs[0])
+        }
+    } else if abs[1] >= abs[2] {
+        if d[1] >= 0.0 {
+            (2usize, d[0], d[2], abs[1])
+        } else {
+            (3usize, d[0], -d[2], abs[1])
+        }
+    } else if d[2] >= 0.0 {
+        (4usize, d[0], -d[1], abs[2])
+    } else {
+        (5usize, -d[0], -d[1], abs[2])
+    };
+    if ma <= f32::EPSILON {
+        return [0.0, 0.0, 0.0, 255.0];
+    }
+    let u = ((sc / ma + 1.0) * 0.5).clamp(0.0, 1.0);
+    let v = ((tc / ma + 1.0) * 0.5).clamp(0.0, 1.0);
+    // GPU cube faces are +X, -X, +Y, -Y, +Z, -Z. The WoW BLP strip maps
+    // those faces to strips 0, 2, 4, 5, 3, 1.
+    let strip = match face {
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        3 => 5,
+        4 => 3,
+        _ => 1,
+    };
+    let face_size = mip.height;
+    let face_start = strip * face_size;
+    let x = u * face_size as f32 - 0.5;
+    let y = v * face_size as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let sample = |ix: i32, iy: i32| -> [u8; 4] {
+        let wx = (face_start as i32 + ix)
+            .clamp(face_start as i32, (face_start + face_size - 1) as i32)
+            as usize;
+        let wy = iy.clamp(0, mip.height as i32 - 1) as usize;
+        mip.pixels[wy * mip.width + wx]
+    };
+    let c00 = sample(x0, y0);
+    let c10 = sample(x0 + 1, y0);
+    let c01 = sample(x0, y0 + 1);
+    let c11 = sample(x0 + 1, y0 + 1);
+    let mut out = [0.0_f32; 4];
+    for channel in 0..4 {
+        let top = f32::from(c00[channel]) * (1.0 - fx) + f32::from(c10[channel]) * fx;
+        let bottom = f32::from(c01[channel]) * (1.0 - fx) + f32::from(c11[channel]) * fx;
+        out[channel] = top * (1.0 - fy) + bottom * fy;
+    }
+    out
 }
 
 fn sample_alpha(mips: &[MipLevel], u: f32, v: f32, _lod: f32) -> [f32; 3] {
@@ -2134,6 +2824,7 @@ fn sample_layers(
     v: f32,
     lods: [f32; 4],
     alpha_lod: f32,
+    reflection: [f32; 3],
 ) -> [f32; 3] {
     let layer_count = mesh.layers.len().min(4);
     if layer_count == 0 {
@@ -2147,6 +2838,10 @@ fn sample_layers(
             .texture_id
             .and_then(|texture_id| textures.get(texture_id))
         {
+            Some(texture) if layer.reflection && texture.cube_map => {
+                let sample = sample_cube_map(texture, reflection);
+                [sample[0], sample[1], sample[2]]
+            }
             Some(texture) => {
                 let sample = sample_texture(texture, u, v, lods[layer_index]);
                 [sample[0], sample[1], sample[2]]
@@ -2298,6 +2993,135 @@ fn env_map_uv(camera: Camera, normal: [f32; 3]) -> [f32; 2] {
     sphere_map_uv(normal, right, up, to_camera)
 }
 
+fn billboard_basis(mode: BillboardMode, camera: Camera) -> [[f32; 3]; 3] {
+    let (right, up, to_camera) = camera.basis();
+    match mode {
+        BillboardMode::Spherical => [to_camera, right, up],
+        BillboardMode::CylindricalLockX => cylindrical_billboard_basis(0, [1.0, 0.0, 0.0], camera),
+        BillboardMode::CylindricalLockY => cylindrical_billboard_basis(1, [0.0, 1.0, 0.0], camera),
+        BillboardMode::CylindricalLockZ => cylindrical_billboard_basis(2, [0.0, 0.0, 1.0], camera),
+    }
+}
+
+fn cylindrical_billboard_basis(axis_index: usize, axis: [f32; 3], camera: Camera) -> [[f32; 3]; 3] {
+    let (right, _, to_camera) = camera.basis();
+    let projection = dot(to_camera, axis);
+    let mut facing = [
+        to_camera[0] - axis[0] * projection,
+        to_camera[1] - axis[1] * projection,
+        to_camera[2] - axis[2] * projection,
+    ];
+    let mut length = dot(facing, facing).sqrt();
+    if length < 1e-4 {
+        let right_projection = dot(right, axis);
+        facing = [
+            right[0] - axis[0] * right_projection,
+            right[1] - axis[1] * right_projection,
+            right[2] - axis[2] * right_projection,
+        ];
+        length = dot(facing, facing).sqrt();
+    }
+    if length < 1e-4 {
+        facing = match axis_index {
+            0 => [0.0, 1.0, 0.0],
+            1 => [0.0, 0.0, 1.0],
+            _ => [1.0, 0.0, 0.0],
+        };
+        length = 1.0;
+    }
+    facing = [facing[0] / length, facing[1] / length, facing[2] / length];
+    let remaining = [
+        axis[1] * facing[2] - axis[2] * facing[1],
+        axis[2] * facing[0] - axis[0] * facing[2],
+        axis[0] * facing[1] - axis[1] * facing[0],
+    ];
+    let mut basis = [[0.0_f32; 3]; 3];
+    let facing_index = (axis_index + 1) % 3;
+    let remaining_index = 3 - axis_index - facing_index;
+    basis[axis_index] = axis;
+    basis[facing_index] = facing;
+    basis[remaining_index] = remaining;
+    basis
+}
+
+fn transform_by_basis(basis: [[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
+    [
+        basis[0][0] * vector[0] + basis[1][0] * vector[1] + basis[2][0] * vector[2],
+        basis[0][1] * vector[0] + basis[1][1] * vector[1] + basis[2][1] * vector[2],
+        basis[0][2] * vector[0] + basis[1][2] * vector[1] + basis[2][2] * vector[2],
+    ]
+}
+
+fn wmo_light_color(
+    lighting: WmoLighting,
+    normal: [f32; 3],
+    light: [f32; 3],
+    unlit: bool,
+) -> [f32; 3] {
+    if unlit {
+        return [1.0; 3];
+    }
+    let zone_ambient = 0.55_f32;
+    let ambient_mix = if lighting.indoor { 0.5 } else { 0.35 };
+    let diffuse_strength = if lighting.indoor {
+        0.0
+    } else if lighting.exterior_lit || lighting.exterior {
+        0.45
+    } else {
+        0.25
+    };
+    let ndotl = dot(normal, light).max(0.0);
+    let mut out = [0.0_f32; 3];
+    for (channel, out_value) in out.iter_mut().enumerate() {
+        let ambient = lighting.ambient[channel] * ambient_mix + zone_ambient * (1.0 - ambient_mix);
+        let mut value = ambient + diffuse_strength * ndotl;
+        if lighting.window_light && lighting.sidn[channel] > 0.0 {
+            value += lighting.sidn[channel] * 0.25;
+        }
+        *out_value = value;
+    }
+    out
+}
+
+fn resolve_model_triangle_geometry(
+    triangle: &ModelTriangle,
+    camera: Camera,
+) -> ([[f32; 3]; 3], [[f32; 3]; 3]) {
+    let Some(vertices) = triangle.billboard_vertices.as_deref() else {
+        return (triangle.positions, triangle.normals);
+    };
+    let bases = [
+        billboard_basis(BillboardMode::Spherical, camera),
+        billboard_basis(BillboardMode::CylindricalLockX, camera),
+        billboard_basis(BillboardMode::CylindricalLockY, camera),
+        billboard_basis(BillboardMode::CylindricalLockZ, camera),
+    ];
+    let basis_for = |mode: BillboardMode| match mode {
+        BillboardMode::Spherical => bases[0],
+        BillboardMode::CylindricalLockX => bases[1],
+        BillboardMode::CylindricalLockY => bases[2],
+        BillboardMode::CylindricalLockZ => bases[3],
+    };
+    let mut positions = [[0.0_f32; 3]; 3];
+    let mut normals = [[0.0_f32; 3]; 3];
+    for (slot, vertex) in vertices.iter().enumerate() {
+        positions[slot] = vertex.base_position;
+        normals[slot] = vertex.base_normal;
+        for part in &vertex.parts {
+            let basis = basis_for(part.mode);
+            let offset = transform_by_basis(basis, part.offset);
+            for axis in 0..3 {
+                positions[slot][axis] += part.weight * (part.anchor[axis] + offset[axis]);
+            }
+            let normal = transform_by_basis(basis, part.normal);
+            for axis in 0..3 {
+                normals[slot][axis] += part.weight * normal[axis];
+            }
+        }
+    }
+    (positions, normals)
+}
+
 fn resolve_layers(triangle: &ModelTriangle, camera: Camera) -> Vec<ResolvedLayer> {
     let env_uvs = triangle
         .layers
@@ -2330,9 +3154,11 @@ fn sample_surface(
     textures: &[Texture],
     weights: [f32; 3],
     shader_id: u16,
-) -> ([f32; 3], f32) {
+    wmo_shader: Option<u16>,
+    vertex_alpha: f32,
+) -> ([f32; 3], f32, [f32; 3]) {
     if layers.is_empty() {
-        return ([255.0, 255.0, 255.0], 1.0);
+        return ([255.0, 255.0, 255.0], 1.0, [0.0; 3]);
     }
     let samples: Vec<[f32; 4]> = layers
         .iter()
@@ -2357,12 +3183,128 @@ fn sample_surface(
             }
         })
         .collect();
-    combine_samples(&samples, shader_id)
+    if let Some(shader) = wmo_shader {
+        sample_wmo_surface(shader, &samples, vertex_alpha)
+    } else {
+        let (color, alpha) = combine_samples(&samples, shader_id);
+        (color, alpha, [0.0; 3])
+    }
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] * (1.0 - t) + b[0] * t,
+        a[1] * (1.0 - t) + b[1] * t,
+        a[2] * (1.0 - t) + b[2] * t,
+    ]
+}
+
+fn sample_wmo_surface(
+    shader: u16,
+    samples: &[[f32; 4]],
+    vertex_alpha: f32,
+) -> ([f32; 3], f32, [f32; 3]) {
+    let Some(first) = samples.first() else {
+        return ([255.0, 255.0, 255.0], 1.0, [0.0; 3]);
+    };
+    let tex1 = [first[0], first[1], first[2]];
+    let alpha1 = (first[3] / 255.0).clamp(0.0, 1.0);
+    let second = samples.get(1).copied();
+    let mut color = tex1;
+    let mut alpha = alpha1;
+    let mut emission = [0.0; 3];
+    if let Some(tex2) = second {
+        let tex2_rgb = [tex2[0], tex2[1], tex2[2]];
+        let tex2_alpha = (tex2[3] / 255.0).clamp(0.0, 1.0);
+        match shader {
+            3 => {
+                emission = [
+                    tex1[0] * tex2_rgb[0] / 255.0,
+                    tex1[1] * tex2_rgb[1] / 255.0,
+                    tex1[2] * tex2_rgb[2] / 255.0,
+                ];
+            }
+            5 => {
+                emission = [
+                    tex1[0] * tex2_rgb[0] / 255.0 * alpha1,
+                    tex1[1] * tex2_rgb[1] / 255.0 * alpha1,
+                    tex1[2] * tex2_rgb[2] / 255.0 * alpha1,
+                ];
+            }
+            6 => {
+                let layer2 = mix3(tex1, tex2_rgb, tex2_alpha);
+                color = mix3(layer2, tex1, vertex_alpha);
+            }
+            8 => {
+                color = mix3(tex1, tex2_rgb, tex2_alpha);
+            }
+            9 => {
+                emission = tex2_rgb;
+            }
+            _ => {}
+        }
+    }
+    if shader != 6 {
+        alpha *= vertex_alpha.clamp(0.0, 1.0);
+    }
+    (color, alpha, emission)
+}
+
+fn build_nav_overlay_triangles(
+    triangles: &[CollisionTriangle],
+    mask: &[bool],
+) -> (Vec<ModelTriangle>, usize, usize) {
+    let mut output = Vec::with_capacity(triangles.len());
+    let mut walkable = 0usize;
+    let mut non_walkable = 0usize;
+    for (index, triangle) in triangles.iter().enumerate() {
+        let normal = face_normal(triangle.points[0], triangle.points[1], triangle.points[2]);
+        let lift = if normal[2] > 0.2 { 0.18 } else { 0.03 };
+        let mut points = triangle.points;
+        for point in &mut points {
+            point[2] += lift;
+        }
+        let is_walkable = mask.get(index).copied().unwrap_or(false);
+        if is_walkable {
+            walkable += 1;
+        } else {
+            non_walkable += 1;
+        }
+        let color = if is_walkable {
+            [60.0, 240.0, 110.0]
+        } else {
+            [245.0, 55.0, 55.0]
+        };
+        output.push(ModelTriangle {
+            positions: points,
+            normals: [[0.0, 0.0, 1.0]; 3],
+            billboard_vertices: None,
+            layers: vec![TriangleTextureLayer {
+                texture_id: None,
+                fallback: [color[0] as u8, color[1] as u8, color[2] as u8],
+                uvs: [[0.0, 0.0]; 3],
+                mapping: TextureMapping::Uv0,
+            }],
+            blend: BlendOp::Alpha,
+            unlit: true,
+            two_sided: true,
+            color: [1.0, 1.0, 1.0],
+            alpha: 0.32,
+            vertex_colors: [[1.0; 4]; 3],
+            emissive: [0.0; 3],
+            shader_id: 0,
+            wmo_shader: None,
+            wmo_lighting: None,
+        });
+    }
+    (output, walkable, non_walkable)
 }
 
 struct RenderScene<'a> {
     chunks: &'a [ChunkMesh],
     models: &'a [ModelTriangle],
+    blend_meshes: &'a [BlendMeshTriangle],
     particles: &'a [ParticleSprite],
     ribbons: &'a [RibbonSegment],
     water: &'a [WaterSurface],
@@ -2380,6 +3322,7 @@ fn render_view(
     let RenderScene {
         chunks,
         models,
+        blend_meshes,
         particles,
         ribbons,
         water,
@@ -2475,7 +3418,7 @@ fn render_view(
                 }
                 let u = weights[0] * uv[0][0] + weights[1] * uv[1][0] + weights[2] * uv[2][0];
                 let v = weights[0] * uv[0][1] + weights[1] * uv[1][1] + weights[2] * uv[2][1];
-                let shade = if mesh.has_normals {
+                let normal = if mesh.has_normals {
                     let normal = [
                         weights[0] * normals[0][0]
                             + weights[1] * normals[1][0]
@@ -2488,15 +3431,29 @@ fn render_view(
                             + weights[2] * normals[2][2],
                     ];
                     let length = dot(normal, normal).sqrt().max(1e-6);
-                    let normal = [normal[0] / length, normal[1] / length, normal[2] / length];
+                    [normal[0] / length, normal[1] / length, normal[2] / length]
+                } else {
+                    face_normal
+                };
+                let shade = if mesh.has_normals {
                     0.55 + 0.45 * dot(normal, light).max(0.0)
                 } else {
                     face_shade
                 };
+                let view_dot = dot(normal, camera_forward);
+                let mut reflection = [
+                    2.0 * view_dot * normal[0] - camera_forward[0],
+                    2.0 * view_dot * normal[1] - camera_forward[1],
+                    2.0 * view_dot * normal[2] - camera_forward[2],
+                ];
+                let reflection_length = dot(reflection, reflection).sqrt().max(1e-6);
+                for value in &mut reflection {
+                    *value /= reflection_length;
+                }
                 let mut color = if mesh_only {
                     [190.0, 190.0, 190.0]
                 } else {
-                    sample_layers(mesh, textures, u, v, lods, alpha_lod)
+                    sample_layers(mesh, textures, u, v, lods, alpha_lod, reflection)
                 };
                 for value in &mut color {
                     *value *= shade;
@@ -2552,18 +3509,15 @@ fn render_view(
         .iter()
         .filter(|triangle| !triangle.blend.is_transparent())
     {
-        let face = face_normal(
-            triangle.positions[0],
-            triangle.positions[1],
-            triangle.positions[2],
-        );
+        let (positions, normals) = resolve_model_triangle_geometry(triangle, view.camera);
+        let face = face_normal(positions[0], positions[1], positions[2]);
         if !triangle.two_sided && dot(face, camera_forward) <= 0.0 {
             continue;
         }
         let screen = [
-            view.project(triangle.positions[0]),
-            view.project(triangle.positions[1]),
-            view.project(triangle.positions[2]),
+            view.project(positions[0]),
+            view.project(positions[1]),
+            view.project(positions[2]),
         ];
         let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
         let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
@@ -2578,18 +3532,39 @@ fn render_view(
             (screen[2][0], screen[2][1], screen[2][2]),
         ];
         let layers = resolve_layers(triangle, view.camera);
-        let normals = triangle.normals;
         let blend = triangle.blend;
         let unlit = triangle.unlit || blend.disables_lighting();
         let tint = triangle.color;
+        let vertex_colors = triangle.vertex_colors;
+        let emissive = triangle.emissive;
         let shader_id = triangle.shader_id;
+        let wmo_shader = triangle.wmo_shader;
+        let wmo_lighting = triangle.wmo_lighting;
+        let alpha_key_threshold = if wmo_shader.is_some() {
+            224.0 / 255.0
+        } else {
+            0.5
+        };
         rasterize_triangle(sp, width, height, |x, y, depth, weights| {
             let index = (y * width + x) as usize;
             if depth <= z_buffer[index] {
                 return;
             }
-            let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
-            if blend == BlendOp::AlphaKey && texture_alpha < 0.5 {
+            let mut vertex_color = [0.0_f32; 4];
+            for (channel, value) in vertex_color.iter_mut().enumerate() {
+                *value = weights[0] * vertex_colors[0][channel]
+                    + weights[1] * vertex_colors[1][channel]
+                    + weights[2] * vertex_colors[2][channel];
+            }
+            let (mut color, texture_alpha, texture_emission) = sample_surface(
+                &layers,
+                textures,
+                weights,
+                shader_id,
+                wmo_shader,
+                vertex_color[3],
+            );
+            if blend == BlendOp::AlphaKey && texture_alpha < alpha_key_threshold {
                 return;
             }
             let normal = [
@@ -2614,8 +3589,17 @@ fn render_view(
             } else {
                 0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs()
             };
+            let wmo_light =
+                wmo_lighting.map(|lighting| wmo_light_color(lighting, [nx, ny, nz], light, unlit));
             for channel in 0..3 {
-                color[channel] *= shade * tint[channel];
+                let light = if let Some(wmo_light) = wmo_light {
+                    wmo_light[channel] + vertex_color[channel]
+                } else {
+                    shade
+                };
+                color[channel] = (color[channel] * light + texture_emission[channel])
+                    * tint[channel]
+                    + emissive[channel];
             }
             image.put_pixel(
                 x,
@@ -2630,8 +3614,112 @@ fn render_view(
         });
     }
 
+    // Blend meshes (MoP+): textured overlays attached to WMO placements.
+    // Depth-test against opaque terrain and models without writing depth.
+    let mut blend_order: Vec<&BlendMeshTriangle> = blend_meshes.iter().collect();
+    blend_order.sort_by(|a, b| {
+        let center = |triangle: &BlendMeshTriangle| {
+            [
+                (triangle.positions[0][0] + triangle.positions[1][0] + triangle.positions[2][0])
+                    / 3.0,
+                (triangle.positions[0][1] + triangle.positions[1][1] + triangle.positions[2][1])
+                    / 3.0,
+                (triangle.positions[0][2] + triangle.positions[1][2] + triangle.positions[2][2])
+                    / 3.0,
+            ]
+        };
+        let da = view.project(center(a))[2];
+        let db = view.project(center(b))[2];
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for triangle in blend_order {
+        let face = face_normal(
+            triangle.positions[0],
+            triangle.positions[1],
+            triangle.positions[2],
+        );
+        if dot(face, camera_forward) <= 0.0 {
+            continue;
+        }
+        let screen = [
+            view.project(triangle.positions[0]),
+            view.project(triangle.positions[1]),
+            view.project(triangle.positions[2]),
+        ];
+        let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
+        let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
+        let min_y = screen[0][1].min(screen[1][1]).min(screen[2][1]);
+        let max_y = screen[0][1].max(screen[1][1]).max(screen[2][1]);
+        if max_x < 0.0 || min_x >= width as f32 || max_y < 0.0 || min_y >= height as f32 {
+            continue;
+        }
+        let sp = [
+            (screen[0][0], screen[0][1], screen[0][2]),
+            (screen[1][0], screen[1][1], screen[1][2]),
+            (screen[2][0], screen[2][1], screen[2][2]),
+        ];
+        let uvs = triangle.uvs;
+        let colors = triangle.colors;
+        let texture = triangle.texture_id.and_then(|id| textures.get(id));
+        let fallback = triangle.fallback;
+        rasterize_triangle(sp, width, height, |x, y, depth, weights| {
+            let index = (y * width + x) as usize;
+            if depth + 1e-4 < z_buffer[index] {
+                return;
+            }
+            let u = weights[0] * uvs[0][0] + weights[1] * uvs[1][0] + weights[2] * uvs[2][0];
+            let v = weights[0] * uvs[0][1] + weights[1] * uvs[1][1] + weights[2] * uvs[2][1];
+            let (sample, texture_alpha) = if let Some(texture) = texture {
+                let sample = sample_texture(texture, u, v, 0.0);
+                ([sample[0], sample[1], sample[2]], sample[3] / 255.0)
+            } else {
+                (
+                    [
+                        f32::from(fallback[0]),
+                        f32::from(fallback[1]),
+                        f32::from(fallback[2]),
+                    ],
+                    1.0,
+                )
+            };
+            let mut rgba = [0.0_f32; 4];
+            for channel in 0..4 {
+                rgba[channel] = weights[0] * colors[0][channel]
+                    + weights[1] * colors[1][channel]
+                    + weights[2] * colors[2][channel];
+            }
+            let alpha = texture_alpha * rgba[3];
+            if alpha <= 0.001 {
+                return;
+            }
+            let color = [
+                sample[0] * rgba[0],
+                sample[1] * rgba[1],
+                sample[2] * rgba[2],
+            ];
+            let old = image.get_pixel(x, y).0;
+            let blend = |old: u8, new: f32| -> u8 {
+                (f32::from(old) * (1.0 - alpha) + new * alpha).clamp(0.0, 255.0) as u8
+            };
+            image.put_pixel(
+                x,
+                y,
+                image::Rgb([
+                    blend(old[0], color[0]),
+                    blend(old[1], color[1]),
+                    blend(old[2], color[2]),
+                ]),
+            );
+        });
+    }
+
     for surface in water {
         let screen: Vec<[f32; 3]> = surface.positions.iter().map(|&p| view.project(p)).collect();
+        if surface.uvs.len() != surface.positions.len()
+            || surface.depths.len() != surface.positions.len()
+        {
+            continue;
+        }
         for triangle in &surface.triangles {
             let (a, b, c) = (
                 triangle[0] as usize,
@@ -2644,12 +3732,19 @@ fn render_view(
             let sp0 = (screen[a][0], screen[a][1], screen[a][2]);
             let sp1 = (screen[b][0], screen[b][1], screen[b][2]);
             let sp2 = (screen[c][0], screen[c][1], screen[c][2]);
-            rasterize_triangle([sp0, sp1, sp2], width, height, |x, y, depth, _| {
+            let uv = [surface.uvs[a], surface.uvs[b], surface.uvs[c]];
+            let depths = [surface.depths[a], surface.depths[b], surface.depths[c]];
+            rasterize_triangle([sp0, sp1, sp2], width, height, |x, y, depth, weights| {
                 let index = (y * width + x) as usize;
                 if depth > water_z[index] {
+                    let u = weights[0] * uv[0][0] + weights[1] * uv[1][0] + weights[2] * uv[2][0];
+                    let v = weights[0] * uv[0][1] + weights[1] * uv[1][1] + weights[2] * uv[2][1];
+                    let sample_depth =
+                        weights[0] * depths[0] + weights[1] * depths[1] + weights[2] * depths[2];
+                    let (color, alpha) = shade_water_pixel(surface, textures, u, v, sample_depth);
                     water_z[index] = depth;
-                    water_color[index] = surface.color;
-                    water_alpha[index] = surface.alpha;
+                    water_color[index] = color;
+                    water_alpha[index] = alpha;
                 }
             });
         }
@@ -2704,18 +3799,15 @@ fn render_view(
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
     for triangle in transparent {
-        let face = face_normal(
-            triangle.positions[0],
-            triangle.positions[1],
-            triangle.positions[2],
-        );
+        let (positions, normals) = resolve_model_triangle_geometry(triangle, view.camera);
+        let face = face_normal(positions[0], positions[1], positions[2]);
         if !triangle.two_sided && dot(face, camera_forward) <= 0.0 {
             continue;
         }
         let screen = [
-            view.project(triangle.positions[0]),
-            view.project(triangle.positions[1]),
-            view.project(triangle.positions[2]),
+            view.project(positions[0]),
+            view.project(positions[1]),
+            view.project(positions[2]),
         ];
         let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
         let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
@@ -2730,12 +3822,15 @@ fn render_view(
             (screen[2][0], screen[2][1], screen[2][2]),
         ];
         let layers = resolve_layers(triangle, view.camera);
-        let normals = triangle.normals;
         let blend = triangle.blend;
         let unlit = triangle.unlit || blend.disables_lighting();
         let tint = triangle.color;
         let element_alpha = triangle.alpha;
+        let vertex_colors = triangle.vertex_colors;
+        let emissive = triangle.emissive;
         let shader_id = triangle.shader_id;
+        let wmo_shader = triangle.wmo_shader;
+        let wmo_lighting = triangle.wmo_lighting;
         rasterize_triangle(sp, width, height, |x, y, depth, weights| {
             let index = (y * width + x) as usize;
             // Overlay passes (e.g. env-map details on the same mesh) sit at
@@ -2743,31 +3838,53 @@ fn render_view(
             if depth + 1e-4 < z_buffer[index] {
                 return;
             }
-            let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
+            let mut vertex_color = [0.0_f32; 4];
+            for (channel, value) in vertex_color.iter_mut().enumerate() {
+                *value = weights[0] * vertex_colors[0][channel]
+                    + weights[1] * vertex_colors[1][channel]
+                    + weights[2] * vertex_colors[2][channel];
+            }
+            let (mut color, texture_alpha, texture_emission) = sample_surface(
+                &layers,
+                textures,
+                weights,
+                shader_id,
+                wmo_shader,
+                vertex_color[3],
+            );
+            let normal = [
+                weights[0] * normals[0][0]
+                    + weights[1] * normals[1][0]
+                    + weights[2] * normals[2][0],
+                weights[0] * normals[0][1]
+                    + weights[1] * normals[1][1]
+                    + weights[2] * normals[2][1],
+                weights[0] * normals[0][2]
+                    + weights[1] * normals[1][2]
+                    + weights[2] * normals[2][2],
+            ];
+            let length = dot(normal, normal).sqrt();
+            let (nx, ny, nz) = if length > 1e-4 {
+                (normal[0] / length, normal[1] / length, normal[2] / length)
+            } else {
+                (face[0], face[1], face[2])
+            };
             let shade = if unlit {
                 1.0
             } else {
-                let normal = [
-                    weights[0] * normals[0][0]
-                        + weights[1] * normals[1][0]
-                        + weights[2] * normals[2][0],
-                    weights[0] * normals[0][1]
-                        + weights[1] * normals[1][1]
-                        + weights[2] * normals[2][1],
-                    weights[0] * normals[0][2]
-                        + weights[1] * normals[1][2]
-                        + weights[2] * normals[2][2],
-                ];
-                let length = dot(normal, normal).sqrt();
-                let (nx, ny, nz) = if length > 1e-4 {
-                    (normal[0] / length, normal[1] / length, normal[2] / length)
-                } else {
-                    (face[0], face[1], face[2])
-                };
                 0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs()
             };
+            let wmo_light =
+                wmo_lighting.map(|lighting| wmo_light_color(lighting, [nx, ny, nz], light, unlit));
             for channel in 0..3 {
-                color[channel] *= shade * tint[channel];
+                let light = if let Some(wmo_light) = wmo_light {
+                    wmo_light[channel] + vertex_color[channel]
+                } else {
+                    shade
+                };
+                color[channel] = (color[channel] * light + texture_emission[channel])
+                    * tint[channel]
+                    + emissive[channel];
             }
             let old = image.get_pixel(x, y).0;
             let old = [f32::from(old[0]), f32::from(old[1]), f32::from(old[2])];
@@ -2801,14 +3918,20 @@ fn render_view(
         }
         let nx = -dy / length;
         let ny = dx / length;
-        let hw = ribbon.half_width * view.scale;
-        let p0 = (s[0] + nx * hw, s[1] + ny * hw, s[2]);
-        let p1 = (s[0] - nx * hw, s[1] - ny * hw, s[2]);
-        let p2 = (e[0] + nx * hw, e[1] + ny * hw, e[2]);
-        let p3 = (e[0] - nx * hw, e[1] - ny * hw, e[2]);
+        let (above, below) = if ribbon.height_above > 0.0 || ribbon.height_below > 0.0 {
+            (ribbon.height_above, ribbon.height_below)
+        } else {
+            (ribbon.half_width, ribbon.half_width)
+        };
+        let hb = below * view.scale;
+        let ha = above * view.scale;
+        let p0 = (s[0] + nx * hb, s[1] + ny * hb, s[2]);
+        let p1 = (s[0] - nx * ha, s[1] - ny * ha, s[2]);
+        let p2 = (e[0] + nx * hb, e[1] + ny * hb, e[2]);
+        let p3 = (e[0] - nx * ha, e[1] - ny * ha, e[2]);
         let uv0 = ribbon.uv_start;
-        let uv1 = [ribbon.uv_end[0], ribbon.uv_start[1]];
-        let uv2 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv1 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv2 = [ribbon.uv_end[0], ribbon.uv_start[1]];
         let uv3 = ribbon.uv_end;
         let triangles = [
             ([p0, p1, p2], [uv0, uv1, uv2]),
@@ -2864,20 +3987,28 @@ fn render_view(
     });
     for sprite in particle_order {
         let center = view.project(sprite.position);
-        let px = (sprite.size * view.scale).max(1.0);
-        let left = center[0] - px * 0.5;
-        let top = center[1] - px * 0.5;
-        let min_x = left.floor().max(0.0) as i32;
-        let max_x = ((left + px).ceil().min(width as f32) as i32 - 1).min(width as i32 - 1);
-        let min_y = top.floor().max(0.0) as i32;
-        let max_y = ((top + px).ceil().min(height as f32) as i32 - 1).min(height as i32 - 1);
+        let px_w = (sprite.size * view.scale).max(1.0);
+        let px_h = (sprite.size_y * view.scale).max(1.0);
+        let (sin, cos) = sprite.rotation.sin_cos();
+        let extent_x = px_w * 0.5 * cos.abs() + px_h * 0.5 * sin.abs();
+        let extent_y = px_w * 0.5 * sin.abs() + px_h * 0.5 * cos.abs();
+        let min_x = (center[0] - extent_x).floor().max(0.0) as i32;
+        let max_x =
+            ((center[0] + extent_x).ceil().min(width as f32) as i32 - 1).min(width as i32 - 1);
+        let min_y = (center[1] - extent_y).floor().max(0.0) as i32;
+        let max_y =
+            ((center[1] + extent_y).ceil().min(height as f32) as i32 - 1).min(height as i32 - 1);
         if max_x < min_x || max_y < min_y {
             continue;
         }
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                let u = (x as f32 + 0.5 - left) / px;
-                let v = (y as f32 + 0.5 - top) / px;
+                let dx = x as f32 + 0.5 - center[0];
+                let dy = y as f32 + 0.5 - center[1];
+                let local_x = dx * cos + dy * sin;
+                let local_y = -dx * sin + dy * cos;
+                let u = local_x / px_w + 0.5;
+                let v = local_y / px_h + 0.5;
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
@@ -2885,10 +4016,12 @@ fn render_view(
                 if center[2] + 1e-4 < z_buffer[index] {
                     continue;
                 }
+                let sample_u = sprite.uv_min[0] + u * (sprite.uv_max[0] - sprite.uv_min[0]);
+                let sample_v = sprite.uv_min[1] + v * (sprite.uv_max[1] - sprite.uv_min[1]);
                 let (sample, texture_alpha) = if let Some(texture_id) = sprite.texture_id
                     && let Some(texture) = textures.get(texture_id)
                 {
-                    let sample = sample_texture(texture, u, v, 0.0);
+                    let sample = sample_texture(texture, sample_u, sample_v, 0.0);
                     ([sample[0], sample[1], sample[2]], sample[3] / 255.0)
                 } else {
                     (
@@ -2942,10 +4075,317 @@ fn load_terrain(path: &Path) -> Result<RootAdt, Box<dyn Error>> {
 }
 
 fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
-    let stem = path.file_stem()?.to_str()?;
-    let (prefix, y) = stem.rsplit_once('_')?;
-    let (_, x) = prefix.rsplit_once('_')?;
-    Some((x.parse().ok()?, y.parse().ok()?))
+    let file_name = path.file_name()?.to_str()?;
+    let tile = parse_adt_tile_name(file_name)?;
+    Some((tile.tile_x, tile.tile_y))
+}
+
+fn render_zone(
+    options: &Options,
+    zone_name: &str,
+    loader: &mut Option<TextureLoader>,
+    liquid_library: &mut LiquidLibrary,
+) -> Result<(), Box<dyn Error>> {
+    if options.mesh_only || options.untextured {
+        return Err("--zone requires texture/model loading (omit --mesh-only/--untextured)".into());
+    }
+    if options.nav_overlay {
+        return Err("--zone does not support --nav-overlay".into());
+    }
+    let Some(loader) = loader.as_mut() else {
+        return Err("--zone requires MPQ archives".into());
+    };
+    let time_ms = f64::from(options.time) * 1000.0;
+    let mut chunks = Vec::new();
+    let mut water = Vec::new();
+    let mut model_geometry = TileGeometry::default();
+    let mut cache = ModelCache::default();
+    let mut seen_placements = HashSet::new();
+    let mut min_tx = u32::MAX;
+    let mut max_tx = 0u32;
+    let mut min_ty = u32::MAX;
+    let mut max_ty = 0u32;
+    let mut loaded = 0usize;
+    let mut total_textures = 0usize;
+    let mut tile_count = 0usize;
+
+    for path in &options.inputs {
+        let root = load_terrain(path)?;
+        let (tx, ty) = parse_tile_coords(path).ok_or_else(|| {
+            format!(
+                "--zone needs <Map>_<x>_<y>.adt filenames: {}",
+                path.display()
+            )
+        })?;
+        min_tx = min_tx.min(tx);
+        max_tx = max_tx.max(tx);
+        min_ty = min_ty.min(ty);
+        max_ty = max_ty.max(ty);
+        tile_count += 1;
+
+        let big_alpha = detect_big_alpha(path, &root);
+        let mtxp = root.texture_params.as_ref().map(|p| p.entries.as_slice());
+        let mtxf = root.texture_flags.as_ref().map(|f| f.flags.as_slice());
+        let mut texture_infos = Vec::with_capacity(root.textures.len());
+        for (index, name) in root.textures.iter().enumerate() {
+            let params = mtxp.and_then(|e| e.get(index));
+            let flags = params
+                .map(|e| e.flags)
+                .or_else(|| mtxf.and_then(|f| f.get(index).copied()))
+                .unwrap_or(0);
+            let height_scale = params.map_or(0.0, |e| e.height_scale);
+            let height_offset = params.map_or(1.0, |e| e.height_offset);
+            let uses_height = height_scale != 0.0 || height_offset != 1.0;
+            let loaded_id = loader.get(name);
+            if loaded_id.is_some() {
+                loaded += 1;
+            }
+            let height_id = if uses_height {
+                loader.get(&height_texture_name(name))
+            } else {
+                None
+            };
+            texture_infos.push(TextureInfo {
+                loaded_id,
+                height_id,
+                fallback: fallback_color(name, index),
+                flags,
+                height_scale,
+                height_offset,
+                uses_height,
+            });
+        }
+        total_textures += root.textures.len();
+
+        load_tile_models(
+            &root,
+            loader,
+            time_ms,
+            &mut cache,
+            None,
+            &options.hide_models,
+            Some(&mut seen_placements),
+            &mut model_geometry,
+        );
+
+        let skip_untextured = root
+            .mcnk_chunks
+            .iter()
+            .any(|chunk| chunk.layers.as_ref().is_some_and(|l| !l.layers.is_empty()));
+        chunks.extend(root.mcnk_chunks.iter().filter_map(|chunk| {
+            build_chunk_mesh(chunk, big_alpha, &texture_infos, options, skip_untextured)
+        }));
+        water.extend(build_water_surfaces(
+            &root,
+            options.z_scale,
+            liquid_library,
+            Some(loader),
+            options.time,
+        ));
+        water.extend(build_wmo_water_surfaces(
+            &model_geometry.wmo_liquids,
+            options.z_scale,
+            liquid_library,
+            Some(loader),
+            options.time,
+        ));
+    }
+
+    if chunks.is_empty() {
+        return Err("--zone inputs contain no renderable terrain heights".into());
+    }
+
+    let textures = loader.textures.as_slice();
+    let scene = RenderScene {
+        chunks: &chunks,
+        models: &model_geometry.triangles,
+        blend_meshes: &model_geometry.blend_meshes,
+        particles: &model_geometry.particles,
+        ribbons: &model_geometry.ribbons,
+        water: &water,
+        textures,
+        mesh_only: false,
+    };
+    let oblique_camera = Camera::from_degrees(options.yaw_deg, options.pitch_deg);
+    let top_camera = Camera::from_degrees(-90.0, 90.0);
+    let oblique = render_view(&scene, oblique_camera, options.width, options.height, None);
+    let top_view = ViewTransform::from_tile_grid(
+        top_camera,
+        min_tx,
+        max_tx,
+        min_ty,
+        max_ty,
+        options.tile_pixels,
+    );
+    let top_width = top_view.width;
+    let top_height = top_view.height;
+    let top = render_view(&scene, top_camera, top_width, top_height, Some(top_view));
+    let oblique_out = options.out_dir.join(format!("{zone_name}_oblique.png"));
+    let top_out = options.out_dir.join(format!("{zone_name}_top.png"));
+    oblique.save(&oblique_out)?;
+    top.save(&top_out)?;
+    println!(
+        "rendered zone {zone_name}: {tile_count} tiles, {} chunks, {} triangles, {} water triangles, {}/{} textures, {} placements -> {}",
+        chunks.len(),
+        chunks.iter().map(|m| m.triangles.len()).sum::<usize>(),
+        water.iter().map(|s| s.triangles.len()).sum::<usize>(),
+        loaded,
+        total_textures,
+        seen_placements.len(),
+        oblique_out.display()
+    );
+    println!(
+        "zone top view: {}x{} -> {}",
+        top_width,
+        top_height,
+        top_out.display()
+    );
+    Ok(())
+}
+
+fn render_wmo_only_map(
+    path: &Path,
+    options: &Options,
+    nav_profile: Option<&AgentProfile>,
+    loader: &mut Option<TextureLoader>,
+    nav_loader: &mut Option<NavArchiveLoader>,
+    liquid_library: &mut LiquidLibrary,
+) -> Result<(), Box<dyn Error>> {
+    let file = File::open(path)?;
+    let mut reader = WdtReader::new(BufReader::new(file), WowVersion::MoP);
+    let wdt = reader.read()?;
+    if !wdt.is_wmo_only() {
+        return Err("WDT is not a WMO-only map".into());
+    }
+    let Some(global) = wdt.global_wmo() else {
+        return Err("WMO-only WDT has no global WMO placement".into());
+    };
+    let wmo_name = global.name.to_string();
+    let placement = *global.placement;
+    let transform = placement.placement_transform();
+    let Some(texture_loader) = loader.as_mut() else {
+        return Err(
+            "WMO-only rendering needs archive loading (without --untextured/--mesh-only)".into(),
+        );
+    };
+    let time_ms = f64::from(options.time) * 1000.0;
+    let template = load_wmo_template(&wmo_name, texture_loader, time_ms)
+        .ok_or_else(|| format!("failed to load global WMO {wmo_name}"))?;
+    let mut model_geometry = TileGeometry::default();
+    add_template_geometry(
+        &template,
+        transform,
+        &mut model_geometry.triangles,
+        &mut model_geometry.particles,
+        &mut model_geometry.ribbons,
+        &mut model_geometry.wmo_liquids,
+    );
+    let mut nav_summary = None;
+    if let (Some(nav_loader), Some(profile)) = (nav_loader.as_mut(), nav_profile) {
+        let collision =
+            nav::extract_wmo_collision(&wmo_name, placement.doodad_set, transform, nav_loader);
+        let mask = nav::classify_agent_walkable(&collision, options.nav_cell_size, profile)?;
+        let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision, &mask);
+        model_geometry.triangles.extend(overlay);
+        nav_summary = Some((
+            profile.name.clone(),
+            collision.len(),
+            walkable,
+            non_walkable,
+        ));
+    }
+    let chunks: Vec<ChunkMesh> = Vec::new();
+    let water = if options.mesh_only {
+        Vec::new()
+    } else {
+        build_wmo_water_surfaces(
+            &model_geometry.wmo_liquids,
+            options.z_scale,
+            liquid_library,
+            Some(&mut *texture_loader),
+            options.time,
+        )
+    };
+    let textures = texture_loader.textures.as_slice();
+    let scene = RenderScene {
+        chunks: &chunks,
+        models: &model_geometry.triangles,
+        blend_meshes: &model_geometry.blend_meshes,
+        particles: &model_geometry.particles,
+        ribbons: &model_geometry.ribbons,
+        water: &water,
+        textures,
+        mesh_only: options.mesh_only,
+    };
+    let points = || {
+        model_geometry
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.positions)
+    };
+    let oblique_camera = Camera::from_degrees(options.yaw_deg, options.pitch_deg);
+    let top_camera = Camera::from_degrees(-90.0, 90.0);
+    if let Some(zone_name) = options.zone_name.as_deref() {
+        let oblique_view =
+            ViewTransform::from_points(oblique_camera, points(), options.width, options.height);
+        let oblique = render_view(
+            &scene,
+            oblique_camera,
+            options.width,
+            options.height,
+            oblique_view,
+        );
+        let top_view =
+            ViewTransform::from_points(top_camera, points(), options.width, options.height);
+        let top = render_view(&scene, top_camera, options.width, options.height, top_view);
+        let oblique_out = options.out_dir.join(format!("{zone_name}_oblique.png"));
+        let top_out = options.out_dir.join(format!("{zone_name}_top.png"));
+        oblique.save(&oblique_out)?;
+        top.save(&top_out)?;
+        println!(
+            "rendered WMO-only map {} ({} triangles) -> {}",
+            wmo_name,
+            model_geometry.triangles.len(),
+            oblique_out.display()
+        );
+        return Ok(());
+    }
+    let image = if options.top_only {
+        let view = ViewTransform::from_points(top_camera, points(), options.width, options.height);
+        render_view(&scene, top_camera, options.width, options.height, view)
+    } else {
+        let oblique_view =
+            ViewTransform::from_points(oblique_camera, points(), options.width, options.height);
+        let oblique = render_view(
+            &scene,
+            oblique_camera,
+            options.width,
+            options.height,
+            oblique_view,
+        );
+        let top_view =
+            ViewTransform::from_points(top_camera, points(), options.height, options.height);
+        let top = render_view(&scene, top_camera, options.height, options.height, top_view);
+        combine_side_by_side(&oblique, &top)
+    };
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "map".to_string());
+    let output = options.out_dir.join(format!("{stem}.png"));
+    image.save(&output)?;
+    println!(
+        "rendered WMO-only map {} ({} triangles) -> {}",
+        wmo_name,
+        model_geometry.triangles.len(),
+        output.display()
+    );
+    if let Some((profile, total, walkable, non_walkable)) = nav_summary {
+        println!(
+            "nav overlay [{profile}]: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -2956,8 +4396,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Some(TextureLoader::new(&options.mpqs)?)
     };
+    let mut liquid_library = LiquidLibrary::new(loader.as_mut());
+    let nav_profile = if options.nav_overlay {
+        Some(AgentProfile::builtin(&options.nav_agent).ok_or_else(|| {
+            format!(
+                "unknown --nav-agent '{}' (use: {})",
+                options.nav_agent,
+                AgentProfile::builtin_names().join(", ")
+            )
+        })?)
+    } else {
+        None
+    };
+    let mut nav_loader = if options.nav_overlay {
+        Some(NavArchiveLoader::new(&options.mpqs)?)
+    } else {
+        None
+    };
+
+    if let Some(zone_name) = options.zone_name.clone() {
+        if options.inputs.iter().all(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wdt"))
+        }) {
+            for path in &options.inputs {
+                render_wmo_only_map(
+                    path,
+                    &options,
+                    nav_profile.as_ref(),
+                    &mut loader,
+                    &mut nav_loader,
+                    &mut liquid_library,
+                )?;
+            }
+        } else {
+            render_zone(&options, &zone_name, &mut loader, &mut liquid_library)?;
+        }
+        return Ok(());
+    }
 
     for path in &options.inputs {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wdt"))
+        {
+            render_wmo_only_map(
+                path,
+                &options,
+                nav_profile.as_ref(),
+                &mut loader,
+                &mut nav_loader,
+                &mut liquid_library,
+            )?;
+            continue;
+        }
         let tile_start = Instant::now();
         let root = load_terrain(path)?;
         let big_alpha = detect_big_alpha(path, &root);
@@ -3020,6 +4512,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 time_ms,
                 &mut cache,
                 None,
+                &options.hide_models,
+                None,
                 &mut model_geometry,
             );
             // Large models placed in an adjacent tile can overlap this tile's
@@ -3037,11 +4531,27 @@ fn main() -> Result<(), Box<dyn Error>> {
                             time_ms,
                             &mut cache,
                             Some(bounds),
+                            &options.hide_models,
+                            None,
                             &mut model_geometry,
                         );
                     }
                 }
             }
+        }
+
+        let mut nav_summary = None;
+        if let (Some(nav_loader), Some(profile)) = (nav_loader.as_mut(), nav_profile.as_ref()) {
+            let collision = nav::extract_collision(&root, nav_loader);
+            let mask = nav::classify_agent_walkable(&collision, options.nav_cell_size, profile)?;
+            let (overlay, walkable, non_walkable) = build_nav_overlay_triangles(&collision, &mask);
+            model_geometry.triangles.extend(overlay);
+            nav_summary = Some((
+                profile.name.clone(),
+                collision.len(),
+                walkable,
+                non_walkable,
+            ));
         }
 
         let skip_untextured = !options.mesh_only
@@ -3063,11 +4573,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        let water = if options.mesh_only {
+        let mut water = if options.mesh_only {
             Vec::new()
         } else {
-            build_water_surfaces(&root, options.z_scale)
+            build_water_surfaces(
+                &root,
+                options.z_scale,
+                &mut liquid_library,
+                loader.as_mut(),
+                options.time,
+            )
         };
+        if !options.mesh_only {
+            water.extend(build_wmo_water_surfaces(
+                &model_geometry.wmo_liquids,
+                options.z_scale,
+                &mut liquid_library,
+                loader.as_mut(),
+                options.time,
+            ));
+        }
         let textures = loader
             .as_ref()
             .map(|loader| loader.textures.as_slice())
@@ -3080,6 +4605,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let scene = RenderScene {
             chunks: &chunks,
             models: &model_geometry.triangles,
+            blend_meshes: &model_geometry.blend_meshes,
             particles: &model_geometry.particles,
             ribbons: &model_geometry.ribbons,
             water: &water,
@@ -3112,6 +4638,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 options.height,
                 fixed_view,
             )
+        } else if let Some((x, y, z, radius)) = options.focus {
+            let view = ViewTransform::from_focus(
+                oblique_camera,
+                [x, y, z],
+                radius,
+                options.width,
+                options.height,
+            );
+            render_view(
+                &scene,
+                oblique_camera,
+                options.width,
+                options.height,
+                Some(view),
+            )
         } else {
             let oblique = render_view(&scene, oblique_camera, options.width, options.height, None);
             let top = render_view(&scene, top_camera, options.height, options.height, None);
@@ -3140,6 +4681,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             height_layers,
             output.display()
         );
+        if let Some((profile, total, walkable, non_walkable)) = nav_summary {
+            println!(
+                "nav overlay [{profile}]: {total} collision triangles ({walkable} walkable, {non_walkable} non-walkable)"
+            );
+        }
         if options.stats {
             println!(
                 "STATS {{\"prepare_ms\":{prepare_ms:.3},\"render_ms\":{render_ms:.3},\"save_ms\":{save_ms:.3},\"total_ms\":{total_ms:.3},\"width\":{},\"height\":{},\"chunks\":{},\"triangles\":{},\"water_triangles\":{},\"textures_loaded\":{},\"textures_total\":{}}}",

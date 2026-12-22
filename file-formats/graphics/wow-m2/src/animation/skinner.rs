@@ -1,0 +1,652 @@
+//! CPU vertex skinning from a sampled M2 animation pose.
+
+use super::bone_transform::{BoneFlags, BoneTransformComputer, Mat4};
+use super::manager::AnimationManager;
+use super::types::{Quat, Vec3};
+use crate::chunks::vertex::M2Vertex;
+use crate::common::C3Vector;
+
+/// Vertex position and normal after skeletal skinning.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinnedVertex {
+    /// Skinned vertex position in model space.
+    pub position: C3Vector,
+
+    /// Skinned vertex normal in model space.
+    pub normal: C3Vector,
+}
+
+/// M2 bone billboard mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillboardMode {
+    /// Always faces the camera.
+    Spherical,
+    /// Cylindrical billboard around the X axis.
+    CylindricalLockX,
+    /// Cylindrical billboard around the Y axis.
+    CylindricalLockY,
+    /// Cylindrical billboard around the Z axis.
+    CylindricalLockZ,
+}
+
+/// One billboard bone contribution for a skinned vertex.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BillboardInfluence {
+    /// Billboard mode of the influencing bone.
+    pub mode: BillboardMode,
+    /// Normalized vertex weight for this bone.
+    pub weight: f32,
+    /// Bone anchor position in model space.
+    pub anchor: C3Vector,
+    /// Offset from the anchor in model space before billboard rotation.
+    pub offset: C3Vector,
+    /// Local normal before billboard rotation.
+    pub normal: C3Vector,
+}
+
+/// Detailed skinning result that keeps billboard influences separate so the
+/// caller can orient them for a camera.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinnedBillboardVertex {
+    /// Weighted sum of non-billboard bone contributions in model space.
+    pub base_position: C3Vector,
+    /// Weighted sum of non-billboard normals in model space.
+    pub base_normal: C3Vector,
+    /// Billboard bone contributions that need camera-facing orientation.
+    pub billboards: Vec<BillboardInfluence>,
+}
+
+impl SkinnedBillboardVertex {
+    /// Total weight represented by billboard influences.
+    #[must_use]
+    pub fn billboard_weight(&self) -> f32 {
+        self.billboards
+            .iter()
+            .map(|influence| influence.weight)
+            .sum()
+    }
+}
+
+/// Skeletal skinning pose sampled from an [`AnimationManager`].
+#[derive(Debug, Clone)]
+pub struct AnimationSkinner {
+    bone_transforms: Vec<Mat4>,
+    pre_billboard_transforms: Vec<Mat4>,
+    post_billboard_transforms: Vec<Mat4>,
+    billboard_modes: Vec<Option<BillboardMode>>,
+}
+
+impl AnimationSkinner {
+    /// Build a model-space skinning pose from the manager's current state.
+    ///
+    /// Bone transforms use the M2 hierarchy with pivot points. Billboard
+    /// rotation is not applied because it depends on the camera; billboard
+    /// flags are treated as regular bone transforms so the hierarchy remains
+    /// a valid model-space pose.
+    #[must_use]
+    pub fn from_animation(manager: &AnimationManager) -> Self {
+        let bones = manager.bones();
+        if bones.is_empty() {
+            return Self {
+                bone_transforms: Vec::new(),
+                pre_billboard_transforms: Vec::new(),
+                post_billboard_transforms: Vec::new(),
+                billboard_modes: Vec::new(),
+            };
+        }
+
+        let pivots: Vec<Vec3> = bones.iter().map(|bone| bone.pivot).collect();
+        let parents: Vec<i16> = bones.iter().map(|bone| bone.parent_bone).collect();
+        // Clear spherical/cylindrical billboard bits for compatibility with
+        // the model-space pose returned by `skin_vertex`.
+        let flags: Vec<u32> = bones
+            .iter()
+            .map(|bone| bone.flags & !(0x08 | 0x10 | 0x20 | 0x40))
+            .collect();
+        let mut computer = BoneTransformComputer::new(&pivots, &parents, &flags);
+
+        let translations: Vec<Vec3> = (0..bones.len())
+            .map(|index| manager.get_bone_translation(index))
+            .collect();
+        let rotations: Vec<Quat> = (0..bones.len())
+            .map(|index| manager.get_bone_rotation(index))
+            .collect();
+        let scales: Vec<Vec3> = (0..bones.len())
+            .map(|index| manager.get_bone_scale(index))
+            .collect();
+        computer.update(&translations, &rotations, &scales);
+
+        let raw_flags: Vec<u32> = bones.iter().map(|bone| bone.flags).collect();
+        let mut billboard_computer = BoneTransformComputer::new(&pivots, &parents, &raw_flags);
+        billboard_computer.update(&translations, &rotations, &scales);
+        let billboard_modes = bones
+            .iter()
+            .enumerate()
+            .map(|(index, bone)| {
+                if billboard_computer
+                    .bones()
+                    .get(index)
+                    .is_some_and(|bone| bone.is_spherical_billboard)
+                {
+                    return Some(BillboardMode::Spherical);
+                }
+                let flags = BoneFlags::from_raw(bone.flags);
+                if flags.spherical_billboard {
+                    Some(BillboardMode::Spherical)
+                } else if flags.cylindrical_billboard_lock_x {
+                    Some(BillboardMode::CylindricalLockX)
+                } else if flags.cylindrical_billboard_lock_y {
+                    Some(BillboardMode::CylindricalLockY)
+                } else if flags.cylindrical_billboard_lock_z {
+                    Some(BillboardMode::CylindricalLockZ)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        Self {
+            bone_transforms: computer
+                .bones()
+                .iter()
+                .map(|bone| bone.post_billboard_transform)
+                .collect(),
+            pre_billboard_transforms: billboard_computer
+                .bones()
+                .iter()
+                .map(|bone| bone.transform)
+                .collect(),
+            post_billboard_transforms: billboard_computer
+                .bones()
+                .iter()
+                .map(|bone| bone.post_billboard_transform)
+                .collect(),
+            billboard_modes,
+        }
+    }
+
+    /// Transform a model-space point into the current pose of a bone.
+    ///
+    /// Returns the input point unchanged when the bone index is out of range
+    /// or the model has no bones.
+    #[must_use]
+    pub fn transform_bone_point(&self, bone_index: usize, point: C3Vector) -> C3Vector {
+        let Some(transform) = self.bone_transforms.get(bone_index) else {
+            return point;
+        };
+        let transformed = transform.transform_point(Vec3::new(point.x, point.y, point.z));
+        C3Vector {
+            x: transformed.x,
+            y: transformed.y,
+            z: transformed.z,
+        }
+    }
+
+    /// Rotate and scale a model-space direction into the current pose of a
+    /// bone without applying its translation.
+    #[must_use]
+    pub fn transform_bone_direction(&self, bone_index: usize, direction: C3Vector) -> C3Vector {
+        let Some(transform) = self.bone_transforms.get(bone_index) else {
+            return direction;
+        };
+        let transformed =
+            transform.transform_normal(Vec3::new(direction.x, direction.y, direction.z));
+        C3Vector {
+            x: transformed.x,
+            y: transformed.y,
+            z: transformed.z,
+        }
+    }
+
+    /// Skin one vertex with up to four bone influences.
+    #[must_use]
+    pub fn skin_vertex(&self, vertex: &M2Vertex) -> SkinnedVertex {
+        let original_position = vertex.position;
+        let original_normal = vertex.normal;
+        if self.bone_transforms.is_empty() {
+            return SkinnedVertex {
+                position: original_position,
+                normal: original_normal,
+            };
+        }
+
+        let mut weights = [0.0_f32; 4];
+        let mut weight_sum = 0.0_f32;
+        for (index, &raw_weight) in vertex.bone_weights.iter().enumerate() {
+            let weight = f32::from(raw_weight);
+            weights[index] = weight;
+            weight_sum += weight;
+        }
+        if weight_sum <= f32::EPSILON {
+            weights = [1.0, 0.0, 0.0, 0.0];
+            weight_sum = 1.0;
+        }
+        for weight in &mut weights {
+            *weight /= weight_sum;
+        }
+
+        let bind_position = Vec3::new(
+            original_position.x,
+            original_position.y,
+            original_position.z,
+        );
+        let bind_normal = Vec3::new(original_normal.x, original_normal.y, original_normal.z);
+        let mut position = Vec3::ZERO;
+        let mut normal = Vec3::ZERO;
+        let mut applied_weight = 0.0_f32;
+
+        for (slot, &weight) in weights.iter().enumerate() {
+            if weight <= f32::EPSILON {
+                continue;
+            }
+            let Some(transform) = self
+                .bone_transforms
+                .get(usize::from(vertex.bone_indices[slot]))
+            else {
+                continue;
+            };
+            let transformed = transform.transform_point(bind_position);
+            let transformed_normal = transform.transform_normal(bind_normal);
+            position.x += transformed.x * weight;
+            position.y += transformed.y * weight;
+            position.z += transformed.z * weight;
+            normal.x += transformed_normal.x * weight;
+            normal.y += transformed_normal.y * weight;
+            normal.z += transformed_normal.z * weight;
+            applied_weight += weight;
+        }
+
+        if applied_weight <= f32::EPSILON {
+            return SkinnedVertex {
+                position: original_position,
+                normal: original_normal,
+            };
+        }
+
+        position.x /= applied_weight;
+        position.y /= applied_weight;
+        position.z /= applied_weight;
+        let normal_length =
+            (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+        let normal = if normal_length > 1e-6 {
+            C3Vector {
+                x: normal.x / normal_length,
+                y: normal.y / normal_length,
+                z: normal.z / normal_length,
+            }
+        } else {
+            original_normal
+        };
+
+        SkinnedVertex {
+            position: C3Vector {
+                x: position.x,
+                y: position.y,
+                z: position.z,
+            },
+            normal,
+        }
+    }
+
+    /// Skin a vertex slice.
+    #[must_use]
+    pub fn skin_vertices(&self, vertices: &[M2Vertex]) -> Vec<SkinnedVertex> {
+        vertices
+            .iter()
+            .map(|vertex| self.skin_vertex(vertex))
+            .collect()
+    }
+
+    /// Skin one vertex while preserving billboard bone influences.
+    ///
+    /// The returned base position and normal contain only regular bone
+    /// contributions. Billboard contributions include their anchor and local
+    /// offset so the renderer can apply view-dependent orientation.
+    #[must_use]
+    pub fn skin_vertex_detailed(&self, vertex: &M2Vertex) -> SkinnedBillboardVertex {
+        let original_position = vertex.position;
+        let original_normal = vertex.normal;
+        if self.post_billboard_transforms.is_empty() {
+            return SkinnedBillboardVertex {
+                base_position: original_position,
+                base_normal: original_normal,
+                billboards: Vec::new(),
+            };
+        }
+
+        let mut weights = [0.0_f32; 4];
+        let mut weight_sum = 0.0_f32;
+        for (index, &raw_weight) in vertex.bone_weights.iter().enumerate() {
+            let weight = f32::from(raw_weight);
+            weights[index] = weight;
+            weight_sum += weight;
+        }
+        if weight_sum <= f32::EPSILON {
+            weights = [1.0, 0.0, 0.0, 0.0];
+            weight_sum = 1.0;
+        }
+        for weight in &mut weights {
+            *weight /= weight_sum;
+        }
+
+        let bind_position = Vec3::new(
+            original_position.x,
+            original_position.y,
+            original_position.z,
+        );
+        let bind_normal = Vec3::new(original_normal.x, original_normal.y, original_normal.z);
+        let mut base_position = Vec3::ZERO;
+        let mut base_normal = Vec3::ZERO;
+        let mut billboards = Vec::new();
+        let mut applied_weight = 0.0_f32;
+
+        for (slot, &weight) in weights.iter().enumerate() {
+            if weight <= f32::EPSILON {
+                continue;
+            }
+            let bone_index = usize::from(vertex.bone_indices[slot]);
+            let Some(&post_transform) = self.post_billboard_transforms.get(bone_index) else {
+                continue;
+            };
+            applied_weight += weight;
+            if let Some(mode) = self.billboard_modes.get(bone_index).copied().flatten() {
+                let pre_transform = self
+                    .pre_billboard_transforms
+                    .get(bone_index)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let anchor = post_transform.transform_point(Vec3::ZERO);
+                let offset = pre_transform.transform_point(bind_position);
+                let normal = pre_transform.transform_normal(bind_normal);
+                billboards.push(BillboardInfluence {
+                    mode,
+                    weight,
+                    anchor: C3Vector {
+                        x: anchor.x,
+                        y: anchor.y,
+                        z: anchor.z,
+                    },
+                    offset: C3Vector {
+                        x: offset.x,
+                        y: offset.y,
+                        z: offset.z,
+                    },
+                    normal: C3Vector {
+                        x: normal.x,
+                        y: normal.y,
+                        z: normal.z,
+                    },
+                });
+            } else {
+                let transformed = post_transform.transform_point(bind_position);
+                let transformed_normal = post_transform.transform_normal(bind_normal);
+                base_position.x += transformed.x * weight;
+                base_position.y += transformed.y * weight;
+                base_position.z += transformed.z * weight;
+                base_normal.x += transformed_normal.x * weight;
+                base_normal.y += transformed_normal.y * weight;
+                base_normal.z += transformed_normal.z * weight;
+            }
+        }
+
+        if applied_weight <= f32::EPSILON {
+            return SkinnedBillboardVertex {
+                base_position: original_position,
+                base_normal: original_normal,
+                billboards: Vec::new(),
+            };
+        }
+
+        base_position.x /= applied_weight;
+        base_position.y /= applied_weight;
+        base_position.z /= applied_weight;
+        base_normal.x /= applied_weight;
+        base_normal.y /= applied_weight;
+        base_normal.z /= applied_weight;
+        for influence in &mut billboards {
+            influence.weight /= applied_weight;
+        }
+
+        let normal_length = (base_normal.x * base_normal.x
+            + base_normal.y * base_normal.y
+            + base_normal.z * base_normal.z)
+            .sqrt();
+        let base_normal = if billboards.is_empty() && normal_length > 1e-6 {
+            C3Vector {
+                x: base_normal.x / normal_length,
+                y: base_normal.y / normal_length,
+                z: base_normal.z / normal_length,
+            }
+        } else {
+            C3Vector {
+                x: base_normal.x,
+                y: base_normal.y,
+                z: base_normal.z,
+            }
+        };
+
+        SkinnedBillboardVertex {
+            base_position: C3Vector {
+                x: base_position.x,
+                y: base_position.y,
+                z: base_position.z,
+            },
+            base_normal,
+            billboards,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animation::{AnimSequence, ResolvedBone, ResolvedTrack};
+    use crate::common::C2Vector;
+
+    fn sequence(id: u16, duration: u32) -> AnimSequence {
+        AnimSequence {
+            id,
+            sub_id: 0,
+            duration,
+            movement_speed: 0.0,
+            flags: 0,
+            frequency: 0,
+            replay_min: 0,
+            replay_max: 0,
+            blend_time: 0,
+            variation_next: -1,
+            alias_next: 0,
+            timeline_offset: 0,
+        }
+    }
+
+    fn test_vertex(position: [f32; 3], normal: [f32; 3]) -> M2Vertex {
+        M2Vertex {
+            position: C3Vector {
+                x: position[0],
+                y: position[1],
+                z: position[2],
+            },
+            bone_weights: [255, 0, 0, 0],
+            bone_indices: [0, 0, 0, 0],
+            normal: C3Vector {
+                x: normal[0],
+                y: normal[1],
+                z: normal[2],
+            },
+            tex_coords: C2Vector { x: 0.0, y: 0.0 },
+            tex_coords2: None,
+        }
+    }
+
+    #[test]
+    fn skins_vertices_with_root_translation() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![0, 100]],
+                values: vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let mut manager = AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+        manager.update(50.0);
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let skinned = skinner.skin_vertex(&test_vertex([1.0, 2.0, 10.0], [1.0, 0.0, 0.0]));
+        assert!((skinned.position.x - 6.0).abs() < 1e-4);
+        assert!((skinned.position.y - 2.0).abs() < 1e-4);
+        assert!((skinned.position.z - 10.0).abs() < 1e-4);
+        assert!((skinned.normal.x - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rotates_around_bone_pivot() {
+        let rotation = ResolvedTrack {
+            interpolation_type: 1,
+            global_sequence: -1,
+            timestamps: vec![vec![0, 100]],
+            values: vec![vec![
+                Quat::IDENTITY,
+                Quat::new(
+                    0.0,
+                    0.0,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                ),
+            ]],
+        };
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack::empty(),
+            rotation,
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let mut manager = AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+        manager.update(100.0);
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let skinned = skinner.skin_vertex(&test_vertex([1.0, 0.0, 10.0], [1.0, 0.0, 0.0]));
+        assert!((skinned.position.x - 0.0).abs() < 1e-3);
+        assert!((skinned.position.y - 1.0).abs() < 1e-3);
+        assert!((skinned.position.z - 10.0).abs() < 1e-3);
+        assert!((skinned.normal.y - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn transforms_points_and_directions_with_bone_pose() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![0, 100]],
+                values: vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let mut manager = AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+        manager.update(50.0);
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let point = skinner.transform_bone_point(
+            0,
+            C3Vector {
+                x: 1.0,
+                y: 2.0,
+                z: 10.0,
+            },
+        );
+        assert!((point.x - 6.0).abs() < 1e-4);
+        assert!((point.y - 2.0).abs() < 1e-4);
+        assert!((point.z - 10.0).abs() < 1e-4);
+        let direction = skinner.transform_bone_direction(
+            0,
+            C3Vector {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        assert!((direction.x - 1.0).abs() < 1e-4);
+        assert!(direction.y.abs() < 1e-4);
+        assert!(direction.z.abs() < 1e-4);
+    }
+
+    #[test]
+    fn preserves_vertices_without_bones() {
+        let manager = AnimationManager::empty();
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let vertex = test_vertex([1.0, 2.0, 3.0], [0.0, 1.0, 0.0]);
+        let skinned = skinner.skin_vertex(&vertex);
+        assert_eq!(skinned.position, vertex.position);
+        assert_eq!(skinned.normal, vertex.normal);
+    }
+
+    #[test]
+    fn exposes_spherical_billboard_influences() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0x08,
+            parent_bone: -1,
+            translation: ResolvedTrack::empty(),
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let mut manager = AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+        manager.update(0.0);
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let vertex = test_vertex([1.0, 0.0, 10.0], [1.0, 0.0, 0.0]);
+        let detailed = skinner.skin_vertex_detailed(&vertex);
+        assert_eq!(
+            detailed.base_position,
+            C3Vector {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0
+            }
+        );
+        assert_eq!(detailed.billboards.len(), 1);
+        let influence = detailed.billboards[0];
+        assert_eq!(influence.mode, BillboardMode::Spherical);
+        assert!((influence.weight - 1.0).abs() < 1e-6);
+        assert!((influence.anchor.z - 10.0).abs() < 1e-4);
+        assert!((influence.offset.x - 1.0).abs() < 1e-4);
+        assert!((influence.offset.z).abs() < 1e-4);
+        assert!((influence.normal.x - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn exposes_cylindrical_billboard_mode() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0x40,
+            parent_bone: -1,
+            translation: ResolvedTrack::empty(),
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::new(0.0, 0.0, 2.0),
+        };
+        let mut manager = AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+        manager.update(0.0);
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let vertex = test_vertex([0.0, 1.0, 3.0], [1.0, 0.0, 0.0]);
+        let detailed = skinner.skin_vertex_detailed(&vertex);
+        assert_eq!(detailed.billboards.len(), 1);
+        assert_eq!(detailed.billboards[0].mode, BillboardMode::CylindricalLockZ);
+        assert!((detailed.billboards[0].anchor.z - 2.0).abs() < 1e-4);
+        assert!((detailed.billboards[0].offset.y - 1.0).abs() < 1e-4);
+        assert!((detailed.billboards[0].offset.z - 1.0).abs() < 1e-4);
+    }
+}

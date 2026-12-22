@@ -1281,20 +1281,24 @@ impl SkinFile {
         }
     }
 
-    /// Get resolved vertex indices for rendering
+    /// Get resolved vertex indices for rendering.
     ///
-    /// CRITICAL CORRECTION: After empirical analysis, the triangles array already contains
-    /// the final vertex indices for rendering. The previous assumption about two-level
-    /// indirection was incorrect.
-    ///
-    /// For both embedded skins (pre-WotLK) and external .skin files (WotLK+):
-    /// - The triangles array contains the direct vertex indices for mesh connectivity
-    /// - No additional indirection is needed
-    /// - Values like [76, 21, 23] are the actual vertex indices to use for triangles
+    /// The triangle array indexes the skin's vertex lookup table (`indices`).
+    /// Resolve each triangle entry through that table to obtain the model
+    /// vertex index. If the lookup table is empty, triangle entries are used
+    /// directly.
     pub fn get_resolved_indices(&self) -> Vec<u16> {
-        // FIXED: triangles array already contains the correct vertex indices
-        // No two-level indirection needed - triangles are ready for rendering
-        self.triangles().clone()
+        let lookup = self.indices();
+        self.triangles()
+            .iter()
+            .map(|&index| {
+                if lookup.is_empty() {
+                    index
+                } else {
+                    lookup.get(index as usize).copied().unwrap_or(index)
+                }
+            })
+            .collect()
     }
 
     /// Get raw indices array (vertex mapping/lookup table)
@@ -1950,5 +1954,38 @@ mod tests {
         .unwrap();
         assert!(converted.is_new_format());
         assert!(!converted.is_old_format());
+    }
+
+    #[test]
+    fn resolves_triangle_indices_through_vertex_lookup() {
+        use crate::common::M2Array;
+        use crate::skin::{OldSkin, OldSkinHeader};
+
+        let mut skin = OldSkin {
+            header: OldSkinHeader::new(),
+            indices: vec![3, 1, 0, 2],
+            triangles: vec![0, 1, 2, 2, 3, 1],
+            bone_indices: Vec::new(),
+            submeshes: Vec::new(),
+            batches: Vec::new(),
+            shadow_batches: Vec::new(),
+        };
+        skin.header.indices = M2Array::new(4, 0);
+        skin.header.triangles = M2Array::new(6, 0);
+        let file = SkinFile::Old(skin);
+        assert_eq!(file.get_resolved_indices(), vec![3, 1, 0, 0, 2, 1]);
+
+        let mut identity = OldSkin {
+            header: OldSkinHeader::new(),
+            indices: Vec::new(),
+            triangles: vec![0, 1, 2],
+            bone_indices: Vec::new(),
+            submeshes: Vec::new(),
+            batches: Vec::new(),
+            shadow_batches: Vec::new(),
+        };
+        identity.header.triangles = M2Array::new(3, 0);
+        let file = SkinFile::Old(identity);
+        assert_eq!(file.get_resolved_indices(), vec![0, 1, 2]);
     }
 }

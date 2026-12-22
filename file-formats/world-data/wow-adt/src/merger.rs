@@ -139,6 +139,9 @@ fn merge_texture_data(root: &mut RootAdt, texture: Tex0Adt) -> Result<()> {
     root.textures = texture.textures;
     root.texture_amplifier = texture.texture_amplifier;
     root.texture_params = texture.texture_params;
+    if texture.texture_flags.is_some() {
+        root.texture_flags = texture.texture_flags;
+    }
 
     // Merge MCNK texture chunks
     // Each texture MCNK corresponds to same index in root MCNK
@@ -242,7 +245,7 @@ fn merge_object_data(root: &mut RootAdt, object: Obj0Adt) -> Result<()> {
 mod tests {
     use super::*;
     use crate::api::{McnkChunkObject, McnkChunkTexture};
-    use crate::chunks::McnkChunk;
+    use crate::chunks::{McnkChunk, MtxfChunk};
     use crate::version::AdtVersion;
 
     fn create_minimal_mcnk() -> McnkChunk {
@@ -282,6 +285,7 @@ mod tests {
             textures: vec!["texture1.blp".to_string(), "texture2.blp".to_string()],
             texture_amplifier: None,
             texture_params: None,
+            texture_flags: None,
             mcnk_textures: vec![
                 McnkChunkTexture {
                     index: 0,
@@ -445,5 +449,19 @@ mod tests {
 
         let result = merge_split_files(root, None, Some(obj));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_merge_preserves_texture_flags_from_tex0() {
+        let root = create_minimal_root();
+        let mut tex = create_minimal_tex();
+        tex.texture_flags = Some(MtxfChunk {
+            flags: vec![0x30, 0],
+        });
+        let merged = merge_split_files(root, Some(tex), None).unwrap();
+        assert_eq!(
+            merged.texture_flags.expect("MTXF merged").flags,
+            vec![0x30, 0]
+        );
     }
 }

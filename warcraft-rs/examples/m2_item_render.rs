@@ -22,10 +22,12 @@ use image::{Rgb, RgbImage};
 use wow_blp::convert::blp_to_image;
 use wow_blp::parser::parse_blp;
 use wow_m2::effects::{
-    BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch, sample_particles,
-    sample_ribbons, sphere_map_uv,
+    BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch,
+    sample_particles_animated, sample_ribbons, sphere_map_uv,
 };
-use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2};
+use wow_m2::{
+    AnimationManagerBuilder, M2Model, SkinFile, parse_m2, skin_model_stem, skin_path_for_model,
+};
 
 const BACKGROUND: [f32; 3] = [18.0, 18.0, 22.0];
 const TEXTURE_CACHE_CAPACITY: usize = 512;
@@ -138,7 +140,7 @@ impl AssetIndex {
     fn find_skin(&self, model_rel: &str) -> Option<PathBuf> {
         let normalized = normalize_rel(model_rel);
         let without_ext = normalized.strip_suffix(".m2")?;
-        let preferred = format!("{without_ext}00.skin");
+        let preferred = normalize_rel(&skin_path_for_model(model_rel, 0)?);
         if let Some(path) = self.files.get(&preferred) {
             return Some(path.clone());
         }
@@ -170,11 +172,7 @@ fn collect_files(
             continue;
         };
         let key = normalize_rel(&relative.to_string_lossy());
-        if key.ends_with(".skin") {
-            let model_prefix = key.strip_suffix(".skin").unwrap_or(&key);
-            // Skin filename is <modelstem><profile digits>.skin; strip the
-            // trailing digits to map model stem -> skin path.
-            let stem = model_prefix.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if let Some(stem) = skin_model_stem(&key) {
             skins.entry(stem.to_string()).or_default().push(key.clone());
         }
         files.insert(key, path);
@@ -332,6 +330,10 @@ struct PreparedBatch {
 struct PreparedParticle {
     position: [f32; 3],
     size: f32,
+    size_y: f32,
+    rotation: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
     color: [f32; 3],
     alpha: f32,
     texture_slot: usize,
@@ -343,6 +345,8 @@ struct PreparedRibbon {
     start: [f32; 3],
     end: [f32; 3],
     half_width: f32,
+    height_above: f32,
+    height_below: f32,
     uv_start: [f32; 2],
     uv_end: [f32; 2],
     color: [f32; 3],
@@ -447,7 +451,7 @@ fn prepare_model(
             SkinFile::parse(&mut Cursor::new(&skin_data))
                 .map_err(|error| format!("parse skin for {model_rel}: {error}"))?
         };
-        let tri_indices = skin.triangles();
+        let tri_indices = skin.get_resolved_indices();
         let mut saw_batch = false;
         for batch in skin.batches() {
             saw_batch = true;
@@ -460,6 +464,9 @@ fn prepare_model(
                 continue;
             }
             let resolved = resolve_batch(model, batch, animation.as_ref());
+            if !resolved.is_visible() {
+                continue;
+            }
             let Some(blend_mode) = BlendOp::from_m2(resolved.blend_mode) else {
                 continue;
             };
@@ -527,22 +534,27 @@ fn prepare_model(
     let particle_seed = model_rel.bytes().fold(17u64, |acc, byte| {
         acc.wrapping_mul(33).wrapping_add(u64::from(byte))
     });
-    let particles: Vec<PreparedParticle> = sample_particles(model, particle_seed, time_ms, 128)
-        .into_iter()
-        .filter_map(|particle| {
-            if particle.texture_slot >= texture_slots.len() {
-                return None;
-            }
-            Some(PreparedParticle {
-                position: particle.position,
-                size: particle.size,
-                color: particle.color,
-                alpha: particle.alpha,
-                texture_slot: particle.texture_slot,
-                blend_mode: BlendOp::from_m2(particle.blend_mode)?,
+    let particles: Vec<PreparedParticle> =
+        sample_particles_animated(model, animation.as_ref(), particle_seed, time_ms, 128)
+            .into_iter()
+            .filter_map(|particle| {
+                if particle.texture_slot >= texture_slots.len() {
+                    return None;
+                }
+                Some(PreparedParticle {
+                    position: particle.position,
+                    size: particle.size,
+                    size_y: particle.size_y,
+                    rotation: particle.rotation,
+                    uv_min: particle.uv_min,
+                    uv_max: particle.uv_max,
+                    color: particle.color,
+                    alpha: particle.alpha,
+                    texture_slot: particle.texture_slot,
+                    blend_mode: BlendOp::from_m2(particle.blend_mode)?,
+                })
             })
-        })
-        .collect();
+            .collect();
     let ribbons: Vec<PreparedRibbon> = sample_ribbons(
         model,
         &data,
@@ -559,6 +571,8 @@ fn prepare_model(
             start: ribbon.start,
             end: ribbon.end,
             half_width: ribbon.half_width,
+            height_above: ribbon.height_above,
+            height_below: ribbon.height_below,
             uv_start: ribbon.uv_start,
             uv_end: ribbon.uv_end,
             color: ribbon.color,
@@ -718,7 +732,7 @@ fn render_view(
         visit(vertex.position);
     }
     for particle in &model.particles {
-        let half = particle.size * 0.5;
+        let half = particle.size.max(particle.size_y) * 0.5;
         for corner in [
             [
                 particle.position[0] - half,
@@ -953,14 +967,20 @@ fn render_view(
         }
         let nx = -dy / length;
         let ny = dx / length;
-        let hw = ribbon.half_width * scale;
-        let p0 = (start.0 + nx * hw, start.1 + ny * hw, start.2);
-        let p1 = (start.0 - nx * hw, start.1 - ny * hw, start.2);
-        let p2 = (end.0 + nx * hw, end.1 + ny * hw, end.2);
-        let p3 = (end.0 - nx * hw, end.1 - ny * hw, end.2);
+        let (above, below) = if ribbon.height_above > 0.0 || ribbon.height_below > 0.0 {
+            (ribbon.height_above, ribbon.height_below)
+        } else {
+            (ribbon.half_width, ribbon.half_width)
+        };
+        let hb = below * scale;
+        let ha = above * scale;
+        let p0 = (start.0 + nx * hb, start.1 + ny * hb, start.2);
+        let p1 = (start.0 - nx * ha, start.1 - ny * ha, start.2);
+        let p2 = (end.0 + nx * hb, end.1 + ny * hb, end.2);
+        let p3 = (end.0 - nx * ha, end.1 - ny * ha, end.2);
         let uv0 = ribbon.uv_start;
-        let uv1 = [ribbon.uv_end[0], ribbon.uv_start[1]];
-        let uv2 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv1 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv2 = [ribbon.uv_end[0], ribbon.uv_start[1]];
         let uv3 = ribbon.uv_end;
         for (points, uvs) in [
             ([p0, p1, p2], [uv0, uv1, uv2]),
@@ -1000,20 +1020,26 @@ fn render_view(
             continue;
         };
         let center = project_screen(particle.position);
-        let px = (particle.size * scale).max(1.0);
-        let left = center.0 - px * 0.5;
-        let top = center.1 - px * 0.5;
-        let min_x = left.floor().max(0.0) as i32;
-        let max_x = ((left + px).ceil().min(size as f32) as i32 - 1).min(size as i32 - 1);
-        let min_y = top.floor().max(0.0) as i32;
-        let max_y = ((top + px).ceil().min(size as f32) as i32 - 1).min(size as i32 - 1);
+        let px_w = (particle.size * scale).max(1.0);
+        let px_h = (particle.size_y * scale).max(1.0);
+        let (sin, cos) = particle.rotation.sin_cos();
+        let extent_x = px_w * 0.5 * cos.abs() + px_h * 0.5 * sin.abs();
+        let extent_y = px_w * 0.5 * sin.abs() + px_h * 0.5 * cos.abs();
+        let min_x = (center.0 - extent_x).floor().max(0.0) as i32;
+        let max_x = ((center.0 + extent_x).ceil().min(size as f32) as i32 - 1).min(size as i32 - 1);
+        let min_y = (center.1 - extent_y).floor().max(0.0) as i32;
+        let max_y = ((center.1 + extent_y).ceil().min(size as f32) as i32 - 1).min(size as i32 - 1);
         if max_x < min_x || max_y < min_y {
             continue;
         }
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                let u = (x as f32 + 0.5 - left) / px;
-                let v = (y as f32 + 0.5 - top) / px;
+                let dx = x as f32 + 0.5 - center.0;
+                let dy = y as f32 + 0.5 - center.1;
+                let local_x = dx * cos + dy * sin;
+                let local_y = -dx * sin + dy * cos;
+                let u = local_x / px_w + 0.5;
+                let v = local_y / px_h + 0.5;
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
@@ -1021,7 +1047,9 @@ fn render_view(
                 if center.2 + 1e-4 < depth_buffer[pixel] {
                     continue;
                 }
-                let sample = sample_texture(&texture, u, v);
+                let sample_u = particle.uv_min[0] + u * (particle.uv_max[0] - particle.uv_min[0]);
+                let sample_v = particle.uv_min[1] + v * (particle.uv_max[1] - particle.uv_min[1]);
+                let sample = sample_texture(&texture, sample_u, sample_v);
                 if particle.blend_mode == BlendOp::AlphaKey && sample[3] < 127.5 {
                     continue;
                 }

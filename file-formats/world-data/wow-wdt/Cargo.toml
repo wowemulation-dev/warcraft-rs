@@ -15,6 +15,7 @@ categories = ["game-development", "parser-implementations"]
 # Core dependencies
 thiserror = { workspace = true }
 bitflags = { workspace = true }
+wow-adt = { path = "../wow-adt", version = "0.8.0" }
 
 # Serialization support (optional)
 serde = { workspace = true, features = ["derive"], optional = true }

@@ -15,52 +15,65 @@ pub struct M2CompQuat {
 }
 
 impl M2CompQuat {
-    /// Parse a compressed quaternion from a reader
-    /// Note: X component is negated to match Python reference implementation (pywowlib)
+    /// Parse a compressed quaternion from a reader.
+    ///
+    /// Components are stored as unsigned 16-bit values spanning `[-1.0, 1.0]`.
+    /// Identity is stored as `w = 0xFFFF` and `x/y/z = 0x7FFF` or `0x8000`.
     pub fn parse<R: Read>(reader: &mut R) -> Result<Self> {
-        let x = reader.read_i16_le()?;
-        let y = reader.read_i16_le()?;
-        let z = reader.read_i16_le()?;
-        let w = reader.read_i16_le()?;
-
-        // Negate X component to match Python reference implementation
         Ok(Self {
-            x: x.wrapping_neg(),
-            y,
-            z,
-            w,
+            x: reader.read_i16_le()?,
+            y: reader.read_i16_le()?,
+            z: reader.read_i16_le()?,
+            w: reader.read_i16_le()?,
         })
     }
 
-    /// Write a compressed quaternion to a writer
+    /// Write a compressed quaternion to a writer.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_i16_le(self.x.wrapping_neg())?;
+        writer.write_i16_le(self.x)?;
         writer.write_i16_le(self.y)?;
         writer.write_i16_le(self.z)?;
         writer.write_i16_le(self.w)?;
         Ok(())
     }
 
-    /// Convert compressed quaternion to normalized float quaternion
-    /// The compressed values are typically normalized to [-1.0, 1.0] range
+    /// Convert a raw compressed component to the range `[-1.0, 1.0]`.
+    fn decode_component(value: i16) -> f32 {
+        let mapped = if value < 0 {
+            i32::from(value) + 32768
+        } else {
+            i32::from(value) - 32767
+        };
+        mapped as f32 / 32767.0
+    }
+
+    /// Convert a float component in `[-1.0, 1.0]` to its stored raw bits.
+    fn encode_component(value: f32) -> i16 {
+        let value = value.clamp(-1.0, 1.0);
+        if value <= 0.0 {
+            (value * 32767.0 + 32767.0).round() as i16
+        } else {
+            ((value * 32767.0 + 32768.0).round() as u16) as i16
+        }
+    }
+
+    /// Convert compressed quaternion to a float quaternion.
     pub fn to_float_quaternion(&self) -> (f32, f32, f32, f32) {
-        const SCALE: f32 = 1.0 / 32767.0;
         (
-            self.x as f32 * SCALE,
-            self.y as f32 * SCALE,
-            self.z as f32 * SCALE,
-            self.w as f32 * SCALE,
+            Self::decode_component(self.x),
+            Self::decode_component(self.y),
+            Self::decode_component(self.z),
+            Self::decode_component(self.w),
         )
     }
 
-    /// Create compressed quaternion from normalized float values
+    /// Create compressed quaternion from float values in `[-1.0, 1.0]`.
     pub fn from_float_quaternion(x: f32, y: f32, z: f32, w: f32) -> Self {
-        const SCALE: f32 = 32767.0;
         Self {
-            x: (x * SCALE) as i16,
-            y: (y * SCALE) as i16,
-            z: (z * SCALE) as i16,
-            w: (w * SCALE) as i16,
+            x: Self::encode_component(x),
+            y: Self::encode_component(y),
+            z: Self::encode_component(z),
+            w: Self::encode_component(w),
         }
     }
 }
@@ -310,17 +323,16 @@ mod tests {
     #[test]
     fn test_compressed_quaternion_parse() {
         let data = [
-            0x00, 0x40, // x = 16384 (0x4000) -> becomes -16384 after negation
-            0xFF, 0x7F, // y = 32767 (0x7FFF)
-            0x00, 0x00, // z = 0
-            0xFF, 0x3F, // w = 16383 (0x3FFF)
+            0x00, 0x40, // x raw = 0x4000
+            0xFF, 0x7F, // y raw = 0x7FFF
+            0x00, 0x00, // z raw = 0x0000
+            0xFF, 0x3F, // w raw = 0x3FFF
         ];
 
         let mut cursor = Cursor::new(data);
         let quat = M2CompQuat::parse(&mut cursor).unwrap();
 
-        // X component is negated during parsing to match Python reference
-        assert_eq!(quat.x, -16384); // -(16384) = -16384
+        assert_eq!(quat.x, 16384);
         assert_eq!(quat.y, 32767);
         assert_eq!(quat.z, 0);
         assert_eq!(quat.w, 16383);
@@ -328,21 +340,29 @@ mod tests {
 
     #[test]
     fn test_compressed_quaternion_float_conversion() {
-        let quat = M2CompQuat {
-            x: 16384,  // ~0.5 when normalized
-            y: -16384, // ~-0.5 when normalized
-            z: 0,
-            w: 32767, // ~1.0 when normalized
+        let identity = M2CompQuat {
+            x: 32767,
+            y: 32767,
+            z: 32767,
+            w: -1,
         };
-
-        let (x, y, z, w) = quat.to_float_quaternion();
-
-        // Check approximate values (allowing for float precision)
-        // Note: X value from stored data is used as-is in to_float_quaternion()
-        assert!((x - 0.5).abs() < 0.01);
-        assert!((y + 0.5).abs() < 0.01);
+        let (x, y, z, w) = identity.to_float_quaternion();
+        assert!(x.abs() < 0.001);
+        assert!(y.abs() < 0.001);
         assert!(z.abs() < 0.001);
-        assert!((w - 1.0).abs() < 0.01);
+        assert!((w - 1.0).abs() < 0.001);
+
+        let extremes = M2CompQuat {
+            x: -32768,
+            y: 0,
+            z: -1,
+            w: 32767,
+        };
+        let (x, y, z, w) = extremes.to_float_quaternion();
+        assert!(x.abs() < 0.001);
+        assert!((y + 1.0).abs() < 0.001);
+        assert!((z - 1.0).abs() < 0.001);
+        assert!(w.abs() < 0.001);
     }
 
     #[test]

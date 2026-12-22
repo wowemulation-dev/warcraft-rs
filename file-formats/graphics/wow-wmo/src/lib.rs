@@ -115,11 +115,14 @@ pub mod chunk_header;
 pub mod chunk_id;
 pub mod chunks;
 pub mod converter;
+pub mod doodads;
 pub mod error;
 pub mod file_type;
 pub mod group_parser;
+pub mod liquid;
 pub mod parsed_writer;
 pub mod parser;
+pub mod paths;
 pub mod portal;
 pub mod root_parser;
 pub mod types;
@@ -143,7 +146,12 @@ mod missing_chunks_test;
 pub use converter::WmoConverter;
 pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
-pub use group_parser::WmoGroupParser;
+pub use doodads::{WmoDoodadPlacement, resolve_doodad_placement};
+pub use group_parser::{WmoCollisionMesh, WmoGroupParser};
+pub use liquid::{
+    MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,
+};
+pub use paths::{group_file_name, group_index_from_file_name};
 pub use parsed_writer::{
     to_bytes_group_checked as to_bytes_parsed_group_checked,
     to_bytes_root_checked as to_bytes_parsed_root_checked, write_group as write_parsed_group,
