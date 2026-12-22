@@ -556,8 +556,11 @@ pub fn parse_root_file<R: Read + Seek>(
                 root.new_materials.push(Mom3Entry { data });
             }
             "MOMO" => {
-                // Alpha version container chunk (version 14 only)
-                // Skip - this is a container chunk with no data
+                // Alpha version container chunk (version 14 only). Preserve its
+                // payload verbatim; there is no typed structure for it.
+                let mut data = vec![0u8; chunk_info.size as usize];
+                reader.read_exact(&mut data)?;
+                root.raw_extra_chunks.push(("MOMO".to_string(), data));
             }
             "GFID" => {
                 // Read group file IDs (modern WoW versions)
