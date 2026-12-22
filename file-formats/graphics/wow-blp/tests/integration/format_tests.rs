@@ -248,6 +248,68 @@ fn test_oversized_mip_size_is_an_error_not_a_panic_issue_72() {
     assert!(is_out_of_bounds(&err), "expected OutOfBounds, got {err:?}");
 }
 
+fn is_unsupported_blp2_preferred_format(e: &wow_blp::parser::Error, expected: u8) -> bool {
+    match e {
+        wow_blp::parser::Error::Blp2UnknownAlphaType(value) => *value == expected,
+        wow_blp::parser::Error::Context(_, inner) => {
+            is_unsupported_blp2_preferred_format(inner, expected)
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn test_blp2_dxt_rejects_non_dxt_preferred_formats() {
+    // For ColorEncoding=DXT, preferredFormat only selects DXT1 (0), DXT3 (1),
+    // or DXT5 (7). Other BLPPixelFormat values are not DXT formats and are
+    // rejected, matching the 3.3.5a client's blit-format dispatch.
+    let block = vec![0u8; 8]; // one DXT1 block
+    for preferred_format in [2u8, 3, 4, 5, 6, 8, 9, 10, 11] {
+        let bytes = blp2(2, 0, preferred_format, (4, 4), std::slice::from_ref(&block));
+        let err = wow_blp::parser::parse_blp(&bytes).expect_err("DXT preferred format accepted");
+        assert!(
+            is_unsupported_blp2_preferred_format(&err, preferred_format),
+            "preferred format {preferred_format}: unexpected error {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_blp2_non_dxt_decodes_all_defined_preferred_formats() {
+    use wow_blp::convert::blp_to_image;
+
+    const PREFERRED_FORMATS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11];
+
+    // Raw3 uses the compression byte, not preferredFormat, to select its
+    // decoder. All defined preferred-format values must still decode.
+    for preferred_format in PREFERRED_FORMATS {
+        let pixel = vec![0x00, 0x00, 0xFF, 0xFF]; // BGRA opaque red
+        let bytes = blp2(3, 8, preferred_format, (1, 1), &[pixel]);
+        let parsed = wow_blp::parser::parse_blp(&bytes)
+            .unwrap_or_else(|e| panic!("raw3 preferred format {preferred_format}: {e}"));
+        let rgba = blp_to_image(&parsed, 0).unwrap().to_rgba8();
+        assert_eq!(
+            rgba.get_pixel(0, 0).0,
+            [255, 0, 0, 255],
+            "raw3 preferred format {preferred_format}"
+        );
+    }
+
+    // Palettized textures likewise ignore preferredFormat for decoding.
+    for preferred_format in PREFERRED_FORMATS {
+        let mut bytes = blp2(1, 0, preferred_format, (1, 1), &[vec![0]]);
+        bytes[148..152].copy_from_slice(&[0x00, 0x00, 0xFF, 0x00]); // BGRX red
+        let parsed = wow_blp::parser::parse_blp(&bytes)
+            .unwrap_or_else(|e| panic!("raw1 preferred format {preferred_format}: {e}"));
+        let rgba = blp_to_image(&parsed, 0).unwrap().to_rgba8();
+        assert_eq!(
+            rgba.get_pixel(0, 0).0,
+            [255, 0, 0, 255],
+            "raw1 preferred format {preferred_format}"
+        );
+    }
+}
+
 #[test]
 fn test_blp_checked_encode_gates_invalid_mutations() {
     use image::DynamicImage;

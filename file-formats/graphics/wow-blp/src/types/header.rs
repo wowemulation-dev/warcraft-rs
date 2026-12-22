@@ -171,7 +171,9 @@ pub enum AlphaType {
     ///
     /// wowdev.wiki defines more values than the DXT decoders use, for
     /// example 3 ARGB1555, 4 ARGB4444, 5 RGB565, 6 A8, 9 ARGB2565 and
-    /// 11 BC5. Parsing keeps the raw value so files round-trip unchanged.
+    /// 11 BC5. These values are valid for non-DXT content and are kept raw
+    /// so files round-trip unchanged. For DXT content only 0 (DXT1),
+    /// 1 (DXT3), and 7 (DXT5) select a decoder; other values are rejected.
     Unknown(u8),
 }
 
