@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WELJ`, and `JOIN` chunks with byte-identical round-trip serialization and verbatim preservation
   of unknown chunks. `PhysicsData` exposes the parsed chunks instead of placeholder
   collision/material fields (BREAKING)
+- Legacy `.anim` files are now stored as their exact raw payload instead of a synthetic `AFID`
+  section and written back byte-identically. `AnimFile::parse_legacy_with_model` decodes bone
+  translation, rotation, and scaling tracks through the owning M2 model's sequence descriptors.
+  `AnimMetadata::Legacy` gains `raw_data`; the invented legacy writer layout and structure
+  heuristics are removed (BREAKING)
 
 ## [0.8.0] - 2026-11-30
 
