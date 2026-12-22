@@ -353,9 +353,42 @@ fn execute_info(file: &str, detailed: bool) -> Result<()> {
                 }
             }
         }
-        ParsedAdt::Lod(_) => {
+        ParsedAdt::Lod(lod) => {
             println!("\nLOD File Information:");
-            println!("  Level-of-detail file (Cataclysm+)");
+            println!("  Level-of-detail file (Legion+)");
+            println!("  Chunks: {}", lod.chunks.len());
+            if let Some(header) = &lod.header {
+                println!("  Bounds: {:?}", header.bounds);
+            }
+            if let Some(heights) = &lod.heights {
+                println!(
+                    "  Heights: {} ({} outer, {} inner, {} skirt)",
+                    heights.heights.len(),
+                    heights.outer_heights().map_or(0, <[f32]>::len),
+                    heights.inner_heights().map_or(0, <[f32]>::len),
+                    heights.skirt_heights().len()
+                );
+            }
+            if let Some(indices) = &lod.indices {
+                println!("  Terrain indices: {}", indices.indices.len());
+            }
+            if let Some(levels) = &lod.lod_levels {
+                println!("  LOD levels: {}", levels.entries.len());
+            }
+            if let Some(tree) = &lod.quad_tree {
+                println!("  Quadtree nodes: {}", tree.entries.len());
+            }
+            if let Some(skirts) = &lod.skirt_indices {
+                println!("  Skirt indices: {}", skirts.indices.len());
+            }
+            if !lod.liquid_headers.is_empty() {
+                println!(
+                    "  LOD liquids: {} headers, {} index arrays, {} vertex arrays",
+                    lod.liquid_headers.len(),
+                    lod.liquid_indices.len(),
+                    lod.liquid_vertices.len()
+                );
+            }
         }
     }
 
@@ -781,9 +814,18 @@ fn execute_tree(
         ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => {
             root = build_obj_adt_tree(root, &obj, show_refs, no_metadata, compact);
         }
-        ParsedAdt::Lod(_) => {
+        ParsedAdt::Lod(lod) => {
             root = root.add_child(TreeNode::new(
-                "LOD file (minimal structure)".to_string(),
+                format!(
+                    "LOD file ({} chunks, {} heights, {} indices)",
+                    lod.chunks.len(),
+                    lod.heights
+                        .as_ref()
+                        .map_or(0, |heights| heights.heights.len()),
+                    lod.indices
+                        .as_ref()
+                        .map_or(0, |indices| indices.indices.len())
+                ),
                 NodeType::Data,
             ));
         }

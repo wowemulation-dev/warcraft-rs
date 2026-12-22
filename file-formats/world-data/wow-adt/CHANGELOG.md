@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McmtChunk::record_id()` exposes the Cataclysm `CMapChunk::m_materialId` `u32` value
 - Cataclysm 8-byte `MCBB` plus `MCBI`/`MCBV` subchunks parse and write through
   `McnkChunk::cataclysm_blend` and resolve through `RootAdt::cataclysm_blend_mesh_instances()`
+- `LodAdt` parses typed `_lod.adt` chunks (`MLHD`, `MLVH`, `MLVI`, `MLLL`, `MLND`,
+  `MLSI`, `MLLN`/`MLLI`/`MLLV`, `MALP`, `MASD`) while preserving every raw chunk in order
 
 ### Changed
 

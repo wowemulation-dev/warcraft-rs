@@ -248,6 +248,17 @@ fn test_lod_adt_chunk_roundtrip() {
     ];
     let lod = wow_adt::LodAdt {
         version: AdtVersion::VanillaEarly,
+        header: None,
+        heights: None,
+        indices: None,
+        lod_levels: None,
+        quad_tree: None,
+        skirt_indices: None,
+        liquid_headers: Vec::new(),
+        liquid_indices: Vec::new(),
+        liquid_vertices: Vec::new(),
+        liquid_patches: None,
+        shore_distance: None,
         chunks: chunks.clone(),
     };
     let bytes = lod.to_bytes().unwrap();
@@ -1595,4 +1606,180 @@ fn test_cataclysm_mcnk_blend_chunks_roundtrip() {
         .to_bytes()
         .unwrap();
     assert_eq!(rewritten, bytes);
+}
+
+#[test]
+fn test_lod_adt_typed_chunks_roundtrip() {
+    use wow_adt::ChunkId;
+    use wow_adt::chunks::lod::{MLVH_BASE_HEIGHT_COUNT, MalpEntry, MlllEntry, MlndEntry};
+    use wow_adt::parse_adt;
+
+    let mut bytes = Vec::new();
+    let mut push = |id: ChunkId, data: &[u8]| {
+        bytes.extend_from_slice(&id.0);
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(data);
+    };
+    push(ChunkId::MVER, &18u32.to_le_bytes());
+    push(
+        ChunkId::MLHD,
+        &wow_adt::chunks::lod::MlhdChunk {
+            unknown: 7,
+            bounds: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        }
+        .to_bytes(),
+    );
+    let mut heights = vec![1.5_f32; MLVH_BASE_HEIGHT_COUNT];
+    heights.push(-32.0);
+    push(
+        ChunkId::MLVH,
+        &wow_adt::chunks::lod::MlvhChunk {
+            heights: heights.clone(),
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MLVI,
+        &wow_adt::chunks::lod::MlviChunk {
+            indices: vec![0, 1, 2, 2, 1, 3],
+        }
+        .to_bytes(),
+    );
+    let mlll = wow_adt::chunks::lod::MlllChunk {
+        entries: vec![
+            MlllEntry {
+                lod: 32.0,
+                height_index: 0,
+                height_length: 6,
+                map_area_low_length: 0,
+                map_area_low_index: 0,
+                trailing: Vec::new(),
+            },
+            MlllEntry {
+                lod: 2.0,
+                height_index: 0,
+                height_length: 6,
+                map_area_low_length: 6,
+                map_area_low_index: 0,
+                trailing: Vec::new(),
+            },
+        ],
+    };
+    push(ChunkId::MLLL, &mlll.to_bytes());
+    push(
+        ChunkId::MLND,
+        &wow_adt::chunks::lod::MlndChunk {
+            entries: vec![MlndEntry {
+                index: 0,
+                length: 6,
+                unknown_2: 0,
+                unknown_3: 0,
+                children: [1, 2, 3, 4],
+            }],
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MLSI,
+        &wow_adt::chunks::lod::MlsiChunk {
+            indices: vec![0, 1, 2],
+        }
+        .to_bytes(),
+    );
+    let mlln = wow_adt::chunks::lod::MllnChunk {
+        unknown_0: 0,
+        num_indices: 3,
+        unknown_2: 0,
+        unknown_3a: 0,
+        unknown_3b: 0,
+        unknown_4: 0,
+        unknown_5: 0,
+    };
+    push(ChunkId::MLLN, &mlln.to_bytes());
+    push(
+        ChunkId::MLLI,
+        &wow_adt::chunks::lod::MlliChunk {
+            indices: vec![[0, 1, 2]],
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MLLV,
+        &wow_adt::chunks::lod::MllvChunk {
+            vertices: vec![[1.0, 2.0, 3.0]],
+        }
+        .to_bytes(),
+    );
+    let malp = MalpEntry {
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 1,
+        liquid_type: 1,
+        liquid_object: 4,
+        lod: [1, 2, 3, 4, 5, 6, 7, 8],
+        min_height: 1.0,
+        max_height: 2.0,
+        zero: [0; 8],
+    };
+    push(
+        ChunkId::MALP,
+        &wow_adt::chunks::lod::MalpChunk {
+            entries: vec![malp],
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MASD,
+        &wow_adt::chunks::lod::MasdChunk {
+            samples: vec![wow_adt::MasdSample([1, 2, 3, 4])],
+        }
+        .to_bytes(),
+    );
+    // Unknown/newer chunk remains raw and ordered.
+    push(ChunkId::MLLD, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    let ParsedAdt::Lod(lod) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected LOD ADT");
+    };
+    assert_eq!(lod.header.as_ref().unwrap().unknown, 7);
+    assert_eq!(lod.heights.as_ref().unwrap().heights, heights);
+    assert_eq!(
+        lod.indices.as_ref().unwrap().indices,
+        vec![0, 1, 2, 2, 1, 3]
+    );
+    assert_eq!(lod.lod_levels.as_ref().unwrap(), &mlll);
+    assert_eq!(lod.quad_tree.as_ref().unwrap().entries.len(), 1);
+    assert_eq!(lod.skirt_indices.as_ref().unwrap().indices, vec![0, 1, 2]);
+    assert_eq!(lod.liquid_headers, vec![mlln]);
+    assert_eq!(lod.liquid_indices.len(), 1);
+    assert_eq!(lod.liquid_vertices.len(), 1);
+    assert_eq!(lod.liquid_patches.as_ref().unwrap().entries[0], malp);
+    assert_eq!(lod.shore_distance.as_ref().unwrap().samples.len(), 1);
+    assert_eq!(
+        lod.chunk_data(ChunkId::MLLD),
+        Some(&[0xDE, 0xAD, 0xBE, 0xEF][..])
+    );
+    assert_eq!(lod.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn test_lod_adt_malformed_chunk_warns_and_preserves_raw() {
+    use wow_adt::ChunkId;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&ChunkId::MVER.0);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&18u32.to_le_bytes());
+    bytes.extend_from_slice(&ChunkId::MLHD.0);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+
+    let (adt, metadata) = wow_adt::parse_adt_with_metadata(&mut Cursor::new(&bytes)).unwrap();
+    let ParsedAdt::Lod(lod) = adt else {
+        panic!("expected LOD ADT");
+    };
+    assert!(lod.header.is_none());
+    assert!(metadata.warnings.iter().any(|w| w.contains("MLHD")));
+    assert_eq!(lod.to_bytes().unwrap(), bytes);
 }

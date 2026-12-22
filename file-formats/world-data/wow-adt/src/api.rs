@@ -847,16 +847,38 @@ pub struct LodChunk {
     pub data: Vec<u8>,
 }
 
-/// Parsed LOD file (Cataclysm+ `_lod.adt`).
+/// Parsed LOD file (Cataclysm+ `_lod.adt`, typed chunks Legion+).
 ///
-/// Contains low-resolution terrain, liquid, and object-LOD data. The LOD
-/// chunk set is preserved as an ordered chunk list so callers can inspect or
-/// round-trip all Legion+ LOD chunks without losing unknown data.
+/// Contains low-resolution terrain, liquid, and object-LOD data. Known LOD
+/// chunks are decoded into typed structures while the complete original chunk
+/// list remains available for lossless round-tripping and unknown chunk access.
 #[derive(Debug, Clone)]
 pub struct LodAdt {
     /// Detected ADT version
     pub version: AdtVersion,
-    /// All chunks in file order, including MVER.
+    /// `MLHD` header and bounding values.
+    pub header: Option<crate::chunks::lod::MlhdChunk>,
+    /// `MLVH` global terrain heights and optional skirt heights.
+    pub heights: Option<crate::chunks::lod::MlvhChunk>,
+    /// `MLVI` terrain triangle indices.
+    pub indices: Option<crate::chunks::lod::MlviChunk>,
+    /// `MLLL` LOD level descriptors.
+    pub lod_levels: Option<crate::chunks::lod::MlllChunk>,
+    /// `MLND` quadtree nodes.
+    pub quad_tree: Option<crate::chunks::lod::MlndChunk>,
+    /// `MLSI` skirt/thickness vertex indices.
+    pub skirt_indices: Option<crate::chunks::lod::MlsiChunk>,
+    /// `MLLN` liquid headers in file order.
+    pub liquid_headers: Vec<crate::chunks::lod::MllnChunk>,
+    /// `MLLI` liquid indices in file order.
+    pub liquid_indices: Vec<crate::chunks::lod::MlliChunk>,
+    /// `MLLV` liquid vertices in file order.
+    pub liquid_vertices: Vec<crate::chunks::lod::MllvChunk>,
+    /// `MALP` LOD liquid patch table (WoW Forever+).
+    pub liquid_patches: Option<crate::chunks::lod::MalpChunk>,
+    /// `MASD` LOD liquid shore distance field (WoW Forever+).
+    pub shore_distance: Option<crate::chunks::lod::MasdChunk>,
+    /// All chunks in file order, including MVER and unknown chunks.
     pub chunks: Vec<LodChunk>,
 }
 

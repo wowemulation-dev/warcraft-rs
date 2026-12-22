@@ -13,6 +13,7 @@
 //! - [`blend_mesh`] - Blend mesh system chunks (MBMH, MBBB, MBNV, MBMI) for MoP 5.x+
 
 pub mod blend_mesh;
+pub mod lod;
 pub mod mcnk;
 pub mod mh2o;
 pub mod placement;
@@ -47,3 +48,10 @@ pub use mh2o::{
 
 // Re-export blend mesh chunk structures (MoP 5.x+)
 pub use blend_mesh::{MbbbChunk, MbbbEntry, MbmhChunk, MbmhEntry, MbmiChunk, MbnvChunk, MbnvVertex};
+
+// Re-export LOD split-file chunk structures (Legion+)
+pub use lod::{
+    MalpChunk, MalpEntry, MasdChunk, MasdSample, MlllChunk, MlllEntry, MlliChunk, MllnChunk,
+    MllvChunk, MlhdChunk, MlndChunk, MlndEntry, MlsiChunk, MlviChunk, MlvhChunk,
+    MLVH_BASE_HEIGHT_COUNT, MLVH_INNER_VERTEX_COUNT, MLVH_OUTER_VERTEX_COUNT,
+};

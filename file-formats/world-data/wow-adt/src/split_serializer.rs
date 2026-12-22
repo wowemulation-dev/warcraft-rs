@@ -293,8 +293,153 @@ pub(crate) fn write_obj_adt<W: Write + Seek>(writer: &mut W, adt: &Obj0Adt) -> R
 }
 
 pub(crate) fn write_lod_adt<W: Write + Seek>(writer: &mut W, adt: &LodAdt) -> Result<()> {
+    use std::collections::HashSet;
+
+    let mut emitted = HashSet::new();
+    let mut mlln_pos = 0usize;
+    let mut mlli_pos = 0usize;
+    let mut mllv_pos = 0usize;
+    let write_bytes = |writer: &mut W, id: ChunkId, data: &[u8]| -> Result<()> {
+        writer.write_all(&id.0)?;
+        writer.write_all(&(data.len() as u32).to_le_bytes())?;
+        writer.write_all(data)?;
+        Ok(())
+    };
+
     for chunk in &adt.chunks {
-        write_chunk(writer, chunk.id, &chunk.data)?;
+        match chunk.id {
+            ChunkId::MLHD if adt.header.is_some() && emitted.insert(ChunkId::MLHD) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLHD,
+                    &adt.header.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MLVH if adt.heights.is_some() && emitted.insert(ChunkId::MLVH) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLVH,
+                    &adt.heights.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MLVI if adt.indices.is_some() && emitted.insert(ChunkId::MLVI) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLVI,
+                    &adt.indices.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MLLL if adt.lod_levels.is_some() && emitted.insert(ChunkId::MLLL) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLLL,
+                    &adt.lod_levels.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MLND if adt.quad_tree.is_some() && emitted.insert(ChunkId::MLND) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLND,
+                    &adt.quad_tree.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MLSI if adt.skirt_indices.is_some() && emitted.insert(ChunkId::MLSI) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLSI,
+                    &adt.skirt_indices.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MLLN if mlln_pos < adt.liquid_headers.len() => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLLN,
+                    &adt.liquid_headers[mlln_pos].to_bytes(),
+                )?;
+                mlln_pos += 1;
+            }
+            ChunkId::MLLI if mlli_pos < adt.liquid_indices.len() => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLLI,
+                    &adt.liquid_indices[mlli_pos].to_bytes(),
+                )?;
+                mlli_pos += 1;
+            }
+            ChunkId::MLLV if mllv_pos < adt.liquid_vertices.len() => {
+                write_bytes(
+                    writer,
+                    ChunkId::MLLV,
+                    &adt.liquid_vertices[mllv_pos].to_bytes(),
+                )?;
+                mllv_pos += 1;
+            }
+            ChunkId::MALP if adt.liquid_patches.is_some() && emitted.insert(ChunkId::MALP) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MALP,
+                    &adt.liquid_patches.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            ChunkId::MASD if adt.shore_distance.is_some() && emitted.insert(ChunkId::MASD) => {
+                write_bytes(
+                    writer,
+                    ChunkId::MASD,
+                    &adt.shore_distance.as_ref().unwrap().to_bytes(),
+                )?;
+            }
+            _ => write_bytes(writer, chunk.id, &chunk.data)?,
+        }
+    }
+
+    if let Some(header) = &adt.header
+        && emitted.insert(ChunkId::MLHD)
+    {
+        write_bytes(writer, ChunkId::MLHD, &header.to_bytes())?;
+    }
+    if let Some(heights) = &adt.heights
+        && emitted.insert(ChunkId::MLVH)
+    {
+        write_bytes(writer, ChunkId::MLVH, &heights.to_bytes())?;
+    }
+    if let Some(indices) = &adt.indices
+        && emitted.insert(ChunkId::MLVI)
+    {
+        write_bytes(writer, ChunkId::MLVI, &indices.to_bytes())?;
+    }
+    if let Some(lod_levels) = &adt.lod_levels
+        && emitted.insert(ChunkId::MLLL)
+    {
+        write_bytes(writer, ChunkId::MLLL, &lod_levels.to_bytes())?;
+    }
+    if let Some(quad_tree) = &adt.quad_tree
+        && emitted.insert(ChunkId::MLND)
+    {
+        write_bytes(writer, ChunkId::MLND, &quad_tree.to_bytes())?;
+    }
+    if let Some(skirt_indices) = &adt.skirt_indices
+        && emitted.insert(ChunkId::MLSI)
+    {
+        write_bytes(writer, ChunkId::MLSI, &skirt_indices.to_bytes())?;
+    }
+    if let Some(liquid_patches) = &adt.liquid_patches
+        && emitted.insert(ChunkId::MALP)
+    {
+        write_bytes(writer, ChunkId::MALP, &liquid_patches.to_bytes())?;
+    }
+    if let Some(shore_distance) = &adt.shore_distance
+        && emitted.insert(ChunkId::MASD)
+    {
+        write_bytes(writer, ChunkId::MASD, &shore_distance.to_bytes())?;
+    }
+    for i in mlln_pos..adt.liquid_headers.len() {
+        write_bytes(writer, ChunkId::MLLN, &adt.liquid_headers[i].to_bytes())?;
+    }
+    for i in mlli_pos..adt.liquid_indices.len() {
+        write_bytes(writer, ChunkId::MLLI, &adt.liquid_indices[i].to_bytes())?;
+    }
+    for i in mllv_pos..adt.liquid_vertices.len() {
+        write_bytes(writer, ChunkId::MLLV, &adt.liquid_vertices[i].to_bytes())?;
     }
     Ok(())
 }

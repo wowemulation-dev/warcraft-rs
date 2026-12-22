@@ -352,8 +352,10 @@ pub fn parse_obj_adt<R: Read + Seek>(
 
 /// Parse Cataclysm+ LOD file (_lod.adt).
 ///
-/// LOD files contain simplified geometry for distant terrain rendering.
-/// This format is minimally documented and this is a stub implementation.
+/// LOD files contain simplified geometry for distant terrain rendering. Known
+/// chunks (`MLHD`, `MLVH`, `MLVI`, `MLLL`, `MLND`, `MLSI`, `MLLN`, `MLLI`,
+/// `MLLV`, `MALP`, `MASD`) are decoded into typed structures. All chunks,
+/// including unknown/newer ones, stay in `chunks` for lossless round-tripping.
 ///
 /// # Arguments
 ///
@@ -370,6 +372,10 @@ pub fn parse_lod_adt<R: Read + Seek>(
     version: AdtVersion,
 ) -> Result<(LodAdt, Vec<String>)> {
     use crate::api::LodChunk;
+    use crate::chunks::lod::{
+        MalpChunk, MasdChunk, MlllChunk, MlliChunk, MllnChunk, MllvChunk, MlhdChunk, MlndChunk,
+        MlsiChunk, MlviChunk, MlvhChunk,
+    };
 
     reader.seek(SeekFrom::Start(0))?;
     let mut chunks = Vec::new();
@@ -390,7 +396,121 @@ pub fn parse_lod_adt<R: Read + Seek>(
         });
     }
 
-    Ok((LodAdt { version, chunks }, Vec::new()))
+    let mut warnings = Vec::new();
+    let mut header = None;
+    let mut heights = None;
+    let mut indices = None;
+    let mut lod_levels = None;
+    let mut quad_tree = None;
+    let mut skirt_indices = None;
+    let mut liquid_headers = Vec::new();
+    let mut liquid_indices = Vec::new();
+    let mut liquid_vertices = Vec::new();
+    let mut liquid_patches = None;
+    let mut shore_distance = None;
+
+    for chunk in &chunks {
+        let data = chunk.data.as_slice();
+        match chunk.id {
+            ChunkId::MLHD => match MlhdChunk::parse(data) {
+                Some(value) => header = Some(value),
+                None => warnings.push(format!(
+                    "MLHD chunk has unexpected size {} (expected 28)",
+                    data.len()
+                )),
+            },
+            ChunkId::MLVH => match MlvhChunk::parse(data) {
+                Some(value) => heights = Some(value),
+                None => warnings.push(format!(
+                    "MLVH chunk size {} is not a multiple of 4",
+                    data.len()
+                )),
+            },
+            ChunkId::MLVI => match MlviChunk::parse(data) {
+                Some(value) => indices = Some(value),
+                None => warnings.push(format!(
+                    "MLVI chunk size {} is not a multiple of 2",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLL => match MlllChunk::parse(data) {
+                Some(value) => lod_levels = Some(value),
+                None => warnings.push(format!(
+                    "MLLL chunk size {} is not a valid entry stride",
+                    data.len()
+                )),
+            },
+            ChunkId::MLND => match MlndChunk::parse(data) {
+                Some(value) => quad_tree = Some(value),
+                None => warnings.push(format!(
+                    "MLND chunk size {} is not a multiple of 24",
+                    data.len()
+                )),
+            },
+            ChunkId::MLSI => match MlsiChunk::parse(data) {
+                Some(value) => skirt_indices = Some(value),
+                None => warnings.push(format!(
+                    "MLSI chunk size {} is not a multiple of 2",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLN => match MllnChunk::parse(data) {
+                Some(value) => liquid_headers.push(value),
+                None => warnings.push(format!(
+                    "MLLN chunk has unexpected size {} (expected 24)",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLI => match MlliChunk::parse(data) {
+                Some(value) => liquid_indices.push(value),
+                None => warnings.push(format!(
+                    "MLLI chunk size {} is not a multiple of 6",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLV => match MllvChunk::parse(data) {
+                Some(value) => liquid_vertices.push(value),
+                None => warnings.push(format!(
+                    "MLLV chunk size {} is not a multiple of 12",
+                    data.len()
+                )),
+            },
+            ChunkId::MALP => match MalpChunk::parse(data) {
+                Some(value) => liquid_patches = Some(value),
+                None => warnings.push(format!(
+                    "MALP chunk size {} is not a multiple of 32",
+                    data.len()
+                )),
+            },
+            ChunkId::MASD => match MasdChunk::parse(data) {
+                Some(value) => shore_distance = Some(value),
+                None => warnings.push(format!(
+                    "MASD chunk size {} is not a multiple of 8",
+                    data.len()
+                )),
+            },
+            _ => {}
+        }
+    }
+
+    Ok((
+        LodAdt {
+            version,
+            header,
+            heights,
+            indices,
+            lod_levels,
+            quad_tree,
+            skirt_indices,
+            liquid_headers,
+            liquid_indices,
+            liquid_vertices,
+            liquid_patches,
+            shore_distance,
+            chunks,
+        },
+        warnings,
+    ))
 }
 
 /// Parse MCNK chunks from texture file to extract texture layers and alpha maps.
