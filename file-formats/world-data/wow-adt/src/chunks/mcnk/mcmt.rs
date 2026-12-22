@@ -77,6 +77,17 @@ impl McmtChunk {
     /// Fixed size in bytes.
     pub const SIZE_BYTES: usize = 4;
 
+    /// Cataclysm `CMapChunk::m_materialId` value.
+    ///
+    /// Cataclysm's `CMapChunk::ProcessIffChunks` reads the four-byte payload as
+    /// one little-endian `u32` record ID into `CMapChunk::m_materialId`.
+    /// Observed 4.3.4 payloads are `[id, 0, 0, 0]`, which also yields `id` for
+    /// layer 0 through [`Self::get_material`].
+    #[must_use]
+    pub fn record_id(&self) -> u32 {
+        u32::from_le_bytes(self.material_ids)
+    }
+
     /// Get material ID for a specific layer.
     ///
     /// # Arguments
@@ -230,5 +241,18 @@ mod tests {
         assert!(mcmt.has_material(1));
         assert!(!mcmt.has_material(2));
         assert!(!mcmt.has_material(3));
+    }
+
+    #[test]
+    fn test_mcmt_cataclysm_record_id() {
+        let mcmt = McmtChunk {
+            material_ids: [33, 0, 0, 0],
+        };
+        assert_eq!(mcmt.record_id(), 33);
+        assert_eq!(mcmt.get_material(0), Some(33));
+        let multi = McmtChunk {
+            material_ids: [1, 2, 3, 4],
+        };
+        assert_eq!(multi.record_id(), 0x0403_0201);
     }
 }

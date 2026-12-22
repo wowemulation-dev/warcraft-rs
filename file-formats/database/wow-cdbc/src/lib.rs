@@ -80,6 +80,7 @@ mod schema;
 mod schema_discovery;
 mod schema_loader;
 mod stringblock;
+mod terrain_material;
 mod types;
 mod versions;
 mod writer;
@@ -102,6 +103,7 @@ pub use liquid_type::{
     LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, expand_texture_template,
 };
 pub use parser::{DbcParser, Record, RecordSet, Value};
+pub use terrain_material::{TerrainMaterialRecord, TerrainMaterialTable};
 pub use schema::{FieldType, Schema, SchemaField};
 pub use schema_discovery::{Confidence, DiscoveredField, DiscoveredSchema, SchemaDiscoverer};
 pub use stringblock::{CachedStringBlock, StringBlock};

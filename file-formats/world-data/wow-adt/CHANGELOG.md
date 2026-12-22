@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Tex0Adt` parses Cataclysm split-file `MTXF` texture flags into `texture_flags`, emits them
   from `_tex0.adt`, and merges them into `RootAdt` so texture scale exponents reach the renderer
+- `McmtChunk::record_id()` exposes the Cataclysm `CMapChunk::m_materialId` `u32` value
+- Cataclysm 8-byte `MCBB` plus `MCBI`/`MCBV` subchunks parse and write through
+  `McnkChunk::cataclysm_blend` and resolve through `RootAdt::cataclysm_blend_mesh_instances()`
 
 ### Changed
 
