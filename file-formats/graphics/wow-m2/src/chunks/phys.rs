@@ -394,6 +394,11 @@ pub struct PhysicsData {
 impl PhysicsData {
     /// Parse `.phys` file contents.
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Ok(Self::parse_with_trailing_padding(data)?.0)
+    }
+
+    /// Parse `.phys` file contents and return any trailing zero padding.
+    pub fn parse_with_trailing_padding(data: &[u8]) -> Result<(Self, &[u8])> {
         if data.len() < 8 {
             return Err(M2Error::ParseError(
                 "PHYS file too small for header".to_string(),
@@ -403,9 +408,17 @@ impl PhysicsData {
         let mut reader = Cursor::new(data);
         let mut version = None;
         let mut chunks = Vec::new();
+        let mut consumed = 0usize;
 
         while (reader.position() as usize) < data.len() {
             let remaining = data.len() - reader.position() as usize;
+            if version.is_some()
+                && data[reader.position() as usize..]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            {
+                break;
+            }
             if remaining < 8 {
                 return Err(M2Error::ParseError(format!(
                     "Truncated .phys chunk header with {} bytes remaining",
@@ -433,6 +446,7 @@ impl PhysicsData {
             }
             let payload = &data[payload_start..payload_end];
             reader.set_position(payload_end as u64);
+            consumed = payload_end;
 
             if version.is_none() {
                 if &canonical != b"PHYS" {
@@ -487,7 +501,7 @@ impl PhysicsData {
             M2Error::ParseError("Missing PHYS header chunk in .phys file".to_string())
         })?;
 
-        Ok(Self { version, chunks })
+        Ok((Self { version, chunks }, &data[consumed..]))
     }
 
     /// Serialize to a writer.

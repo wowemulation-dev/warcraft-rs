@@ -7961,37 +7961,34 @@ mod tests {
             lod_data: None,
             extended_particle_data: Some(ExtendedParticleData {
                 version: 1,
-                enhanced_emitters: Vec::new(),
-                particle_systems: Vec::new(),
+                particles: Vec::new(),
             }),
             parent_animation_blacklist: Some(ParentAnimationBlacklist {
                 blacklisted_sequences: vec![1, 5, 10],
             }),
             parent_animation_data: Some(ParentAnimationData {
                 texture_weights: Vec::new(),
-                blending_modes: Vec::new(),
+                trailing_data: Vec::new(),
             }),
             waterfall_effect: Some(WaterfallEffect {
                 version: 1,
-                parameters: WaterfallParameters {
-                    flow_velocity: 1.0,
-                    turbulence: 0.5,
-                    foam_intensity: 0.75,
-                    additional_params: Vec::new(),
-                },
+                raw_data: vec![0x00, 0x00, 0x80, 0x3F],
             }),
             edge_fade_data: Some(EdgeFadeData {
-                fade_distances: vec![10.0, 20.0],
-                fade_factors: vec![0.5, 0.8],
+                entries: vec![EdgeFadeEntry {
+                    values: [10.0, 20.0, 0.5],
+                    tail: [0u8; 12],
+                }],
             }),
-            model_alpha_data: Some(ModelAlphaData {
-                alpha_test_threshold: 0.5,
-                blend_mode: AlphaBlendMode::Normal,
-            }),
+            model_alpha_data: Some(ModelAlphaData { coefs: [0.5, 0.2] }),
             lighting_details: Some(LightingDetails {
-                ambient_factor: 0.2,
-                diffuse_factor: 0.8,
-                specular_factor: 0.3,
+                records: vec![DetlRecord {
+                    flags: 1,
+                    scale_half: 0x3C00,
+                    diffuse_color_multiplier_half: 0x3800,
+                    unknown0: 0,
+                    unknown1: 0,
+                }],
             }),
             recursive_particle_ids: Some(RecursiveParticleIds {
                 model_ids: vec![123456, 789012],
@@ -8041,23 +8038,19 @@ mod tests {
         // Test waterfall effect version
         let waterfall = model.get_waterfall_effect().unwrap();
         assert_eq!(waterfall.version, 1);
-        assert_eq!(waterfall.parameters.flow_velocity, 1.0);
+        assert_eq!(waterfall.raw_data, vec![0x00, 0x00, 0x80, 0x3F]);
 
         // Test edge fade data
         let edge_fade = model.get_edge_fade_data().unwrap();
-        assert_eq!(edge_fade.fade_distances, vec![10.0, 20.0]);
-        assert_eq!(edge_fade.fade_factors, vec![0.5, 0.8]);
+        assert_eq!(edge_fade.entries[0].values, [10.0, 20.0, 0.5]);
 
         // Test model alpha data
         let alpha_data = model.get_model_alpha_data().unwrap();
-        assert_eq!(alpha_data.alpha_test_threshold, 0.5);
-        assert_eq!(alpha_data.blend_mode, AlphaBlendMode::Normal);
+        assert_eq!(alpha_data.coefs, [0.5, 0.2]);
 
         // Test lighting details
         let lighting = model.get_lighting_details().unwrap();
-        assert_eq!(lighting.ambient_factor, 0.2);
-        assert_eq!(lighting.diffuse_factor, 0.8);
-        assert_eq!(lighting.specular_factor, 0.3);
+        assert_eq!(lighting.records[0].flags, 1);
 
         // Test particle model loading (will fail since we don't have real resolver)
         let resolver = ListfileResolver::new();

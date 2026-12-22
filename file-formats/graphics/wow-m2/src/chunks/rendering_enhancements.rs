@@ -1,799 +1,825 @@
 //! Advanced rendering enhancement chunks for Legion+ M2 models
 //!
-//! This module provides support for advanced rendering features introduced in
-//! Legion and later expansions, including extended particle systems, waterfall
-//! effects, edge fading, model alpha calculations, and lighting details.
+//! Layouts follow the wowdev.wiki M2 chunk documentation. Fixed-size arrays in
+//! chunks are addressed by `M2Array` headers whose offsets are relative to the
+//! start of the chunk payload. Chunk payloads written by Blizzard align array
+//! data to 16 bytes and pad the chunk payload to a 16-byte multiple; the
+//! parsers respect any valid stored offset while writers emit that canonical
+//! layout.
 
-use crate::chunks::animation::{M2AnimationBlock, M2AnimationTrack};
-use crate::chunks::infrastructure::ChunkReader;
-use crate::chunks::particle_emitter::M2ParticleEmitter;
-use crate::chunks::texture_animation::M2TextureAnimation;
-use crate::common::M2Parse;
-use crate::error::Result;
-use crate::io_ext::{ReadExt, WriteExt};
 use std::io::{Read, Seek, Write};
 
-/// Helper function to create empty animation blocks for compatibility
-fn create_empty_animation_block<T: M2Parse>() -> M2AnimationBlock<T> {
-    let track = M2AnimationTrack::default();
-    M2AnimationBlock::new(track)
+use crate::chunks::infrastructure::ChunkReader;
+use crate::chunks::phys::PhysicsData;
+use crate::error::{M2Error, Result};
+use crate::io_ext::WriteExt;
+
+const ARRAY_ALIGNMENT: usize = 16;
+
+fn read_chunk_payload<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Vec<u8>> {
+    reader.seek_to_chunk_offset(0)?;
+    let mut data = vec![0u8; reader.chunk_size() as usize];
+    reader.read_exact(&mut data)?;
+    Ok(data)
 }
 
-/// Extended particle data for EXPT chunks (version 1)
-#[derive(Debug, Clone)]
+fn parse_array_header(payload: &[u8], label: &str) -> Result<(u32, u32)> {
+    if payload.len() < 8 {
+        return Err(M2Error::ParseError(format!(
+            "{label} chunk too small for M2Array header: {} bytes",
+            payload.len()
+        )));
+    }
+    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let offset = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    Ok((count, offset))
+}
+
+fn array_bytes<'a>(
+    payload: &'a [u8],
+    count: u32,
+    offset: u32,
+    element_size: usize,
+    label: &str,
+) -> Result<&'a [u8]> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    let len = (count as usize)
+        .checked_mul(element_size)
+        .ok_or_else(|| M2Error::ParseError(format!("{label} array length overflow")))?;
+    let start = offset as usize;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| M2Error::ParseError(format!("{label} array offset overflow")))?;
+    payload.get(start..end).ok_or_else(|| {
+        M2Error::ParseError(format!(
+            "{label} array range {start}..{end} exceeds chunk size {}",
+            payload.len()
+        ))
+    })
+}
+
+fn align_up(value: usize, alignment: usize) -> usize {
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+fn build_m2_array_payload(records: &[u8], count: u32) -> Result<Vec<u8>> {
+    if count == 0 {
+        return Ok(vec![0u8; 8]);
+    }
+    let mut payload = vec![0u8; ARRAY_ALIGNMENT];
+    payload[0..4].copy_from_slice(&count.to_le_bytes());
+    payload[4..8].copy_from_slice(&(ARRAY_ALIGNMENT as u32).to_le_bytes());
+    payload.extend_from_slice(records);
+    let padded = align_up(payload.len(), ARRAY_ALIGNMENT);
+    payload.resize(padded, 0);
+    Ok(payload)
+}
+
+fn build_m2_array_payload_from_items<T>(
+    items: &[T],
+    record_size: usize,
+    mut write_item: impl FnMut(&mut Vec<u8>, &T) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let expected = items.len().saturating_mul(record_size);
+    let mut records = Vec::with_capacity(expected);
+    for item in items {
+        write_item(&mut records, item)?;
+    }
+    if records.len() != expected {
+        return Err(M2Error::ValidationError(format!(
+            "array record size {} does not match expected {}",
+            records.len(),
+            expected
+        )));
+    }
+    build_m2_array_payload(
+        &records,
+        u32::try_from(items.len())
+            .map_err(|_| M2Error::ValidationError("array count exceeds u32".to_string()))?,
+    )
+}
+
+fn build_m2_array_payload_with_trailing(
+    records: &[u8],
+    count: u32,
+    trailing: &[u8],
+) -> Result<Vec<u8>> {
+    if count == 0 && trailing.is_empty() {
+        return Ok(vec![0u8; 8]);
+    }
+    let mut payload = vec![0u8; ARRAY_ALIGNMENT];
+    payload[0..4].copy_from_slice(&count.to_le_bytes());
+    payload[4..8].copy_from_slice(&(ARRAY_ALIGNMENT as u32).to_le_bytes());
+    payload.extend_from_slice(records);
+    payload.extend_from_slice(trailing);
+    if trailing.is_empty() {
+        let padded = align_up(payload.len(), ARRAY_ALIGNMENT);
+        payload.resize(padded, 0);
+    }
+    Ok(payload)
+}
+
+/// A fixed-point half track used by `EXP2` alpha cutoff animations.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct M2PartTrackFixed16 {
+    /// Keyframe timestamps
+    pub timestamps: Vec<i16>,
+    /// Keyframe values
+    pub values: Vec<i16>,
+}
+
+/// Extended particle record shared by `EXPT` and `EXP2`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtendedParticle {
+    /// Z source offset
+    pub z_source: f32,
+    /// Color multiplier
+    pub color_multiplier: f32,
+    /// Alpha multiplier
+    pub alpha_multiplier: f32,
+    /// Per-particle alpha cutoff track (`EXP2` only)
+    pub alpha_cutoff: Option<M2PartTrackFixed16>,
+}
+
+/// Extended particle data from `EXPT` (v1) or `EXP2` (v2).
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExtendedParticleData {
-    /// Version identifier (1 for EXPT, 2 for EXP2)
+    /// Version 1 for `EXPT`, 2 for `EXP2`
     pub version: u8,
-    /// Enhanced particle emitters
-    pub enhanced_emitters: Vec<EnhancedEmitter>,
-    /// Advanced particle systems
-    pub particle_systems: Vec<AdvancedParticleSystem>,
+    /// Particle records
+    pub particles: Vec<ExtendedParticle>,
 }
 
 impl ExtendedParticleData {
-    /// Parse EXPT chunk (version 1)
-    pub fn parse_expt<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let version = 1;
-        let mut enhanced_emitters = Vec::new();
-        let mut particle_systems = Vec::new();
-
-        // EXPT format: sequence of enhanced emitter definitions
-        while !reader.is_at_end()? {
-            let emitter_type = reader.read_u8()?;
-            match emitter_type {
-                0 => {
-                    // Enhanced emitter
-                    let enhanced = EnhancedEmitter::parse(reader)?;
-                    enhanced_emitters.push(enhanced);
-                }
-                1 => {
-                    // Advanced particle system
-                    let system = AdvancedParticleSystem::parse(reader)?;
-                    particle_systems.push(system);
-                }
-                _ => {
-                    // Skip unknown types for forward compatibility
-                    let skip_size = reader.read_u32_le()?;
-                    let mut skip_buffer = vec![0u8; skip_size as usize];
-                    reader.read_exact(&mut skip_buffer)?;
-                }
-            }
+    /// Parse `EXPT` (version 1) chunk payload.
+    pub fn parse_expt<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if !payload.len().is_multiple_of(12) {
+            return Err(M2Error::ParseError(format!(
+                "EXPT chunk size {} is not a multiple of 12",
+                payload.len()
+            )));
         }
-
+        let mut particles = Vec::with_capacity(payload.len() / 12);
+        for record in payload.as_chunks::<12>().0 {
+            particles.push(ExtendedParticle {
+                z_source: f32::from_le_bytes(record[0..4].try_into().unwrap()),
+                color_multiplier: f32::from_le_bytes(record[4..8].try_into().unwrap()),
+                alpha_multiplier: f32::from_le_bytes(record[8..12].try_into().unwrap()),
+                alpha_cutoff: None,
+            });
+        }
         Ok(Self {
-            version,
-            enhanced_emitters,
-            particle_systems,
+            version: 1,
+            particles,
         })
     }
 
-    /// Parse EXP2 chunk (version 2)
-    pub fn parse_exp2<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let version = 2;
-        let mut enhanced_emitters = Vec::new();
-        let mut particle_systems = Vec::new();
+    /// Parse `EXP2` (version 2) chunk payload.
+    pub fn parse_exp2<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (count, offset) = parse_array_header(&payload, "EXP2")?;
+        let records = array_bytes(&payload, count, offset, 28, "EXP2")?;
+        let mut particles = Vec::with_capacity(count as usize);
+        for record in records.as_chunks::<28>().0 {
+            let z_source = f32::from_le_bytes(record[0..4].try_into().unwrap());
+            let color_multiplier = f32::from_le_bytes(record[4..8].try_into().unwrap());
+            let alpha_multiplier = f32::from_le_bytes(record[8..12].try_into().unwrap());
+            let times_count = u32::from_le_bytes(record[12..16].try_into().unwrap());
+            let times_offset = u32::from_le_bytes(record[16..20].try_into().unwrap());
+            let values_count = u32::from_le_bytes(record[20..24].try_into().unwrap());
+            let values_offset = u32::from_le_bytes(record[24..28].try_into().unwrap());
 
-        // EXP2 format: enhanced version with additional properties
-        let emitter_count = reader.read_u32_le()?;
-        let system_count = reader.read_u32_le()?;
+            let alpha_cutoff = if times_count == 0 && values_count == 0 {
+                None
+            } else {
+                if times_count != values_count {
+                    return Err(M2Error::ParseError(format!(
+                        "EXP2 alpha cutoff timestamp count {} does not match value count {}",
+                        times_count, values_count
+                    )));
+                }
+                let times = array_bytes(
+                    &payload,
+                    times_count,
+                    times_offset,
+                    2,
+                    "EXP2 alphaC cutoff times",
+                )?;
+                let values = array_bytes(
+                    &payload,
+                    values_count,
+                    values_offset,
+                    2,
+                    "EXP2 alphaC cutoff values",
+                )?;
+                Some(M2PartTrackFixed16 {
+                    timestamps: times
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| i16::from_le_bytes(*chunk))
+                        .collect(),
+                    values: values
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| i16::from_le_bytes(*chunk))
+                        .collect(),
+                })
+            };
 
-        // Read enhanced emitters
-        for _ in 0..emitter_count {
-            let enhanced = EnhancedEmitter::parse_v2(reader)?;
-            enhanced_emitters.push(enhanced);
+            particles.push(ExtendedParticle {
+                z_source,
+                color_multiplier,
+                alpha_multiplier,
+                alpha_cutoff,
+            });
         }
-
-        // Read particle systems
-        for _ in 0..system_count {
-            let system = AdvancedParticleSystem::parse_v2(reader)?;
-            particle_systems.push(system);
-        }
-
         Ok(Self {
-            version,
-            enhanced_emitters,
-            particle_systems,
+            version: 2,
+            particles,
         })
     }
 
-    /// Write extended particle data to a writer
+    /// Write `EXPT` or `EXP2` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         if self.version == 1 {
-            // EXPT format
-            for emitter in &self.enhanced_emitters {
-                writer.write_u8(0)?; // Enhanced emitter type
-                emitter.write(writer)?;
+            for particle in &self.particles {
+                if particle.alpha_cutoff.is_some() {
+                    return Err(M2Error::ValidationError(
+                        "EXPT particles cannot contain alpha cutoff tracks".to_string(),
+                    ));
+                }
+                writer.write_f32_le(particle.z_source)?;
+                writer.write_f32_le(particle.color_multiplier)?;
+                writer.write_f32_le(particle.alpha_multiplier)?;
             }
+            return Ok(());
+        }
+        if self.version != 2 {
+            return Err(M2Error::ValidationError(format!(
+                "unsupported extended particle version {}",
+                self.version
+            )));
+        }
+        if self.particles.is_empty() {
+            writer.write_all(&0u32.to_le_bytes())?;
+            writer.write_all(&0u32.to_le_bytes())?;
+            return Ok(());
+        }
 
-            for system in &self.particle_systems {
-                writer.write_u8(1)?; // Advanced particle system type
-                system.write(writer)?;
-            }
-        } else {
-            // EXP2 format
-            writer.write_u32_le(self.enhanced_emitters.len() as u32)?;
-            writer.write_u32_le(self.particle_systems.len() as u32)?;
+        let count = u32::try_from(self.particles.len())
+            .map_err(|_| M2Error::ValidationError("EXP2 particle count exceeds u32".to_string()))?;
+        let records_offset = ARRAY_ALIGNMENT;
+        let mut payload = vec![0u8; ARRAY_ALIGNMENT];
+        payload[0..4].copy_from_slice(&count.to_le_bytes());
+        payload[4..8].copy_from_slice(&(records_offset as u32).to_le_bytes());
+        payload.resize(records_offset + self.particles.len() * 28, 0);
 
-            for emitter in &self.enhanced_emitters {
-                emitter.write_v2(writer)?;
-            }
-
-            for system in &self.particle_systems {
-                system.write_v2(writer)?;
+        let mut pending_tracks: Vec<(usize, &M2PartTrackFixed16)> = Vec::new();
+        for (index, particle) in self.particles.iter().enumerate() {
+            let base = records_offset + index * 28;
+            payload[base..base + 4].copy_from_slice(&particle.z_source.to_le_bytes());
+            payload[base + 4..base + 8].copy_from_slice(&particle.color_multiplier.to_le_bytes());
+            payload[base + 8..base + 12].copy_from_slice(&particle.alpha_multiplier.to_le_bytes());
+            if let Some(track) = &particle.alpha_cutoff {
+                if track.timestamps.len() != track.values.len() {
+                    return Err(M2Error::ValidationError(format!(
+                        "EXP2 particle {} alpha cutoff timestamp/value count mismatch",
+                        index
+                    )));
+                }
+                let track_count = u32::try_from(track.timestamps.len()).map_err(|_| {
+                    M2Error::ValidationError("EXP2 track count exceeds u32".to_string())
+                })?;
+                payload[base + 12..base + 16].copy_from_slice(&track_count.to_le_bytes());
+                payload[base + 20..base + 24].copy_from_slice(&track_count.to_le_bytes());
+                pending_tracks.push((base, track));
             }
         }
 
+        for (base, track) in pending_tracks {
+            let aligned = align_up(payload.len(), ARRAY_ALIGNMENT);
+            payload.resize(aligned, 0);
+            let times_offset = payload.len();
+            payload[base + 16..base + 20].copy_from_slice(&(times_offset as u32).to_le_bytes());
+            for value in &track.timestamps {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
+            let aligned = align_up(payload.len(), ARRAY_ALIGNMENT);
+            payload.resize(aligned, 0);
+
+            let values_offset = payload.len();
+            payload[base + 24..base + 28].copy_from_slice(&(values_offset as u32).to_le_bytes());
+            for value in &track.values {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
+            let aligned = align_up(payload.len(), ARRAY_ALIGNMENT);
+            payload.resize(aligned, 0);
+        }
+
+        let padded = align_up(payload.len(), ARRAY_ALIGNMENT);
+        payload.resize(padded, 0);
+        writer.write_all(&payload)?;
         Ok(())
     }
 }
 
-/// Enhanced particle emitter with extended properties
-#[derive(Debug, Clone)]
-pub struct EnhancedEmitter {
-    /// Base emitter from legacy system
-    pub base_emitter: M2ParticleEmitter,
-    /// Extended properties
-    pub extended_properties: ExtendedEmitterProperties,
+/// `TXAC` chunk: two unknown bytes per material plus particle emitter.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextureAnimationChunk {
+    /// Raw two-byte records
+    pub entries: Vec<[u8; 2]>,
 }
 
-impl EnhancedEmitter {
-    /// Parse version 1 enhanced emitter
-    pub fn parse<R: Read>(reader: &mut R) -> Result<Self> {
-        // For now, create minimal structure
-        // In a complete implementation, this would parse the full enhanced emitter format
-        let extended_properties = ExtendedEmitterProperties {
-            enhanced_blending_mode: reader.read_u8()?,
-            particle_sorting_mode: reader.read_u8()?,
-            texture_scaling_factor: reader.read_f32_le()?,
-            advanced_physics_enabled: reader.read_u8()? != 0,
-            collision_detection_enabled: reader.read_u8()? != 0,
-            wind_influence_factor: reader.read_f32_le()?,
-        };
-
-        // Create a minimal base emitter for compatibility
-        // In a real implementation, this would be parsed from the chunk data
-        let base_emitter = M2ParticleEmitter {
-            id: 0,
-            flags: crate::chunks::particle_emitter::M2ParticleFlags::empty(),
-            position: crate::common::C3Vector {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            bone_index: 0,
-            texture_index: 0,
-            model_filename: crate::common::M2Array::new(0, 0),
-            parent_emitter: 0,
-            geometry_model_unknown: 0,
-            fallback_model_filename: None,
-            blending_type: 0,
-            emitter_type: crate::chunks::particle_emitter::M2ParticleEmitterType::Point,
-            particle_type: 0,
-            head_or_tail: 0,
-            texture_file_data_ids: None,
-            texture_tile_coordinates: crate::common::M2Array::new(0, 0),
-            enable_encryption: None,
-            multi_texture_param0: None,
-            multi_texture_param1: None,
-            lifetime: 0.0,
-            emission_rate: 0.0,
-            emission_area_length: 0.0,
-            emission_area_width: 0.0,
-            emission_velocity: 0.0,
-            min_lifetime: 0.0,
-            max_lifetime: 0.0,
-            min_emission_rate: 0.0,
-            max_emission_rate: 0.0,
-            min_emission_area_length: 0.0,
-            max_emission_area_length: 0.0,
-            min_emission_area_width: 0.0,
-            max_emission_area_width: 0.0,
-            min_emission_velocity: 0.0,
-            max_emission_velocity: 0.0,
-            position_variation: 0.0,
-            min_position_variation: 0.0,
-            max_position_variation: 0.0,
-            initial_size: 0.0,
-            min_initial_size: 0.0,
-            max_initial_size: 0.0,
-            size_variation: 0.0,
-            min_size_variation: 0.0,
-            max_size_variation: 0.0,
-            horizontal_range: 0.0,
-            min_horizontal_range: 0.0,
-            max_horizontal_range: 0.0,
-            vertical_range: 0.0,
-            min_vertical_range: 0.0,
-            max_vertical_range: 0.0,
-            gravity: 0.0,
-            min_gravity: 0.0,
-            max_gravity: 0.0,
-            initial_velocity: 0.0,
-            min_initial_velocity: 0.0,
-            max_initial_velocity: 0.0,
-            speed_variation: 0.0,
-            min_speed_variation: 0.0,
-            max_speed_variation: 0.0,
-            rotation_speed: 0.0,
-            min_rotation_speed: 0.0,
-            max_rotation_speed: 0.0,
-            initial_rotation: 0.0,
-            min_initial_rotation: 0.0,
-            max_initial_rotation: 0.0,
-            mid_point_color: crate::chunks::color_animation::M2Color::transparent(),
-            color_animation_speed: 0.0,
-            color_median_time: 0.0,
-            lifespan_unused: 0.0,
-            emission_rate_unused: 0.0,
-            unknown_1: 0,
-            unknown_2: 0.0,
-            emission_speed_animation: create_empty_animation_block(),
-            emission_rate_animation: create_empty_animation_block(),
-            emission_area_animation: create_empty_animation_block(),
-            xy_scale_animation: create_empty_animation_block(),
-            z_scale_animation: create_empty_animation_block(),
-            color_animation: create_empty_animation_block(),
-            transparency_animation: create_empty_animation_block(),
-            size_animation: create_empty_animation_block(),
-            intensity_animation: create_empty_animation_block(),
-            z_source_animation: create_empty_animation_block(),
-            particle_initial_state: None,
-            particle_initial_state_variation: None,
-            particle_convergence_time: None,
-            physics_parameters: None,
-            ..Default::default()
-        };
-
+impl TextureAnimationChunk {
+    /// Parse `TXAC` chunk payload as an array of two-byte records.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if !payload.len().is_multiple_of(2) {
+            return Err(M2Error::ParseError(format!(
+                "TXAC chunk size {} is not a multiple of 2",
+                payload.len()
+            )));
+        }
         Ok(Self {
-            base_emitter,
-            extended_properties,
+            entries: payload.as_chunks::<2>().0.to_vec(),
         })
     }
 
-    /// Parse version 2 enhanced emitter (EXP2)
-    pub fn parse_v2<R: Read>(reader: &mut R) -> Result<Self> {
-        // Version 2 has additional fields
-        let mut emitter = Self::parse(reader)?;
-
-        // Additional EXP2 fields (placeholder implementation)
-        emitter.extended_properties.advanced_physics_enabled = true;
-        emitter.extended_properties.collision_detection_enabled = reader.read_u8()? != 0;
-
-        Ok(emitter)
-    }
-
-    /// Write enhanced emitter (version 1)
+    /// Write `TXAC` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u8(self.extended_properties.enhanced_blending_mode)?;
-        writer.write_u8(self.extended_properties.particle_sorting_mode)?;
-        writer.write_f32_le(self.extended_properties.texture_scaling_factor)?;
-        writer.write_u8(if self.extended_properties.advanced_physics_enabled {
-            1
-        } else {
-            0
-        })?;
-        writer.write_u8(if self.extended_properties.collision_detection_enabled {
-            1
-        } else {
-            0
-        })?;
-        writer.write_f32_le(self.extended_properties.wind_influence_factor)?;
-        Ok(())
-    }
-
-    /// Write enhanced emitter (version 2)
-    pub fn write_v2<W: Write>(&self, writer: &mut W) -> Result<()> {
-        self.write(writer)?;
-        // Additional EXP2 fields would go here
+        for entry in &self.entries {
+            writer.write_all(entry)?;
+        }
         Ok(())
     }
 }
 
-/// Extended properties for enhanced emitters
-#[derive(Debug, Clone)]
-pub struct ExtendedEmitterProperties {
-    /// Enhanced blending mode
-    pub enhanced_blending_mode: u8,
-    /// Particle sorting mode for depth/alpha handling
-    pub particle_sorting_mode: u8,
-    /// Texture scaling factor
-    pub texture_scaling_factor: f32,
-    /// Enable advanced physics simulation
-    pub advanced_physics_enabled: bool,
-    /// Enable particle collision detection
-    pub collision_detection_enabled: bool,
-    /// Factor for wind influence on particles
-    pub wind_influence_factor: f32,
+/// `PGD1` chunk: one geoset per particle emitter.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParticleGeosetData {
+    /// Geoset ID per particle emitter
+    pub geosets: Vec<u16>,
 }
 
-/// Advanced particle system with additional capabilities
-#[derive(Debug, Clone)]
-pub struct AdvancedParticleSystem {
-    /// System identifier
-    pub system_id: u32,
-    /// Maximum number of particles
-    pub max_particles: u32,
-    /// Particle spawn pattern type
-    pub spawn_pattern: u8,
-    /// System-wide physics properties
-    pub physics_properties: ParticlePhysicsProperties,
-}
-
-impl AdvancedParticleSystem {
-    /// Parse version 1 advanced particle system
-    pub fn parse<R: Read>(reader: &mut R) -> Result<Self> {
-        let system_id = reader.read_u32_le()?;
-        let max_particles = reader.read_u32_le()?;
-        let spawn_pattern = reader.read_u8()?;
-
-        let physics_properties = ParticlePhysicsProperties {
-            air_resistance: reader.read_f32_le()?,
-            bounce_factor: reader.read_f32_le()?,
-            friction_coefficient: reader.read_f32_le()?,
-        };
-
+impl ParticleGeosetData {
+    /// Parse `PGD1` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (count, offset) = parse_array_header(&payload, "PGD1")?;
+        let bytes = array_bytes(&payload, count, offset, 2, "PGD1")?;
         Ok(Self {
-            system_id,
-            max_particles,
-            spawn_pattern,
-            physics_properties,
+            geosets: bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| u16::from_le_bytes(*chunk))
+                .collect(),
         })
     }
 
-    /// Parse version 2 advanced particle system (EXP2)
-    pub fn parse_v2<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut system = Self::parse(reader)?;
-
-        // Additional EXP2 fields
-        system.physics_properties.air_resistance = reader.read_f32_le()?;
-
-        Ok(system)
-    }
-
-    /// Write advanced particle system (version 1)
+    /// Write `PGD1` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.system_id)?;
-        writer.write_u32_le(self.max_particles)?;
-        writer.write_u8(self.spawn_pattern)?;
-        writer.write_f32_le(self.physics_properties.air_resistance)?;
-        writer.write_f32_le(self.physics_properties.bounce_factor)?;
-        writer.write_f32_le(self.physics_properties.friction_coefficient)?;
-        Ok(())
-    }
-
-    /// Write advanced particle system (version 2)
-    pub fn write_v2<W: Write>(&self, writer: &mut W) -> Result<()> {
-        self.write(writer)?;
-        // Additional EXP2 fields would go here
+        let payload = build_m2_array_payload_from_items(&self.geosets, 2, |out, value| {
+            out.extend_from_slice(&value.to_le_bytes());
+            Ok(())
+        })?;
+        writer.write_all(&payload)?;
         Ok(())
     }
 }
 
-/// Physics properties for particle systems
-#[derive(Debug, Clone)]
-pub struct ParticlePhysicsProperties {
-    /// Air resistance factor
-    pub air_resistance: f32,
-    /// Bounce factor for collision
-    pub bounce_factor: f32,
-    /// Friction coefficient
-    pub friction_coefficient: f32,
-}
-
-/// Parent animation blacklist (PABC chunk)
-#[derive(Debug, Clone)]
+/// `PABC` chunk: parent animation sequence lookup blacklist.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParentAnimationBlacklist {
-    /// Animation sequences that should be blacklisted
+    /// Animation sequence IDs present in the parent blacklist
     pub blacklisted_sequences: Vec<u16>,
 }
 
 impl ParentAnimationBlacklist {
-    /// Parse PABC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let count = reader.chunk_size() / 2; // Each sequence ID is 2 bytes
-        let mut blacklisted_sequences = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            blacklisted_sequences.push(reader.read_u16_le()?);
-        }
-
+    /// Parse `PABC` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (count, offset) = parse_array_header(&payload, "PABC")?;
+        let bytes = array_bytes(&payload, count, offset, 2, "PABC")?;
         Ok(Self {
-            blacklisted_sequences,
+            blacklisted_sequences: bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| u16::from_le_bytes(*chunk))
+                .collect(),
         })
     }
 
-    /// Write PABC chunk
+    /// Write `PABC` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        for &sequence_id in &self.blacklisted_sequences {
-            writer.write_u16_le(sequence_id)?;
-        }
+        let payload =
+            build_m2_array_payload_from_items(&self.blacklisted_sequences, 2, |out, value| {
+                out.extend_from_slice(&value.to_le_bytes());
+                Ok(())
+            })?;
+        writer.write_all(&payload)?;
         Ok(())
     }
 }
 
-/// Parent animation data (PADC chunk)
-#[derive(Debug, Clone)]
+/// A `M2TextureWeight` track descriptor stored in `PADC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextureWeight {
+    /// Track interpolation type
+    pub interpolation_type: u16,
+    /// Global sequence or loop index
+    pub global_sequence: u16,
+    /// Outer timestamp array count
+    pub timestamps_count: u32,
+    /// Outer timestamp array offset
+    pub timestamps_offset: u32,
+    /// Outer value array count
+    pub values_count: u32,
+    /// Outer value array offset
+    pub values_offset: u32,
+}
+
+/// `PADC` chunk: replacement parent texture weight tracks.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParentAnimationData {
-    /// Texture weight assignments
+    /// Texture weight track descriptors
     pub texture_weights: Vec<TextureWeight>,
-    /// Blending modes for animations
-    pub blending_modes: Vec<BlendMode>,
+    /// Bytes following the descriptor array, preserved verbatim
+    pub trailing_data: Vec<u8>,
 }
 
 impl ParentAnimationData {
-    /// Parse PADC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let weight_count = reader.read_u32_le()?;
-        let mut texture_weights = Vec::with_capacity(weight_count as usize);
-
-        for _ in 0..weight_count {
-            let weight = TextureWeight {
-                texture_index: reader.read_u16_le()?,
-                weight_factor: reader.read_f32_le()?,
-                blend_operation: reader.read_u8()?,
-            };
-            texture_weights.push(weight);
+    /// Parse `PADC` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (count, offset) = parse_array_header(&payload, "PADC")?;
+        let records = array_bytes(&payload, count, offset, 20, "PADC")?;
+        let mut texture_weights = Vec::with_capacity(count as usize);
+        for record in records.as_chunks::<20>().0 {
+            texture_weights.push(TextureWeight {
+                interpolation_type: u16::from_le_bytes(record[0..2].try_into().unwrap()),
+                global_sequence: u16::from_le_bytes(record[2..4].try_into().unwrap()),
+                timestamps_count: u32::from_le_bytes(record[4..8].try_into().unwrap()),
+                timestamps_offset: u32::from_le_bytes(record[8..12].try_into().unwrap()),
+                values_count: u32::from_le_bytes(record[12..16].try_into().unwrap()),
+                values_offset: u32::from_le_bytes(record[16..20].try_into().unwrap()),
+            });
         }
-
-        let mode_count = reader.read_u32_le()?;
-        let mut blending_modes = Vec::with_capacity(mode_count as usize);
-
-        for _ in 0..mode_count {
-            let mode = BlendMode {
-                source_blend: reader.read_u8()?,
-                dest_blend: reader.read_u8()?,
-                alpha_test_threshold: reader.read_f32_le()?,
-            };
-            blending_modes.push(mode);
-        }
-
+        let end = offset as usize + records.len();
         Ok(Self {
             texture_weights,
-            blending_modes,
+            trailing_data: payload.get(end..).unwrap_or_default().to_vec(),
         })
     }
 
-    /// Write PADC chunk
+    /// Write `PADC` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.texture_weights.len() as u32)?;
-        for weight in &self.texture_weights {
-            writer.write_u16_le(weight.texture_index)?;
-            writer.write_f32_le(weight.weight_factor)?;
-            writer.write_u8(weight.blend_operation)?;
+        let mut records = Vec::with_capacity(self.texture_weights.len() * 20);
+        for track in &self.texture_weights {
+            records.extend_from_slice(&track.interpolation_type.to_le_bytes());
+            records.extend_from_slice(&track.global_sequence.to_le_bytes());
+            records.extend_from_slice(&track.timestamps_count.to_le_bytes());
+            records.extend_from_slice(&track.timestamps_offset.to_le_bytes());
+            records.extend_from_slice(&track.values_count.to_le_bytes());
+            records.extend_from_slice(&track.values_offset.to_le_bytes());
         }
-
-        writer.write_u32_le(self.blending_modes.len() as u32)?;
-        for mode in &self.blending_modes {
-            writer.write_u8(mode.source_blend)?;
-            writer.write_u8(mode.dest_blend)?;
-            writer.write_f32_le(mode.alpha_test_threshold)?;
-        }
-
+        let count = u32::try_from(self.texture_weights.len())
+            .map_err(|_| M2Error::ValidationError("PADC weight count exceeds u32".to_string()))?;
+        let payload = build_m2_array_payload_with_trailing(&records, count, &self.trailing_data)?;
+        writer.write_all(&payload)?;
         Ok(())
     }
 }
 
-/// Texture weight assignment for parent animations
-#[derive(Debug, Clone)]
-pub struct TextureWeight {
-    /// Index of the texture to weight
-    pub texture_index: u16,
-    /// Weight factor (0.0 to 1.0)
-    pub weight_factor: f32,
-    /// Blend operation type
-    pub blend_operation: u8,
+/// A `M2TrackBase` descriptor stored in `PEDC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParentEventTrack {
+    /// Track interpolation type
+    pub interpolation_type: u16,
+    /// Global sequence or loop index
+    pub global_sequence: u16,
+    /// Sequence timestamp arrays count
+    pub sequence_times_count: u32,
+    /// Sequence timestamp arrays offset
+    pub sequence_times_offset: u32,
 }
 
-/// Blending mode configuration
-#[derive(Debug, Clone)]
-pub struct BlendMode {
-    /// Source blend factor
-    pub source_blend: u8,
-    /// Destination blend factor
-    pub dest_blend: u8,
-    /// Alpha test threshold
-    pub alpha_test_threshold: f32,
+/// `PEDC` chunk: parent event timestamp tracks.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParentEventData {
+    /// Event track descriptors
+    pub event_tracks: Vec<ParentEventTrack>,
+    /// Bytes following the descriptor array, preserved verbatim
+    pub trailing_data: Vec<u8>,
 }
 
-/// Waterfall effect data (WFV1/WFV2/WFV3 chunks)
-#[derive(Debug, Clone)]
+impl ParentEventData {
+    /// Parse `PEDC` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (count, offset) = parse_array_header(&payload, "PEDC")?;
+        let records = array_bytes(&payload, count, offset, 12, "PEDC")?;
+        let mut event_tracks = Vec::with_capacity(count as usize);
+        for record in records.as_chunks::<12>().0 {
+            event_tracks.push(ParentEventTrack {
+                interpolation_type: u16::from_le_bytes(record[0..2].try_into().unwrap()),
+                global_sequence: u16::from_le_bytes(record[2..4].try_into().unwrap()),
+                sequence_times_count: u32::from_le_bytes(record[4..8].try_into().unwrap()),
+                sequence_times_offset: u32::from_le_bytes(record[8..12].try_into().unwrap()),
+            });
+        }
+        let end = offset as usize + records.len();
+        Ok(Self {
+            event_tracks,
+            trailing_data: payload.get(end..).unwrap_or_default().to_vec(),
+        })
+    }
+
+    /// Write `PEDC` chunk payload.
+    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let mut records = Vec::with_capacity(self.event_tracks.len() * 12);
+        for track in &self.event_tracks {
+            records.extend_from_slice(&track.interpolation_type.to_le_bytes());
+            records.extend_from_slice(&track.global_sequence.to_le_bytes());
+            records.extend_from_slice(&track.sequence_times_count.to_le_bytes());
+            records.extend_from_slice(&track.sequence_times_offset.to_le_bytes());
+        }
+        let count = u32::try_from(self.event_tracks.len())
+            .map_err(|_| M2Error::ValidationError("PEDC track count exceeds u32".to_string()))?;
+        let payload = build_m2_array_payload_with_trailing(&records, count, &self.trailing_data)?;
+        writer.write_all(&payload)?;
+        Ok(())
+    }
+}
+
+/// `PSBC` sequence bounds entry (`M2Bounds`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SequenceBounds {
+    /// Minimum bounds
+    pub min_bounds: [f32; 3],
+    /// Maximum bounds
+    pub max_bounds: [f32; 3],
+    /// Bounding sphere radius
+    pub radius: f32,
+}
+
+/// `PSBC` chunk: parent sequence bounds.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParentSequenceBounds {
+    /// Per-sequence bounds
+    pub sequence_bounds: Vec<SequenceBounds>,
+}
+
+impl ParentSequenceBounds {
+    /// Parse `PSBC` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (count, offset) = parse_array_header(&payload, "PSBC")?;
+        let records = array_bytes(&payload, count, offset, 28, "PSBC")?;
+        let mut sequence_bounds = Vec::with_capacity(count as usize);
+        for record in records.as_chunks::<28>().0 {
+            let read_vec = |offset: usize| -> [f32; 3] {
+                [
+                    f32::from_le_bytes(record[offset..offset + 4].try_into().unwrap()),
+                    f32::from_le_bytes(record[offset + 4..offset + 8].try_into().unwrap()),
+                    f32::from_le_bytes(record[offset + 8..offset + 12].try_into().unwrap()),
+                ]
+            };
+            sequence_bounds.push(SequenceBounds {
+                min_bounds: read_vec(0),
+                max_bounds: read_vec(12),
+                radius: f32::from_le_bytes(record[24..28].try_into().unwrap()),
+            });
+        }
+        Ok(Self { sequence_bounds })
+    }
+
+    /// Write `PSBC` chunk payload.
+    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let payload = build_m2_array_payload_from_items(&self.sequence_bounds, 28, |out, b| {
+            for value in b.min_bounds.iter().chain(b.max_bounds.iter()) {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&b.radius.to_le_bytes());
+            Ok(())
+        })?;
+        writer.write_all(&payload)?;
+        Ok(())
+    }
+}
+
+/// `WFV1`, `WFV2`, or `WFV3` waterfall payload.
+///
+/// WFV1 and WFV2 have no documented internal layout. WFV3 carries fixed float
+/// data that is passed directly to the shader; the raw payload is preserved
+/// until a renderer requires named fields.
+#[derive(Debug, Clone, PartialEq)]
 pub struct WaterfallEffect {
-    /// Version (1, 2, or 3)
+    /// Chunk version (1, 2, or 3)
     pub version: u8,
-    /// Effect parameters
-    pub parameters: WaterfallParameters,
+    /// Exact chunk payload
+    pub raw_data: Vec<u8>,
 }
 
 impl WaterfallEffect {
-    /// Parse waterfall effect chunk
-    pub fn parse<R: Read + std::io::Seek>(
-        reader: &mut ChunkReader<R>,
-        version: u8,
-    ) -> Result<Self> {
-        let parameters = match version {
-            1 => WaterfallParameters::parse_v1(reader)?,
-            2 => WaterfallParameters::parse_v2(reader)?,
-            3 => WaterfallParameters::parse_v3(reader)?,
-            _ => {
-                return Err(crate::error::M2Error::ParseError(format!(
-                    "Unsupported waterfall effect version: {}",
-                    version
-                )));
-            }
-        };
-
+    /// Parse a waterfall chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>, version: u8) -> Result<Self> {
+        if !(1..=3).contains(&version) {
+            return Err(M2Error::ParseError(format!(
+                "Unsupported waterfall effect version: {}",
+                version
+            )));
+        }
         Ok(Self {
             version,
-            parameters,
+            raw_data: read_chunk_payload(reader)?,
         })
     }
 
-    /// Write waterfall effect chunk
+    /// Write a waterfall chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        match self.version {
-            1 => self.parameters.write_v1(writer),
-            2 => self.parameters.write_v2(writer),
-            3 => self.parameters.write_v3(writer),
-            _ => Err(crate::error::M2Error::ParseError(format!(
-                "Unsupported waterfall effect version: {}",
-                self.version
-            ))),
-        }
-    }
-}
-
-/// Parameters for waterfall effects
-#[derive(Debug, Clone)]
-pub struct WaterfallParameters {
-    /// Flow velocity
-    pub flow_velocity: f32,
-    /// Turbulence factor
-    pub turbulence: f32,
-    /// Foam intensity
-    pub foam_intensity: f32,
-    /// Version-specific additional parameters
-    pub additional_params: Vec<f32>,
-}
-
-impl WaterfallParameters {
-    /// Parse version 1 parameters
-    pub fn parse_v1<R: Read>(reader: &mut R) -> Result<Self> {
-        let flow_velocity = reader.read_f32_le()?;
-        let turbulence = reader.read_f32_le()?;
-        let foam_intensity = reader.read_f32_le()?;
-
-        Ok(Self {
-            flow_velocity,
-            turbulence,
-            foam_intensity,
-            additional_params: Vec::new(),
-        })
-    }
-
-    /// Parse version 2 parameters
-    pub fn parse_v2<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut params = Self::parse_v1(reader)?;
-
-        // Version 2 adds splash parameters
-        params.additional_params.push(reader.read_f32_le()?); // splash_intensity
-        params.additional_params.push(reader.read_f32_le()?); // splash_radius
-
-        Ok(params)
-    }
-
-    /// Parse version 3 parameters
-    pub fn parse_v3<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut params = Self::parse_v2(reader)?;
-
-        // Version 3 adds advanced flow control
-        params.additional_params.push(reader.read_f32_le()?); // flow_direction_x
-        params.additional_params.push(reader.read_f32_le()?); // flow_direction_y
-        params.additional_params.push(reader.read_f32_le()?); // flow_direction_z
-
-        Ok(params)
-    }
-
-    /// Write version 1 parameters
-    pub fn write_v1<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_f32_le(self.flow_velocity)?;
-        writer.write_f32_le(self.turbulence)?;
-        writer.write_f32_le(self.foam_intensity)?;
-        Ok(())
-    }
-
-    /// Write version 2 parameters
-    pub fn write_v2<W: Write>(&self, writer: &mut W) -> Result<()> {
-        self.write_v1(writer)?;
-
-        if self.additional_params.len() >= 2 {
-            writer.write_f32_le(self.additional_params[0])?; // splash_intensity
-            writer.write_f32_le(self.additional_params[1])?; // splash_radius
-        } else {
-            writer.write_f32_le(0.0)?;
-            writer.write_f32_le(0.0)?;
-        }
-
-        Ok(())
-    }
-
-    /// Write version 3 parameters
-    pub fn write_v3<W: Write>(&self, writer: &mut W) -> Result<()> {
-        self.write_v2(writer)?;
-
-        if self.additional_params.len() >= 5 {
-            writer.write_f32_le(self.additional_params[2])?; // flow_direction_x
-            writer.write_f32_le(self.additional_params[3])?; // flow_direction_y  
-            writer.write_f32_le(self.additional_params[4])?; // flow_direction_z
-        } else {
-            writer.write_f32_le(0.0)?;
-            writer.write_f32_le(0.0)?;
-            writer.write_f32_le(1.0)?; // Default downward flow
-        }
-
+        writer.write_all(&self.raw_data)?;
         Ok(())
     }
 }
 
-/// Edge fade rendering data (EDGF chunk)
-#[derive(Debug, Clone)]
+/// One `EDGF` edge fade record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeFadeEntry {
+    /// Three leading float values (`_0x0[2]` and `_0x8`)
+    pub values: [f32; 3],
+    /// Twelve trailing opaque bytes (`_0xC[0xC]`)
+    pub tail: [u8; 12],
+}
+
+/// `EDGF` chunk: per-batch edge fade records.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct EdgeFadeData {
-    /// Fade distances for different LOD levels
-    pub fade_distances: Vec<f32>,
-    /// Fade factors for smooth transitions
-    pub fade_factors: Vec<f32>,
+    /// Edge fade records
+    pub entries: Vec<EdgeFadeEntry>,
 }
 
 impl EdgeFadeData {
-    /// Parse EDGF chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let distance_count = reader.read_u32_le()?;
-        let mut fade_distances = Vec::with_capacity(distance_count as usize);
-
-        for _ in 0..distance_count {
-            fade_distances.push(reader.read_f32_le()?);
+    /// Parse `EDGF` chunk payload as 24-byte records.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if !payload.len().is_multiple_of(24) {
+            return Err(M2Error::ParseError(format!(
+                "EDGF chunk size {} is not a multiple of 24",
+                payload.len()
+            )));
         }
-
-        let factor_count = reader.read_u32_le()?;
-        let mut fade_factors = Vec::with_capacity(factor_count as usize);
-
-        for _ in 0..factor_count {
-            fade_factors.push(reader.read_f32_le()?);
+        let mut entries = Vec::with_capacity(payload.len() / 24);
+        for record in payload.as_chunks::<24>().0 {
+            entries.push(EdgeFadeEntry {
+                values: [
+                    f32::from_le_bytes(record[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(record[4..8].try_into().unwrap()),
+                    f32::from_le_bytes(record[8..12].try_into().unwrap()),
+                ],
+                tail: record[12..24].try_into().unwrap(),
+            });
         }
-
-        Ok(Self {
-            fade_distances,
-            fade_factors,
-        })
+        Ok(Self { entries })
     }
 
-    /// Write EDGF chunk
+    /// Write `EDGF` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.fade_distances.len() as u32)?;
-        for &distance in &self.fade_distances {
-            writer.write_f32_le(distance)?;
+        for entry in &self.entries {
+            for value in entry.values {
+                writer.write_f32_le(value)?;
+            }
+            writer.write_all(&entry.tail)?;
         }
-
-        writer.write_u32_le(self.fade_factors.len() as u32)?;
-        for &factor in &self.fade_factors {
-            writer.write_f32_le(factor)?;
-        }
-
         Ok(())
     }
 }
 
-/// Model alpha calculation data (NERF chunk)
-#[derive(Debug, Clone)]
+/// `NERF` chunk: model alpha distance coefficients.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelAlphaData {
-    /// Alpha test threshold
-    pub alpha_test_threshold: f32,
-    /// Alpha blend mode
-    pub blend_mode: AlphaBlendMode,
+    /// Two distance coefficients
+    pub coefs: [f32; 2],
 }
 
 impl ModelAlphaData {
-    /// Parse NERF chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let alpha_test_threshold = reader.read_f32_le()?;
-        let blend_mode_value = reader.read_u8()?;
-        let blend_mode =
-            AlphaBlendMode::from_u8(blend_mode_value).unwrap_or(AlphaBlendMode::Normal);
-
+    /// Parse `NERF` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if payload.len() != 8 {
+            return Err(M2Error::ParseError(format!(
+                "NERF chunk should be 8 bytes, got {}",
+                payload.len()
+            )));
+        }
         Ok(Self {
-            alpha_test_threshold,
-            blend_mode,
+            coefs: [
+                f32::from_le_bytes(payload[0..4].try_into().unwrap()),
+                f32::from_le_bytes(payload[4..8].try_into().unwrap()),
+            ],
         })
     }
 
-    /// Write NERF chunk
+    /// Write `NERF` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_f32_le(self.alpha_test_threshold)?;
-        writer.write_u8(self.blend_mode as u8)?;
+        writer.write_f32_le(self.coefs[0])?;
+        writer.write_f32_le(self.coefs[1])?;
         Ok(())
     }
 }
 
-/// Alpha blending modes for model rendering
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlphaBlendMode {
-    /// Normal alpha blending
-    Normal = 0,
-    /// Additive blending
-    Additive = 1,
-    /// Multiplicative blending
-    Multiplicative = 2,
-    /// Alpha test only
-    AlphaTest = 3,
+/// One `DETL` per-light record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DetlRecord {
+    /// Light flags
+    pub flags: u16,
+    /// Shadow matrix scale as raw IEEE half-float bits
+    pub scale_half: u16,
+    /// Diffuse color multiplier as raw IEEE half-float bits
+    pub diffuse_color_multiplier_half: u16,
+    /// Unknown field at offset 0x06
+    pub unknown0: u16,
+    /// Unknown field at offset 0x08
+    pub unknown1: u32,
 }
 
-impl AlphaBlendMode {
-    /// Convert from u8 value
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Normal),
-            1 => Some(Self::Additive),
-            2 => Some(Self::Multiplicative),
-            3 => Some(Self::AlphaTest),
-            _ => None,
-        }
-    }
-}
-
-/// Lighting detail data (DETL chunk)
-#[derive(Debug, Clone)]
+/// `DETL` chunk: one lighting detail record per M2 light.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LightingDetails {
-    /// Ambient lighting factor
-    pub ambient_factor: f32,
-    /// Diffuse lighting factor
-    pub diffuse_factor: f32,
-    /// Specular lighting factor
-    pub specular_factor: f32,
+    /// Per-light records
+    pub records: Vec<DetlRecord>,
 }
 
 impl LightingDetails {
-    /// Parse DETL chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let ambient_factor = reader.read_f32_le()?;
-        let diffuse_factor = reader.read_f32_le()?;
-        let specular_factor = reader.read_f32_le()?;
-
-        Ok(Self {
-            ambient_factor,
-            diffuse_factor,
-            specular_factor,
-        })
+    /// Parse `DETL` chunk payload as 12-byte records.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if !payload.len().is_multiple_of(12) {
+            return Err(M2Error::ParseError(format!(
+                "DETL chunk size {} is not a multiple of 12",
+                payload.len()
+            )));
+        }
+        let mut records = Vec::with_capacity(payload.len() / 12);
+        for record in payload.as_chunks::<12>().0 {
+            records.push(DetlRecord {
+                flags: u16::from_le_bytes(record[0..2].try_into().unwrap()),
+                scale_half: u16::from_le_bytes(record[2..4].try_into().unwrap()),
+                diffuse_color_multiplier_half: u16::from_le_bytes(record[4..6].try_into().unwrap()),
+                unknown0: u16::from_le_bytes(record[6..8].try_into().unwrap()),
+                unknown1: u32::from_le_bytes(record[8..12].try_into().unwrap()),
+            });
+        }
+        Ok(Self { records })
     }
 
-    /// Write DETL chunk
+    /// Write `DETL` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_f32_le(self.ambient_factor)?;
-        writer.write_f32_le(self.diffuse_factor)?;
-        writer.write_f32_le(self.specular_factor)?;
+        for record in &self.records {
+            writer.write_u16_le(record.flags)?;
+            writer.write_u16_le(record.scale_half)?;
+            writer.write_u16_le(record.diffuse_color_multiplier_half)?;
+            writer.write_u16_le(record.unknown0)?;
+            writer.write_u32_le(record.unknown1)?;
+        }
         Ok(())
     }
 }
 
-/// Recursive particle model IDs (RPID chunk)
-#[derive(Debug, Clone)]
+/// `RPID` chunk: recursive particle model FileDataIDs.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RecursiveParticleIds {
     /// FileDataIDs of models to load recursively
     pub model_ids: Vec<u32>,
 }
 
 impl RecursiveParticleIds {
-    /// Parse RPID chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let count = reader.chunk_size() / 4; // Each ID is 4 bytes
-        let mut model_ids = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            model_ids.push(reader.read_u32_le()?);
+    /// Parse `RPID` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if !payload.len().is_multiple_of(4) {
+            return Err(M2Error::ParseError(format!(
+                "RPID chunk size {} is not a multiple of 4",
+                payload.len()
+            )));
         }
-
-        Ok(Self { model_ids })
+        Ok(Self {
+            model_ids: payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
+                .collect(),
+        })
     }
 
-    /// Write RPID chunk
+    /// Write `RPID` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         for &id in &self.model_ids {
             writer.write_u32_le(id)?;
@@ -802,27 +828,34 @@ impl RecursiveParticleIds {
     }
 }
 
-/// Geometry particle model IDs (GPID chunk)
-#[derive(Debug, Clone)]
+/// `GPID` chunk: geometry particle model FileDataIDs.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct GeometryParticleIds {
     /// FileDataIDs of geometry models for particles
     pub model_ids: Vec<u32>,
 }
 
 impl GeometryParticleIds {
-    /// Parse GPID chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let count = reader.chunk_size() / 4; // Each ID is 4 bytes
-        let mut model_ids = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            model_ids.push(reader.read_u32_le()?);
+    /// Parse `GPID` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if !payload.len().is_multiple_of(4) {
+            return Err(M2Error::ParseError(format!(
+                "GPID chunk size {} is not a multiple of 4",
+                payload.len()
+            )));
         }
-
-        Ok(Self { model_ids })
+        Ok(Self {
+            model_ids: payload
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
+                .collect(),
+        })
     }
 
-    /// Write GPID chunk
+    /// Write `GPID` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         for &id in &self.model_ids {
             writer.write_u32_le(id)?;
@@ -831,293 +864,75 @@ impl GeometryParticleIds {
     }
 }
 
-/// TXAC texture animation chunk data
-#[derive(Debug, Clone)]
-pub struct TextureAnimationChunk {
-    /// Extended texture animations beyond the standard set
-    pub texture_animations: Vec<ExtendedTextureAnimation>,
-}
-
-impl TextureAnimationChunk {
-    /// Parse TXAC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let count = reader.read_u32_le()?;
-        let mut texture_animations = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            let extended_anim = ExtendedTextureAnimation::parse(reader)?;
-            texture_animations.push(extended_anim);
-        }
-
-        Ok(Self { texture_animations })
-    }
-
-    /// Write TXAC chunk
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.texture_animations.len() as u32)?;
-
-        for anim in &self.texture_animations {
-            anim.write(writer)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Extended texture animation for TXAC chunk
-#[derive(Debug, Clone)]
-pub struct ExtendedTextureAnimation {
-    /// Base texture animation
-    pub base_animation: M2TextureAnimation,
-    /// Extended properties for advanced effects
-    pub extended_properties: ExtendedAnimationProperties,
-}
-
-impl ExtendedTextureAnimation {
-    /// Parse extended texture animation
-    pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self> {
-        // Parse base texture animation first
-        let base_animation = M2TextureAnimation::parse(reader)?;
-
-        // Parse extended properties
-        let extended_properties = ExtendedAnimationProperties {
-            flow_direction: [
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-            ],
-            speed_multiplier: reader.read_f32_le()?,
-            turbulence_factor: reader.read_f32_le()?,
-            animation_mode: ExtendedAnimationMode::from_u8(reader.read_u8()?)?,
-            loop_behavior: LoopBehavior::from_u8(reader.read_u8()?)?,
-            blend_mode: TextureBlendMode::from_u8(reader.read_u8()?)?,
-            _padding: reader.read_u8()?, // Padding for alignment
-        };
-
-        Ok(Self {
-            base_animation,
-            extended_properties,
-        })
-    }
-
-    /// Write extended texture animation
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        // Write base animation first
-        self.base_animation.write(writer, 272)?;
-
-        // Write extended properties
-        writer.write_f32_le(self.extended_properties.flow_direction[0])?;
-        writer.write_f32_le(self.extended_properties.flow_direction[1])?;
-        writer.write_f32_le(self.extended_properties.flow_direction[2])?;
-        writer.write_f32_le(self.extended_properties.speed_multiplier)?;
-        writer.write_f32_le(self.extended_properties.turbulence_factor)?;
-        writer.write_u8(self.extended_properties.animation_mode as u8)?;
-        writer.write_u8(self.extended_properties.loop_behavior as u8)?;
-        writer.write_u8(self.extended_properties.blend_mode as u8)?;
-        writer.write_u8(self.extended_properties._padding)?;
-
-        Ok(())
-    }
-}
-
-/// Extended properties for texture animations
-#[derive(Debug, Clone)]
-pub struct ExtendedAnimationProperties {
-    /// Flow direction vector (x, y, z)
-    pub flow_direction: [f32; 3],
-    /// Speed multiplier for animation
-    pub speed_multiplier: f32,
-    /// Turbulence factor for realistic flow
-    pub turbulence_factor: f32,
-    /// Animation mode
-    pub animation_mode: ExtendedAnimationMode,
-    /// Loop behavior
-    pub loop_behavior: LoopBehavior,
-    /// Texture blend mode
-    pub blend_mode: TextureBlendMode,
-    /// Padding for alignment
-    pub _padding: u8,
-}
-
-/// Extended animation modes for TXAC
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtendedAnimationMode {
-    /// Standard scrolling (legacy compatibility)
-    StandardScroll = 0,
-    /// Flowing liquid animation
-    FlowingLiquid = 1,
-    /// Turbulent flow with noise
-    TurbulentFlow = 2,
-    /// Whirlpool/vortex animation
-    Vortex = 3,
-    /// Wave motion
-    Wave = 4,
-}
-
-impl ExtendedAnimationMode {
-    /// Convert from u8 value
-    pub fn from_u8(value: u8) -> Result<Self> {
-        match value {
-            0 => Ok(Self::StandardScroll),
-            1 => Ok(Self::FlowingLiquid),
-            2 => Ok(Self::TurbulentFlow),
-            3 => Ok(Self::Vortex),
-            4 => Ok(Self::Wave),
-            _ => Err(crate::error::M2Error::ParseError(format!(
-                "Unknown extended animation mode: {}",
-                value
-            ))),
-        }
-    }
-}
-
-/// Loop behavior for animations
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopBehavior {
-    /// Loop infinitely
-    Infinite = 0,
-    /// Play once and stop
-    Once = 1,
-    /// Ping-pong (forward then reverse)
-    PingPong = 2,
-    /// Reverse loop
-    Reverse = 3,
-}
-
-impl LoopBehavior {
-    /// Convert from u8 value
-    pub fn from_u8(value: u8) -> Result<Self> {
-        match value {
-            0 => Ok(Self::Infinite),
-            1 => Ok(Self::Once),
-            2 => Ok(Self::PingPong),
-            3 => Ok(Self::Reverse),
-            _ => Err(crate::error::M2Error::ParseError(format!(
-                "Unknown loop behavior: {}",
-                value
-            ))),
-        }
-    }
-}
-
-/// Texture blend modes for TXAC
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextureBlendMode {
-    /// Normal blend
-    Normal = 0,
-    /// Additive blend
-    Additive = 1,
-    /// Multiply blend
-    Multiply = 2,
-    /// Screen blend
-    Screen = 3,
-    /// Overlay blend
-    Overlay = 4,
-}
-
-impl TextureBlendMode {
-    /// Convert from u8 value
-    pub fn from_u8(value: u8) -> Result<Self> {
-        match value {
-            0 => Ok(Self::Normal),
-            1 => Ok(Self::Additive),
-            2 => Ok(Self::Multiply),
-            3 => Ok(Self::Screen),
-            4 => Ok(Self::Overlay),
-            _ => Err(crate::error::M2Error::ParseError(format!(
-                "Unknown texture blend mode: {}",
-                value
-            ))),
-        }
-    }
-}
-
-/// PGD1 particle geoset data chunk
-#[derive(Debug, Clone)]
-pub struct ParticleGeosetData {
-    /// Geoset assignments for particle emitters
-    pub geoset_assignments: Vec<ParticleGeosetEntry>,
-}
-
-impl ParticleGeosetData {
-    /// Parse PGD1 chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let count = reader.chunk_size() / 2; // Each entry is 2 bytes (u16)
-        let mut geoset_assignments = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            let geoset = reader.read_u16_le()?;
-            geoset_assignments.push(ParticleGeosetEntry { geoset });
-        }
-
-        Ok(Self { geoset_assignments })
-    }
-
-    /// Write PGD1 chunk
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        for entry in &self.geoset_assignments {
-            writer.write_u16_le(entry.geoset)?;
-        }
-        Ok(())
-    }
-}
-
-/// Particle geoset entry for PGD1 chunk
-#[derive(Debug, Clone)]
-pub struct ParticleGeosetEntry {
-    /// Geoset ID that this particle emitter belongs to
-    pub geoset: u16,
-}
-
-/// DBOC chunk data (purpose currently unknown)
-#[derive(Debug, Clone)]
+/// `DBOC` chunk payload (unknown purpose).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DbocChunk {
-    /// Raw data for DBOC chunk (16 bytes observed)
+    /// Exact chunk payload
     pub data: Vec<u8>,
 }
 
 impl DbocChunk {
-    /// Parse DBOC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let mut data = vec![0u8; reader.chunk_size() as usize];
-        reader.read_exact(&mut data)?;
-
-        Ok(Self { data })
+    /// Parse `DBOC` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        Ok(Self {
+            data: read_chunk_payload(reader)?,
+        })
     }
 
-    /// Write DBOC chunk
+    /// Write `DBOC` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         writer.write_all(&self.data)?;
         Ok(())
     }
 }
 
-/// AFRA chunk data (purpose unknown, not observed in files yet)
-#[derive(Debug, Clone)]
+/// `AFRA` chunk payload (not observed in shipped clients).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AfraChunk {
-    /// Raw data for AFRA chunk
+    /// Exact chunk payload
     pub data: Vec<u8>,
 }
 
 impl AfraChunk {
-    /// Parse AFRA chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let mut data = vec![0u8; reader.chunk_size() as usize];
-        reader.read_exact(&mut data)?;
-
-        Ok(Self { data })
+    /// Parse `AFRA` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        Ok(Self {
+            data: read_chunk_payload(reader)?,
+        })
     }
 
-    /// Write AFRA chunk
+    /// Write `AFRA` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         writer.write_all(&self.data)?;
         Ok(())
     }
 }
 
-/// DPIV chunk data (collision mesh for player housing)
-#[derive(Debug, Clone)]
+/// `DPIV` chunk payload (unknown purpose, observed as 32 bytes).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DpivChunk {
+    /// Exact chunk payload
+    pub data: Vec<u8>,
+}
+
+impl DpivChunk {
+    /// Parse `DPIV` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        Ok(Self {
+            data: read_chunk_payload(reader)?,
+        })
+    }
+
+    /// Write `DPIV` chunk payload.
+    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
+        writer.write_all(&self.data)?;
+        Ok(())
+    }
+}
+
+/// `PCOL` chunk: collision mesh with offset-addressed arrays.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CollisionMeshData {
     /// Vertex position count
     pub vertex_pos_count: u32,
     /// Vertex position offset
@@ -1144,67 +959,62 @@ pub struct DpivChunk {
     pub flags: Vec<u16>,
 }
 
-impl DpivChunk {
-    /// Parse DPIV chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let chunk_start = reader.current_position()?;
+fn parse_vec3_array(payload: &[u8], count: u32, offset: u32, label: &str) -> Result<Vec<[f32; 3]>> {
+    let bytes = array_bytes(payload, count, offset, 12, label)?;
+    Ok(bytes
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|chunk| {
+            [
+                f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            ]
+        })
+        .collect())
+}
 
-        let vertex_pos_count = reader.read_u32_le()?;
-        let vertex_pos_offset = reader.read_u32_le()?;
-        let face_norm_count = reader.read_u32_le()?;
-        let face_norm_offset = reader.read_u32_le()?;
-        let index_count = reader.read_u32_le()?;
-        let index_offset = reader.read_u32_le()?;
-        let flags_count = reader.read_u32_le()?;
-        let flags_offset = reader.read_u32_le()?;
+fn parse_u16_array(payload: &[u8], count: u32, offset: u32, label: &str) -> Result<Vec<u16>> {
+    let bytes = array_bytes(payload, count, offset, 2, label)?;
+    Ok(bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect())
+}
 
-        // Read vertex positions
-        reader.seek_to_position(chunk_start + vertex_pos_offset as u64)?;
-        let mut vertex_positions = Vec::with_capacity(vertex_pos_count as usize);
-        for _ in 0..vertex_pos_count {
-            let pos = [
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-            ];
-            vertex_positions.push(pos);
+impl CollisionMeshData {
+    /// Parse `PCOL` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        if payload.len() < 32 {
+            return Err(M2Error::ParseError(format!(
+                "PCOL chunk too small for header: {} bytes",
+                payload.len()
+            )));
         }
-
-        // Read face normals
-        reader.seek_to_position(chunk_start + face_norm_offset as u64)?;
-        let mut face_normals = Vec::with_capacity(face_norm_count as usize);
-        for _ in 0..face_norm_count {
-            let normal = [
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-            ];
-            face_normals.push(normal);
+        let mut header = [0u32; 8];
+        for (i, value) in header.iter_mut().enumerate() {
+            let base = i * 4;
+            *value = u32::from_le_bytes(payload[base..base + 4].try_into().unwrap());
         }
-
-        // Read indices
-        reader.seek_to_position(chunk_start + index_offset as u64)?;
-        let mut indices = Vec::with_capacity(index_count as usize);
-        for _ in 0..index_count {
-            indices.push(reader.read_u16_le()?);
-        }
-
-        // Read flags
-        reader.seek_to_position(chunk_start + flags_offset as u64)?;
-        let mut flags = Vec::with_capacity(flags_count as usize);
-        for _ in 0..flags_count {
-            flags.push(reader.read_u16_le()?);
-        }
+        let vertex_positions =
+            parse_vec3_array(&payload, header[0], header[1], "PCOL vertex positions")?;
+        let face_normals = parse_vec3_array(&payload, header[2], header[3], "PCOL face normals")?;
+        let indices = parse_u16_array(&payload, header[4], header[5], "PCOL indices")?;
+        let flags = parse_u16_array(&payload, header[6], header[7], "PCOL flags")?;
 
         Ok(Self {
-            vertex_pos_count,
-            vertex_pos_offset,
-            face_norm_count,
-            face_norm_offset,
-            index_count,
-            index_offset,
-            flags_count,
-            flags_offset,
+            vertex_pos_count: header[0],
+            vertex_pos_offset: header[1],
+            face_norm_count: header[2],
+            face_norm_offset: header[3],
+            index_count: header[4],
+            index_offset: header[5],
+            flags_count: header[6],
+            flags_offset: header[7],
             vertex_positions,
             face_normals,
             indices,
@@ -1212,330 +1022,87 @@ impl DpivChunk {
         })
     }
 
-    /// Write DPIV chunk
+    /// Write `PCOL` chunk payload with offsets matching the emitted arrays.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.vertex_pos_count)?;
-        writer.write_u32_le(self.vertex_pos_offset)?;
-        writer.write_u32_le(self.face_norm_count)?;
-        writer.write_u32_le(self.face_norm_offset)?;
-        writer.write_u32_le(self.index_count)?;
-        writer.write_u32_le(self.index_offset)?;
-        writer.write_u32_le(self.flags_count)?;
-        writer.write_u32_le(self.flags_offset)?;
+        let vertex_count = u32::try_from(self.vertex_positions.len())
+            .map_err(|_| M2Error::ValidationError("PCOL vertex count exceeds u32".to_string()))?;
+        let face_count = u32::try_from(self.face_normals.len())
+            .map_err(|_| M2Error::ValidationError("PCOL face count exceeds u32".to_string()))?;
+        let index_count = u32::try_from(self.indices.len())
+            .map_err(|_| M2Error::ValidationError("PCOL index count exceeds u32".to_string()))?;
+        let flags_count = u32::try_from(self.flags.len())
+            .map_err(|_| M2Error::ValidationError("PCOL flags count exceeds u32".to_string()))?;
 
-        // Note: For write, we would need to calculate proper offsets and write data
-        // This is a simplified implementation that assumes sequential data layout
-        for pos in &self.vertex_positions {
-            writer.write_f32_le(pos[0])?;
-            writer.write_f32_le(pos[1])?;
-            writer.write_f32_le(pos[2])?;
+        let vertex_pos_offset = 32u32;
+        let face_norm_offset = vertex_pos_offset
+            .checked_add(vertex_count.checked_mul(12).ok_or_else(|| {
+                M2Error::ValidationError("PCOL vertex data size overflow".to_string())
+            })?)
+            .ok_or_else(|| M2Error::ValidationError("PCOL offset overflow".to_string()))?;
+        let index_offset = face_norm_offset
+            .checked_add(face_count.checked_mul(12).ok_or_else(|| {
+                M2Error::ValidationError("PCOL normal data size overflow".to_string())
+            })?)
+            .ok_or_else(|| M2Error::ValidationError("PCOL offset overflow".to_string()))?;
+        let flags_offset = index_offset
+            .checked_add(index_count.checked_mul(2).ok_or_else(|| {
+                M2Error::ValidationError("PCOL index data size overflow".to_string())
+            })?)
+            .ok_or_else(|| M2Error::ValidationError("PCOL offset overflow".to_string()))?;
+
+        writer.write_u32_le(vertex_count)?;
+        writer.write_u32_le(vertex_pos_offset)?;
+        writer.write_u32_le(face_count)?;
+        writer.write_u32_le(face_norm_offset)?;
+        writer.write_u32_le(index_count)?;
+        writer.write_u32_le(index_offset)?;
+        writer.write_u32_le(flags_count)?;
+        writer.write_u32_le(flags_offset)?;
+
+        for position in &self.vertex_positions {
+            for value in position {
+                writer.write_f32_le(*value)?;
+            }
         }
-
         for normal in &self.face_normals {
-            writer.write_f32_le(normal[0])?;
-            writer.write_f32_le(normal[1])?;
-            writer.write_f32_le(normal[2])?;
+            for value in normal {
+                writer.write_f32_le(*value)?;
+            }
         }
-
-        for &index in &self.indices {
-            writer.write_u16_le(index)?;
+        for index in &self.indices {
+            writer.write_u16_le(*index)?;
         }
-
-        for &flag in &self.flags {
-            writer.write_u16_le(flag)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// PSBC - Parent Sequence Bounds Chunk
-#[derive(Debug, Clone)]
-pub struct ParentSequenceBounds {
-    /// Animation sequence bounds data
-    pub sequence_bounds: Vec<SequenceBounds>,
-}
-
-/// Sequence bounds information
-#[derive(Debug, Clone)]
-pub struct SequenceBounds {
-    /// Minimum bounds
-    pub min_bounds: [f32; 3],
-    /// Maximum bounds
-    pub max_bounds: [f32; 3],
-    /// Radius
-    pub radius: f32,
-}
-
-impl ParentSequenceBounds {
-    /// Parse PSBC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let mut sequence_bounds = Vec::new();
-
-        // Each sequence bound is 28 bytes (6 floats + 1 float)
-        while !reader.is_at_end()? {
-            let min_bounds = [
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-            ];
-            let max_bounds = [
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-            ];
-            let radius = reader.read_f32_le()?;
-
-            sequence_bounds.push(SequenceBounds {
-                min_bounds,
-                max_bounds,
-                radius,
-            });
-        }
-
-        Ok(Self { sequence_bounds })
-    }
-
-    /// Write PSBC chunk
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        for bounds in &self.sequence_bounds {
-            writer.write_f32_le(bounds.min_bounds[0])?;
-            writer.write_f32_le(bounds.min_bounds[1])?;
-            writer.write_f32_le(bounds.min_bounds[2])?;
-            writer.write_f32_le(bounds.max_bounds[0])?;
-            writer.write_f32_le(bounds.max_bounds[1])?;
-            writer.write_f32_le(bounds.max_bounds[2])?;
-            writer.write_f32_le(bounds.radius)?;
+        for flag in &self.flags {
+            writer.write_u16_le(*flag)?;
         }
         Ok(())
     }
 }
 
-/// PEDC - Parent Event Data Chunk
-#[derive(Debug, Clone)]
-pub struct ParentEventData {
-    /// Event data entries
-    pub event_entries: Vec<ParentEventEntry>,
-}
-
-/// Parent event entry
-#[derive(Debug, Clone)]
-pub struct ParentEventEntry {
-    /// Event identifier
-    pub event_id: u32,
-    /// Data blob
-    pub data: Vec<u8>,
-    /// Timestamp
-    pub timestamp: u32,
-}
-
-impl ParentEventData {
-    /// Parse PEDC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let mut event_entries = Vec::new();
-
-        while !reader.is_at_end()? {
-            let event_id = reader.read_u32_le()?;
-            let data_size = reader.read_u32_le()?;
-            let timestamp = reader.read_u32_le()?;
-
-            let mut data = vec![0u8; data_size as usize];
-            reader.read_exact(&mut data)?;
-
-            event_entries.push(ParentEventEntry {
-                event_id,
-                data,
-                timestamp,
-            });
-        }
-
-        Ok(Self { event_entries })
-    }
-
-    /// Write PEDC chunk
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        for entry in &self.event_entries {
-            writer.write_u32_le(entry.event_id)?;
-            writer.write_u32_le(entry.data.len() as u32)?;
-            writer.write_u32_le(entry.timestamp)?;
-            writer.write_all(&entry.data)?;
-        }
-        Ok(())
-    }
-}
-
-/// PCOL - Collision Mesh Data Chunk
-#[derive(Debug, Clone)]
-pub struct CollisionMeshData {
-    /// Collision vertices
-    pub vertices: Vec<[f32; 3]>,
-    /// Collision faces
-    pub faces: Vec<CollisionFace>,
-    /// Material properties
-    pub materials: Vec<CollisionMaterial>,
-}
-
-/// Collision face
-#[derive(Debug, Clone)]
-pub struct CollisionFace {
-    /// Vertex indices
-    pub indices: [u16; 3],
-    /// Material index
-    pub material_index: u16,
-}
-
-/// Collision material properties
-#[derive(Debug, Clone)]
-pub struct CollisionMaterial {
-    /// Material flags
-    pub flags: u32,
-    /// Friction coefficient
-    pub friction: f32,
-    /// Restitution coefficient
-    pub restitution: f32,
-}
-
-impl CollisionMeshData {
-    /// Parse PCOL chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let vertex_count = reader.read_u32_le()?;
-        let face_count = reader.read_u32_le()?;
-        let material_count = reader.read_u32_le()?;
-
-        let mut vertices = Vec::with_capacity(vertex_count as usize);
-        for _ in 0..vertex_count {
-            vertices.push([
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-                reader.read_f32_le()?,
-            ]);
-        }
-
-        let mut faces = Vec::with_capacity(face_count as usize);
-        for _ in 0..face_count {
-            faces.push(CollisionFace {
-                indices: [
-                    reader.read_u16_le()?,
-                    reader.read_u16_le()?,
-                    reader.read_u16_le()?,
-                ],
-                material_index: reader.read_u16_le()?,
-            });
-        }
-
-        let mut materials = Vec::with_capacity(material_count as usize);
-        for _ in 0..material_count {
-            materials.push(CollisionMaterial {
-                flags: reader.read_u32_le()?,
-                friction: reader.read_f32_le()?,
-                restitution: reader.read_f32_le()?,
-            });
-        }
-
-        Ok(Self {
-            vertices,
-            faces,
-            materials,
-        })
-    }
-
-    /// Write PCOL chunk
-    pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u32_le(self.vertices.len() as u32)?;
-        writer.write_u32_le(self.faces.len() as u32)?;
-        writer.write_u32_le(self.materials.len() as u32)?;
-
-        for vertex in &self.vertices {
-            writer.write_f32_le(vertex[0])?;
-            writer.write_f32_le(vertex[1])?;
-            writer.write_f32_le(vertex[2])?;
-        }
-
-        for face in &self.faces {
-            writer.write_u16_le(face.indices[0])?;
-            writer.write_u16_le(face.indices[1])?;
-            writer.write_u16_le(face.indices[2])?;
-            writer.write_u16_le(face.material_index)?;
-        }
-
-        for material in &self.materials {
-            writer.write_u32_le(material.flags)?;
-            writer.write_f32_le(material.friction)?;
-            writer.write_f32_le(material.restitution)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// PFDC - Physics File Data Chunk
-#[derive(Debug, Clone)]
+/// `PFDC` chunk: inline `.phys` payload padded to a multiple of 16 bytes.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PhysicsFileDataChunk {
-    /// Raw physics file data
-    pub physics_data: Vec<u8>,
-    /// Physics properties
-    pub properties: PhysicsProperties,
-}
-
-/// Physics properties
-#[derive(Debug, Clone)]
-pub struct PhysicsProperties {
-    /// Mass
-    pub mass: f32,
-    /// Center of mass
-    pub center_of_mass: [f32; 3],
-    /// Inertia tensor
-    pub inertia_tensor: [f32; 9],
-    /// Physics flags
-    pub flags: u32,
+    /// Parsed `.phys` data
+    pub physics: PhysicsData,
+    /// Trailing zero padding preserved for round-trips
+    pub padding: Vec<u8>,
 }
 
 impl PhysicsFileDataChunk {
-    /// Parse PFDC chunk
-    pub fn parse<R: Read + std::io::Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
-        let mass = reader.read_f32_le()?;
-        let center_of_mass = [
-            reader.read_f32_le()?,
-            reader.read_f32_le()?,
-            reader.read_f32_le()?,
-        ];
-
-        let mut inertia_tensor = [0.0f32; 9];
-        for item in &mut inertia_tensor {
-            *item = reader.read_f32_le()?;
-        }
-
-        let flags = reader.read_u32_le()?;
-
-        // Read remaining data as physics blob
-        let mut physics_data = Vec::new();
-        reader.read_to_end(&mut physics_data)?;
-
+    /// Parse `PFDC` chunk payload.
+    pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
+        let payload = read_chunk_payload(reader)?;
+        let (physics, padding) = PhysicsData::parse_with_trailing_padding(&payload)?;
         Ok(Self {
-            physics_data,
-            properties: PhysicsProperties {
-                mass,
-                center_of_mass,
-                inertia_tensor,
-                flags,
-            },
+            physics,
+            padding: padding.to_vec(),
         })
     }
 
-    /// Write PFDC chunk
+    /// Write `PFDC` chunk payload.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_f32_le(self.properties.mass)?;
-        writer.write_f32_le(self.properties.center_of_mass[0])?;
-        writer.write_f32_le(self.properties.center_of_mass[1])?;
-        writer.write_f32_le(self.properties.center_of_mass[2])?;
-
-        for &tensor_val in &self.properties.inertia_tensor {
-            writer.write_f32_le(tensor_val)?;
-        }
-
-        writer.write_u32_le(self.properties.flags)?;
-        writer.write_all(&self.physics_data)?;
-
+        self.physics.write(writer)?;
+        writer.write_all(&self.padding)?;
         Ok(())
     }
 }
@@ -1543,339 +1110,273 @@ impl PhysicsFileDataChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunks::infrastructure::{ChunkHeader, ChunkReader};
+    use crate::chunks::infrastructure::ChunkHeader;
     use std::io::Cursor;
 
-    #[test]
-    fn test_parent_animation_blacklist() {
-        let data = vec![
-            0x01, 0x00, // Sequence 1
-            0x05, 0x00, // Sequence 5
-            0x0A, 0x00, // Sequence 10
-        ];
-
+    fn reader(payload: &[u8], magic: [u8; 4]) -> ChunkReader<Cursor<Vec<u8>>> {
         let header = ChunkHeader {
-            magic: *b"PABC",
-            size: data.len() as u32,
+            magic,
+            size: payload.len() as u32,
         };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let blacklist = ParentAnimationBlacklist::parse(&mut chunk_reader).unwrap();
-        assert_eq!(blacklist.blacklisted_sequences, vec![1, 5, 10]);
+        ChunkReader::new(Cursor::new(payload.to_vec()), header).unwrap()
     }
 
     #[test]
-    fn test_waterfall_effect_v1() {
-        let data = vec![
-            0x00, 0x00, 0x80, 0x3F, // flow_velocity: 1.0
-            0x00, 0x00, 0x00, 0x3F, // turbulence: 0.5
-            0x00, 0x00, 0x40, 0x3F, // foam_intensity: 0.75
-        ];
-
-        let header = ChunkHeader {
-            magic: *b"WFV1",
-            size: data.len() as u32,
+    fn test_exp2_roundtrip_with_alpha_cutoff() {
+        let input = ExtendedParticleData {
+            version: 2,
+            particles: vec![ExtendedParticle {
+                z_source: 2.0,
+                color_multiplier: 1.0,
+                alpha_multiplier: 1.0,
+                alpha_cutoff: Some(M2PartTrackFixed16 {
+                    timestamps: vec![-1, 100],
+                    values: vec![0, 16384],
+                }),
+            }],
         };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let effect = WaterfallEffect::parse(&mut chunk_reader, 1).unwrap();
-        assert_eq!(effect.version, 1);
-        assert_eq!(effect.parameters.flow_velocity, 1.0);
-        assert!(effect.parameters.additional_params.is_empty());
-    }
-
-    #[test]
-    fn test_edge_fade_data() {
         let mut data = Vec::new();
-        // Distance count
-        data.extend_from_slice(&2u32.to_le_bytes());
-        // Distances
-        data.extend_from_slice(&10.0f32.to_le_bytes());
-        data.extend_from_slice(&20.0f32.to_le_bytes());
-        // Factor count
-        data.extend_from_slice(&2u32.to_le_bytes());
-        // Factors
-        data.extend_from_slice(&0.5f32.to_le_bytes());
-        data.extend_from_slice(&0.8f32.to_le_bytes());
-
-        let header = ChunkHeader {
-            magic: *b"EDGF",
-            size: data.len() as u32,
-        };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let fade_data = EdgeFadeData::parse(&mut chunk_reader).unwrap();
-        assert_eq!(fade_data.fade_distances, vec![10.0, 20.0]);
-        assert_eq!(fade_data.fade_factors, vec![0.5, 0.8]);
+        input.write(&mut data).unwrap();
+        assert_eq!(data.len(), 80);
+        let parsed = ExtendedParticleData::parse_exp2(&mut reader(&data, *b"EXP2")).unwrap();
+        assert_eq!(parsed.particles.len(), 1);
+        let track = parsed.particles[0].alpha_cutoff.as_ref().unwrap();
+        assert_eq!(track.timestamps, vec![-1, 100]);
+        assert_eq!(track.values, vec![0, 16384]);
+        let mut roundtrip = Vec::new();
+        parsed.write(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, data);
     }
 
     #[test]
-    fn test_alpha_blend_mode_conversion() {
-        assert_eq!(AlphaBlendMode::from_u8(0), Some(AlphaBlendMode::Normal));
-        assert_eq!(AlphaBlendMode::from_u8(1), Some(AlphaBlendMode::Additive));
+    fn test_exp2_empty_particle_matches_padded_layout() {
+        let input = ExtendedParticleData {
+            version: 2,
+            particles: vec![ExtendedParticle {
+                z_source: 0.0,
+                color_multiplier: 1.0,
+                alpha_multiplier: 1.0,
+                alpha_cutoff: None,
+            }],
+        };
+        let mut data = Vec::new();
+        input.write(&mut data).unwrap();
+        assert_eq!(data.len(), 48);
+        assert_eq!(&data[0..8], &[1, 0, 0, 0, 16, 0, 0, 0]);
+        assert_eq!(data[8..16], [0u8; 8]);
+        assert_eq!(data[16..28], {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0.0f32.to_le_bytes());
+            v.extend_from_slice(&1.0f32.to_le_bytes());
+            v.extend_from_slice(&1.0f32.to_le_bytes());
+            v
+        });
+        let parsed = ExtendedParticleData::parse_exp2(&mut reader(&data, *b"EXP2")).unwrap();
+        assert_eq!(parsed, input);
+    }
+
+    #[test]
+    fn test_txac_and_pgd1_roundtrip() {
+        let txac = TextureAnimationChunk {
+            entries: vec![[0, 0], [1, 2], [0, 0]],
+        };
+        let mut data = Vec::new();
+        txac.write(&mut data).unwrap();
         assert_eq!(
-            AlphaBlendMode::from_u8(2),
-            Some(AlphaBlendMode::Multiplicative)
+            TextureAnimationChunk::parse(&mut reader(&data, *b"TXAC")).unwrap(),
+            txac
         );
-        assert_eq!(AlphaBlendMode::from_u8(3), Some(AlphaBlendMode::AlphaTest));
-        assert_eq!(AlphaBlendMode::from_u8(99), None);
-    }
 
-    #[test]
-    fn test_particle_model_ids() {
-        let data = vec![
-            0x01, 0x02, 0x03, 0x04, // ID: 67305985
-            0x05, 0x06, 0x07, 0x08, // ID: 134678021
-        ];
-
-        let header = ChunkHeader {
-            magic: *b"RPID",
-            size: data.len() as u32,
+        let pgd1 = ParticleGeosetData {
+            geosets: vec![0, 1, 2, 3, 4],
         };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let rpid = RecursiveParticleIds::parse(&mut chunk_reader).unwrap();
-        assert_eq!(rpid.model_ids.len(), 2);
-        assert_eq!(rpid.model_ids[0], 0x04030201); // Little-endian
-        assert_eq!(rpid.model_ids[1], 0x08070605);
-    }
-
-    #[test]
-    fn test_particle_geoset_data() {
-        let data = vec![
-            0x01, 0x00, // Geoset 1
-            0x05, 0x00, // Geoset 5
-            0x0A, 0x00, // Geoset 10
-        ];
-
-        let header = ChunkHeader {
-            magic: *b"PGD1",
-            size: data.len() as u32,
-        };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let pgd1 = ParticleGeosetData::parse(&mut chunk_reader).unwrap();
-        assert_eq!(pgd1.geoset_assignments.len(), 3);
-        assert_eq!(pgd1.geoset_assignments[0].geoset, 1);
-        assert_eq!(pgd1.geoset_assignments[1].geoset, 5);
-        assert_eq!(pgd1.geoset_assignments[2].geoset, 10);
-    }
-
-    #[test]
-    fn test_parent_sequence_bounds() {
         let mut data = Vec::new();
-
-        // First sequence bounds (28 bytes)
-        data.extend_from_slice(&(-10.0f32).to_le_bytes()); // min_x
-        data.extend_from_slice(&(-5.0f32).to_le_bytes()); // min_y
-        data.extend_from_slice(&(-2.0f32).to_le_bytes()); // min_z
-        data.extend_from_slice(&10.0f32.to_le_bytes()); // max_x
-        data.extend_from_slice(&5.0f32.to_le_bytes()); // max_y
-        data.extend_from_slice(&2.0f32.to_le_bytes()); // max_z
-        data.extend_from_slice(&15.0f32.to_le_bytes()); // radius
-
-        let header = ChunkHeader {
-            magic: *b"PSBC",
-            size: data.len() as u32,
-        };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let psbc = ParentSequenceBounds::parse(&mut chunk_reader).unwrap();
-        assert_eq!(psbc.sequence_bounds.len(), 1);
-        assert_eq!(psbc.sequence_bounds[0].min_bounds, [-10.0, -5.0, -2.0]);
-        assert_eq!(psbc.sequence_bounds[0].max_bounds, [10.0, 5.0, 2.0]);
-        assert_eq!(psbc.sequence_bounds[0].radius, 15.0);
-    }
-
-    #[test]
-    fn test_parent_event_data() {
-        let mut data = Vec::new();
-
-        // First event
-        data.extend_from_slice(&1u32.to_le_bytes()); // event_id
-        data.extend_from_slice(&4u32.to_le_bytes()); // data_size
-        data.extend_from_slice(&1000u32.to_le_bytes()); // timestamp
-        data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // data
-
-        let header = ChunkHeader {
-            magic: *b"PEDC",
-            size: data.len() as u32,
-        };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let pedc = ParentEventData::parse(&mut chunk_reader).unwrap();
-        assert_eq!(pedc.event_entries.len(), 1);
-        assert_eq!(pedc.event_entries[0].event_id, 1);
-        assert_eq!(pedc.event_entries[0].timestamp, 1000);
-        assert_eq!(pedc.event_entries[0].data, vec![0x01, 0x02, 0x03, 0x04]);
-    }
-
-    #[test]
-    fn test_collision_mesh_data() {
-        let mut data = Vec::new();
-
-        // Header
-        data.extend_from_slice(&1u32.to_le_bytes()); // vertex_count
-        data.extend_from_slice(&1u32.to_le_bytes()); // face_count
-        data.extend_from_slice(&1u32.to_le_bytes()); // material_count
-
-        // Vertex
-        data.extend_from_slice(&1.0f32.to_le_bytes());
-        data.extend_from_slice(&2.0f32.to_le_bytes());
-        data.extend_from_slice(&3.0f32.to_le_bytes());
-
-        // Face
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&2u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes()); // material_index
-
-        // Material
-        data.extend_from_slice(&1u32.to_le_bytes()); // flags
-        data.extend_from_slice(&0.5f32.to_le_bytes()); // friction
-        data.extend_from_slice(&0.8f32.to_le_bytes()); // restitution
-
-        let header = ChunkHeader {
-            magic: *b"PCOL",
-            size: data.len() as u32,
-        };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let pcol = CollisionMeshData::parse(&mut chunk_reader).unwrap();
-        assert_eq!(pcol.vertices.len(), 1);
-        assert_eq!(pcol.faces.len(), 1);
-        assert_eq!(pcol.materials.len(), 1);
-        assert_eq!(pcol.vertices[0], [1.0, 2.0, 3.0]);
-        assert_eq!(pcol.materials[0].friction, 0.5);
-    }
-
-    #[test]
-    fn test_texture_animation_chunk() {
-        let mut data = Vec::new();
-
-        // Count of texture animations
-        data.extend_from_slice(&1u32.to_le_bytes());
-
-        // Base texture animation data: 3 animation blocks (translation, rotation, scale)
-        for _ in 0..3 {
-            data.extend_from_slice(&0u16.to_le_bytes()); // Interpolation type
-            data.extend_from_slice(&(-1i16).to_le_bytes()); // Global sequence
-            data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges count
-            data.extend_from_slice(&0u32.to_le_bytes()); // Interpolation ranges offset
-            data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps count
-            data.extend_from_slice(&0u32.to_le_bytes()); // Timestamps offset
-            data.extend_from_slice(&0u32.to_le_bytes()); // Values count
-            data.extend_from_slice(&0u32.to_le_bytes()); // Values offset
-        }
-
-        // Extended properties
-        data.extend_from_slice(&1.0f32.to_le_bytes()); // Flow direction X
-        data.extend_from_slice(&0.0f32.to_le_bytes()); // Flow direction Y
-        data.extend_from_slice(&0.0f32.to_le_bytes()); // Flow direction Z
-        data.extend_from_slice(&1.5f32.to_le_bytes()); // Speed multiplier
-        data.extend_from_slice(&0.2f32.to_le_bytes()); // Turbulence factor
-        data.extend_from_slice(&1u8.to_le_bytes()); // Animation mode (FlowingLiquid)
-        data.extend_from_slice(&0u8.to_le_bytes()); // Loop behavior (Infinite)
-        data.extend_from_slice(&0u8.to_le_bytes()); // Blend mode (Normal)
-        data.extend_from_slice(&0u8.to_le_bytes()); // Padding
-
-        let header = ChunkHeader {
-            magic: *b"TXAC",
-            size: data.len() as u32,
-        };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let txac = TextureAnimationChunk::parse(&mut chunk_reader).unwrap();
-        assert_eq!(txac.texture_animations.len(), 1);
+        pgd1.write(&mut data).unwrap();
+        // canonical header + 8-byte pad + 10 bytes records, padded to 32
+        assert_eq!(data.len(), 32);
+        assert_eq!(&data[0..8], &[5, 0, 0, 0, 16, 0, 0, 0]);
         assert_eq!(
-            txac.texture_animations[0]
-                .extended_properties
-                .animation_mode,
-            ExtendedAnimationMode::FlowingLiquid
-        );
-        assert_eq!(
-            txac.texture_animations[0]
-                .extended_properties
-                .speed_multiplier,
-            1.5
+            ParticleGeosetData::parse(&mut reader(&data, *b"PGD1")).unwrap(),
+            pgd1
         );
     }
 
     #[test]
-    fn test_dboc_chunk() {
-        let data = vec![
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10,
-        ]; // 16 bytes
-
-        let header = ChunkHeader {
-            magic: *b"DBOC",
-            size: data.len() as u32,
+    fn test_parent_chunks_use_m2array_header() {
+        let pabc = ParentAnimationBlacklist {
+            blacklisted_sequences: vec![1, 5, 10],
         };
-        let cursor = Cursor::new(data.clone());
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
-
-        let dboc = DbocChunk::parse(&mut chunk_reader).unwrap();
-        assert_eq!(dboc.data, data);
-    }
-
-    #[test]
-    fn test_extended_animation_mode_conversion() {
-        assert_eq!(
-            ExtendedAnimationMode::from_u8(0).unwrap(),
-            ExtendedAnimationMode::StandardScroll
-        );
-        assert_eq!(
-            ExtendedAnimationMode::from_u8(1).unwrap(),
-            ExtendedAnimationMode::FlowingLiquid
-        );
-        assert_eq!(
-            ExtendedAnimationMode::from_u8(4).unwrap(),
-            ExtendedAnimationMode::Wave
-        );
-        assert!(ExtendedAnimationMode::from_u8(99).is_err());
-    }
-
-    #[test]
-    fn test_physics_file_data_chunk() {
         let mut data = Vec::new();
+        pabc.write(&mut data).unwrap();
+        assert_eq!(&data[0..8], &[3, 0, 0, 0, 16, 0, 0, 0]);
+        assert_eq!(
+            ParentAnimationBlacklist::parse(&mut reader(&data, *b"PABC")).unwrap(),
+            pabc
+        );
 
-        // Physics properties
-        data.extend_from_slice(&10.0f32.to_le_bytes()); // mass
-        data.extend_from_slice(&1.0f32.to_le_bytes()); // center_of_mass[0]
-        data.extend_from_slice(&2.0f32.to_le_bytes()); // center_of_mass[1]
-        data.extend_from_slice(&3.0f32.to_le_bytes()); // center_of_mass[2]
-
-        // Inertia tensor (9 floats)
-        for i in 0..9 {
-            data.extend_from_slice(&((i + 1) as f32).to_le_bytes());
-        }
-
-        data.extend_from_slice(&0x12345678u32.to_le_bytes()); // flags
-
-        // Additional physics data
-        data.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
-
-        let header = ChunkHeader {
-            magic: *b"PFDC",
-            size: data.len() as u32,
+        let psbc = ParentSequenceBounds {
+            sequence_bounds: vec![SequenceBounds {
+                min_bounds: [-1.0, -2.0, -3.0],
+                max_bounds: [1.0, 2.0, 3.0],
+                radius: 5.0,
+            }],
         };
-        let cursor = Cursor::new(data);
-        let mut chunk_reader = ChunkReader::new(cursor, header).unwrap();
+        let mut data = Vec::new();
+        psbc.write(&mut data).unwrap();
+        assert_eq!(
+            ParentSequenceBounds::parse(&mut reader(&data, *b"PSBC")).unwrap(),
+            psbc
+        );
 
-        let pfdc = PhysicsFileDataChunk::parse(&mut chunk_reader).unwrap();
-        assert_eq!(pfdc.properties.mass, 10.0);
-        assert_eq!(pfdc.properties.center_of_mass, [1.0, 2.0, 3.0]);
-        assert_eq!(pfdc.properties.flags, 0x12345678);
-        assert_eq!(pfdc.physics_data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        let padc = ParentAnimationData {
+            texture_weights: vec![TextureWeight {
+                interpolation_type: 1,
+                global_sequence: 0xFFFF,
+                timestamps_count: 2,
+                timestamps_offset: 64,
+                values_count: 2,
+                values_offset: 72,
+            }],
+            trailing_data: vec![0; 32],
+        };
+        let mut data = Vec::new();
+        padc.write(&mut data).unwrap();
+        assert_eq!(
+            ParentAnimationData::parse(&mut reader(&data, *b"PADC")).unwrap(),
+            padc
+        );
+
+        let pedc = ParentEventData {
+            event_tracks: vec![ParentEventTrack {
+                interpolation_type: 1,
+                global_sequence: 0xFFFF,
+                sequence_times_count: 3,
+                sequence_times_offset: 48,
+            }],
+            trailing_data: vec![0; 24],
+        };
+        let mut data = Vec::new();
+        pedc.write(&mut data).unwrap();
+        assert_eq!(
+            ParentEventData::parse(&mut reader(&data, *b"PEDC")).unwrap(),
+            pedc
+        );
+    }
+
+    #[test]
+    fn test_edgf_nerf_detl_roundtrip() {
+        let edgf = EdgeFadeData {
+            entries: vec![EdgeFadeEntry {
+                values: [1.0, 2.0, 3.0],
+                tail: [7u8; 12],
+            }],
+        };
+        let mut data = Vec::new();
+        edgf.write(&mut data).unwrap();
+        assert_eq!(data.len(), 24);
+        assert_eq!(
+            EdgeFadeData::parse(&mut reader(&data, *b"EDGF")).unwrap(),
+            edgf
+        );
+
+        let nerf = ModelAlphaData { coefs: [2.5, 0.5] };
+        let mut data = Vec::new();
+        nerf.write(&mut data).unwrap();
+        assert_eq!(data.len(), 8);
+        assert_eq!(
+            ModelAlphaData::parse(&mut reader(&data, *b"NERF")).unwrap(),
+            nerf
+        );
+
+        let detl = LightingDetails {
+            records: vec![DetlRecord {
+                flags: 0x1234,
+                scale_half: 0x3C00,
+                diffuse_color_multiplier_half: 0x3800,
+                unknown0: 0,
+                unknown1: 0xDEADBEEF,
+            }],
+        };
+        let mut data = Vec::new();
+        detl.write(&mut data).unwrap();
+        assert_eq!(data.len(), 12);
+        assert_eq!(
+            LightingDetails::parse(&mut reader(&data, *b"DETL")).unwrap(),
+            detl
+        );
+    }
+
+    #[test]
+    fn test_waterfall_unknown_payload_preserved() {
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let effect = WaterfallEffect::parse(&mut reader(&payload, *b"WFV2"), 2).unwrap();
+        assert_eq!(effect.version, 2);
+        assert_eq!(effect.raw_data, payload);
+        let mut out = Vec::new();
+        effect.write(&mut out).unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn test_waterfall_v3_payload_preserved() {
+        let payload: Vec<u8> = (0..80).map(|i| i as u8).collect();
+        let effect = WaterfallEffect::parse(&mut reader(&payload, *b"WFV3"), 3).unwrap();
+        assert_eq!(effect.raw_data, payload);
+    }
+
+    #[test]
+    fn test_particle_ids_and_raw_chunks() {
+        let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let rpid = RecursiveParticleIds::parse(&mut reader(&data, *b"RPID")).unwrap();
+        assert_eq!(rpid.model_ids, vec![0x04030201, 0x08070605]);
+        let dpid = DpivChunk::parse(&mut reader(&data, *b"DPIV")).unwrap();
+        assert_eq!(dpid.data, data);
+    }
+
+    #[test]
+    fn test_pcol_offsets_match_emitted_arrays() {
+        let mesh = CollisionMeshData {
+            vertex_pos_count: 1,
+            vertex_pos_offset: 0,
+            face_norm_count: 1,
+            face_norm_offset: 0,
+            index_count: 3,
+            index_offset: 0,
+            flags_count: 1,
+            flags_offset: 0,
+            vertex_positions: vec![[1.0, 2.0, 3.0]],
+            face_normals: vec![[0.0, 0.0, 1.0]],
+            indices: vec![0, 0, 0],
+            flags: vec![0xF],
+        };
+        let mut data = Vec::new();
+        mesh.write(&mut data).unwrap();
+        let parsed = CollisionMeshData::parse(&mut reader(&data, *b"PCOL")).unwrap();
+        assert_eq!(parsed.vertex_positions, mesh.vertex_positions);
+        assert_eq!(parsed.face_normals, mesh.face_normals);
+        assert_eq!(parsed.indices, mesh.indices);
+        assert_eq!(parsed.flags, mesh.flags);
+        assert_eq!(parsed.vertex_pos_offset, 32);
+        assert_eq!(parsed.face_norm_offset, 44);
+        assert_eq!(parsed.index_offset, 56);
+        assert_eq!(parsed.flags_offset, 62);
+        assert_eq!(data.len(), 64);
+    }
+
+    #[test]
+    fn test_pfdc_roundtrips_phys_with_padding() {
+        let physics = PhysicsData {
+            version: 0,
+            chunks: Vec::new(),
+        };
+        let mut raw = Vec::new();
+        physics.write(&mut raw).unwrap();
+        raw.extend_from_slice(&[0u8; 6]); // pad 10-byte PHYS stream to 16
+        let pfdc = PhysicsFileDataChunk::parse(&mut reader(&raw, *b"PFDC")).unwrap();
+        assert_eq!(pfdc.physics, physics);
+        assert_eq!(pfdc.padding.len(), 6);
+        let mut out = Vec::new();
+        pfdc.write(&mut out).unwrap();
+        assert_eq!(out, raw);
     }
 }

@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   translation, rotation, and scaling tracks through the owning M2 model's sequence descriptors.
   `AnimMetadata::Legacy` gains `raw_data`; the invented legacy writer layout and structure
   heuristics are removed (BREAKING)
+- Advanced M2 chunk parsers now follow the documented wowdev.wiki layouts: `EXPT`/`EXP2`,
+  `TXAC`, `PGD1`, `PABC`, `PADC`, `PSBC`, `PEDC`, `EDGF`, `NERF`, `DETL`, `PCOL`, `PFDC`,
+  and raw preservation for undocumented payloads (`WFV1`-`WFV3`, `DBOC`, `AFRA`, `DPIV`).
+  M2Array offsets inside chunks are honored, `PFDC` reuses the `.phys` parser, and the `PCOL`
+  writer emits offsets matching its output arrays. Placeholder nested-emitter and waterfall
+  parameter structures were removed (BREAKING)
 
 ## [0.8.0] - 2026-11-30
 
