@@ -223,6 +223,7 @@ struct MipLevel {
 #[derive(Clone)]
 struct Texture {
     mips: Vec<MipLevel>,
+    cube_map: bool,
 }
 
 impl Texture {
@@ -300,7 +301,10 @@ impl TextureLoader {
                 let next = downsample_level(last);
                 mips.push(next);
             }
-            self.textures.push(Texture { mips });
+            self.textures.push(Texture {
+                mips,
+                cube_map: blp.is_cube_map(),
+            });
             result = Some(self.textures.len() - 1);
             break;
         }
@@ -380,6 +384,7 @@ struct LayerMaterial {
     uv_scale: f32,
     uv_offset: [f32; 2],
     overbright: bool,
+    reflection: bool,
     height_scale: f32,
     height_offset: f32,
 }
@@ -812,13 +817,19 @@ fn build_chunk_mesh(
                 angle.sin() * speed * options.time,
             ];
         }
+        let reflection = layer.flags.use_cube_map_reflection();
         materials.push(LayerMaterial {
             texture_id: info.and_then(|info| info.loaded_id),
-            height_texture_id: info.and_then(|info| info.height_id),
+            height_texture_id: if reflection {
+                None
+            } else {
+                info.and_then(|info| info.height_id)
+            },
             fallback: info.map_or([120.0, 120.0, 110.0], |info| info.fallback.map(f32::from)),
             uv_scale: options.uv_repeat / texture_scale.max(1e-3),
             uv_offset,
             overbright: layer.flags.overbright(),
+            reflection,
             height_scale: info.map_or(0.0, |info| info.height_scale),
             height_offset: info.map_or(1.0, |info| info.height_offset),
         });
@@ -836,6 +847,7 @@ fn build_chunk_mesh(
             uv_scale: options.uv_repeat,
             uv_offset: [0.0, 0.0],
             overbright: false,
+            reflection: false,
             height_scale: 0.0,
             height_offset: 1.0,
         });
@@ -2647,6 +2659,77 @@ fn sample_texture(tex: &Texture, u: f32, v: f32, lod: f32) -> [f32; 4] {
     sample_chain(&tex.mips, u, v, lod)
 }
 
+fn sample_cube_map(tex: &Texture, reflection: [f32; 3]) -> [f32; 4] {
+    let Some(mip) = tex.mips.first() else {
+        return [0.0, 0.0, 0.0, 255.0];
+    };
+    if mip.width == 0 || mip.height == 0 || mip.width != mip.height.saturating_mul(6) {
+        return [0.0, 0.0, 0.0, 255.0];
+    }
+    // Terrain normals and view vectors use Z-up world coordinates. Cube-map
+    // faces use the API convention with +Y up, matching the stored BLP strip.
+    let d = [reflection[0], reflection[2], -reflection[1]];
+    let abs = [d[0].abs(), d[1].abs(), d[2].abs()];
+    let (face, sc, tc, ma) = if abs[0] >= abs[1] && abs[0] >= abs[2] {
+        if d[0] >= 0.0 {
+            (0usize, -d[2], -d[1], abs[0])
+        } else {
+            (1usize, d[2], -d[1], abs[0])
+        }
+    } else if abs[1] >= abs[2] {
+        if d[1] >= 0.0 {
+            (2usize, d[0], d[2], abs[1])
+        } else {
+            (3usize, d[0], -d[2], abs[1])
+        }
+    } else if d[2] >= 0.0 {
+        (4usize, d[0], -d[1], abs[2])
+    } else {
+        (5usize, -d[0], -d[1], abs[2])
+    };
+    if ma <= f32::EPSILON {
+        return [0.0, 0.0, 0.0, 255.0];
+    }
+    let u = ((sc / ma + 1.0) * 0.5).clamp(0.0, 1.0);
+    let v = ((tc / ma + 1.0) * 0.5).clamp(0.0, 1.0);
+    // GPU cube faces are +X, -X, +Y, -Y, +Z, -Z. The WoW BLP strip maps
+    // those faces to strips 0, 2, 4, 5, 3, 1.
+    let strip = match face {
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        3 => 5,
+        4 => 3,
+        _ => 1,
+    };
+    let face_size = mip.height;
+    let face_start = strip * face_size;
+    let x = u * face_size as f32 - 0.5;
+    let y = v * face_size as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let sample = |ix: i32, iy: i32| -> [u8; 4] {
+        let wx = (face_start as i32 + ix)
+            .clamp(face_start as i32, (face_start + face_size - 1) as i32)
+            as usize;
+        let wy = iy.clamp(0, mip.height as i32 - 1) as usize;
+        mip.pixels[wy * mip.width + wx]
+    };
+    let c00 = sample(x0, y0);
+    let c10 = sample(x0 + 1, y0);
+    let c01 = sample(x0, y0 + 1);
+    let c11 = sample(x0 + 1, y0 + 1);
+    let mut out = [0.0_f32; 4];
+    for channel in 0..4 {
+        let top = f32::from(c00[channel]) * (1.0 - fx) + f32::from(c10[channel]) * fx;
+        let bottom = f32::from(c01[channel]) * (1.0 - fx) + f32::from(c11[channel]) * fx;
+        out[channel] = top * (1.0 - fy) + bottom * fy;
+    }
+    out
+}
+
 fn sample_alpha(mips: &[MipLevel], u: f32, v: f32, _lod: f32) -> [f32; 3] {
     // Match the viewer: clamp-to-edge alpha sampling with the 31/32 UV inset
     // prevents bleeding the opposite edge across chunk borders.
@@ -2741,6 +2824,7 @@ fn sample_layers(
     v: f32,
     lods: [f32; 4],
     alpha_lod: f32,
+    reflection: [f32; 3],
 ) -> [f32; 3] {
     let layer_count = mesh.layers.len().min(4);
     if layer_count == 0 {
@@ -2754,6 +2838,10 @@ fn sample_layers(
             .texture_id
             .and_then(|texture_id| textures.get(texture_id))
         {
+            Some(texture) if layer.reflection && texture.cube_map => {
+                let sample = sample_cube_map(texture, reflection);
+                [sample[0], sample[1], sample[2]]
+            }
             Some(texture) => {
                 let sample = sample_texture(texture, u, v, lods[layer_index]);
                 [sample[0], sample[1], sample[2]]
@@ -3330,7 +3418,7 @@ fn render_view(
                 }
                 let u = weights[0] * uv[0][0] + weights[1] * uv[1][0] + weights[2] * uv[2][0];
                 let v = weights[0] * uv[0][1] + weights[1] * uv[1][1] + weights[2] * uv[2][1];
-                let shade = if mesh.has_normals {
+                let normal = if mesh.has_normals {
                     let normal = [
                         weights[0] * normals[0][0]
                             + weights[1] * normals[1][0]
@@ -3343,15 +3431,29 @@ fn render_view(
                             + weights[2] * normals[2][2],
                     ];
                     let length = dot(normal, normal).sqrt().max(1e-6);
-                    let normal = [normal[0] / length, normal[1] / length, normal[2] / length];
+                    [normal[0] / length, normal[1] / length, normal[2] / length]
+                } else {
+                    face_normal
+                };
+                let shade = if mesh.has_normals {
                     0.55 + 0.45 * dot(normal, light).max(0.0)
                 } else {
                     face_shade
                 };
+                let view_dot = dot(normal, camera_forward);
+                let mut reflection = [
+                    2.0 * view_dot * normal[0] - camera_forward[0],
+                    2.0 * view_dot * normal[1] - camera_forward[1],
+                    2.0 * view_dot * normal[2] - camera_forward[2],
+                ];
+                let reflection_length = dot(reflection, reflection).sqrt().max(1e-6);
+                for value in &mut reflection {
+                    *value /= reflection_length;
+                }
                 let mut color = if mesh_only {
                     [190.0, 190.0, 190.0]
                 } else {
-                    sample_layers(mesh, textures, u, v, lods, alpha_lod)
+                    sample_layers(mesh, textures, u, v, lods, alpha_lod, reflection)
                 };
                 for value in &mut color {
                     *value *= shade;
