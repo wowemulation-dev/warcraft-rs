@@ -141,37 +141,6 @@ pub struct LodData {
     pub unknown_4: u32,
 }
 
-/// Basic physics data structure for .phys files
-#[derive(Debug, Clone)]
-pub struct PhysicsData {
-    /// Collision mesh data (if present)
-    pub collision_mesh: Option<CollisionMesh>,
-    /// Physics material properties
-    pub material_properties: Vec<PhysicsMaterial>,
-}
-
-/// Collision mesh for physics calculations
-#[derive(Debug, Clone)]
-pub struct CollisionMesh {
-    /// Collision vertices
-    pub vertices: Vec<[f32; 3]>,
-    /// Collision triangles (vertex indices)
-    pub triangles: Vec<[u16; 3]>,
-}
-
-/// Physics material properties
-#[derive(Debug, Clone)]
-pub struct PhysicsMaterial {
-    /// Material identifier
-    pub material_id: u32,
-    /// Friction coefficient
-    pub friction: f32,
-    /// Restitution (bounciness)
-    pub restitution: f32,
-    /// Density
-    pub density: f32,
-}
-
 /// Basic skeleton data structure for .skel files
 #[derive(Debug, Clone)]
 pub struct SkeletonData {
@@ -360,69 +329,6 @@ impl LodData {
     /// Highest LOD index (`lod_count - 1`), or `None` if `lod_count` is 0
     pub fn max_lod(&self) -> Option<u16> {
         self.lod_count.checked_sub(1)
-    }
-}
-
-impl PhysicsData {
-    /// Parse physics data from raw .phys file contents
-    /// .phys files are chunked format with PHYS header chunk followed by data chunks
-    pub fn parse(data: &[u8]) -> Result<Self> {
-        use std::io::Cursor;
-
-        if data.len() < 8 {
-            return Err(crate::error::M2Error::ParseError(
-                "PHYS file too small for header".to_string(),
-            ));
-        }
-
-        let mut cursor = Cursor::new(data);
-
-        // Read main PHYS chunk header
-        let mut magic = [0u8; 4];
-        cursor.read_exact(&mut magic).map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read PHYS magic: {}", e))
-        })?;
-
-        if &magic != b"PHYS" {
-            return Err(crate::error::M2Error::ParseError(format!(
-                "Invalid PHYS magic: {:?}, expected PHYS",
-                magic
-            )));
-        }
-
-        let _chunk_size = cursor.read_u32_le().map_err(|e| {
-            crate::error::M2Error::ParseError(format!("Failed to read PHYS chunk size: {}", e))
-        })?;
-
-        // Basic physics data - for now, parse minimal structure
-        // TODO: Implement full chunked parsing for BODY, SHAP, JOIN chunks
-
-        // Try to read basic collision data if present
-        let mut collision_mesh = None;
-        let mut material_properties = Vec::new();
-
-        // If there's data after the header, try to parse basic collision info
-        if cursor.position() < data.len() as u64 {
-            // For now, create a basic collision mesh placeholder
-            // Real implementation would parse BODY, SHAP chunks
-            collision_mesh = Some(CollisionMesh {
-                vertices: Vec::new(),
-                triangles: Vec::new(),
-            });
-
-            // Add default physics material
-            material_properties.push(PhysicsMaterial {
-                material_id: 0,
-                friction: 0.5,
-                restitution: 0.0,
-                density: 1.0,
-            });
-        }
-
-        Ok(PhysicsData {
-            collision_mesh,
-            material_properties,
-        })
     }
 }
 
@@ -809,48 +715,6 @@ mod tests {
         let sfid = SkinFileIds::read(&mut chunk_reader).unwrap();
         assert!(sfid.is_empty());
         assert_eq!(sfid.len(), 0);
-    }
-
-    #[test]
-    fn test_physics_data_parsing_valid() {
-        // Create valid PHYS chunk data
-        let data = vec![
-            b'P', b'H', b'Y', b'S', // PHYS magic
-            0x04, 0x00, 0x00, 0x00, // Chunk size: 4 bytes
-            0x01, 0x00, 0x00, 0x00, // Some physics data
-        ];
-
-        let result = PhysicsData::parse(&data).unwrap();
-        assert!(result.collision_mesh.is_some());
-        assert_eq!(result.material_properties.len(), 1);
-        assert_eq!(result.material_properties[0].material_id, 0);
-        assert_eq!(result.material_properties[0].friction, 0.5);
-    }
-
-    #[test]
-    fn test_physics_data_parsing_invalid_magic() {
-        let data = vec![
-            b'B', b'A', b'D', b'!', // Invalid magic
-            0x04, 0x00, 0x00, 0x00, // Chunk size
-        ];
-
-        let result = PhysicsData::parse(&data);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid PHYS magic")
-        );
-    }
-
-    #[test]
-    fn test_physics_data_parsing_too_small() {
-        let data = vec![b'P', b'H', b'Y']; // Too small for header
-
-        let result = PhysicsData::parse(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("too small"));
     }
 
     #[test]

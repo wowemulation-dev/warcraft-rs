@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chunks still load their geometry, skin, and textures (#57, closes #56)
 - Parse the complete legacy MD20 model inside the MD21 chunk using chunk-relative offsets instead
   of returning a stub model
+- `.phys` parsing now decodes the `PHYS` version and `BOXS`, `SPHS`, `CAPS`, `SHAP`, `BODY`,
+  `WELJ`, and `JOIN` chunks with byte-identical round-trip serialization and verbatim preservation
+  of unknown chunks. `PhysicsData` exposes the parsed chunks instead of placeholder
+  collision/material fields (BREAKING)
 
 ## [0.8.0] - 2026-11-30
 

@@ -11,6 +11,7 @@ pub mod m2_track;
 pub mod m2_track_resolver;
 pub mod material;
 pub mod particle_emitter;
+pub mod phys;
 pub mod physics;
 pub mod rendering_enhancements;
 pub mod ribbon_emitter;
@@ -28,9 +29,12 @@ pub use camera::{M2Camera, M2CameraFlags};
 pub use color_animation::{M2Color, M2ColorAnimation};
 pub use event::{M2Event, M2EventType};
 pub use file_references::{
-    AnimationFileIds, AnimationTrack, BoneData, BoneFileIds, BoneNode, CollisionMesh, LodData,
-    PhysicsData, PhysicsFileId, PhysicsMaterial, SkeletonData, SkeletonFileId, SkinFileIds,
-    TextureFileIds,
+    AnimationFileIds, AnimationTrack, BoneData, BoneFileIds, BoneNode, LodData, PhysicsFileId,
+    SkeletonData, SkeletonFileId, SkinFileIds, TextureFileIds,
+};
+pub use phys::{
+    PhysicsBody, PhysicsBox, PhysicsCapsule, PhysicsChunk, PhysicsData, PhysicsFrame, PhysicsJoint,
+    PhysicsShape, PhysicsSphere, PhysicsWeldJoint,
 };
 pub use infrastructure::{ChunkHeader, ChunkReader};
 pub use light::{M2Light, M2LightFlags, M2LightType};
