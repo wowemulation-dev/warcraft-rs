@@ -316,6 +316,11 @@ fn assert_tex_eq(a: &wow_adt::api::Tex0Adt, b: &wow_adt::api::Tex0Adt) {
     );
     debug_eq("texture_params", &a.texture_params, &b.texture_params);
     assert_eq!(
+        a.texture_flags.as_ref().map(|flags| &flags.flags),
+        b.texture_flags.as_ref().map(|flags| &flags.flags),
+        "tex texture_flags"
+    );
+    assert_eq!(
         a.mcnk_textures.len(),
         b.mcnk_textures.len(),
         "tex MCNK count"

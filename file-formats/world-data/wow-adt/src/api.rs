@@ -631,6 +631,9 @@ pub struct Tex0Adt {
     /// MTXP - Texture parameters (MoP+)
     pub texture_params: Option<MtxpChunk>,
 
+    /// MTXF - Texture flags (Cataclysm split texture files)
+    pub texture_flags: Option<MtxfChunk>,
+
     /// Per-chunk texture data (256 chunks in 16x16 grid)
     pub mcnk_textures: Vec<McnkChunkTexture>,
 
@@ -679,6 +682,16 @@ impl Tex0Adt {
                     }
                 }
             }
+        }
+        if let Some(flags) = &self.texture_flags
+            && !self.textures.is_empty()
+            && flags.flags.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MTXF flag count {} does not match texture count {}",
+                flags.flags.len(),
+                self.textures.len()
+            ));
         }
         errors
     }
@@ -1259,6 +1272,7 @@ mod tests {
             textures: vec![],
             texture_amplifier: None,
             texture_params: None,
+            texture_flags: None,
             mcnk_textures: vec![],
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),

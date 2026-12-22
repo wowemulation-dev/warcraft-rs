@@ -37,7 +37,7 @@ use crate::chunk_id::ChunkId;
 use crate::chunks::mcnk::{McmtChunk, McrdChunk, McrwChunk};
 use crate::chunks::{
     MampChunk, McalChunk, MclyChunk, McshChunk, MddfChunk, MmdxChunk, MmidChunk, ModfChunk,
-    MtexChunk, MtxpChunk, MwidChunk, MwmoChunk,
+    MtexChunk, MtxfChunk, MtxpChunk, MwidChunk, MwmoChunk,
 };
 use crate::error::Result;
 use crate::version::AdtVersion;
@@ -45,7 +45,12 @@ use crate::version::AdtVersion;
 fn is_known_tex_chunk(id: ChunkId) -> bool {
     matches!(
         id,
-        ChunkId::MVER | ChunkId::MAMP | ChunkId::MTEX | ChunkId::MTXP | ChunkId::MCNK
+        ChunkId::MVER
+            | ChunkId::MAMP
+            | ChunkId::MTEX
+            | ChunkId::MTXP
+            | ChunkId::MTXF
+            | ChunkId::MCNK
     )
 }
 
@@ -162,6 +167,21 @@ pub fn parse_tex_adt<R: Read + Seek>(
         None
     };
 
+    // Parse MTXF chunk (texture flags, Cataclysm+ split texture files)
+    let texture_flags = if let Some(chunks) = discovery.get_chunks(ChunkId::MTXF) {
+        if let Some(chunk_info) = chunks.first() {
+            reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+            let mut chunk_data = vec![0u8; chunk_info.size as usize];
+            reader.read_exact(&mut chunk_data)?;
+            let mut cursor = Cursor::new(chunk_data);
+            Some(MtxfChunk::read_le(&mut cursor)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Parse MCNK chunks (texture layers and alpha maps)
     let mcnk_textures = parse_mcnk_texture_chunks(reader, discovery)?;
 
@@ -172,6 +192,7 @@ pub fn parse_tex_adt<R: Read + Seek>(
         textures,
         texture_amplifier,
         texture_params,
+        texture_flags,
         mcnk_textures,
         extra_chunks,
         chunk_order,
@@ -641,6 +662,43 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes());
 
         data
+    }
+
+    #[test]
+    fn test_parse_tex_adt_with_mtxf() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+
+        data.extend_from_slice(&ChunkId::MTEX.0);
+        let texture = b"Tileset\\Terrain.blp\0";
+        data.extend_from_slice(&(texture.len() as u32).to_le_bytes());
+        data.extend_from_slice(texture);
+
+        data.extend_from_slice(&ChunkId::MTXF.0);
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&0x30u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut cursor).unwrap();
+        cursor.set_position(0);
+        let (tex, warnings) =
+            parse_tex_adt(&mut cursor, &discovery, AdtVersion::Cataclysm).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(tex.texture_flags.as_ref().unwrap().flags, vec![0x30, 0]);
+        assert!(
+            !tex.extra_chunks.iter().any(|(id, _)| *id == ChunkId::MTXF),
+            "MTXF must be typed, not raw"
+        );
+        let bytes = tex.to_bytes().unwrap();
+        let crate::api::ParsedAdt::Tex0(reparsed) =
+            crate::api::parse_adt(&mut Cursor::new(bytes)).unwrap()
+        else {
+            panic!("expected tex0");
+        };
+        assert_eq!(reparsed.texture_flags.unwrap().flags, vec![0x30u32, 0]);
     }
 
     #[test]

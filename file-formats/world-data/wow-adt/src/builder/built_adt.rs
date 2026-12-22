@@ -589,6 +589,7 @@ impl BuiltAdt {
             textures: self.textures.clone(),
             texture_amplifier: self.texture_amplifier,
             texture_params: self.texture_params.clone(),
+            texture_flags: self.texture_flags.clone(),
             mcnk_textures,
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),
