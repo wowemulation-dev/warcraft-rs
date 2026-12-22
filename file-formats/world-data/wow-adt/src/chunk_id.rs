@@ -139,6 +139,12 @@ impl ChunkId {
     /// Blend batches - triangle batches for blend mesh (MoP+)
     pub const MCBB: Self = Self(*b"BBCM");
 
+    /// Cataclysm per-MCNK blend mesh indices
+    pub const MCBI: Self = Self(*b"IBCM");
+
+    /// Cataclysm per-MCNK blend mesh vertices
+    pub const MCBV: Self = Self(*b"VBCM");
+
     /// Sound emitters - ambient sound placement
     pub const MCSE: Self = Self(*b"ESCM");
 

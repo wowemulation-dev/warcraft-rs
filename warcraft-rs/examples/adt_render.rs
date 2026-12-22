@@ -1329,6 +1329,21 @@ struct BlendMeshTriangle {
     fallback: [u8; 3],
 }
 
+/// Resolved Cataclysm per-MCNK blend mesh triangle.
+///
+/// Cataclysm `MCBV` vertices carry position, normal, a [0, 1] scalar, and two
+/// color records but no explicit texture or UVs. The mesh is shaded with the
+/// owning chunk's terrain layers at projected chunk UVs.
+struct CataclysmBlendTriangle {
+    positions: [[f32; 3]; 3],
+    normals: [[f32; 3]; 3],
+    uvs: [[f32; 2]; 3],
+    colors: [[f32; 3]; 3],
+    lighting: [[f32; 3]; 3],
+    weights: [f32; 3],
+    chunk_index: usize,
+}
+
 #[derive(Clone, Copy)]
 struct ParticleTemplate {
     position: [f32; 3],
@@ -2026,6 +2041,82 @@ fn add_blend_mesh_instances(
             });
         }
     }
+}
+
+fn build_cataclysm_blend_triangles(
+    root: &RootAdt,
+    chunk_map: &[Option<usize>],
+) -> Vec<CataclysmBlendTriangle> {
+    let placements: HashMap<u32, PlacementTransform> = root
+        .wmo_placements
+        .iter()
+        .map(|placement| (placement.unique_id, placement.placement_transform()))
+        .collect();
+    let mut out = Vec::new();
+    for instance in root.cataclysm_blend_mesh_instances() {
+        let Some(transform) = placements.get(&instance.map_object_id).copied() else {
+            continue;
+        };
+        let Some(Some(chunk_index)) = chunk_map.get(instance.chunk_index).copied() else {
+            continue;
+        };
+        let Some(owner) = root.mcnk_chunks.get(instance.chunk_index) else {
+            continue;
+        };
+        let header = owner.header.position;
+        let vertices: Vec<_> = instance
+            .vertices
+            .iter()
+            .map(|vertex| {
+                let world = transform.transform_point(vertex.position);
+                let normal = transform.transform_normal(vertex.normal);
+                let uv = [
+                    (header[1] - world[1]) / TERRAIN_TILE_SIZE,
+                    (header[0] - world[0]) / TERRAIN_TILE_SIZE,
+                ];
+                let color = [
+                    f32::from(vertex.color[2]) / 127.0,
+                    f32::from(vertex.color[1]) / 127.0,
+                    f32::from(vertex.color[0]) / 127.0,
+                ];
+                let lighting = [
+                    f32::from(vertex.lighting[2]),
+                    f32::from(vertex.lighting[1]),
+                    f32::from(vertex.lighting[0]),
+                ];
+                (
+                    world,
+                    normal,
+                    uv,
+                    color,
+                    lighting,
+                    vertex.weight.clamp(0.0, 1.0),
+                )
+            })
+            .collect();
+        for triangle in &instance.triangles {
+            let [a, b, c] = triangle.map(usize::from);
+            let Some(&(pa, na, uva, ca, la, wa)) = vertices.get(a) else {
+                continue;
+            };
+            let Some(&(pb, nb, uvb, cb, lb, wb)) = vertices.get(b) else {
+                continue;
+            };
+            let Some(&(pc, nc, uvc, cc, lc, wc)) = vertices.get(c) else {
+                continue;
+            };
+            out.push(CataclysmBlendTriangle {
+                positions: [pa, pb, pc],
+                normals: [na, nb, nc],
+                uvs: [uva, uvb, uvc],
+                colors: [ca, cb, cc],
+                lighting: [la, lb, lc],
+                weights: [wa, wb, wc],
+                chunk_index,
+            });
+        }
+    }
+    out
 }
 
 fn add_template_geometry(
@@ -3305,6 +3396,7 @@ struct RenderScene<'a> {
     chunks: &'a [ChunkMesh],
     models: &'a [ModelTriangle],
     blend_meshes: &'a [BlendMeshTriangle],
+    cataclysm_blend_meshes: &'a [CataclysmBlendTriangle],
     particles: &'a [ParticleSprite],
     ribbons: &'a [RibbonSegment],
     water: &'a [WaterSurface],
@@ -3323,6 +3415,7 @@ fn render_view(
         chunks,
         models,
         blend_meshes,
+        cataclysm_blend_meshes,
         particles,
         ribbons,
         water,
@@ -3503,6 +3596,137 @@ fn render_view(
                 z_buffer[index] = depth;
             });
         }
+    }
+
+    // Cataclysm per-MCNK blend meshes: terrain-shaded overlays attached to
+    // WMO placements. Observed meshes sit a few yards below the terrain
+    // surface, so use a small depth bias and alpha-blend by the MCBV weight.
+    for triangle in cataclysm_blend_meshes {
+        let Some(mesh) = chunks.get(triangle.chunk_index) else {
+            continue;
+        };
+        let face = face_normal(
+            triangle.positions[0],
+            triangle.positions[1],
+            triangle.positions[2],
+        );
+        if dot(face, camera_forward) <= 0.0 {
+            continue;
+        }
+        let screen = [
+            view.project(triangle.positions[0]),
+            view.project(triangle.positions[1]),
+            view.project(triangle.positions[2]),
+        ];
+        let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
+        let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
+        let min_y = screen[0][1].min(screen[1][1]).min(screen[2][1]);
+        let max_y = screen[0][1].max(screen[1][1]).max(screen[2][1]);
+        if max_x < 0.0 || min_x >= width as f32 || max_y < 0.0 || min_y >= height as f32 {
+            continue;
+        }
+        let sp = [
+            (screen[0][0], screen[0][1], screen[0][2]),
+            (screen[1][0], screen[1][1], screen[1][2]),
+            (screen[2][0], screen[2][1], screen[2][2]),
+        ];
+        let normals = triangle.normals;
+        let uvs = triangle.uvs;
+        let colors = triangle.colors;
+        let lighting = triangle.lighting;
+        let weights = triangle.weights;
+        rasterize_triangle(sp, width, height, |x, y, depth, weights_xy| {
+            let index = (y * width + x) as usize;
+            if depth + 8.0 < z_buffer[index] {
+                return;
+            }
+            let mut normal = [0.0_f32; 3];
+            for channel in 0..3 {
+                normal[channel] = weights_xy[0] * normals[0][channel]
+                    + weights_xy[1] * normals[1][channel]
+                    + weights_xy[2] * normals[2][channel];
+            }
+            let length = dot(normal, normal).sqrt().max(1e-6);
+            for value in &mut normal {
+                *value /= length;
+            }
+            let shade = 0.55 + 0.45 * dot(normal, light).max(0.0);
+            let u =
+                weights_xy[0] * uvs[0][0] + weights_xy[1] * uvs[1][0] + weights_xy[2] * uvs[2][0];
+            let v =
+                weights_xy[0] * uvs[0][1] + weights_xy[1] * uvs[1][1] + weights_xy[2] * uvs[2][1];
+            let alpha = weights_xy[0] * weights[0]
+                + weights_xy[1] * weights[1]
+                + weights_xy[2] * weights[2];
+            if alpha <= 0.001 {
+                return;
+            }
+            let view_dot = dot(normal, camera_forward);
+            let mut reflection = [
+                2.0 * view_dot * normal[0] - camera_forward[0],
+                2.0 * view_dot * normal[1] - camera_forward[1],
+                2.0 * view_dot * normal[2] - camera_forward[2],
+            ];
+            let reflection_length = dot(reflection, reflection).sqrt().max(1e-6);
+            for value in &mut reflection {
+                *value /= reflection_length;
+            }
+            let mut color = if mesh_only {
+                [190.0, 190.0, 190.0]
+            } else {
+                sample_layers(mesh, textures, u, v, [0.0; 4], 0.0, reflection)
+            };
+            for value in &mut color {
+                *value *= shade;
+            }
+            if !mesh_only {
+                let vertex_color = [
+                    weights_xy[0] * colors[0][0]
+                        + weights_xy[1] * colors[1][0]
+                        + weights_xy[2] * colors[2][0],
+                    weights_xy[0] * colors[0][1]
+                        + weights_xy[1] * colors[1][1]
+                        + weights_xy[2] * colors[2][1],
+                    weights_xy[0] * colors[0][2]
+                        + weights_xy[1] * colors[1][2]
+                        + weights_xy[2] * colors[2][2],
+                ];
+                let baked_light = [
+                    weights_xy[0] * lighting[0][0]
+                        + weights_xy[1] * lighting[1][0]
+                        + weights_xy[2] * lighting[2][0],
+                    weights_xy[0] * lighting[0][1]
+                        + weights_xy[1] * lighting[1][1]
+                        + weights_xy[2] * lighting[2][1],
+                    weights_xy[0] * lighting[0][2]
+                        + weights_xy[1] * lighting[1][2]
+                        + weights_xy[2] * lighting[2][2],
+                ];
+                for channel in 0..3 {
+                    color[channel] = color[channel] * vertex_color[channel] + baked_light[channel];
+                }
+                let shadow = mesh
+                    .shadows
+                    .as_deref()
+                    .map_or(1.0, |shadows| shadow_factor(shadows, u, v));
+                for value in &mut color {
+                    *value *= shadow;
+                }
+            }
+            let old = image.get_pixel(x, y).0;
+            let blend = |old: u8, new: f32| -> u8 {
+                (f32::from(old) * (1.0 - alpha) + new * alpha).clamp(0.0, 255.0) as u8
+            };
+            image.put_pixel(
+                x,
+                y,
+                image::Rgb([
+                    blend(old[0], color[0]),
+                    blend(old[1], color[1]),
+                    blend(old[2], color[2]),
+                ]),
+            );
+        });
     }
 
     for triangle in models
@@ -4097,6 +4321,7 @@ fn render_zone(
     };
     let time_ms = f64::from(options.time) * 1000.0;
     let mut chunks = Vec::new();
+    let mut cataclysm_blend_meshes = Vec::new();
     let mut water = Vec::new();
     let mut model_geometry = TileGeometry::default();
     let mut cache = ModelCache::default();
@@ -4172,9 +4397,16 @@ fn render_zone(
             .mcnk_chunks
             .iter()
             .any(|chunk| chunk.layers.as_ref().is_some_and(|l| !l.layers.is_empty()));
-        chunks.extend(root.mcnk_chunks.iter().filter_map(|chunk| {
-            build_chunk_mesh(chunk, big_alpha, &texture_infos, options, skip_untextured)
-        }));
+        let mut chunk_map = vec![None; root.mcnk_chunks.len()];
+        for (index, chunk) in root.mcnk_chunks.iter().enumerate() {
+            if let Some(mesh) =
+                build_chunk_mesh(chunk, big_alpha, &texture_infos, options, skip_untextured)
+            {
+                chunk_map[index] = Some(chunks.len());
+                chunks.push(mesh);
+            }
+        }
+        cataclysm_blend_meshes.extend(build_cataclysm_blend_triangles(&root, &chunk_map));
         water.extend(build_water_surfaces(
             &root,
             options.z_scale,
@@ -4200,6 +4432,7 @@ fn render_zone(
         chunks: &chunks,
         models: &model_geometry.triangles,
         blend_meshes: &model_geometry.blend_meshes,
+        cataclysm_blend_meshes: &cataclysm_blend_meshes,
         particles: &model_geometry.particles,
         ribbons: &model_geometry.ribbons,
         water: &water,
@@ -4311,6 +4544,7 @@ fn render_wmo_only_map(
         chunks: &chunks,
         models: &model_geometry.triangles,
         blend_meshes: &model_geometry.blend_meshes,
+        cataclysm_blend_meshes: &[],
         particles: &model_geometry.particles,
         ribbons: &model_geometry.ribbons,
         water: &water,
@@ -4561,13 +4795,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .as_ref()
                     .is_some_and(|layers| !layers.layers.is_empty())
             });
-        let chunks: Vec<ChunkMesh> = root
-            .mcnk_chunks
-            .iter()
-            .filter_map(|chunk| {
+        let mut chunks: Vec<ChunkMesh> = Vec::new();
+        let mut chunk_map = vec![None; root.mcnk_chunks.len()];
+        for (index, chunk) in root.mcnk_chunks.iter().enumerate() {
+            if let Some(mesh) =
                 build_chunk_mesh(chunk, big_alpha, &texture_infos, &options, skip_untextured)
-            })
-            .collect();
+            {
+                chunk_map[index] = Some(chunks.len());
+                chunks.push(mesh);
+            }
+        }
+        let cataclysm_blend_meshes = build_cataclysm_blend_triangles(&root, &chunk_map);
         if chunks.is_empty() {
             eprintln!("skipping {}: no renderable terrain heights", path.display());
             continue;
@@ -4606,6 +4844,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             chunks: &chunks,
             models: &model_geometry.triangles,
             blend_meshes: &model_geometry.blend_meshes,
+            cataclysm_blend_meshes: &cataclysm_blend_meshes,
             particles: &model_geometry.particles,
             ribbons: &model_geometry.ribbons,
             water: &water,

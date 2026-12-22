@@ -203,7 +203,10 @@ pub use api::{
     AdtMetadata, LodAdt, McnkChunkObject, McnkChunkTexture, Obj0Adt, ObjectAdt, ParsedAdt, RootAdt,
     Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata, resolve_name,
 };
-pub use blend_mesh::{BlendMeshBatch, BlendMeshInstance, BlendMeshVertex};
+pub use blend_mesh::{
+    BlendMeshBatch, BlendMeshInstance, BlendMeshVertex, CataclysmBlendMeshInstance,
+    CataclysmBlendMeshVertex,
+};
 pub use builder::{AdtBuilder, BuiltAdt, SplitAdtFiles};
 pub use chunk_discovery::{ChunkDiscovery, ChunkLocation, discover_chunks};
 pub use chunk_header::ChunkHeader;
@@ -234,6 +237,9 @@ pub use chunks::{
     // Simple chunks
     MampChunk,
     McalChunk,
+    CataclysmBlendBatch,
+    CataclysmBlendChunk,
+    CataclysmBlendVertex,
     MccvChunk,
     McinChunk,
     McinEntry,

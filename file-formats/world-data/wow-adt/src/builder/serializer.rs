@@ -700,6 +700,11 @@ fn canonical_mcnk_order(mcnk: &McnkChunk, split_root: bool) -> Vec<ChunkId> {
     if mcnk.blend_batches.is_some() {
         order.push(ChunkId::MCBB);
     }
+    if mcnk.cataclysm_blend.is_some() {
+        order.push(ChunkId::MCBB);
+        order.push(ChunkId::MCBI);
+        order.push(ChunkId::MCBV);
+    }
     order
 }
 
@@ -1015,6 +1020,42 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     write_chunk(writer, ChunkId::MCBB, mcbb)?;
+                } else if let Some(blend) = &mcnk.cataclysm_blend
+                    && emitted.insert(id)
+                {
+                    write_chunk(writer, ChunkId::MCBB, &blend.batch)?;
+                } else {
+                    write_extra_mcnk_subchunk(
+                        writer,
+                        mcnk,
+                        mcnk_start,
+                        &mut header,
+                        id,
+                        &mut extra_used,
+                    )?;
+                }
+            }
+            ChunkId::MCBI => {
+                if let Some(blend) = &mcnk.cataclysm_blend
+                    && emitted.insert(id)
+                {
+                    write_chunk_bytes(writer, ChunkId::MCBI, &blend.mcbi_bytes())?;
+                } else {
+                    write_extra_mcnk_subchunk(
+                        writer,
+                        mcnk,
+                        mcnk_start,
+                        &mut header,
+                        id,
+                        &mut extra_used,
+                    )?;
+                }
+            }
+            ChunkId::MCBV => {
+                if let Some(blend) = &mcnk.cataclysm_blend
+                    && emitted.insert(id)
+                {
+                    write_chunk_bytes(writer, ChunkId::MCBV, &blend.mcbv_bytes())?;
                 } else {
                     write_extra_mcnk_subchunk(
                         writer,
@@ -1165,6 +1206,17 @@ fn calculate_mcin_entries(positions: &ChunkPositions) -> McinChunk {
 /// Write chunk header and data.
 ///
 /// Writes 8-byte header (4-byte magic + 4-byte size) followed by chunk data.
+fn write_chunk_bytes<W: Write + Seek>(
+    writer: &mut W,
+    chunk_id: ChunkId,
+    data: &[u8],
+) -> Result<()> {
+    writer.write_all(&chunk_id.0)?;
+    writer.write_all(&(data.len() as u32).to_le_bytes())?;
+    writer.write_all(data)?;
+    Ok(())
+}
+
 fn write_chunk<W: Write + Seek, T: BinWrite>(
     writer: &mut W,
     chunk_id: ChunkId,
@@ -1520,6 +1572,7 @@ mod tests {
             liquid: None,
             doodad_disable: None,
             blend_batches: None,
+            cataclysm_blend: None,
             extra_subchunks: Vec::new(),
             subchunk_order: Vec::new(),
         }

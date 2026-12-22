@@ -73,7 +73,90 @@ pub struct BlendMeshInstance {
     pub batches: Vec<BlendMeshBatch>,
 }
 
+/// One resolved Cataclysm `MCBV` vertex in the linked WMO local frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CataclysmBlendMeshVertex {
+    /// Vertex position in linked WMO local coordinates (X, Y, Z).
+    pub position: [f32; 3],
+
+    /// Vertex normal in linked WMO local coordinates (X, Y, Z).
+    pub normal: [f32; 3],
+
+    /// Observed `[0.0, 1.0]` scalar; likely a blend weight.
+    pub weight: f32,
+
+    /// First raw color record (four bytes as stored on disk).
+    pub color: [u8; 4],
+
+    /// Second raw color record (four bytes as stored on disk).
+    pub lighting: [u8; 4],
+}
+
+/// One resolved Cataclysm per-MCNK blend mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CataclysmBlendMeshInstance {
+    /// Index of the owning `MCNK` chunk in the root ADT.
+    pub chunk_index: usize,
+
+    /// `MODF` unique ID of the linked WMO placement.
+    pub map_object_id: u32,
+
+    /// Resolved vertices in the linked WMO local frame.
+    pub vertices: Vec<CataclysmBlendMeshVertex>,
+
+    /// Triangle indices local to [`Self::vertices`].
+    pub triangles: Vec<[u16; 3]>,
+}
+
 impl RootAdt {
+    /// Resolve Cataclysm per-MCNK blend meshes for rendering.
+    ///
+    /// Only chunks with a valid typed `MCBB`/`MCBI`/`MCBV` set are returned.
+    /// Vertex positions and normals use the linked WMO local XYZ frame; use
+    /// the matching `WmoPlacement` transform for world coordinates.
+    #[must_use]
+    pub fn cataclysm_blend_mesh_instances(&self) -> Vec<CataclysmBlendMeshInstance> {
+        let mut instances = Vec::new();
+        for (chunk_index, chunk) in self.mcnk_chunks.iter().enumerate() {
+            let Some(blend) = &chunk.cataclysm_blend else {
+                continue;
+            };
+            let vertices: Vec<CataclysmBlendMeshVertex> = blend
+                .vertices
+                .iter()
+                .map(|vertex| CataclysmBlendMeshVertex {
+                    position: vertex.wmo_local_position(),
+                    normal: vertex.wmo_local_normal(),
+                    weight: vertex.weight,
+                    color: vertex.color,
+                    lighting: vertex.lighting,
+                })
+                .collect();
+            let triangles: Vec<[u16; 3]> = blend
+                .indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .copied()
+                .filter(|triangle| {
+                    triangle
+                        .iter()
+                        .all(|&index| usize::from(index) < vertices.len())
+                })
+                .collect();
+            if vertices.is_empty() || triangles.is_empty() {
+                continue;
+            }
+            instances.push(CataclysmBlendMeshInstance {
+                chunk_index,
+                map_object_id: blend.batch.map_object_id,
+                vertices,
+                triangles,
+            });
+        }
+        instances
+    }
+
     /// Resolve MoP blend mesh instances for rendering.
     ///
     /// Requires `MBMH`, `MBBB`, `MBNV`, and `MBMI`. Invalid ranges and indices

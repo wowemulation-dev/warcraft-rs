@@ -1506,3 +1506,93 @@ fn test_mcnk_mutation_updates_declared_sizes_and_duplicate_extras() {
         vec![(duplicate_id, vec![1, 2]), (duplicate_id, vec![3, 4]),]
     );
 }
+
+#[test]
+fn test_cataclysm_mcnk_blend_chunks_roundtrip() {
+    use wow_adt::BuiltAdt;
+    use wow_adt::chunks::mcnk::{
+        CataclysmBlendBatch, CataclysmBlendChunk, CataclysmBlendVertex, McnkChunk, McvtChunk,
+    };
+
+    let blend = CataclysmBlendChunk {
+        batch: CataclysmBlendBatch {
+            map_object_id: 5_906_737,
+            count: 3,
+        },
+        indices: vec![0, 1, 2],
+        vertices: vec![
+            CataclysmBlendVertex {
+                position: [-67.5, 4.25, 4.75],
+                normal: [-0.04, 0.99, -0.14],
+                weight: 1.0,
+                color: [124, 125, 125, 0],
+                lighting: [0, 0, 0, 0],
+            },
+            CataclysmBlendVertex {
+                position: [-67.4, 4.3, 4.8],
+                normal: [-0.04, 0.99, -0.13],
+                weight: 0.5,
+                color: [7, 5, 12, 0],
+                lighting: [148, 148, 148, 0],
+            },
+            CataclysmBlendVertex {
+                position: [-67.3, 4.35, 4.85],
+                normal: [-0.05, 0.99, -0.12],
+                weight: 0.0,
+                color: [36, 34, 40, 0],
+                lighting: [2, 2, 2, 0],
+            },
+        ],
+    };
+    let root = RootAdt {
+        version: AdtVersion::Cataclysm,
+        mhdr: Default::default(),
+        mcin: McinChunk { entries: vec![] },
+        textures: vec![],
+        models: vec![],
+        model_indices: vec![],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_chunks: vec![McnkChunk {
+            heights: Some(McvtChunk {
+                heights: vec![0.0; 145],
+            }),
+            cataclysm_blend: Some(blend.clone()),
+            ..Default::default()
+        }],
+        flight_bounds: None,
+        water_data: None,
+        texture_flags: None,
+        texture_amplifier: None,
+        texture_params: None,
+        blend_mesh_headers: None,
+        blend_mesh_bounds: None,
+        blend_mesh_vertices: None,
+        blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let bytes = BuiltAdt::from_root_adt(root, Some(AdtVersion::Cataclysm))
+        .to_bytes()
+        .unwrap();
+    let ParsedAdt::Root(reparsed) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected split root");
+    };
+    let parsed_blend = reparsed.mcnk_chunks[0]
+        .cataclysm_blend
+        .as_ref()
+        .expect("typed Cataclysm blend chunks");
+    assert_eq!(parsed_blend, &blend);
+    assert!(reparsed.mcnk_chunks[0].extra_subchunks.is_empty());
+    let instances = reparsed.cataclysm_blend_mesh_instances();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].map_object_id, 5_906_737);
+    assert_eq!(instances[0].triangles, vec![[0, 1, 2]]);
+    assert_eq!(instances[0].vertices[0].position, [4.75, -67.5, 4.25]);
+    let rewritten = BuiltAdt::from_root_adt(*reparsed, Some(AdtVersion::Cataclysm))
+        .to_bytes()
+        .unwrap();
+    assert_eq!(rewritten, bytes);
+}

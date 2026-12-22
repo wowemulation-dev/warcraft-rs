@@ -3,6 +3,7 @@
 //! MCNK chunks define individual 33.333×33.333 yard terrain tiles within ADT files.
 //! Each MCNK contains multiple subchunks for vertex data, normals, textures, etc.
 
+pub mod cataclysm_blend;
 pub mod chunk;
 pub mod header;
 pub mod mcal;
@@ -21,6 +22,7 @@ pub mod mcse;
 pub mod mcsh;
 pub mod mcvt;
 
+pub use cataclysm_blend::{CataclysmBlendBatch, CataclysmBlendChunk, CataclysmBlendVertex};
 pub use chunk::McnkChunk;
 pub use header::{McnkFlags, McnkHeader};
 pub use mcal::{AlphaFormat, AlphaMap, McalChunk};

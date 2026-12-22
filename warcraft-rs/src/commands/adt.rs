@@ -285,6 +285,27 @@ fn execute_info(file: &str, detailed: bool) -> Result<()> {
                     println!("  Indices: {}", indices.indices.len());
                 }
             }
+
+            // Cataclysm per-MCNK blend mesh chunks
+            let cataclysm_blends: Vec<_> = root
+                .mcnk_chunks
+                .iter()
+                .filter_map(|chunk| chunk.cataclysm_blend.as_ref())
+                .collect();
+            if !cataclysm_blends.is_empty() {
+                let vertices: usize = cataclysm_blends
+                    .iter()
+                    .map(|blend| blend.vertices.len())
+                    .sum();
+                let indices: usize = cataclysm_blends
+                    .iter()
+                    .map(|blend| blend.indices.len())
+                    .sum();
+                println!("\nCataclysm Blend Meshes:");
+                println!("  Chunks: {}", cataclysm_blends.len());
+                println!("  Vertices: {}", vertices);
+                println!("  Indices: {}", indices);
+            }
         }
         ParsedAdt::Tex0(tex) | ParsedAdt::Tex1(tex) => {
             println!("\nTexture File Information:");
@@ -912,6 +933,11 @@ fn build_root_adt_tree(
                 }
                 if chunk.blend_batches.is_some() {
                     subchunks.push("MCBB");
+                }
+                if chunk.cataclysm_blend.is_some() {
+                    subchunks.push("MCBB");
+                    subchunks.push("MCBI");
+                    subchunks.push("MCBV");
                 }
 
                 if !subchunks.is_empty() {

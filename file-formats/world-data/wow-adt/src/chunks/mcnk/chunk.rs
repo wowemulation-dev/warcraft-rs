@@ -36,6 +36,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use super::header::McnkHeader;
 use super::mcal::McalChunk;
+use super::cataclysm_blend::CataclysmBlendChunk;
 use super::mcbb::McbbChunk;
 use super::mccv::MccvChunk;
 use super::mcdd::McddChunk;
@@ -147,6 +148,9 @@ pub struct McnkChunk {
 
     /// MCBB: Blend batches (MoP+)
     pub blend_batches: Option<McbbChunk>,
+
+    /// Cataclysm per-MCNK blend mesh (8-byte MCBB, MCBI, MCBV).
+    pub cataclysm_blend: Option<CataclysmBlendChunk>,
 
     /// Unknown/extra MCNK subchunks preserved verbatim in file order.
     pub extra_subchunks: Vec<(ChunkId, Vec<u8>)>,
@@ -442,16 +446,23 @@ impl McnkChunk {
                 None
             }
         };
-        let blend_batches = {
-            let data =
-                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCBB)?;
-            if !data.is_empty() && data.len().is_multiple_of(20) {
-                Some(McbbChunk::read_le(&mut std::io::Cursor::new(data))?)
-            } else {
-                // Cataclysm/Firelands MCBB payloads are 8-byte records in some
-                // chunks; preserve them as raw extra data instead of dropping.
-                None
-            }
+        let mcbb_data =
+            scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCBB)?;
+        let blend_batches = if !mcbb_data.is_empty() && mcbb_data.len().is_multiple_of(20) {
+            Some(McbbChunk::read_le(&mut std::io::Cursor::new(
+                mcbb_data.clone(),
+            ))?)
+        } else {
+            None
+        };
+        let cataclysm_blend = if mcbb_data.len() == 8 {
+            let mcbi_data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCBI)?;
+            let mcbv_data =
+                scan_for_subchunk(reader, mcnk_start_offset, mcnk_size, &header, ChunkId::MCBV)?;
+            CataclysmBlendChunk::parse(&mcbb_data, &mcbi_data, &mcbv_data)
+        } else {
+            None
         };
 
         let (extra_subchunks, subchunk_order) = collect_extra_subchunks(
@@ -460,6 +471,7 @@ impl McnkChunk {
             mcnk_size,
             &header,
             liquid.is_none(),
+            cataclysm_blend.is_some(),
         )?;
 
         Ok(Self {
@@ -479,6 +491,7 @@ impl McnkChunk {
             liquid,
             doodad_disable,
             blend_batches,
+            cataclysm_blend,
             extra_subchunks,
             subchunk_order,
         })
@@ -706,6 +719,7 @@ fn collect_extra_subchunks<R: Read + Seek>(
     mcnk_size: u32,
     header: &McnkHeader,
     preserve_mclq: bool,
+    cataclysm_blend_typed: bool,
 ) -> BinResult<ExtraSubchunkScan> {
     let mut extra = Vec::new();
     let mut order = Vec::new();
@@ -744,8 +758,14 @@ fn collect_extra_subchunks<R: Read + Seek>(
             ChunkId::MCLQ => header.ofs_liquid == rel,
             _ => false,
         };
-        let preserve_raw = !is_known_mcnk_subchunk(chunk_header.id)
+        let cataclysm_typed = cataclysm_blend_typed
+            && matches!(
+                chunk_header.id,
+                ChunkId::MCBB | ChunkId::MCBI | ChunkId::MCBV
+            );
+        let preserve_raw = (!is_known_mcnk_subchunk(chunk_header.id) && !cataclysm_typed)
             || (chunk_header.id == ChunkId::MCBB
+                && !cataclysm_typed
                 && (data_size == 0 || !data_size.is_multiple_of(20)))
             || (chunk_header.id == ChunkId::MCLQ && offset_matches && preserve_mclq);
         if preserve_raw {
