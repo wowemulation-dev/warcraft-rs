@@ -115,7 +115,7 @@ path = "src/main.rs"
 # compile (CI runs the changed crates both ways).
 [[example]]
 name = "adt_render"
-required-features = ["adt", "blp", "m2", "wdt", "wmo"]
+required-features = ["adt", "blp", "dbc", "m2", "wdt", "wmo"]
 
 [[example]]
 name = "m2_item_render"

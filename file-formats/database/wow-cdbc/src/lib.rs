@@ -74,6 +74,7 @@ mod error;
 mod export;
 mod field_parser;
 mod header;
+mod liquid_type;
 mod parser;
 mod schema;
 mod schema_discovery;
@@ -97,6 +98,9 @@ pub mod dbd;
 pub use error::Error;
 pub use header::DbcHeader;
 pub use lazy::{LazyDbcParser, LazyRecordIterator};
+pub use liquid_type::{
+    LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, expand_texture_template,
+};
 pub use parser::{DbcParser, Record, RecordSet, Value};
 pub use schema::{FieldType, Schema, SchemaField};
 pub use schema_discovery::{Confidence, DiscoveredField, DiscoveredSchema, SchemaDiscoverer};

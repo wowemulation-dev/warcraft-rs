@@ -933,7 +933,7 @@ fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u
                 let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
                 let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
                 let q = M2CompQuat::from_float_quaternion(x, y, z, w);
-                out.extend_from_slice(&q.x.wrapping_neg().to_le_bytes());
+                out.extend_from_slice(&q.x.to_le_bytes());
                 out.extend_from_slice(&q.y.to_le_bytes());
                 out.extend_from_slice(&q.z.to_le_bytes());
                 out.extend_from_slice(&q.w.to_le_bytes());
@@ -944,15 +944,11 @@ fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u
             let mut out = Vec::with_capacity((bytes.len() / 8) * 16);
             let (chunks, _) = bytes.as_chunks::<8>();
             for chunk in chunks {
-                let raw_x = i16::from_le_bytes(chunk[0..2].try_into().unwrap());
-                let y = i16::from_le_bytes(chunk[2..4].try_into().unwrap());
-                let z = i16::from_le_bytes(chunk[4..6].try_into().unwrap());
-                let w = i16::from_le_bytes(chunk[6..8].try_into().unwrap());
                 let q = M2CompQuat {
-                    x: raw_x.wrapping_neg(),
-                    y,
-                    z,
-                    w,
+                    x: i16::from_le_bytes(chunk[0..2].try_into().unwrap()),
+                    y: i16::from_le_bytes(chunk[2..4].try_into().unwrap()),
+                    z: i16::from_le_bytes(chunk[4..6].try_into().unwrap()),
+                    w: i16::from_le_bytes(chunk[6..8].try_into().unwrap()),
                 };
                 let (fx, fy, fz, fw) = q.to_float_quaternion();
                 out.extend_from_slice(&fx.to_le_bytes());

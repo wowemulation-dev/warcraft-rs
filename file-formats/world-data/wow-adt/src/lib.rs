@@ -175,6 +175,7 @@
 // Public API modules
 pub mod adt_set;
 pub mod api;
+pub mod blend_mesh;
 pub mod builder;
 pub mod chunk_discovery;
 pub mod chunk_header;
@@ -202,6 +203,7 @@ pub use api::{
     AdtMetadata, LodAdt, McnkChunkObject, McnkChunkTexture, Obj0Adt, ObjectAdt, ParsedAdt, RootAdt,
     Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata, resolve_name,
 };
+pub use blend_mesh::{BlendMeshBatch, BlendMeshInstance, BlendMeshVertex};
 pub use builder::{AdtBuilder, BuiltAdt, SplitAdtFiles};
 pub use chunk_discovery::{ChunkDiscovery, ChunkLocation, discover_chunks};
 pub use chunk_header::ChunkHeader;
@@ -209,7 +211,7 @@ pub use chunk_id::ChunkId;
 pub use combined_alpha_map::CombinedAlphaMap;
 pub use error::{AdtError, Result};
 pub use file_type::AdtFileType;
-pub use liquid::{LIQUID_GRID_STEP, LiquidSurface};
+pub use liquid::{LIQUID_GRID_STEP, LiquidSurface, LiquidVertexInfo};
 pub use paths::{AdtTileName, adt_file_name, parse_adt_tile_name};
 pub use placement_transform::{PlacementTransform, ZEROPOINT};
 pub use terrain::{TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, tile_world_bounds};
@@ -236,6 +238,7 @@ pub use chunks::{
     McinChunk,
     McinEntry,
     MclqChunk,
+    MclqFlowVector,
     MclyChunk,
     MclyFlags,
     MclyLayer,

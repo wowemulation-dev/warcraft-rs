@@ -27,7 +27,7 @@ pub use mcal::{AlphaFormat, AlphaMap, McalChunk};
 pub use mcbb::{BlendBatch, McbbChunk};
 pub use mccv::{MccvChunk, VertexColor};
 pub use mcdd::McddChunk;
-pub use mclq::{LiquidType, LiquidVertex, MclqChunk};
+pub use mclq::{LiquidType, LiquidVertex, MclqChunk, MclqFlowVector};
 pub use mclv::MclvChunk;
 pub use mcly::{MclyChunk, MclyFlags, MclyLayer};
 pub use mcmt::McmtChunk;
