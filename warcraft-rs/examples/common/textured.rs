@@ -237,6 +237,22 @@ pub struct MeshRibbon {
     pub blend: BlendOp,
 }
 
+/// Debug marker displayed by the standalone textured renderers.
+#[derive(Clone, Copy)]
+pub struct DebugMarker {
+    pub position: [f32; 3],
+    pub color: [u8; 3],
+    pub size: f32,
+}
+
+/// Debug line segment displayed by the standalone textured renderers.
+#[derive(Clone, Copy)]
+pub struct DebugSegment {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub color: [u8; 3],
+}
+
 /// Complete scene for standalone model/WMO rendering.
 #[derive(Default)]
 pub struct TexturedMesh {
@@ -244,6 +260,8 @@ pub struct TexturedMesh {
     pub batches: Vec<MeshBatch>,
     pub particles: Vec<MeshParticle>,
     pub ribbons: Vec<MeshRibbon>,
+    pub debug_markers: Vec<DebugMarker>,
+    pub debug_segments: Vec<DebugSegment>,
 }
 
 fn sample_texture(texture: &Texture, u: f32, v: f32) -> [f32; 4] {
@@ -687,6 +705,50 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
                     texture_alpha,
                     particle.alpha,
                 );
+            }
+        }
+    }
+
+    for segment in &mesh.debug_segments {
+        let a = project_screen(segment.start);
+        let b = project_screen(segment.end);
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            let x = (a.0 + dx * t).round() as i32;
+            let y = (a.1 + dy * t).round() as i32;
+            if x >= 0 && y >= 0 && x < width as i32 && y < height as i32 {
+                let pixel = (y as u32 * width + x as u32) as usize;
+                color_buffer[pixel] = [
+                    f32::from(segment.color[0]),
+                    f32::from(segment.color[1]),
+                    f32::from(segment.color[2]),
+                ];
+            }
+        }
+    }
+    for marker in &mesh.debug_markers {
+        let point = project_screen(marker.position);
+        let cx = point.0.round() as i32;
+        let cy = point.1.round() as i32;
+        let radius = if marker.size <= 0.5 {
+            0
+        } else {
+            marker.size.round() as i32
+        };
+        let color = [
+            f32::from(marker.color[0]),
+            f32::from(marker.color[1]),
+            f32::from(marker.color[2]),
+        ];
+        for offset in -radius..=radius {
+            for (x, y) in [(cx + offset, cy), (cx, cy + offset)] {
+                if x >= 0 && y >= 0 && x < width as i32 && y < height as i32 {
+                    let pixel = (y as u32 * width + x as u32) as usize;
+                    color_buffer[pixel] = color;
+                }
             }
         }
     }

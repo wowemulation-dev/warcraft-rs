@@ -6,7 +6,7 @@
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
 //!     [--top-only] [--fixed-tile] [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... \
 //!     [--zone NAME] [--tile-pixels N] [--nav-overlay] [--nav-agent PROFILE] \
-//!     [--nav-cs F] [--stats] <root.adt|map.wdt>...
+//!     [--nav-cs F] [--debug-markers] [--stats] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -19,6 +19,12 @@
 //! `--mesh-only` renders only neutral shaded terrain geometry, without
 //! textures, models, liquids, or per-chunk effects; `--no-models` disables
 //! placed doodads and WMO objects only.
+//!
+//! `MCMT` terrain materials select `TerrainMaterial.dbc` shader/environment
+//! maps for terrain reflection; WMO/M2 lights and WMO fog modulate model and
+//! map shading. `--debug-markers` overlays ADT sound emitters, flight bounds,
+//! predicted-texture/no-effect cells, WMO portals/visible blocks/lights/fog,
+//! and M2 attachments/cameras/events/lights.
 //!
 //! `--top-only` writes only the north-up top-down view. `--fixed-tile` maps
 //! each `<Map>_<x>_<y>.adt` tile to its fixed world-space 533x533 yard square
@@ -53,7 +59,7 @@ use wow_m2::{
     parse_skin, skin_path_for_model,
 };
 use wow_mpq::Archive;
-use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES};
+use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, TerrainMaterialTable};
 use wow_wdt::chunks::MphdFlags;
 use wow_wmo::{ParsedWmo, group_file_name, parse_wmo};
 use wow_wdt::version::WowVersion;
@@ -81,6 +87,7 @@ struct Options {
     nav_overlay: bool,
     nav_agent: String,
     nav_cell_size: f32,
+    debug_markers: bool,
     stats: bool,
     inputs: Vec<PathBuf>,
 }
@@ -108,6 +115,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         nav_overlay: false,
         nav_agent: "human".to_string(),
         nav_cell_size: 0.266_666_6,
+        debug_markers: false,
         stats: false,
         inputs: Vec::new(),
     };
@@ -185,6 +193,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--nav-cs" => {
                 opts.nav_cell_size = args.next().ok_or("--nav-cs requires a value")?.parse()?;
             }
+            "--debug-markers" => opts.debug_markers = true,
             "--stats" => opts.stats = true,
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}").into());
@@ -236,6 +245,7 @@ impl Texture {
 
 struct TextureLoader {
     archives: Vec<Archive>,
+    loose_dbc_dirs: Vec<PathBuf>,
     cache: HashMap<String, Option<usize>>,
     textures: Vec<Texture>,
 }
@@ -243,13 +253,27 @@ struct TextureLoader {
 impl TextureLoader {
     fn new(paths: &[PathBuf]) -> Result<Self, Box<dyn Error>> {
         let mut archives = Vec::with_capacity(paths.len());
+        let mut loose_dbc_dirs = Vec::new();
         for path in paths {
             let archive =
                 Archive::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
             archives.push(archive);
+            if let Some(root) = path.parent().and_then(Path::parent) {
+                for candidate in [
+                    root.join("dbc").join("enUS"),
+                    root.join("dbc"),
+                    root.join("DBFilesClient"),
+                    root.join("Data").join("enUS"),
+                ] {
+                    if candidate.is_dir() && !loose_dbc_dirs.contains(&candidate) {
+                        loose_dbc_dirs.push(candidate);
+                    }
+                }
+            }
         }
         Ok(Self {
             archives,
+            loose_dbc_dirs,
             cache: HashMap::new(),
             textures: Vec::new(),
         })
@@ -314,11 +338,25 @@ impl TextureLoader {
 }
 
 impl TextureLoader {
-    /// Read an arbitrary file from the first archive that contains it.
+    /// Read an arbitrary file from the first archive that contains it, or
+    /// from loose `dbc` directories next to the supplied game data archives.
     fn read_file(&mut self, name: &str) -> Option<Vec<u8>> {
         for archive in &mut self.archives {
             if let Ok(bytes) = archive.read_file(name) {
                 return Some(bytes);
+            }
+        }
+        let normalized = name.replace('/', "\\");
+        let basename = normalized
+            .rsplit('\\')
+            .next()
+            .unwrap_or(normalized.as_str());
+        if basename.to_ascii_lowercase().ends_with(".dbc") {
+            for dir in &self.loose_dbc_dirs {
+                let candidate = dir.join(basename);
+                if let Ok(bytes) = fs::read(&candidate) {
+                    return Some(bytes);
+                }
             }
         }
         None
@@ -402,6 +440,43 @@ struct ChunkMesh {
     shadows: Option<Vec<u8>>,
     has_normals: bool,
     big_alpha: bool,
+    /// `MCMT` TerrainMaterial.dbc environment map texture, if resolved.
+    material_env_map: Option<usize>,
+    /// `MCMT` TerrainMaterial.dbc shader selector.
+    material_shader: i32,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedTerrainMaterial {
+    shader: i32,
+    env_map: Option<usize>,
+}
+
+fn load_terrain_material_table(loader: Option<&mut TextureLoader>) -> Option<TerrainMaterialTable> {
+    loader
+        .and_then(|loader| loader.read_file("DBFilesClient\\TerrainMaterial.dbc"))
+        .and_then(|bytes| TerrainMaterialTable::parse_bytes(&bytes).ok())
+}
+
+fn resolve_chunk_terrain_material(
+    chunk: &McnkChunk,
+    table: Option<&TerrainMaterialTable>,
+    loader: Option<&mut TextureLoader>,
+) -> Option<ResolvedTerrainMaterial> {
+    let id = chunk.materials.as_ref()?.record_id();
+    if id == 0 {
+        return None;
+    }
+    let record = table?.get(id)?;
+    let env_map = if record.env_map_path.is_empty() {
+        None
+    } else {
+        loader.and_then(|loader| loader.get(&record.env_map_path))
+    };
+    Some(ResolvedTerrainMaterial {
+        shader: record.shader,
+        env_map,
+    })
 }
 
 struct WaterSurface {
@@ -673,6 +748,7 @@ fn build_chunk_mesh(
     texture_infos: &[TextureInfo],
     options: &Options,
     skip_untextured: bool,
+    terrain_material: Option<ResolvedTerrainMaterial>,
 ) -> Option<ChunkMesh> {
     let heights = chunk.heights.as_ref()?;
     if skip_untextured
@@ -872,6 +948,8 @@ fn build_chunk_mesh(
         shadows,
         has_normals,
         big_alpha,
+        material_env_map: terrain_material.and_then(|material| material.env_map),
+        material_shader: terrain_material.map_or(0, |material| material.shader),
     })
 }
 
@@ -1237,6 +1315,29 @@ struct BillboardPartTemplate {
     normal: [f32; 3],
 }
 
+#[derive(Clone, Copy)]
+struct DebugMarker {
+    position: [f32; 3],
+    color: [u8; 3],
+    size: f32,
+}
+
+#[derive(Clone, Copy)]
+struct DebugSegment {
+    start: [f32; 3],
+    end: [f32; 3],
+    color: [u8; 3],
+}
+
+#[derive(Clone, Copy)]
+struct SampledM2Light {
+    position: [f32; 3],
+    color: [f32; 3],
+    attenuation_start: f32,
+    attenuation_end: f32,
+    point: bool,
+}
+
 struct ModelVertexTemplate {
     position: [f32; 3],
     normal: [f32; 3],
@@ -1273,6 +1374,15 @@ struct BatchTextureLayer {
 }
 
 #[derive(Clone, Copy)]
+struct WmoFogLighting {
+    position: [f32; 3],
+    color: [f32; 3],
+    start: f32,
+    end: f32,
+    density: f32,
+}
+
+#[derive(Clone, Copy)]
 struct WmoLighting {
     ambient: [f32; 3],
     exterior: bool,
@@ -1280,6 +1390,7 @@ struct WmoLighting {
     indoor: bool,
     window_light: bool,
     sidn: [f32; 3],
+    fog: Option<WmoFogLighting>,
 }
 
 struct ModelBatchTemplate {
@@ -1411,6 +1522,8 @@ struct ModelTemplate {
     particles: Vec<ParticleTemplate>,
     ribbons: Vec<RibbonSegment>,
     liquids: Vec<WmoLiquidTemplate>,
+    debug_markers: Vec<DebugMarker>,
+    debug_segments: Vec<DebugSegment>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
@@ -1481,7 +1594,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 billboards: Vec::new(),
                 uv: [vertex.tex_coords.x, vertex.tex_coords.y],
                 uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
-                color: [1.0; 4],
+                color: [0.0, 0.0, 0.0, 1.0],
             }
         })
         .collect();
@@ -1524,8 +1637,11 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     if let Some(manager) = animation.as_mut() {
         manager.update(time_ms);
     }
-    if let Some(manager) = animation.as_ref() {
-        let skinner = AnimationSkinner::from_animation(manager);
+    let skinner = animation.as_ref().map(AnimationSkinner::from_animation);
+    let mut sampled_lights: Vec<SampledM2Light> = Vec::new();
+    let mut debug_markers: Vec<DebugMarker> = Vec::new();
+    let mut debug_segments: Vec<DebugSegment> = Vec::new();
+    if let (Some(manager), Some(skinner)) = (animation.as_ref(), skinner.as_ref()) {
         for (vertex, source) in vertices.iter_mut().zip(&model.vertices) {
             let skinned = skinner.skin_vertex_detailed(source);
             let base_position = [
@@ -1572,6 +1688,149 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
             }
             vertex.position = approximate_position;
             vertex.normal = approximate_normal;
+        }
+        for (index, light) in model.lights.iter().enumerate() {
+            let visibility = manager.get_light_visibility(index);
+            if visibility <= 0.001 {
+                continue;
+            }
+            let bone_index = light.bone_index as usize;
+            let local = skinner.transform_bone_point(bone_index, light.position);
+            let position = [local.x, local.y, local.z];
+            let diffuse = manager.get_light_diffuse_color(index);
+            let intensity = manager.get_light_diffuse_intensity(index).max(0.0) * visibility;
+            let color = [
+                diffuse.r * intensity,
+                diffuse.g * intensity,
+                diffuse.b * intensity,
+            ];
+            let attenuation_start = manager.get_light_attenuation_start(index);
+            let attenuation_end = manager.get_light_attenuation_end(index);
+            let point = !matches!(
+                light.light_type,
+                wow_m2::chunks::light::M2LightType::Directional
+            );
+            sampled_lights.push(SampledM2Light {
+                position,
+                color,
+                attenuation_start,
+                attenuation_end,
+                point,
+            });
+            debug_markers.push(DebugMarker {
+                position,
+                color: [255, 230, 40],
+                size: 3.0,
+            });
+        }
+        let apply_lights = |vertex: &mut ModelVertexTemplate| {
+            let mut lit = [0.0_f32; 3];
+            for light in &sampled_lights {
+                if light.point {
+                    let delta = [
+                        light.position[0] - vertex.position[0],
+                        light.position[1] - vertex.position[1],
+                        light.position[2] - vertex.position[2],
+                    ];
+                    let distance = dot(delta, delta).sqrt();
+                    let attenuation = if light.attenuation_end > light.attenuation_start
+                        && light.attenuation_start >= 0.0
+                    {
+                        (1.0 - (distance - light.attenuation_start)
+                            / (light.attenuation_end - light.attenuation_start))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if attenuation <= 0.0 || distance <= 1e-6 {
+                        continue;
+                    }
+                    let ndotl = (dot(vertex.normal, delta) / distance).max(0.0);
+                    let weight = attenuation * ndotl;
+                    for (channel, value) in lit.iter_mut().enumerate() {
+                        *value += light.color[channel] * weight;
+                    }
+                } else {
+                    let length = dot(light.position, light.position).sqrt();
+                    let direction = if length > 1e-6 {
+                        [
+                            light.position[0] / length,
+                            light.position[1] / length,
+                            light.position[2] / length,
+                        ]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    let ndotl = dot(vertex.normal, direction).max(0.0);
+                    for (channel, value) in lit.iter_mut().enumerate() {
+                        *value += light.color[channel] * ndotl;
+                    }
+                }
+            }
+            vertex.color = [
+                lit[0].clamp(0.0, 2.0),
+                lit[1].clamp(0.0, 2.0),
+                lit[2].clamp(0.0, 2.0),
+                1.0,
+            ];
+        };
+        for vertex in &mut vertices {
+            apply_lights(vertex);
+        }
+        for attachment in &model.attachments {
+            let bone_index = if attachment.bone_index < 0 {
+                0
+            } else {
+                attachment.bone_index as usize
+            };
+            let local = skinner.transform_bone_point(bone_index, attachment.position);
+            debug_markers.push(DebugMarker {
+                position: [local.x, local.y, local.z],
+                color: [255, 80, 80],
+                size: 3.0,
+            });
+        }
+        for camera in &model.cameras {
+            let position = [
+                camera.position_base.x,
+                camera.position_base.y,
+                camera.position_base.z,
+            ];
+            let target = [
+                camera.target_position_base.x,
+                camera.target_position_base.y,
+                camera.target_position_base.z,
+            ];
+            debug_markers.push(DebugMarker {
+                position,
+                color: [80, 160, 255],
+                size: 3.0,
+            });
+            debug_segments.push(DebugSegment {
+                start: position,
+                end: target,
+                color: [80, 160, 255],
+            });
+        }
+        for event in &model.events {
+            let position = if event.bone_index >= 0 {
+                let local = skinner.transform_bone_point(
+                    event.bone_index as usize,
+                    wow_m2::common::C3Vector {
+                        x: event.position[0],
+                        y: event.position[1],
+                        z: event.position[2],
+                    },
+                );
+                [local.x, local.y, local.z]
+            } else {
+                event.position
+            };
+            debug_markers.push(DebugMarker {
+                position,
+                color: [80, 255, 120],
+                size: 2.5,
+            });
         }
     }
 
@@ -1767,9 +2026,29 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
         particles,
         ribbons,
         liquids: Vec::new(),
+        debug_markers,
+        debug_segments,
         bounds_min,
         bounds_max,
     })
+}
+
+fn rotate_wmo_light_direction(rotation: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = rotation;
+    let norm = (x * x + y * y + z * z + w * w).sqrt();
+    if norm < 1e-6 {
+        return [0.0, 0.0, 1.0];
+    }
+    let (x, y, z, w) = (x / norm, y / norm, z / norm, w / norm);
+    let v = [0.0_f32, 0.0, 1.0];
+    let tx = 2.0 * (y * v[2] - z * v[1]);
+    let ty = 2.0 * (z * v[0] - x * v[2]);
+    let tz = 2.0 * (x * v[1] - y * v[0]);
+    [
+        v[0] + w * tx + (y * tz - z * ty),
+        v[1] + w * ty + (z * tx - x * tz),
+        v[2] + w * tz + (x * ty - y * tx),
+    ]
 }
 
 fn load_wmo_template(
@@ -1788,6 +2067,65 @@ fn load_wmo_template(
     let mut vertices = Vec::new();
     let mut batches = Vec::new();
     let mut liquids = Vec::new();
+    let mut debug_markers = Vec::new();
+    let mut debug_segments = Vec::new();
+    for portal in &root.portals {
+        let start = portal.start_vertex as usize;
+        let count = portal.n_vertices as usize;
+        let Some(portal_vertices) = root.portal_vertices.get(start..start + count) else {
+            continue;
+        };
+        for index in 0..portal_vertices.len() {
+            let a = &portal_vertices[index];
+            let b = &portal_vertices[(index + 1) % portal_vertices.len()];
+            debug_segments.push(DebugSegment {
+                start: [a.x, a.y, a.z],
+                end: [b.x, b.y, b.z],
+                color: [255, 80, 255],
+            });
+        }
+        if let Some(first) = portal_vertices.first() {
+            debug_segments.push(DebugSegment {
+                start: [first.x, first.y, first.z],
+                end: [
+                    first.x + portal.normal.x * 8.0,
+                    first.y + portal.normal.y * 8.0,
+                    first.z + portal.normal.z * 8.0,
+                ],
+                color: [255, 80, 255],
+            });
+        }
+    }
+    for block in &root.visible_blocks {
+        let start = block.start_vertex as usize;
+        let count = block.vertex_count as usize;
+        let Some(block_vertices) = root.visible_vertices.get(start..start + count) else {
+            continue;
+        };
+        for index in 0..block_vertices.len() {
+            let a = &block_vertices[index];
+            let b = &block_vertices[(index + 1) % block_vertices.len()];
+            debug_segments.push(DebugSegment {
+                start: [a.x, a.y, a.z],
+                end: [b.x, b.y, b.z],
+                color: [0, 255, 255],
+            });
+        }
+    }
+    for light in &root.lights {
+        debug_markers.push(DebugMarker {
+            position: light.position,
+            color: [255, 230, 40],
+            size: 3.0,
+        });
+    }
+    for fog in &root.fogs {
+        debug_markers.push(DebugMarker {
+            position: fog.position,
+            color: [0, 220, 200],
+            size: 4.0,
+        });
+    }
     for group_index in 0..group_count {
         let Some(group_name) = group_file_name(name, group_index) else {
             break;
@@ -1815,6 +2153,38 @@ fn load_wmo_template(
         let exterior = group.is_exterior();
         let exterior_lit = group.uses_exterior_lighting() || exterior;
         let indoor = group.is_indoor();
+        let group_fog = {
+            let fog_id = group.fog_ids.iter().copied().find(|&id| id != 0);
+            let fog = fog_id
+                .and_then(|id| {
+                    root.fogs
+                        .get(id as usize)
+                        .or_else(|| id.checked_sub(1).and_then(|i| root.fogs.get(i as usize)))
+                })
+                .or_else(|| (root.fogs.len() == 1).then(|| root.fogs.first()).flatten());
+            fog.map(|fog| {
+                let has_radius = fog.smaller_radius > 0.0 || fog.larger_radius > 0.0;
+                WmoFogLighting {
+                    position: fog.position,
+                    color: [
+                        f32::from(fog.fog_color[2]) / 255.0,
+                        f32::from(fog.fog_color[1]) / 255.0,
+                        f32::from(fog.fog_color[0]) / 255.0,
+                    ],
+                    start: if has_radius {
+                        fog.smaller_radius
+                    } else {
+                        fog.fog_end * fog.fog_start_scalar
+                    },
+                    end: if has_radius {
+                        fog.larger_radius
+                    } else {
+                        fog.fog_end
+                    },
+                    density: 0.30,
+                }
+            })
+        };
         let base = vertices.len() as u32;
         for (index, position) in group.vertex_positions.iter().enumerate() {
             let normal = group
@@ -1825,7 +2195,7 @@ fn load_wmo_template(
                 .texture_coords
                 .get(index)
                 .map_or([0.0, 0.0], |t| [t.u, t.v]);
-            let color = group
+            let mut color = group
                 .vertex_colors
                 .get(index)
                 .map_or([0.0, 0.0, 0.0, 1.0], |color| {
@@ -1836,10 +2206,69 @@ fn load_wmo_template(
                         f32::from(color.a) / 255.0,
                     ]
                 });
+            let vertex_position = [position.x, position.y, position.z];
+            for &light_index in &group.light_refs {
+                let Some(light) = root.lights.get(light_index as usize) else {
+                    continue;
+                };
+                let intensity = light.intensity.max(0.0);
+                let light_color = [
+                    f32::from(light.color[2]) / 255.0 * intensity,
+                    f32::from(light.color[1]) / 255.0 * intensity,
+                    f32::from(light.color[0]) / 255.0 * intensity,
+                ];
+                let contribution = match light.light_type {
+                    3 => [
+                        light_color[0] * 0.20,
+                        light_color[1] * 0.20,
+                        light_color[2] * 0.20,
+                    ],
+                    2 => {
+                        let direction = rotate_wmo_light_direction(light.rotation);
+                        let ndotl = dot(normal, direction).max(0.0);
+                        [
+                            light_color[0] * ndotl,
+                            light_color[1] * ndotl,
+                            light_color[2] * ndotl,
+                        ]
+                    }
+                    _ => {
+                        let delta = [
+                            light.position[0] - vertex_position[0],
+                            light.position[1] - vertex_position[1],
+                            light.position[2] - vertex_position[2],
+                        ];
+                        let distance = dot(delta, delta).sqrt();
+                        if distance <= 1e-6 {
+                            [0.0; 3]
+                        } else {
+                            let attenuation = if light.use_attenuation != 0
+                                && light.attenuation_end > light.attenuation_start
+                            {
+                                (1.0 - (distance - light.attenuation_start)
+                                    / (light.attenuation_end - light.attenuation_start))
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let ndotl = (dot(normal, delta) / distance).max(0.0);
+                            let weight = attenuation * ndotl * 0.5;
+                            [
+                                light_color[0] * weight,
+                                light_color[1] * weight,
+                                light_color[2] * weight,
+                            ]
+                        }
+                    }
+                };
+                for channel in 0..3 {
+                    color[channel] = (color[channel] + contribution[channel]).clamp(0.0, 2.0);
+                }
+            }
             vertices.push(ModelVertexTemplate {
-                position: [position.x, position.y, position.z],
+                position: vertex_position,
                 normal,
-                base_position: [position.x, position.y, position.z],
+                base_position: vertex_position,
                 base_normal: normal,
                 billboards: Vec::new(),
                 uv,
@@ -1940,6 +2369,7 @@ fn load_wmo_template(
                         indoor,
                         window_light,
                         sidn,
+                        fog: group_fog,
                     }),
                 })
             };
@@ -1970,6 +2400,8 @@ fn load_wmo_template(
         particles: Vec::new(),
         ribbons: Vec::new(),
         liquids,
+        debug_markers,
+        debug_segments,
         bounds_min,
         bounds_max,
     })
@@ -2119,6 +2551,119 @@ fn build_cataclysm_blend_triangles(
     out
 }
 
+fn append_adt_debug_geometry(
+    root: &RootAdt,
+    markers: &mut Vec<DebugMarker>,
+    segments: &mut Vec<DebugSegment>,
+) {
+    for chunk in &root.mcnk_chunks {
+        if let Some(mcse) = &chunk.sound_emitters {
+            for emitter in &mcse.emitters {
+                markers.push(DebugMarker {
+                    position: emitter.position,
+                    color: [255, 220, 0],
+                    size: 4.0,
+                });
+            }
+            for emitter in &mcse.legacy_emitters {
+                markers.push(DebugMarker {
+                    position: emitter.position,
+                    color: [255, 220, 0],
+                    size: 4.0,
+                });
+            }
+        }
+        let pos = chunk.header.position;
+        for cell_y in 0..8 {
+            for cell_x in 0..8 {
+                let height = chunk
+                    .heights
+                    .as_ref()
+                    .and_then(|heights| heights.heights.get((cell_y + 1) * 9 + cell_y * 8 + cell_x))
+                    .copied()
+                    .unwrap_or(0.0);
+                let center = [
+                    pos[0] - (2 * cell_y + 1) as f32 * GRID_STEP,
+                    pos[1] - (2 * cell_x + 1) as f32 * GRID_STEP,
+                    pos[2] + height,
+                ];
+                let pred = chunk.header.get_pred_texture(cell_x, cell_y);
+                let palette = [[210, 210, 210], [255, 90, 90], [90, 255, 90], [90, 90, 255]];
+                markers.push(DebugMarker {
+                    position: center,
+                    color: palette[usize::from(pred).min(3)],
+                    size: 0.0,
+                });
+                if chunk.header.is_no_effect_doodad(cell_x, cell_y) {
+                    markers.push(DebugMarker {
+                        position: center,
+                        color: [255, 40, 40],
+                        size: 2.0,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(mfbo) = &root.flight_bounds {
+        let max_x = root
+            .mcnk_chunks
+            .iter()
+            .map(|chunk| chunk.header.position[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = root
+            .mcnk_chunks
+            .iter()
+            .map(|chunk| chunk.header.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        if max_x.is_finite() && max_y.is_finite() {
+            let offsets = [
+                [0.0_f32, 0.0],
+                [0.0, -266.666_66],
+                [0.0, -533.333_3],
+                [-266.666_66, 0.0],
+                [-266.666_66, -266.666_66],
+                [-266.666_66, -533.333_3],
+                [-533.333_3, 0.0],
+                [-533.333_3, -266.666_66],
+                [-533.333_3, -533.333_3],
+            ];
+            for (plane, color) in [
+                (&mfbo.max_plane, [0, 200, 255]),
+                (&mfbo.min_plane, [255, 140, 0]),
+            ] {
+                let points: Vec<[f32; 3]> = offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, offset)| {
+                        [
+                            max_x + offset[0],
+                            max_y + offset[1],
+                            f32::from(plane[index]),
+                        ]
+                    })
+                    .collect();
+                for index in 0..9 {
+                    if index % 3 < 2 {
+                        segments.push(DebugSegment {
+                            start: points[index],
+                            end: points[index + 1],
+                            color,
+                        });
+                    }
+                    if index < 6 {
+                        segments.push(DebugSegment {
+                            start: points[index],
+                            end: points[index + 3],
+                            color,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_template_geometry(
     template: &ModelTemplate,
     placement: PlacementTransform,
@@ -2126,6 +2671,8 @@ fn add_template_geometry(
     out_particles: &mut Vec<ParticleSprite>,
     out_ribbons: &mut Vec<RibbonSegment>,
     out_liquids: &mut Vec<WmoLiquidPlacement>,
+    out_markers: &mut Vec<DebugMarker>,
+    out_segments: &mut Vec<DebugSegment>,
 ) {
     let transformed: Vec<([f32; 3], [f32; 3])> = template
         .vertices
@@ -2257,7 +2804,12 @@ fn add_template_geometry(
                 emissive: batch.emissive,
                 shader_id: batch.shader_id,
                 wmo_shader: batch.wmo_shader,
-                wmo_lighting: batch.wmo_lighting,
+                wmo_lighting: batch.wmo_lighting.map(|mut lighting| {
+                    if let Some(fog) = &mut lighting.fog {
+                        fog.position = placement.transform_point(fog.position);
+                    }
+                    lighting
+                }),
             });
         }
     }
@@ -2311,6 +2863,20 @@ fn add_template_geometry(
             blend: ribbon.blend,
         });
     }
+    for marker in &template.debug_markers {
+        out_markers.push(DebugMarker {
+            position: placement.transform_point(marker.position),
+            color: marker.color,
+            size: marker.size,
+        });
+    }
+    for segment in &template.debug_segments {
+        out_segments.push(DebugSegment {
+            start: placement.transform_point(segment.start),
+            end: placement.transform_point(segment.end),
+            color: segment.color,
+        });
+    }
 }
 
 #[derive(Default)]
@@ -2327,6 +2893,8 @@ struct TileGeometry {
     particles: Vec<ParticleSprite>,
     ribbons: Vec<RibbonSegment>,
     wmo_liquids: Vec<WmoLiquidPlacement>,
+    debug_markers: Vec<DebugMarker>,
+    debug_segments: Vec<DebugSegment>,
 }
 
 fn neighbor_tile_paths(path: &Path, tile_x: u32, tile_y: u32) -> Vec<PathBuf> {
@@ -2437,6 +3005,8 @@ fn load_tile_models(
                 &mut out.particles,
                 &mut out.ribbons,
                 &mut out.wmo_liquids,
+                &mut out.debug_markers,
+                &mut out.debug_segments,
             );
         }
     }
@@ -2482,6 +3052,8 @@ fn load_tile_models(
                 &mut out.particles,
                 &mut out.ribbons,
                 &mut out.wmo_liquids,
+                &mut out.debug_markers,
+                &mut out.debug_segments,
             );
         }
         if let Some(instances) = blend_by_object.get(&placement.unique_id) {
@@ -2917,9 +3489,28 @@ fn sample_layers(
     alpha_lod: f32,
     reflection: [f32; 3],
 ) -> [f32; 3] {
+    let apply_material = |mut color: [f32; 3]| -> [f32; 3] {
+        if let Some(env) = mesh
+            .material_env_map
+            .and_then(|texture_id| textures.get(texture_id))
+            .filter(|texture| texture.cube_map)
+        {
+            let sample = sample_cube_map(env, reflection);
+            let strength = match mesh.material_shader.clamp(0, 3) {
+                0 => 0.12,
+                1 => 0.18,
+                2 => 0.24,
+                _ => 0.30,
+            };
+            for channel in 0..3 {
+                color[channel] = (color[channel] + sample[channel] * strength).clamp(0.0, 255.0);
+            }
+        }
+        color
+    };
     let layer_count = mesh.layers.len().min(4);
     if layer_count == 0 {
-        return [120.0, 120.0, 110.0];
+        return apply_material([120.0, 120.0, 110.0]);
     }
     let sample_layer = |layer_index: usize| -> [f32; 3] {
         let layer = &mesh.layers[layer_index];
@@ -2949,7 +3540,7 @@ fn sample_layers(
 
     let mut color = sample_layer(0);
     if layer_count == 1 {
-        return color;
+        return apply_material(color);
     }
 
     // 4-bit (small) alpha maps are composited sequentially, while 8-bit
@@ -3013,11 +3604,11 @@ fn sample_layers(
                 out[channel] += layer_color[channel] * weight;
             }
         }
-        return [
+        return apply_material([
             out[0].clamp(0.0, 255.0),
             out[1].clamp(0.0, 255.0),
             out[2].clamp(0.0, 255.0),
-        ];
+        ]);
     }
     for layer_index in 1..layer_count {
         let mut alpha = alphas[layer_index - 1];
@@ -3040,7 +3631,7 @@ fn sample_layers(
             color[channel] = color[channel] * (1.0 - alpha) + layer_color[channel] * alpha;
         }
     }
-    color
+    apply_material(color)
 }
 
 fn rasterize_triangle(
@@ -3402,6 +3993,8 @@ struct RenderScene<'a> {
     water: &'a [WaterSurface],
     textures: &'a [Texture],
     mesh_only: bool,
+    debug_markers: &'a [DebugMarker],
+    debug_segments: &'a [DebugSegment],
 }
 
 fn render_view(
@@ -3421,6 +4014,8 @@ fn render_view(
         water,
         textures,
         mesh_only,
+        debug_markers,
+        debug_segments,
     } = *scene;
     let mut image = image::RgbImage::from_pixel(width, height, image::Rgb([16, 18, 24]));
     let Some(view) =
@@ -3820,11 +4415,41 @@ fn render_view(
                 let light = if let Some(wmo_light) = wmo_light {
                     wmo_light[channel] + vertex_color[channel]
                 } else {
-                    shade
+                    shade + vertex_color[channel]
                 };
                 color[channel] = (color[channel] * light + texture_emission[channel])
                     * tint[channel]
                     + emissive[channel];
+            }
+            if let Some(lighting) = wmo_lighting
+                && let Some(fog) = lighting.fog
+            {
+                let world = [
+                    weights[0] * positions[0][0]
+                        + weights[1] * positions[1][0]
+                        + weights[2] * positions[2][0],
+                    weights[0] * positions[0][1]
+                        + weights[1] * positions[1][1]
+                        + weights[2] * positions[2][1],
+                    weights[0] * positions[0][2]
+                        + weights[1] * positions[1][2]
+                        + weights[2] * positions[2][2],
+                ];
+                let delta = [
+                    world[0] - fog.position[0],
+                    world[1] - fog.position[1],
+                    world[2] - fog.position[2],
+                ];
+                let distance = dot(delta, delta).sqrt();
+                let factor = if fog.end > fog.start {
+                    (1.0 - (distance - fog.start) / (fog.end - fog.start)).clamp(0.0, 1.0)
+                        * fog.density
+                } else {
+                    0.0
+                };
+                for (channel, value) in color.iter_mut().enumerate() {
+                    *value = *value * (1.0 - factor) + fog.color[channel] * 255.0 * factor;
+                }
             }
             image.put_pixel(
                 x,
@@ -4105,11 +4730,41 @@ fn render_view(
                 let light = if let Some(wmo_light) = wmo_light {
                     wmo_light[channel] + vertex_color[channel]
                 } else {
-                    shade
+                    shade + vertex_color[channel]
                 };
                 color[channel] = (color[channel] * light + texture_emission[channel])
                     * tint[channel]
                     + emissive[channel];
+            }
+            if let Some(lighting) = wmo_lighting
+                && let Some(fog) = lighting.fog
+            {
+                let world = [
+                    weights[0] * positions[0][0]
+                        + weights[1] * positions[1][0]
+                        + weights[2] * positions[2][0],
+                    weights[0] * positions[0][1]
+                        + weights[1] * positions[1][1]
+                        + weights[2] * positions[2][1],
+                    weights[0] * positions[0][2]
+                        + weights[1] * positions[1][2]
+                        + weights[2] * positions[2][2],
+                ];
+                let delta = [
+                    world[0] - fog.position[0],
+                    world[1] - fog.position[1],
+                    world[2] - fog.position[2],
+                ];
+                let distance = dot(delta, delta).sqrt();
+                let factor = if fog.end > fog.start {
+                    (1.0 - (distance - fog.start) / (fog.end - fog.start)).clamp(0.0, 1.0)
+                        * fog.density
+                } else {
+                    0.0
+                };
+                for (channel, value) in color.iter_mut().enumerate() {
+                    *value = *value * (1.0 - factor) + fog.color[channel] * 255.0 * factor;
+                }
             }
             let old = image.get_pixel(x, y).0;
             let old = [f32::from(old[0]), f32::from(old[1]), f32::from(old[2])];
@@ -4280,7 +4935,54 @@ fn render_view(
         }
     }
 
+    if !debug_markers.is_empty() || !debug_segments.is_empty() {
+        draw_debug_overlay(&mut image, &view, debug_markers, debug_segments);
+    }
+
     image
+}
+
+fn draw_debug_overlay(
+    image: &mut image::RgbImage,
+    view: &ViewTransform,
+    markers: &[DebugMarker],
+    segments: &[DebugSegment],
+) {
+    let (width, height) = (image.width() as i32, image.height() as i32);
+    let mut put = |x: i32, y: i32, color: [u8; 3]| {
+        if x >= 0 && y >= 0 && x < width && y < height {
+            image.put_pixel(x as u32, y as u32, image::Rgb(color));
+        }
+    };
+    for segment in segments {
+        let a = view.project(segment.start);
+        let b = view.project(segment.end);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            put(
+                (a[0] + dx * t).round() as i32,
+                (a[1] + dy * t).round() as i32,
+                segment.color,
+            );
+        }
+    }
+    for marker in markers {
+        let point = view.project(marker.position);
+        let cx = point[0].round() as i32;
+        let cy = point[1].round() as i32;
+        let radius = if marker.size <= 0.5 {
+            0
+        } else {
+            marker.size.round() as i32
+        };
+        for offset in -radius..=radius {
+            put(cx + offset, cy, marker.color);
+            put(cx, cy + offset, marker.color);
+        }
+    }
 }
 
 fn combine_side_by_side(left: &image::RgbImage, right: &image::RgbImage) -> image::RgbImage {
@@ -4320,6 +5022,7 @@ fn render_zone(
     let Some(loader) = loader.as_mut() else {
         return Err("--zone requires MPQ archives".into());
     };
+    let terrain_materials = load_terrain_material_table(Some(&mut *loader));
     let time_ms = f64::from(options.time) * 1000.0;
     let mut chunks = Vec::new();
     let mut cataclysm_blend_meshes = Vec::new();
@@ -4394,15 +5097,32 @@ fn render_zone(
             &mut model_geometry,
         );
 
+        if options.debug_markers {
+            append_adt_debug_geometry(
+                &root,
+                &mut model_geometry.debug_markers,
+                &mut model_geometry.debug_segments,
+            );
+        }
         let skip_untextured = root
             .mcnk_chunks
             .iter()
             .any(|chunk| chunk.layers.as_ref().is_some_and(|l| !l.layers.is_empty()));
         let mut chunk_map = vec![None; root.mcnk_chunks.len()];
         for (index, chunk) in root.mcnk_chunks.iter().enumerate() {
-            if let Some(mesh) =
-                build_chunk_mesh(chunk, big_alpha, &texture_infos, options, skip_untextured)
-            {
+            let material = resolve_chunk_terrain_material(
+                chunk,
+                terrain_materials.as_ref(),
+                Some(&mut *loader),
+            );
+            if let Some(mesh) = build_chunk_mesh(
+                chunk,
+                big_alpha,
+                &texture_infos,
+                options,
+                skip_untextured,
+                material,
+            ) {
                 chunk_map[index] = Some(chunks.len());
                 chunks.push(mesh);
             }
@@ -4439,6 +5159,16 @@ fn render_zone(
         water: &water,
         textures,
         mesh_only: false,
+        debug_markers: if options.debug_markers {
+            &model_geometry.debug_markers
+        } else {
+            &[]
+        },
+        debug_segments: if options.debug_markers {
+            &model_geometry.debug_segments
+        } else {
+            &[]
+        },
     };
     let oblique_camera = Camera::from_degrees(options.yaw_deg, options.pitch_deg);
     let top_camera = Camera::from_degrees(-90.0, 90.0);
@@ -4513,6 +5243,8 @@ fn render_wmo_only_map(
         &mut model_geometry.particles,
         &mut model_geometry.ribbons,
         &mut model_geometry.wmo_liquids,
+        &mut model_geometry.debug_markers,
+        &mut model_geometry.debug_segments,
     );
     let mut nav_summary = None;
     if let (Some(nav_loader), Some(profile)) = (nav_loader.as_mut(), nav_profile) {
@@ -4551,6 +5283,16 @@ fn render_wmo_only_map(
         water: &water,
         textures,
         mesh_only: options.mesh_only,
+        debug_markers: if options.debug_markers {
+            &model_geometry.debug_markers
+        } else {
+            &[]
+        },
+        debug_segments: if options.debug_markers {
+            &model_geometry.debug_segments
+        } else {
+            &[]
+        },
     };
     let points = || {
         model_geometry
@@ -4632,6 +5374,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(TextureLoader::new(&options.mpqs)?)
     };
     let mut liquid_library = LiquidLibrary::new(loader.as_mut());
+    let terrain_materials = load_terrain_material_table(loader.as_mut());
     let nav_profile = if options.nav_overlay {
         Some(AgentProfile::builtin(&options.nav_agent).ok_or_else(|| {
             format!(
@@ -4789,6 +5532,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             ));
         }
 
+        if options.debug_markers {
+            append_adt_debug_geometry(
+                &root,
+                &mut model_geometry.debug_markers,
+                &mut model_geometry.debug_segments,
+            );
+        }
         let skip_untextured = !options.mesh_only
             && root.mcnk_chunks.iter().any(|chunk| {
                 chunk
@@ -4799,9 +5549,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut chunks: Vec<ChunkMesh> = Vec::new();
         let mut chunk_map = vec![None; root.mcnk_chunks.len()];
         for (index, chunk) in root.mcnk_chunks.iter().enumerate() {
-            if let Some(mesh) =
-                build_chunk_mesh(chunk, big_alpha, &texture_infos, &options, skip_untextured)
-            {
+            let material =
+                resolve_chunk_terrain_material(chunk, terrain_materials.as_ref(), loader.as_mut());
+            if let Some(mesh) = build_chunk_mesh(
+                chunk,
+                big_alpha,
+                &texture_infos,
+                &options,
+                skip_untextured,
+                material,
+            ) {
                 chunk_map[index] = Some(chunks.len());
                 chunks.push(mesh);
             }
@@ -4851,6 +5608,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             water: &water,
             textures,
             mesh_only: options.mesh_only,
+            debug_markers: if options.debug_markers {
+                &model_geometry.debug_markers
+            } else {
+                &[]
+            },
+            debug_segments: if options.debug_markers {
+                &model_geometry.debug_segments
+            } else {
+                &[]
+            },
         };
         let prepare_ms = tile_start.elapsed().as_secs_f64() * 1000.0;
         let render_start = Instant::now();

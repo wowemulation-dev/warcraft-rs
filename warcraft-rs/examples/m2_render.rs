@@ -3,13 +3,14 @@
 //! Usage:
 //!   cargo run -p warcraft-rs --example m2_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] [--time SECONDS] \
-//!     [--width N] [--height N] <model.m2>...
+//!     [--width N] [--height N] [--debug-markers] <model.m2>...
 //!
 //! External `.skin` files are resolved case-insensitively next to the model.
 //! Pre-WotLK models use their embedded skin profiles. Embedded textures are
 //! resolved from `--assets-root` and the supplied MPQ archives in priority
 //! order. Material layers, blend modes, UV transforms, particles, and ribbons
-//! are resolved through the `wow-m2` crate.
+//! are resolved through the `wow-m2` crate. `--debug-markers` overlays model
+//! attachments, cameras, events, and lights.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -20,11 +21,13 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use common::textured::{
-    MeshBatch, MeshLayer, MeshParticle, MeshRibbon, MeshVertex, TexturedMesh, load_texture,
-    render_textured_model_views, texture_source,
+    DebugMarker, DebugSegment, MeshBatch, MeshLayer, MeshParticle, MeshRibbon, MeshVertex,
+    TexturedMesh, load_texture, render_textured_model_views, texture_source,
 };
 use wow_m2::effects::{BlendOp, resolve_batch, sample_particles_animated, sample_ribbons};
-use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2, skin_path_for_model};
+use wow_m2::{
+    AnimationManagerBuilder, AnimationSkinner, M2Model, SkinFile, parse_m2, skin_path_for_model,
+};
 
 struct Options {
     out_dir: PathBuf,
@@ -33,6 +36,7 @@ struct Options {
     time: f32,
     width: u32,
     height: u32,
+    debug_markers: bool,
     inputs: Vec<PathBuf>,
 }
 
@@ -44,6 +48,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         time: 0.0,
         width: 384,
         height: 512,
+        debug_markers: false,
         inputs: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -71,6 +76,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--height" => {
                 options.height = args.next().ok_or("--height requires a value")?.parse()?;
             }
+            "--debug-markers" => options.debug_markers = true,
             other => options.inputs.push(PathBuf::from(other)),
         }
     }
@@ -141,7 +147,83 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(manager) = animation.as_mut() {
             manager.update(time_ms);
         }
+        let skinner = animation.as_ref().map(AnimationSkinner::from_animation);
+        let mut debug_markers = Vec::new();
+        let mut debug_segments = Vec::new();
+        if options.debug_markers
+            && let (Some(manager), Some(skinner)) = (animation.as_ref(), skinner.as_ref())
+        {
+            for attachment in &model.attachments {
+                let bone_index = if attachment.bone_index < 0 {
+                    0
+                } else {
+                    attachment.bone_index as usize
+                };
+                let local = skinner.transform_bone_point(bone_index, attachment.position);
+                debug_markers.push(DebugMarker {
+                    position: [local.x, local.y, local.z],
+                    color: [255, 80, 80],
+                    size: 4.0,
+                });
+            }
+            for camera in &model.cameras {
+                let position = [
+                    camera.position_base.x,
+                    camera.position_base.y,
+                    camera.position_base.z,
+                ];
+                let target = [
+                    camera.target_position_base.x,
+                    camera.target_position_base.y,
+                    camera.target_position_base.z,
+                ];
+                debug_markers.push(DebugMarker {
+                    position,
+                    color: [80, 160, 255],
+                    size: 3.0,
+                });
+                debug_segments.push(DebugSegment {
+                    start: position,
+                    end: target,
+                    color: [80, 160, 255],
+                });
+            }
+            for event in &model.events {
+                let position = if event.bone_index >= 0 {
+                    let local = skinner.transform_bone_point(
+                        event.bone_index as usize,
+                        wow_m2::common::C3Vector {
+                            x: event.position[0],
+                            y: event.position[1],
+                            z: event.position[2],
+                        },
+                    );
+                    [local.x, local.y, local.z]
+                } else {
+                    event.position
+                };
+                debug_markers.push(DebugMarker {
+                    position,
+                    color: [80, 255, 120],
+                    size: 3.0,
+                });
+            }
+            for (index, light) in model.lights.iter().enumerate() {
+                let visibility = manager.get_light_visibility(index);
+                if visibility <= 0.001 {
+                    continue;
+                }
+                let local = skinner.transform_bone_point(light.bone_index as usize, light.position);
+                debug_markers.push(DebugMarker {
+                    position: [local.x, local.y, local.z],
+                    color: [255, 230, 40],
+                    size: 3.0,
+                });
+            }
+        }
         let mut mesh = TexturedMesh {
+            debug_markers,
+            debug_segments,
             vertices: model
                 .vertices
                 .iter()
