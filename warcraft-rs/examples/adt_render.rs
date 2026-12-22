@@ -6,7 +6,7 @@
 //!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
 //!     [--top-only] [--fixed-tile] [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... \
 //!     [--zone NAME] [--tile-pixels N] [--nav-overlay] [--nav-agent PROFILE] \
-//!     [--nav-cs F] [--debug-markers] [--stats] <root.adt|map.wdt>...
+//!     [--nav-cs F] [--debug-markers] [--stats] [--lod 0|1] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
@@ -22,7 +22,10 @@
 //!
 //! `MCMT` terrain materials select `TerrainMaterial.dbc` shader/environment
 //! maps for terrain reflection; WMO/M2 lights and WMO fog modulate model and
-//! map shading. `--debug-markers` overlays ADT sound emitters, flight bounds,
+//! map shading. Split Cataclysm+ `_tex1`/`_obj1` LOD companions are selected
+//! with `--lod 1` (MAMP controls their 32x32 alpha/shadow resolution). WMO
+//! internal MODD/MODN doodads are rendered with their placement transforms.
+//! `--debug-markers` overlays ADT sound emitters, flight bounds,
 //! predicted-texture/no-effect cells, WMO portals/visible blocks/lights/fog,
 //! and M2 attachments/cameras/events/lights.
 //!
@@ -35,6 +38,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use common::m2_scene::ModelTransform;
 use common::nav::{self, AgentProfile, CollisionTriangle, NavArchiveLoader};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -55,8 +59,8 @@ use wow_m2::effects::{
     sample_particles_animated, sample_ribbons, sphere_map_uv,
 };
 use wow_m2::{
-    AnimationManagerBuilder, AnimationSkinner, BillboardMode, model_path_candidates, parse_m2,
-    parse_skin, skin_path_for_model,
+    AnimFile, AnimationManagerBuilder, AnimationSkinner, BillboardMode, model_path_candidates,
+    parse_m2, parse_skin, skin_path_for_model,
 };
 use wow_mpq::Archive;
 use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, TerrainMaterialTable};
@@ -89,6 +93,7 @@ struct Options {
     nav_cell_size: f32,
     debug_markers: bool,
     stats: bool,
+    lod: usize,
     inputs: Vec<PathBuf>,
 }
 
@@ -117,6 +122,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         nav_cell_size: 0.266_666_6,
         debug_markers: false,
         stats: false,
+        lod: 0,
         inputs: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -195,6 +201,12 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             }
             "--debug-markers" => opts.debug_markers = true,
             "--stats" => opts.stats = true,
+            "--lod" => {
+                opts.lod = args.next().ok_or("--lod requires 0 or 1")?.parse()?;
+                if opts.lod > 1 {
+                    return Err("--lod supports only 0 or 1 (pre-6.x split LOD files)".into());
+                }
+            }
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}").into());
             }
@@ -609,12 +621,14 @@ fn decode_alpha_layer(
     compressed: bool,
     big_alpha: bool,
     fix_alpha: bool,
+    alpha_size: usize,
 ) -> Option<Vec<u8>> {
+    let target = alpha_size * alpha_size;
     if compressed {
         let data = raw.get(offset..)?;
-        let mut output = Vec::with_capacity(4096);
+        let mut output = Vec::with_capacity(target);
         let mut cursor = 0usize;
-        while output.len() < 4096 && cursor < data.len() {
+        while output.len() < target && cursor < data.len() {
             let token = data[cursor];
             cursor += 1;
             let fill = token & 0x80 != 0;
@@ -626,14 +640,14 @@ fn decode_alpha_layer(
                 let value = *data.get(cursor)?;
                 cursor += 1;
                 for _ in 0..count {
-                    if output.len() >= 4096 {
+                    if output.len() >= target {
                         break;
                     }
                     output.push(value);
                 }
             } else {
                 for _ in 0..count {
-                    if output.len() >= 4096 {
+                    if output.len() >= target {
                         break;
                     }
                     output.push(*data.get(cursor)?);
@@ -641,12 +655,12 @@ fn decode_alpha_layer(
                 }
             }
         }
-        output.resize(4096, 0);
+        output.resize(target, 0);
         return Some(output);
     }
 
     if big_alpha {
-        return raw.get(offset..offset + 4096).map(<[u8]>::to_vec);
+        return raw.get(offset..offset + target).map(<[u8]>::to_vec);
     }
 
     let packed = raw.get(offset..offset + 2048)?;
@@ -670,8 +684,8 @@ fn decode_alpha_layer(
     Some(output)
 }
 
-fn build_combined_alpha(chunk: &McnkChunk, big_alpha: bool) -> Vec<u8> {
-    let mut combined = vec![0u8; 64 * 64 * 4];
+fn build_combined_alpha(chunk: &McnkChunk, big_alpha: bool, alpha_size: usize) -> Vec<u8> {
+    let mut combined = vec![0u8; alpha_size * alpha_size * 4];
     for pixel in combined.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
@@ -692,11 +706,14 @@ fn build_combined_alpha(chunk: &McnkChunk, big_alpha: bool) -> Vec<u8> {
             layer.flags.alpha_map_compressed(),
             big_alpha,
             fix_alpha,
+            alpha_size,
         ) else {
             continue;
         };
         for (index, value) in values.into_iter().enumerate() {
-            combined[index * 4 + channel] = value;
+            if index * 4 + channel < combined.len() {
+                combined[index * 4 + channel] = value;
+            }
         }
     }
 
@@ -705,14 +722,15 @@ fn build_combined_alpha(chunk: &McnkChunk, big_alpha: bool) -> Vec<u8> {
     if big_alpha
         && chunk.header.flags.do_not_fix_alpha_map()
         && let Some(shadow) = &chunk.shadow
-        && shadow.shadow_map.len() >= 512
+        && shadow.shadow_map.len() >= alpha_size * alpha_size / 8
     {
-        for y in 0..64 {
-            for x in 0..64 {
-                let byte = shadow.shadow_map[y * 8 + (x / 8)];
+        let row_bytes = alpha_size.div_ceil(8).max(1);
+        for y in 0..alpha_size {
+            for x in 0..alpha_size {
+                let byte = shadow.shadow_map[y * row_bytes + (x / 8)];
                 if (byte >> (x % 8)) & 1 != 0 {
-                    let pixel = &mut combined[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3];
-                    for value in pixel {
+                    let offset = (y * alpha_size + x) * 4;
+                    for value in &mut combined[offset..offset + 3] {
                         *value = ((u32::from(*value) * 178) >> 8) as u8;
                     }
                 }
@@ -722,14 +740,14 @@ fn build_combined_alpha(chunk: &McnkChunk, big_alpha: bool) -> Vec<u8> {
     combined
 }
 
-fn build_alpha_mips(alpha: &[u8]) -> Vec<MipLevel> {
-    let mut base_pixels = Vec::with_capacity(64 * 64);
+fn build_alpha_mips(alpha: &[u8], alpha_size: usize) -> Vec<MipLevel> {
+    let mut base_pixels = Vec::with_capacity(alpha_size * alpha_size);
     for pixel in alpha.as_chunks::<4>().0 {
         base_pixels.push([pixel[0], pixel[1], pixel[2], pixel[3]]);
     }
     let mut mips = vec![MipLevel {
-        width: 64,
-        height: 64,
+        width: alpha_size,
+        height: alpha_size,
         pixels: base_pixels,
     }];
     while let Some(last) = mips.last() {
@@ -745,6 +763,7 @@ fn build_alpha_mips(alpha: &[u8]) -> Vec<MipLevel> {
 fn build_chunk_mesh(
     chunk: &McnkChunk,
     big_alpha: bool,
+    alpha_size: usize,
     texture_infos: &[TextureInfo],
     options: &Options,
     skip_untextured: bool,
@@ -929,8 +948,8 @@ fn build_chunk_mesh(
         });
     }
 
-    let alpha = build_combined_alpha(chunk, big_alpha);
-    let alpha_mips = build_alpha_mips(&alpha);
+    let alpha = build_combined_alpha(chunk, big_alpha, alpha_size);
+    let alpha_mips = build_alpha_mips(&alpha, alpha_size);
     let shadows = chunk
         .shadow
         .as_ref()
@@ -1371,6 +1390,8 @@ struct BatchTextureLayer {
     fallback: [u8; 3],
     mapping: TextureMapping,
     uv_transform: UvTransform,
+    clamp_s: bool,
+    clamp_t: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1391,8 +1412,10 @@ struct WmoLighting {
     window_light: bool,
     sidn: [f32; 3],
     fog: Option<WmoFogLighting>,
+    unfogged: bool,
 }
 
+#[derive(Clone)]
 struct ModelBatchTemplate {
     triangles: Vec<[u32; 3]>,
     layers: Vec<BatchTextureLayer>,
@@ -1413,6 +1436,8 @@ struct TriangleTextureLayer {
     fallback: [u8; 3],
     uvs: [[f32; 2]; 3],
     mapping: TextureMapping,
+    clamp_s: bool,
+    clamp_t: bool,
 }
 
 struct ModelTriangle {
@@ -1635,6 +1660,34 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     let base_animation = AnimationManagerBuilder::from_model(model, &bytes).ok();
     let mut animation = base_animation.clone();
     if let Some(manager) = animation.as_mut() {
+        if let Some((index, sequence)) = model
+            .animations
+            .iter()
+            .enumerate()
+            .find(|(_, sequence)| sequence.animation_id == 0)
+        {
+            manager.set_animation_index(index);
+            let lower = used_name.to_ascii_lowercase();
+            let stem = if lower.ends_with(".m2") || lower.ends_with(".mdx") {
+                &used_name[..used_name.len() - 4]
+            } else {
+                used_name.as_str()
+            };
+            let anim_name = format!(
+                "{stem}{:04}-{:02}.anim",
+                sequence.animation_id, sequence.sub_animation_id
+            );
+            if let Some(anim_bytes) = loader.read_file(&anim_name)
+                && let Ok(anim) = AnimFile::parse_legacy_with_model(
+                    &mut Cursor::new(&anim_bytes),
+                    model,
+                    &bytes,
+                    index,
+                )
+            {
+                let _ = manager.apply_external_animation(model, index, &anim);
+            }
+        }
         manager.update(time_ms);
     }
     let skinner = animation.as_ref().map(AnimationSkinner::from_animation);
@@ -1868,6 +1921,8 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                     fallback,
                     mapping: layer.mapping,
                     uv_transform: layer.uv_transform,
+                    clamp_s: false,
+                    clamp_t: false,
                 });
             }
             let mut triangles = Vec::new();
@@ -1921,6 +1976,8 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                     fallback,
                     mapping: TextureMapping::Uv0,
                     uv_transform: UvTransform::identity(),
+                    clamp_s: false,
+                    clamp_t: false,
                 }],
                 blend: BlendOp::Opaque,
                 unlit: false,
@@ -2051,10 +2108,132 @@ fn rotate_wmo_light_direction(rotation: [f32; 4]) -> [f32; 3] {
     ]
 }
 
+fn wmo_shader_texture_count(shader: u32) -> usize {
+    match shader {
+        3 | 5 | 6 | 8 | 9 | 13 | 15 | 18 | 19 | 20 => 2,
+        7 | 11 | 12 | 17 => 3,
+        _ => 1,
+    }
+}
+
+fn wmo_specular_suffix(name: &str) -> String {
+    if let Some(stem) = name
+        .strip_suffix(".blp")
+        .or_else(|| name.strip_suffix(".BLP"))
+    {
+        if name.to_ascii_lowercase().ends_with("_s.blp") {
+            name.to_string()
+        } else {
+            format!("{stem}_s.blp")
+        }
+    } else {
+        name.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_wmo_doodad_geometry(
+    template: &ModelTemplate,
+    transform: ModelTransform,
+    tint: [f32; 4],
+    vertices: &mut Vec<ModelVertexTemplate>,
+    batches: &mut Vec<ModelBatchTemplate>,
+    particles: &mut Vec<ParticleTemplate>,
+    ribbons: &mut Vec<RibbonSegment>,
+    debug_markers: &mut Vec<DebugMarker>,
+    debug_segments: &mut Vec<DebugSegment>,
+) {
+    let vertex_base = vertices.len() as u32;
+    let origin = transform.transform_point([0.0, 0.0, 0.0]);
+    for vertex in &template.vertices {
+        let billboard_weight: f32 = vertex.billboards.iter().map(|part| part.weight).sum();
+        let transformed_base = transform.transform_point(vertex.base_position);
+        let base_position = [
+            transformed_base[0] - origin[0] * billboard_weight,
+            transformed_base[1] - origin[1] * billboard_weight,
+            transformed_base[2] - origin[2] * billboard_weight,
+        ];
+        let base_normal = transform.transform_normal(vertex.base_normal);
+        let billboards = vertex
+            .billboards
+            .iter()
+            .map(|part| BillboardPartTemplate {
+                mode: part.mode,
+                weight: part.weight,
+                anchor: transform.transform_point(part.anchor),
+                offset: transform.transform_vector(part.offset),
+                normal: transform.transform_normal(part.normal),
+            })
+            .collect();
+        vertices.push(ModelVertexTemplate {
+            position: transform.transform_point(vertex.position),
+            normal: transform.transform_normal(vertex.normal),
+            base_position,
+            base_normal,
+            billboards,
+            uv: vertex.uv,
+            uv2: vertex.uv2,
+            color: vertex.color,
+        });
+    }
+    for batch in &template.batches {
+        let mut copy = batch.clone();
+        for triangle in &mut copy.triangles {
+            for index in triangle {
+                *index += vertex_base;
+            }
+        }
+        for channel in 0..3 {
+            copy.color[channel] *= tint[channel];
+        }
+        copy.alpha *= tint[3];
+        batches.push(copy);
+    }
+    for particle in &template.particles {
+        let mut copy = *particle;
+        copy.position = transform.transform_point(particle.position);
+        copy.size *= transform.scale;
+        copy.size_y *= transform.scale;
+        for channel in 0..3 {
+            copy.color[channel] *= tint[channel];
+        }
+        copy.alpha *= tint[3];
+        particles.push(copy);
+    }
+    for ribbon in &template.ribbons {
+        let mut copy = *ribbon;
+        copy.start = transform.transform_point(ribbon.start);
+        copy.end = transform.transform_point(ribbon.end);
+        copy.half_width *= transform.scale;
+        copy.height_above *= transform.scale;
+        copy.height_below *= transform.scale;
+        for channel in 0..3 {
+            copy.color[channel] *= tint[channel];
+        }
+        copy.alpha *= tint[3];
+        ribbons.push(copy);
+    }
+    for marker in &template.debug_markers {
+        debug_markers.push(DebugMarker {
+            position: transform.transform_point(marker.position),
+            color: marker.color,
+            size: marker.size,
+        });
+    }
+    for segment in &template.debug_segments {
+        debug_segments.push(DebugSegment {
+            start: transform.transform_point(segment.start),
+            end: transform.transform_point(segment.end),
+            color: segment.color,
+        });
+    }
+}
+
 fn load_wmo_template(
     name: &str,
     loader: &mut TextureLoader,
     time_ms: f64,
+    doodad_set: u16,
 ) -> Option<ModelTemplate> {
     let root_bytes = loader.read_file(name)?;
     let root = match parse_wmo(&mut Cursor::new(&root_bytes)).ok()? {
@@ -2066,6 +2245,8 @@ fn load_wmo_template(
     let ambient = [root_ambient[0], root_ambient[1], root_ambient[2]];
     let mut vertices = Vec::new();
     let mut batches = Vec::new();
+    let mut particles = Vec::new();
+    let mut ribbons = Vec::new();
     let mut liquids = Vec::new();
     let mut debug_markers = Vec::new();
     let mut debug_segments = Vec::new();
@@ -2301,6 +2482,7 @@ fn load_wmo_template(
                     .and_then(|material| BlendOp::from_egx_index(material.blend_mode.egx_index()))
                     .unwrap_or(BlendOp::Opaque);
                 let shader = material.map_or(0, |material| material.shader);
+                let texture_count = wmo_shader_texture_count(shader);
                 let mut layers = Vec::new();
                 let texture_name = material.and_then(|material| material.texture_name.as_deref());
                 let texture_id = texture_name.and_then(|name| loader.get(name));
@@ -2312,27 +2494,60 @@ fn load_wmo_template(
                         translation: material.map_or([0.0; 2], |material| material.uv_offsets[0]),
                         ..UvTransform::identity()
                     },
+                    clamp_s: material.is_some_and(|material| material.flags & 0x20 != 0),
+                    clamp_t: material.is_some_and(|material| material.flags & 0x40 != 0),
                 });
-                // WMO shader types 3/5 (environment), 6/8 (two-layer), and
-                // 9 (diffuse + emissive) sample a second texture.
-                if matches!(shader, 3 | 5 | 6 | 8 | 9)
-                    && let Some(texture2) =
-                        material.and_then(|material| material.texture2_name.as_deref())
+                if texture_count >= 2 {
+                    let second_name =
+                        material.and_then(|material| material.texture2_name.as_deref());
+                    let second_name = if shader == 8 {
+                        second_name.map(|name| {
+                            let specular = wmo_specular_suffix(name);
+                            if loader.has_file(&specular) {
+                                specular
+                            } else {
+                                name.to_string()
+                            }
+                        })
+                    } else {
+                        second_name.map(str::to_string)
+                    };
+                    if let Some(texture2) = second_name.as_deref() {
+                        let mapping = if matches!(shader, 3 | 5 | 11 | 12 | 17) {
+                            TextureMapping::EnvironmentMap
+                        } else {
+                            TextureMapping::Uv0
+                        };
+                        layers.push(BatchTextureLayer {
+                            texture_id: loader.get(texture2),
+                            fallback: texture_fallback(Some(texture2), material_id),
+                            mapping,
+                            uv_transform: UvTransform {
+                                translation: material
+                                    .map_or([0.0; 2], |material| material.uv_offsets[1]),
+                                ..UvTransform::identity()
+                            },
+                            clamp_s: material.is_some_and(|material| material.flags & 0x20 != 0),
+                            clamp_t: material.is_some_and(|material| material.flags & 0x40 != 0),
+                        });
+                    }
+                }
+                if texture_count >= 3
+                    && let Some(texture3) =
+                        material.and_then(|material| material.texture3_name.as_deref())
                 {
-                    let mapping = if matches!(shader, 3 | 5) {
+                    let mapping = if shader == 7 {
                         TextureMapping::EnvironmentMap
                     } else {
                         TextureMapping::Uv0
                     };
                     layers.push(BatchTextureLayer {
-                        texture_id: loader.get(texture2),
-                        fallback: texture_fallback(Some(texture2), material_id),
+                        texture_id: loader.get(texture3),
+                        fallback: texture_fallback(Some(texture3), material_id),
                         mapping,
-                        uv_transform: UvTransform {
-                            translation: material
-                                .map_or([0.0; 2], |material| material.uv_offsets[1]),
-                            ..UvTransform::identity()
-                        },
+                        uv_transform: UvTransform::identity(),
+                        clamp_s: material.is_some_and(|material| material.flags & 0x20 != 0),
+                        clamp_t: material.is_some_and(|material| material.flags & 0x40 != 0),
                     });
                 }
                 let diffuse = material.map_or([1.0; 4], |material| material.diffuse_color);
@@ -2370,6 +2585,7 @@ fn load_wmo_template(
                         window_light,
                         sidn,
                         fog: group_fog,
+                        unfogged: material.is_some_and(|material| material.flags & 0x02 != 0),
                     }),
                 })
             };
@@ -2390,6 +2606,28 @@ fn load_wmo_template(
             }
         }
     }
+    for doodad in root.doodad_placements_for_set(doodad_set) {
+        if let Some(m2) = load_m2_template(&doodad.name, loader, time_ms) {
+            let transform = ModelTransform::new(doodad.position, doodad.orientation, doodad.scale);
+            let color = [
+                f32::from(doodad.color[2]) / 255.0,
+                f32::from(doodad.color[1]) / 255.0,
+                f32::from(doodad.color[0]) / 255.0,
+                f32::from(doodad.color[3]) / 255.0,
+            ];
+            append_wmo_doodad_geometry(
+                &m2,
+                transform,
+                color,
+                &mut vertices,
+                &mut batches,
+                &mut particles,
+                &mut ribbons,
+                &mut debug_markers,
+                &mut debug_segments,
+            );
+        }
+    }
     if vertices.is_empty() || batches.is_empty() {
         return None;
     }
@@ -2397,8 +2635,8 @@ fn load_wmo_template(
     Some(ModelTemplate {
         vertices,
         batches,
-        particles: Vec::new(),
-        ribbons: Vec::new(),
+        particles,
+        ribbons,
         liquids,
         debug_markers,
         debug_segments,
@@ -2783,6 +3021,8 @@ fn add_template_geometry(
                         fallback: layer.fallback,
                         uvs: [uv_for(a as usize), uv_for(b as usize), uv_for(c as usize)],
                         mapping: layer.mapping,
+                        clamp_s: layer.clamp_s,
+                        clamp_t: layer.clamp_t,
                     }
                 })
                 .collect();
@@ -3035,11 +3275,12 @@ fn load_tile_models(
         {
             continue;
         }
-        if !cache.wmo.contains_key(&key) {
-            let template = load_wmo_template(name, loader, time_ms);
-            cache.wmo.insert(key.clone(), template);
+        let cache_key = format!("{key}#{}", placement.doodad_set);
+        if !cache.wmo.contains_key(&cache_key) {
+            let template = load_wmo_template(name, loader, time_ms, placement.doodad_set);
+            cache.wmo.insert(cache_key.clone(), template);
         }
-        if let Some(Some(template)) = cache.wmo.get(&key) {
+        if let Some(Some(template)) = cache.wmo.get(&cache_key) {
             if let Some(bounds) = tile_bounds
                 && !placement_overlaps_tile(template, transform, bounds)
             {
@@ -3269,19 +3510,37 @@ impl ViewTransform {
     }
 }
 
-fn sample_mip(mip: &MipLevel, u: f32, v: f32) -> [f32; 4] {
+fn sample_mip_mode(mip: &MipLevel, u: f32, v: f32, clamp_s: bool, clamp_t: bool) -> [f32; 4] {
     if mip.width == 0 || mip.height == 0 {
         return [0.0; 4];
     }
-    let x = u.rem_euclid(1.0) * mip.width as f32 - 0.5;
-    let y = v.rem_euclid(1.0) * mip.height as f32 - 0.5;
+    let u = if clamp_s {
+        u.clamp(0.0, 1.0)
+    } else {
+        u.rem_euclid(1.0)
+    };
+    let v = if clamp_t {
+        v.clamp(0.0, 1.0)
+    } else {
+        v.rem_euclid(1.0)
+    };
+    let x = u * mip.width as f32 - 0.5;
+    let y = v * mip.height as f32 - 0.5;
     let x0 = x.floor() as i32;
     let y0 = y.floor() as i32;
     let fx = x - x.floor();
     let fy = y - y.floor();
     let sample = |ix: i32, iy: i32| -> [u8; 4] {
-        let wx = ix.rem_euclid(mip.width as i32) as usize;
-        let wy = iy.rem_euclid(mip.height as i32) as usize;
+        let wx = if clamp_s {
+            ix.clamp(0, mip.width as i32 - 1)
+        } else {
+            ix.rem_euclid(mip.width as i32)
+        } as usize;
+        let wy = if clamp_t {
+            iy.clamp(0, mip.height as i32 - 1)
+        } else {
+            iy.rem_euclid(mip.height as i32)
+        } as usize;
         mip.pixels[wy * mip.width + wx]
     };
     let c00 = sample(x0, y0);
@@ -3297,7 +3556,14 @@ fn sample_mip(mip: &MipLevel, u: f32, v: f32) -> [f32; 4] {
     out
 }
 
-fn sample_chain(mips: &[MipLevel], u: f32, v: f32, lod: f32) -> [f32; 4] {
+fn sample_chain_mode(
+    mips: &[MipLevel],
+    u: f32,
+    v: f32,
+    lod: f32,
+    clamp_s: bool,
+    clamp_t: bool,
+) -> [f32; 4] {
     if mips.is_empty() {
         return [120.0, 120.0, 110.0, 255.0];
     }
@@ -3306,16 +3572,20 @@ fn sample_chain(mips: &[MipLevel], u: f32, v: f32, lod: f32) -> [f32; 4] {
     let low = lod.floor() as usize;
     let high = (low + 1).min(mips.len() - 1);
     let fraction = lod - low as f32;
-    let a = sample_mip(&mips[low], u, v);
+    let a = sample_mip_mode(&mips[low], u, v, clamp_s, clamp_t);
     if high == low {
         return a;
     }
-    let b = sample_mip(&mips[high], u, v);
+    let b = sample_mip_mode(&mips[high], u, v, clamp_s, clamp_t);
     let mut out = [0.0; 4];
     for channel in 0..4 {
         out[channel] = a[channel] * (1.0 - fraction) + b[channel] * fraction;
     }
     out
+}
+
+fn sample_chain(mips: &[MipLevel], u: f32, v: f32, lod: f32) -> [f32; 4] {
+    sample_chain_mode(mips, u, v, lod, false, false)
 }
 
 fn sample_texture(tex: &Texture, u: f32, v: f32, lod: f32) -> [f32; 4] {
@@ -3428,13 +3698,15 @@ fn sample_alpha(mips: &[MipLevel], u: f32, v: f32, _lod: f32) -> [f32; 3] {
     out
 }
 
-fn shadow_factor(shadows: &[u8], u: f32, v: f32) -> f32 {
-    if shadows.len() < 512 {
+fn shadow_factor(shadows: &[u8], u: f32, v: f32, shadow_size: usize) -> f32 {
+    if shadows.len() < shadow_size * shadow_size / 8 {
         return 1.0;
     }
-    let x = ((u.clamp(0.0, 0.999_9) * 64.0) as usize).min(63);
-    let y = ((v.clamp(0.0, 0.999_9) * 64.0) as usize).min(63);
-    let byte = shadows[y * 8 + (x / 8)];
+    let max = shadow_size.saturating_sub(1);
+    let x = ((u.clamp(0.0, 0.999_9) * shadow_size as f32) as usize).min(max);
+    let y = ((v.clamp(0.0, 0.999_9) * shadow_size as f32) as usize).min(max);
+    let row_bytes = shadow_size.div_ceil(8).max(1);
+    let byte = shadows[y * row_bytes + (x / 8)];
     if (byte >> (x % 8)) & 1 != 0 {
         0.78
     } else {
@@ -3668,6 +3940,8 @@ struct ResolvedLayer {
     texture_id: Option<usize>,
     fallback: [u8; 3],
     uvs: [[f32; 2]; 3],
+    clamp_s: bool,
+    clamp_t: bool,
 }
 
 fn env_map_uv(camera: Camera, normal: [f32; 3]) -> [f32; 2] {
@@ -3827,6 +4101,8 @@ fn resolve_layers(triangle: &ModelTriangle, camera: Camera) -> Vec<ResolvedLayer
             } else {
                 layer.uvs
             },
+            clamp_s: layer.clamp_s,
+            clamp_t: layer.clamp_t,
         })
         .collect()
 }
@@ -3854,7 +4130,7 @@ fn sample_surface(
             if let Some(texture_id) = layer.texture_id
                 && let Some(texture) = textures.get(texture_id)
             {
-                sample_texture(texture, u, v, 0.0)
+                sample_chain_mode(&texture.mips, u, v, 0.0, layer.clamp_s, layer.clamp_t)
             } else {
                 [
                     f32::from(layer.fallback[0]),
@@ -3866,71 +4142,11 @@ fn sample_surface(
         })
         .collect();
     if let Some(shader) = wmo_shader {
-        sample_wmo_surface(shader, &samples, vertex_alpha)
+        common::textured::sample_wmo_surface(shader, &samples, vertex_alpha)
     } else {
         let (color, alpha) = combine_samples(&samples, shader_id);
         (color, alpha, [0.0; 3])
     }
-}
-
-fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    [
-        a[0] * (1.0 - t) + b[0] * t,
-        a[1] * (1.0 - t) + b[1] * t,
-        a[2] * (1.0 - t) + b[2] * t,
-    ]
-}
-
-fn sample_wmo_surface(
-    shader: u16,
-    samples: &[[f32; 4]],
-    vertex_alpha: f32,
-) -> ([f32; 3], f32, [f32; 3]) {
-    let Some(first) = samples.first() else {
-        return ([255.0, 255.0, 255.0], 1.0, [0.0; 3]);
-    };
-    let tex1 = [first[0], first[1], first[2]];
-    let alpha1 = (first[3] / 255.0).clamp(0.0, 1.0);
-    let second = samples.get(1).copied();
-    let mut color = tex1;
-    let mut alpha = alpha1;
-    let mut emission = [0.0; 3];
-    if let Some(tex2) = second {
-        let tex2_rgb = [tex2[0], tex2[1], tex2[2]];
-        let tex2_alpha = (tex2[3] / 255.0).clamp(0.0, 1.0);
-        match shader {
-            3 => {
-                emission = [
-                    tex1[0] * tex2_rgb[0] / 255.0,
-                    tex1[1] * tex2_rgb[1] / 255.0,
-                    tex1[2] * tex2_rgb[2] / 255.0,
-                ];
-            }
-            5 => {
-                emission = [
-                    tex1[0] * tex2_rgb[0] / 255.0 * alpha1,
-                    tex1[1] * tex2_rgb[1] / 255.0 * alpha1,
-                    tex1[2] * tex2_rgb[2] / 255.0 * alpha1,
-                ];
-            }
-            6 => {
-                let layer2 = mix3(tex1, tex2_rgb, tex2_alpha);
-                color = mix3(layer2, tex1, vertex_alpha);
-            }
-            8 => {
-                color = mix3(tex1, tex2_rgb, tex2_alpha);
-            }
-            9 => {
-                emission = tex2_rgb;
-            }
-            _ => {}
-        }
-    }
-    if shader != 6 {
-        alpha *= vertex_alpha.clamp(0.0, 1.0);
-    }
-    (color, alpha, emission)
 }
 
 fn build_nav_overlay_triangles(
@@ -3967,6 +4183,8 @@ fn build_nav_overlay_triangles(
                 fallback: [color[0] as u8, color[1] as u8, color[2] as u8],
                 uvs: [[0.0, 0.0]; 3],
                 mapping: TextureMapping::Uv0,
+                clamp_s: false,
+                clamp_t: false,
             }],
             blend: BlendOp::Alpha,
             unlit: true,
@@ -4147,10 +4365,10 @@ fn render_view(
                     *value *= shade;
                 }
                 if !mesh_only {
-                    let shadow = mesh
-                        .shadows
-                        .as_deref()
-                        .map_or(1.0, |shadows| shadow_factor(shadows, u, v));
+                    let shadow = mesh.shadows.as_deref().map_or(1.0, |shadows| {
+                        let shadow_size = mesh.alpha_mips.first().map_or(64, |mip| mip.width);
+                        shadow_factor(shadows, u, v, shadow_size)
+                    });
                     let vertex_color = [
                         weights[0] * colors[0][0]
                             + weights[1] * colors[1][0]
@@ -4301,10 +4519,10 @@ fn render_view(
                 for channel in 0..3 {
                     color[channel] = color[channel] * vertex_color[channel] + baked_light[channel];
                 }
-                let shadow = mesh
-                    .shadows
-                    .as_deref()
-                    .map_or(1.0, |shadows| shadow_factor(shadows, u, v));
+                let shadow = mesh.shadows.as_deref().map_or(1.0, |shadows| {
+                    let shadow_size = mesh.alpha_mips.first().map_or(64, |mip| mip.width);
+                    shadow_factor(shadows, u, v, shadow_size)
+                });
                 for value in &mut color {
                     *value *= shadow;
                 }
@@ -4422,6 +4640,7 @@ fn render_view(
                     + emissive[channel];
             }
             if let Some(lighting) = wmo_lighting
+                && !lighting.unfogged
                 && let Some(fog) = lighting.fog
             {
                 let world = [
@@ -4737,6 +4956,7 @@ fn render_view(
                     + emissive[channel];
             }
             if let Some(lighting) = wmo_lighting
+                && !lighting.unfogged
                 && let Some(fog) = lighting.fog
             {
                 let world = [
@@ -4996,9 +5216,27 @@ fn combine_side_by_side(left: &image::RgbImage, right: &image::RgbImage) -> imag
     combined
 }
 
-fn load_terrain(path: &Path) -> Result<RootAdt, Box<dyn Error>> {
+fn load_terrain(path: &Path, lod: usize) -> Result<RootAdt, Box<dyn Error>> {
     let set = AdtSet::load_from_path(path)?;
-    set.merge_primary().map_err(Into::into)
+    let AdtSet {
+        root,
+        texture,
+        texture_lod1,
+        object,
+        object_lod1,
+        ..
+    } = set;
+    let (texture, object) = if lod == 1 {
+        (texture_lod1.or(texture), object_lod1.or(object))
+    } else {
+        (texture, object)
+    };
+    wow_adt::merger::merge_split_files(root, texture, object).map_err(Into::into)
+}
+
+fn alpha_resolution(root: &RootAdt) -> usize {
+    root.texture_amplifier
+        .map_or(64, |mamp| mamp.texture_size() as usize)
 }
 
 fn parse_tile_coords(path: &Path) -> Option<(u32, u32)> {
@@ -5039,7 +5277,7 @@ fn render_zone(
     let mut tile_count = 0usize;
 
     for path in &options.inputs {
-        let root = load_terrain(path)?;
+        let root = load_terrain(path, options.lod)?;
         let (tx, ty) = parse_tile_coords(path).ok_or_else(|| {
             format!(
                 "--zone needs <Map>_<x>_<y>.adt filenames: {}",
@@ -5053,6 +5291,7 @@ fn render_zone(
         tile_count += 1;
 
         let big_alpha = detect_big_alpha(path, &root);
+        let alpha_size = alpha_resolution(&root);
         let mtxp = root.texture_params.as_ref().map(|p| p.entries.as_slice());
         let mtxf = root.texture_flags.as_ref().map(|f| f.flags.as_slice());
         let mut texture_infos = Vec::with_capacity(root.textures.len());
@@ -5118,6 +5357,7 @@ fn render_zone(
             if let Some(mesh) = build_chunk_mesh(
                 chunk,
                 big_alpha,
+                alpha_size,
                 &texture_infos,
                 options,
                 skip_untextured,
@@ -5233,8 +5473,13 @@ fn render_wmo_only_map(
         );
     };
     let time_ms = f64::from(options.time) * 1000.0;
-    let template = load_wmo_template(&wmo_name, texture_loader, time_ms)
-        .ok_or_else(|| format!("failed to load global WMO {wmo_name}"))?;
+    let template = load_wmo_template(
+        &wmo_name,
+        texture_loader,
+        time_ms,
+        global.placement.doodad_set,
+    )
+    .ok_or_else(|| format!("failed to load global WMO {wmo_name}"))?;
     let mut model_geometry = TileGeometry::default();
     add_template_geometry(
         &template,
@@ -5429,8 +5674,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
         let tile_start = Instant::now();
-        let root = load_terrain(path)?;
+        let root = load_terrain(path, options.lod)?;
         let big_alpha = detect_big_alpha(path, &root);
+        let alpha_size = alpha_resolution(&root);
         let mtxp = root
             .texture_params
             .as_ref()
@@ -5502,7 +5748,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             {
                 let bounds = tile_world_bounds(tile_x, tile_y);
                 for neighbor_path in neighbor_tile_paths(path, tile_x, tile_y) {
-                    if let Ok(neighbor_root) = load_terrain(&neighbor_path) {
+                    if let Ok(neighbor_root) = load_terrain(&neighbor_path, options.lod) {
                         load_tile_models(
                             &neighbor_root,
                             loader,
@@ -5554,6 +5800,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if let Some(mesh) = build_chunk_mesh(
                 chunk,
                 big_alpha,
+                alpha_size,
                 &texture_infos,
                 &options,
                 skip_untextured,

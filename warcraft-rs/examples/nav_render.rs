@@ -97,12 +97,12 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
 }
 
 fn layer(fallback: [u8; 3]) -> Vec<MeshLayer> {
-    vec![MeshLayer {
-        texture: None,
+    vec![MeshLayer::new(
+        None,
         fallback,
-        mapping: TextureMapping::Uv0,
-        uv_transform: UvTransform::identity(),
-    }]
+        TextureMapping::Uv0,
+        UvTransform::identity(),
+    )]
 }
 
 fn append_triangles(
@@ -119,6 +119,8 @@ fn append_triangles(
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
                 uv2: None,
+                color: [0.0, 0.0, 0.0, 1.0],
+                billboard: None,
             });
         }
         batch.triangles.push([base, base + 1, base + 2]);
@@ -134,7 +136,10 @@ fn make_batch() -> MeshBatch {
         two_sided: true,
         color: [1.0, 1.0, 1.0],
         alpha: 1.0,
+        emissive: [0.0; 3],
         shader_id: 0,
+        wmo_shader: None,
+        wmo_lighting: None,
     }
 }
 
