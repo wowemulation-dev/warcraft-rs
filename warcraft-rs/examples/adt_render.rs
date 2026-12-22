@@ -1185,10 +1185,10 @@ fn shade_water_pixel(
         uv = [uv[0] * cos - uv[1] * sin, uv[0] * sin + uv[1] * cos];
     }
     let mut color = [0.0_f32; 3];
-    for channel in 0..3 {
+    for (channel, value) in color.iter_mut().enumerate() {
         let shallow = f32::from(surface.color[channel]);
         let deep = f32::from(surface.deep_color[channel]);
-        color[channel] = shallow * (1.0 - depth) + deep * depth;
+        *value = shallow * (1.0 - depth) + deep * depth;
     }
     let mut alpha = surface.alpha * (0.7 + 0.3 * depth);
     if let Some(sample) = surface
@@ -3072,13 +3072,13 @@ fn wmo_light_color(
     };
     let ndotl = dot(normal, light).max(0.0);
     let mut out = [0.0_f32; 3];
-    for channel in 0..3 {
+    for (channel, out_value) in out.iter_mut().enumerate() {
         let ambient = lighting.ambient[channel] * ambient_mix + zone_ambient * (1.0 - ambient_mix);
         let mut value = ambient + diffuse_strength * ndotl;
         if lighting.window_light && lighting.sidn[channel] > 0.0 {
             value += lighting.sidn[channel] * 0.25;
         }
-        out[channel] = value;
+        *out_value = value;
     }
     out
 }
