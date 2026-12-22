@@ -432,14 +432,14 @@ pub(crate) fn write_lod_adt<W: Write + Seek>(writer: &mut W, adt: &LodAdt) -> Re
     {
         write_bytes(writer, ChunkId::MASD, &shore_distance.to_bytes())?;
     }
-    for i in mlln_pos..adt.liquid_headers.len() {
-        write_bytes(writer, ChunkId::MLLN, &adt.liquid_headers[i].to_bytes())?;
+    for header in adt.liquid_headers.iter().skip(mlln_pos) {
+        write_bytes(writer, ChunkId::MLLN, &header.to_bytes())?;
     }
-    for i in mlli_pos..adt.liquid_indices.len() {
-        write_bytes(writer, ChunkId::MLLI, &adt.liquid_indices[i].to_bytes())?;
+    for indices in adt.liquid_indices.iter().skip(mlli_pos) {
+        write_bytes(writer, ChunkId::MLLI, &indices.to_bytes())?;
     }
-    for i in mllv_pos..adt.liquid_vertices.len() {
-        write_bytes(writer, ChunkId::MLLV, &adt.liquid_vertices[i].to_bytes())?;
+    for vertex in adt.liquid_vertices.iter().skip(mllv_pos) {
+        write_bytes(writer, ChunkId::MLLV, &vertex.to_bytes())?;
     }
     Ok(())
 }
