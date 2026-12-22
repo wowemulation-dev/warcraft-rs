@@ -438,6 +438,36 @@ fn collision_triangle_indices(
 }
 
 impl WmoGroup {
+    /// Group flag `0x04`: MOCV vertex colors are present.
+    #[must_use]
+    pub fn has_vertex_colors(&self) -> bool {
+        self.flags & 0x04 != 0
+    }
+
+    /// Group flag `0x08`: exterior group.
+    #[must_use]
+    pub fn is_exterior(&self) -> bool {
+        self.flags & 0x08 != 0
+    }
+
+    /// Group flag `0x40`: group uses exterior lighting.
+    #[must_use]
+    pub fn uses_exterior_lighting(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+
+    /// Group flag `0x2000`: indoor group.
+    #[must_use]
+    pub fn is_indoor(&self) -> bool {
+        self.flags & 0x2000 != 0
+    }
+
+    /// Group flag `0x1000`: group has liquid data.
+    #[must_use]
+    pub fn has_liquid(&self) -> bool {
+        self.flags & 0x1000 != 0
+    }
+
     /// Return collision triangles filtered with the WMO MOPY rules.
     ///
     /// Matches the TrinityCore vmap extractor: a triangle participates in

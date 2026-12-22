@@ -90,6 +90,14 @@ pub struct ResolvedWmoMaterial {
 }
 
 impl WmoRoot {
+    /// WMO ambient color as normalized RGBA.
+    ///
+    /// MOHD stores ambient color as BGRA bytes; this converts it to RGBA.
+    #[must_use]
+    pub fn ambient_color_rgba(&self) -> [f32; 4] {
+        normalize_bgra(self.ambient_color)
+    }
+
     /// Evaluate MOUV translation offsets for the two texture layers of a
     /// material.
     pub fn material_uv_offsets(&self, material_index: usize, time_ms: f64) -> [[f32; 2]; 2] {

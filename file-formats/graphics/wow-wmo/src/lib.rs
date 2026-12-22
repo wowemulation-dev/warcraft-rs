@@ -148,7 +148,9 @@ pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
 pub use doodads::{WmoDoodadPlacement, resolve_doodad_placement};
 pub use group_parser::{WmoCollisionMesh, WmoGroupParser};
-pub use liquid::{WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface};
+pub use liquid::{
+    MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,
+};
 pub use paths::{group_file_name, group_index_from_file_name};
 pub use parsed_writer::{
     to_bytes_group_checked as to_bytes_parsed_group_checked,
