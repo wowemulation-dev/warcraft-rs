@@ -23,22 +23,42 @@ pub fn tile_world_bounds(tile_x: u32, tile_y: u32) -> [f32; 4] {
     ]
 }
 
+/// One vertex in a terrain chunk render mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainMeshVertex {
+    /// Vertex position in ADT world coordinates (x north, y west, z up).
+    pub position: [f32; 3],
+    /// Normalized vertex normal in ADT world coordinates.
+    pub normal: [f32; 3],
+    /// Vertex color multiplier from MCCV, or white when absent.
+    pub color: [f32; 3],
+    /// Base chunk UV in `[0, 1]` (independent of per-layer texture scale).
+    pub uv: [f32; 2],
+}
+
+/// Render-ready terrain mesh for one MCNK chunk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainMesh {
+    /// Grid vertices in row-major MCVT order.
+    pub vertices: Vec<TerrainMeshVertex>,
+    /// Upward-facing triangle indices into [`Self::vertices`].
+    pub triangles: Vec<[u32; 3]>,
+}
+
 impl McnkChunk {
-    /// Build upward-facing terrain collision triangles for this MCNK chunk.
+    /// Build the terrain render mesh for this MCNK chunk.
     ///
     /// Positions are in ADT world coordinates (x north, y west, z up). Holes
-    /// are skipped; chunks without 145 MCVT heights produce no triangles.
+    /// are skipped; chunks without 145 MCVT heights produce no mesh.
     #[must_use]
-    pub fn terrain_triangles(&self) -> Vec<[[f32; 3]; 3]> {
-        let Some(heights) = &self.heights else {
-            return Vec::new();
-        };
+    pub fn terrain_mesh(&self) -> Option<TerrainMesh> {
+        let heights = self.heights.as_ref()?;
         if heights.heights.len() != 145 {
-            return Vec::new();
+            return None;
         }
         let pos = self.header.position;
         let mut grid = [[u16::MAX; 17]; 17];
-        let mut positions = Vec::with_capacity(145);
+        let mut vertices = Vec::with_capacity(145);
         let mut height_index = 0usize;
         for (ly, row) in grid.iter_mut().enumerate() {
             let xs: Vec<usize> = if ly % 2 == 0 {
@@ -48,12 +68,47 @@ impl McnkChunk {
             };
             for lx in xs {
                 let height = heights.heights.get(height_index).copied().unwrap_or(0.0);
-                height_index += 1;
                 let x = pos[0] - ly as f32 * TERRAIN_GRID_STEP;
                 let y = pos[1] - lx as f32 * TERRAIN_GRID_STEP;
                 let z = pos[2] + if height.is_finite() { height } else { 0.0 };
-                row[lx] = positions.len() as u16;
-                positions.push([x, y, z]);
+                let normal = self
+                    .normals
+                    .as_ref()
+                    .and_then(|normals| normals.normals.get(height_index))
+                    .map_or([0.0, 0.0, 1.0], |normal| {
+                        let n = [
+                            f32::from(normal.x) / 127.0,
+                            f32::from(normal.z) / 127.0,
+                            f32::from(normal.y) / 127.0,
+                        ];
+                        let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                        if length > 0.01 {
+                            [n[0] / length, n[1] / length, n[2] / length]
+                        } else {
+                            [0.0, 0.0, 1.0]
+                        }
+                    });
+                let color = self
+                    .vertex_colors
+                    .as_ref()
+                    .and_then(|colors| colors.colors.get(height_index))
+                    .map_or([1.0, 1.0, 1.0], |color| {
+                        let multiplier = color.to_multiplier();
+                        [
+                            multiplier[0].clamp(0.0, 2.0),
+                            multiplier[1].clamp(0.0, 2.0),
+                            multiplier[2].clamp(0.0, 2.0),
+                        ]
+                    });
+                let uv = [lx as f32 / 16.0, ly as f32 / 16.0];
+                row[lx] = vertices.len() as u16;
+                vertices.push(TerrainMeshVertex {
+                    position: [x, y, z],
+                    normal,
+                    color,
+                    uv,
+                });
+                height_index += 1;
             }
         }
         let high_res_holes = self.header.flags.high_res_holes();
@@ -76,18 +131,39 @@ impl McnkChunk {
                 if [tl, tr, bl, br, center].contains(&u16::MAX) {
                     continue;
                 }
-                let p = |i: u16| positions[i as usize];
                 for indices in [
                     [tl, center, tr],
                     [tr, center, br],
                     [br, center, bl],
                     [bl, center, tl],
                 ] {
-                    triangles.push([p(indices[0]), p(indices[1]), p(indices[2])]);
+                    triangles.push([
+                        u32::from(indices[0]),
+                        u32::from(indices[1]),
+                        u32::from(indices[2]),
+                    ]);
                 }
             }
         }
-        triangles
+        Some(TerrainMesh {
+            vertices,
+            triangles,
+        })
+    }
+
+    /// Build upward-facing terrain collision triangles for this MCNK chunk.
+    ///
+    /// Positions are in ADT world coordinates (x north, y west, z up). Holes
+    /// are skipped; chunks without 145 MCVT heights produce no triangles.
+    #[must_use]
+    pub fn terrain_triangles(&self) -> Vec<[[f32; 3]; 3]> {
+        let Some(mesh) = self.terrain_mesh() else {
+            return Vec::new();
+        };
+        mesh.triangles
+            .iter()
+            .map(|triangle| triangle.map(|index| mesh.vertices[index as usize].position))
+            .collect()
     }
 }
 
@@ -99,5 +175,50 @@ impl RootAdt {
             .iter()
             .flat_map(McnkChunk::terrain_triangles)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunks::McvtChunk;
+
+    #[test]
+    fn terrain_mesh_uses_height_grid_and_holes() {
+        let mut heights = vec![0.0; 145];
+        heights[0] = 5.0;
+        let header = crate::chunks::McnkHeader {
+            position: [0.0, 0.0, 100.0],
+            ..Default::default()
+        };
+        let chunk = McnkChunk {
+            header,
+            heights: Some(McvtChunk { heights }),
+            ..Default::default()
+        };
+        let mesh = chunk.terrain_mesh().expect("mesh");
+        assert_eq!(mesh.vertices.len(), 145);
+        assert_eq!(mesh.triangles.len(), 256);
+        assert_eq!(mesh.vertices[0].position, [0.0, 0.0, 105.0]);
+        assert_eq!(mesh.vertices[0].uv, [0.0, 0.0]);
+        assert_eq!(mesh.vertices[0].normal, [0.0, 0.0, 1.0]);
+        assert_eq!(mesh.vertices[0].color, [1.0, 1.0, 1.0]);
+        assert!(
+            mesh.triangles
+                .iter()
+                .flatten()
+                .all(|&index| (index as usize) < mesh.vertices.len())
+        );
+    }
+
+    #[test]
+    fn terrain_mesh_requires_145_heights() {
+        let chunk = McnkChunk {
+            heights: Some(McvtChunk {
+                heights: vec![0.0; 10],
+            }),
+            ..Default::default()
+        };
+        assert!(chunk.terrain_mesh().is_none());
     }
 }

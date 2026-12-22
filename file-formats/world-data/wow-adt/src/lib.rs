@@ -217,7 +217,10 @@ pub use file_type::AdtFileType;
 pub use liquid::{LIQUID_GRID_STEP, LiquidSurface, LiquidVertexInfo};
 pub use paths::{AdtTileName, adt_file_name, parse_adt_tile_name};
 pub use placement_transform::{PlacementTransform, ZEROPOINT};
-pub use terrain::{TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, tile_world_bounds};
+pub use terrain::{
+    TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, TerrainMesh, TerrainMeshVertex,
+    tile_world_bounds,
+};
 pub use version::AdtVersion;
 
 // Chunk structure re-exports

@@ -45,6 +45,41 @@ impl CombinedAlphaMap {
         s
     }
 
+    /// Build the combined alpha map for a chunk using its stored layer layout.
+    ///
+    /// Detects whether uncompressed alpha maps use the 8-bit (big) layout and
+    /// applies the pre-Cataclysm 63×63 alpha fixup when required.
+    #[must_use]
+    pub fn for_chunk(chunk: &McnkChunk) -> Self {
+        let mut has_big_alpha = false;
+        if let (Some(layers), Some(mcal)) = (&chunk.layers, &chunk.alpha) {
+            for (index, layer) in layers.layers.iter().enumerate().skip(1) {
+                if !layer.flags.use_alpha_map() {
+                    continue;
+                }
+                if layer.flags.alpha_map_compressed() {
+                    has_big_alpha = true;
+                    break;
+                }
+                let offset = layer.offset_in_mcal as usize;
+                let next = layers
+                    .layers
+                    .iter()
+                    .skip(index + 1)
+                    .map(|next| next.offset_in_mcal as usize)
+                    .filter(|&next| next > offset)
+                    .min()
+                    .unwrap_or(mcal.data.len());
+                if next.saturating_sub(offset) >= 4096 {
+                    has_big_alpha = true;
+                    break;
+                }
+            }
+        }
+        let fix_alpha = !has_big_alpha && !chunk.header.flags.do_not_fix_alpha_map();
+        Self::new(chunk, has_big_alpha, fix_alpha)
+    }
+
     /// Ingest all (up to 3) alpha layers for a single ADT terrain chunk into this combined map.
     ///
     /// High-level overview:
@@ -249,3 +284,28 @@ impl CombinedAlphaMap {
 //   - file-formats/world-data/wow-adt/src/chunks/mcnk/mcal.rs
 // The layer flags (compression bit) are tested in:
 //   - file-formats/world-data/wow-adt/src/chunks/mcnk/mcly.rs
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunks::{McalChunk, MclyChunk, MclyFlags, MclyLayer};
+
+    #[test]
+    fn for_chunk_detects_big_alpha_layout() {
+        let chunk = McnkChunk {
+            layers: Some(MclyChunk {
+                layers: vec![
+                    MclyLayer::default(),
+                    MclyLayer {
+                        flags: MclyFlags { value: 0x100 },
+                        ..MclyLayer::default()
+                    },
+                ],
+            }),
+            alpha: Some(McalChunk::new(vec![128; 4096])),
+            ..Default::default()
+        };
+        let combined = CombinedAlphaMap::for_chunk(&chunk);
+        assert_eq!(&combined.as_slice()[..4], &[128, 0, 0, 255]);
+    }
+}
