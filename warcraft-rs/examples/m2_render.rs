@@ -23,7 +23,7 @@ use common::textured::{
     MeshBatch, MeshLayer, MeshParticle, MeshRibbon, MeshVertex, TexturedMesh, load_texture,
     render_textured_model_views, texture_source,
 };
-use wow_m2::effects::{BlendOp, resolve_batch, sample_particles, sample_ribbons};
+use wow_m2::effects::{BlendOp, resolve_batch, sample_particles_animated, sample_ribbons};
 use wow_m2::{AnimationManagerBuilder, M2Model, SkinFile, parse_m2, skin_path_for_model};
 
 struct Options {
@@ -216,7 +216,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let seed = path.to_string_lossy().bytes().fold(17u64, |acc, byte| {
             acc.wrapping_mul(33).wrapping_add(u64::from(byte))
         });
-        for particle in sample_particles(model, seed, time_ms, 128) {
+        for particle in sample_particles_animated(model, animation.as_ref(), seed, time_ms, 128) {
             let Some(blend) = BlendOp::from_m2(particle.blend_mode) else {
                 continue;
             };
@@ -230,6 +230,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             mesh.particles.push(MeshParticle {
                 position: particle.position,
                 size: particle.size,
+                size_y: particle.size_y,
+                rotation: particle.rotation,
+                uv_min: particle.uv_min,
+                uv_max: particle.uv_max,
                 color: particle.color,
                 alpha: particle.alpha,
                 texture,
@@ -258,6 +262,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start: ribbon.start,
                 end: ribbon.end,
                 half_width: ribbon.half_width,
+                height_above: ribbon.height_above,
+                height_below: ribbon.height_below,
                 uv_start: ribbon.uv_start,
                 uv_end: ribbon.uv_end,
                 color: ribbon.color,

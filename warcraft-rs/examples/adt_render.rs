@@ -45,8 +45,8 @@ use wow_adt::{
 use wow_blp::convert::blp_to_image;
 use wow_blp::parser::parse_blp;
 use wow_m2::effects::{
-    BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch, sample_particles,
-    sample_ribbons, sphere_map_uv,
+    BlendOp, TextureMapping, UvTransform, combine_samples, resolve_batch,
+    sample_particles_animated, sample_ribbons, sphere_map_uv,
 };
 use wow_m2::{
     AnimationManagerBuilder, AnimationSkinner, BillboardMode, model_path_candidates, parse_m2,
@@ -1321,6 +1321,10 @@ struct BlendMeshTriangle {
 struct ParticleTemplate {
     position: [f32; 3],
     size: f32,
+    size_y: f32,
+    rotation: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
     color: [f32; 3],
     alpha: f32,
     texture_id: Option<usize>,
@@ -1332,6 +1336,10 @@ struct ParticleTemplate {
 struct ParticleSprite {
     position: [f32; 3],
     size: f32,
+    size_y: f32,
+    rotation: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
     color: [f32; 3],
     alpha: f32,
     texture_id: Option<usize>,
@@ -1344,6 +1352,8 @@ struct RibbonSegment {
     start: [f32; 3],
     end: [f32; 3],
     half_width: f32,
+    height_above: f32,
+    height_below: f32,
     uv_start: [f32; 2],
     uv_end: [f32; 2],
     color: [f32; 3],
@@ -1641,26 +1651,31 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     let particle_seed = name.bytes().fold(17u64, |acc, byte| {
         acc.wrapping_mul(33).wrapping_add(u64::from(byte))
     });
-    let particles: Vec<ParticleTemplate> = sample_particles(model, particle_seed, time_ms, 256)
-        .into_iter()
-        .filter_map(|particle| {
-            let texture_index = particle.texture_slot;
-            let texture_id = texture_ids.get(texture_index).copied().flatten();
-            let fallback = texture_fallback(
-                texture_names.get(texture_index).map(String::as_str),
-                texture_index,
-            );
-            Some(ParticleTemplate {
-                position: particle.position,
-                size: particle.size,
-                color: particle.color,
-                alpha: particle.alpha,
-                texture_id,
-                fallback,
-                blend: BlendOp::from_m2(particle.blend_mode)?,
+    let particles: Vec<ParticleTemplate> =
+        sample_particles_animated(model, animation.as_ref(), particle_seed, time_ms, 256)
+            .into_iter()
+            .filter_map(|particle| {
+                let texture_index = particle.texture_slot;
+                let texture_id = texture_ids.get(texture_index).copied().flatten();
+                let fallback = texture_fallback(
+                    texture_names.get(texture_index).map(String::as_str),
+                    texture_index,
+                );
+                Some(ParticleTemplate {
+                    position: particle.position,
+                    size: particle.size,
+                    size_y: particle.size_y,
+                    rotation: particle.rotation,
+                    uv_min: particle.uv_min,
+                    uv_max: particle.uv_max,
+                    color: particle.color,
+                    alpha: particle.alpha,
+                    texture_id,
+                    fallback,
+                    blend: BlendOp::from_m2(particle.blend_mode)?,
+                })
             })
-        })
-        .collect();
+            .collect();
     let ribbons: Vec<RibbonSegment> = sample_ribbons(
         model,
         &bytes,
@@ -1680,6 +1695,8 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
             start: ribbon.start,
             end: ribbon.end,
             half_width: ribbon.half_width,
+            height_above: ribbon.height_above,
+            height_below: ribbon.height_below,
             uv_start: ribbon.uv_start,
             uv_end: ribbon.uv_end,
             color: ribbon.color,
@@ -1699,7 +1716,7 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
         bounds_max = [f32::NEG_INFINITY; 3];
     }
     for particle in &particles {
-        let half = particle.size * 0.5;
+        let half = particle.size.max(particle.size_y) * 0.5;
         for axis in 0..3 {
             bounds_min[axis] = bounds_min[axis].min(particle.position[axis] - half);
             bounds_max[axis] = bounds_max[axis].max(particle.position[axis] + half);
@@ -2164,6 +2181,10 @@ fn add_template_geometry(
         out_particles.push(ParticleSprite {
             position: placement.transform_point(particle.position),
             size: particle.size * placement.scale,
+            size_y: particle.size_y * placement.scale,
+            rotation: particle.rotation,
+            uv_min: particle.uv_min,
+            uv_max: particle.uv_max,
             color: particle.color,
             alpha: particle.alpha,
             texture_id: particle.texture_id,
@@ -2176,6 +2197,8 @@ fn add_template_geometry(
             start: placement.transform_point(ribbon.start),
             end: placement.transform_point(ribbon.end),
             half_width: ribbon.half_width * placement.scale,
+            height_above: ribbon.height_above * placement.scale,
+            height_below: ribbon.height_below * placement.scale,
             uv_start: ribbon.uv_start,
             uv_end: ribbon.uv_end,
             color: ribbon.color,
@@ -3793,14 +3816,20 @@ fn render_view(
         }
         let nx = -dy / length;
         let ny = dx / length;
-        let hw = ribbon.half_width * view.scale;
-        let p0 = (s[0] + nx * hw, s[1] + ny * hw, s[2]);
-        let p1 = (s[0] - nx * hw, s[1] - ny * hw, s[2]);
-        let p2 = (e[0] + nx * hw, e[1] + ny * hw, e[2]);
-        let p3 = (e[0] - nx * hw, e[1] - ny * hw, e[2]);
+        let (above, below) = if ribbon.height_above > 0.0 || ribbon.height_below > 0.0 {
+            (ribbon.height_above, ribbon.height_below)
+        } else {
+            (ribbon.half_width, ribbon.half_width)
+        };
+        let hb = below * view.scale;
+        let ha = above * view.scale;
+        let p0 = (s[0] + nx * hb, s[1] + ny * hb, s[2]);
+        let p1 = (s[0] - nx * ha, s[1] - ny * ha, s[2]);
+        let p2 = (e[0] + nx * hb, e[1] + ny * hb, e[2]);
+        let p3 = (e[0] - nx * ha, e[1] - ny * ha, e[2]);
         let uv0 = ribbon.uv_start;
-        let uv1 = [ribbon.uv_end[0], ribbon.uv_start[1]];
-        let uv2 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv1 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv2 = [ribbon.uv_end[0], ribbon.uv_start[1]];
         let uv3 = ribbon.uv_end;
         let triangles = [
             ([p0, p1, p2], [uv0, uv1, uv2]),
@@ -3856,20 +3885,28 @@ fn render_view(
     });
     for sprite in particle_order {
         let center = view.project(sprite.position);
-        let px = (sprite.size * view.scale).max(1.0);
-        let left = center[0] - px * 0.5;
-        let top = center[1] - px * 0.5;
-        let min_x = left.floor().max(0.0) as i32;
-        let max_x = ((left + px).ceil().min(width as f32) as i32 - 1).min(width as i32 - 1);
-        let min_y = top.floor().max(0.0) as i32;
-        let max_y = ((top + px).ceil().min(height as f32) as i32 - 1).min(height as i32 - 1);
+        let px_w = (sprite.size * view.scale).max(1.0);
+        let px_h = (sprite.size_y * view.scale).max(1.0);
+        let (sin, cos) = sprite.rotation.sin_cos();
+        let extent_x = px_w * 0.5 * cos.abs() + px_h * 0.5 * sin.abs();
+        let extent_y = px_w * 0.5 * sin.abs() + px_h * 0.5 * cos.abs();
+        let min_x = (center[0] - extent_x).floor().max(0.0) as i32;
+        let max_x =
+            ((center[0] + extent_x).ceil().min(width as f32) as i32 - 1).min(width as i32 - 1);
+        let min_y = (center[1] - extent_y).floor().max(0.0) as i32;
+        let max_y =
+            ((center[1] + extent_y).ceil().min(height as f32) as i32 - 1).min(height as i32 - 1);
         if max_x < min_x || max_y < min_y {
             continue;
         }
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                let u = (x as f32 + 0.5 - left) / px;
-                let v = (y as f32 + 0.5 - top) / px;
+                let dx = x as f32 + 0.5 - center[0];
+                let dy = y as f32 + 0.5 - center[1];
+                let local_x = dx * cos + dy * sin;
+                let local_y = -dx * sin + dy * cos;
+                let u = local_x / px_w + 0.5;
+                let v = local_y / px_h + 0.5;
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
@@ -3877,10 +3914,12 @@ fn render_view(
                 if center[2] + 1e-4 < z_buffer[index] {
                     continue;
                 }
+                let sample_u = sprite.uv_min[0] + u * (sprite.uv_max[0] - sprite.uv_min[0]);
+                let sample_v = sprite.uv_min[1] + v * (sprite.uv_max[1] - sprite.uv_min[1]);
                 let (sample, texture_alpha) = if let Some(texture_id) = sprite.texture_id
                     && let Some(texture) = textures.get(texture_id)
                 {
-                    let sample = sample_texture(texture, u, v, 0.0);
+                    let sample = sample_texture(texture, sample_u, sample_v, 0.0);
                     ([sample[0], sample[1], sample[2]], sample[3] / 255.0)
                 } else {
                     (

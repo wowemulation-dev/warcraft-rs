@@ -178,7 +178,7 @@ pub use coordinate::{
 pub use effects::{
     BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,
     TextureMapping, UvTransform, combine_samples, lookup_uv_transform, resolve_batch,
-    sample_particles, sample_ribbons, sphere_map_uv,
+    sample_particles, sample_particles_animated, sample_ribbons, sphere_map_uv,
 };
 pub use error::{M2Error, Result};
 pub use file_resolver::{FileResolver, ListfileResolver, PathResolver};

@@ -165,6 +165,39 @@ impl AnimationSkinner {
         }
     }
 
+    /// Transform a model-space point into the current pose of a bone.
+    ///
+    /// Returns the input point unchanged when the bone index is out of range
+    /// or the model has no bones.
+    #[must_use]
+    pub fn transform_bone_point(&self, bone_index: usize, point: C3Vector) -> C3Vector {
+        let Some(transform) = self.bone_transforms.get(bone_index) else {
+            return point;
+        };
+        let transformed = transform.transform_point(Vec3::new(point.x, point.y, point.z));
+        C3Vector {
+            x: transformed.x,
+            y: transformed.y,
+            z: transformed.z,
+        }
+    }
+
+    /// Rotate and scale a model-space direction into the current pose of a
+    /// bone without applying its translation.
+    #[must_use]
+    pub fn transform_bone_direction(&self, bone_index: usize, direction: C3Vector) -> C3Vector {
+        let Some(transform) = self.bone_transforms.get(bone_index) else {
+            return direction;
+        };
+        let transformed =
+            transform.transform_normal(Vec3::new(direction.x, direction.y, direction.z));
+        C3Vector {
+            x: transformed.x,
+            y: transformed.y,
+            z: transformed.z,
+        }
+    }
+
     /// Skin one vertex with up to four bone influences.
     #[must_use]
     pub fn skin_vertex(&self, vertex: &M2Vertex) -> SkinnedVertex {
@@ -505,6 +538,49 @@ mod tests {
         assert!((skinned.position.y - 1.0).abs() < 1e-3);
         assert!((skinned.position.z - 10.0).abs() < 1e-3);
         assert!((skinned.normal.y - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn transforms_points_and_directions_with_bone_pose() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![0, 100]],
+                values: vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::new(0.0, 0.0, 10.0),
+        };
+        let mut manager = AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+        manager.update(50.0);
+        let skinner = AnimationSkinner::from_animation(&manager);
+        let point = skinner.transform_bone_point(
+            0,
+            C3Vector {
+                x: 1.0,
+                y: 2.0,
+                z: 10.0,
+            },
+        );
+        assert!((point.x - 6.0).abs() < 1e-4);
+        assert!((point.y - 2.0).abs() < 1e-4);
+        assert!((point.z - 10.0).abs() < 1e-4);
+        let direction = skinner.transform_bone_direction(
+            0,
+            C3Vector {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        assert!((direction.x - 1.0).abs() < 1e-4);
+        assert!(direction.y.abs() < 1e-4);
+        assert!(direction.z.abs() < 1e-4);
     }
 
     #[test]

@@ -209,6 +209,10 @@ pub struct MeshBatch {
 pub struct MeshParticle {
     pub position: [f32; 3],
     pub size: f32,
+    pub size_y: f32,
+    pub rotation: f32,
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
     pub color: [f32; 3],
     pub alpha: f32,
     pub texture: Option<Rc<Texture>>,
@@ -222,6 +226,8 @@ pub struct MeshRibbon {
     pub start: [f32; 3],
     pub end: [f32; 3],
     pub half_width: f32,
+    pub height_above: f32,
+    pub height_below: f32,
     pub uv_start: [f32; 2],
     pub uv_end: [f32; 2],
     pub color: [f32; 3],
@@ -350,7 +356,7 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
         visit(vertex.position);
     }
     for particle in &mesh.particles {
-        let half = particle.size * 0.5;
+        let half = particle.size.max(particle.size_y) * 0.5;
         visit([
             particle.position[0] - half,
             particle.position[1] - half,
@@ -559,14 +565,20 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
         }
         let nx = -dy / length;
         let ny = dx / length;
-        let hw = ribbon.half_width * scale;
-        let p0 = (start.0 + nx * hw, start.1 + ny * hw, start.2);
-        let p1 = (start.0 - nx * hw, start.1 - ny * hw, start.2);
-        let p2 = (end.0 + nx * hw, end.1 + ny * hw, end.2);
-        let p3 = (end.0 - nx * hw, end.1 - ny * hw, end.2);
+        let (above, below) = if ribbon.height_above > 0.0 || ribbon.height_below > 0.0 {
+            (ribbon.height_above, ribbon.height_below)
+        } else {
+            (ribbon.half_width, ribbon.half_width)
+        };
+        let hb = below * scale;
+        let ha = above * scale;
+        let p0 = (start.0 + nx * hb, start.1 + ny * hb, start.2);
+        let p1 = (start.0 - nx * ha, start.1 - ny * ha, start.2);
+        let p2 = (end.0 + nx * hb, end.1 + ny * hb, end.2);
+        let p3 = (end.0 - nx * ha, end.1 - ny * ha, end.2);
         let uv0 = ribbon.uv_start;
-        let uv1 = [ribbon.uv_end[0], ribbon.uv_start[1]];
-        let uv2 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv1 = [ribbon.uv_start[0], ribbon.uv_end[1]];
+        let uv2 = [ribbon.uv_end[0], ribbon.uv_start[1]];
         let uv3 = ribbon.uv_end;
         for (points, uvs) in [
             ([p0, p1, p2], [uv0, uv1, uv2]),
@@ -617,20 +629,28 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
     });
     for particle in particles {
         let center = project_screen(particle.position);
-        let px = (particle.size * scale).max(1.0);
-        let left = center.0 - px * 0.5;
-        let top = center.1 - px * 0.5;
-        let min_x = left.floor().max(0.0) as i32;
-        let max_x = ((left + px).ceil().min(width as f32) as i32 - 1).min(width as i32 - 1);
-        let min_y = top.floor().max(0.0) as i32;
-        let max_y = ((top + px).ceil().min(height as f32) as i32 - 1).min(height as i32 - 1);
+        let px_w = (particle.size * scale).max(1.0);
+        let px_h = (particle.size_y * scale).max(1.0);
+        let (sin, cos) = particle.rotation.sin_cos();
+        let extent_x = px_w * 0.5 * cos.abs() + px_h * 0.5 * sin.abs();
+        let extent_y = px_w * 0.5 * sin.abs() + px_h * 0.5 * cos.abs();
+        let min_x = (center.0 - extent_x).floor().max(0.0) as i32;
+        let max_x =
+            ((center.0 + extent_x).ceil().min(width as f32) as i32 - 1).min(width as i32 - 1);
+        let min_y = (center.1 - extent_y).floor().max(0.0) as i32;
+        let max_y =
+            ((center.1 + extent_y).ceil().min(height as f32) as i32 - 1).min(height as i32 - 1);
         if max_x < min_x || max_y < min_y {
             continue;
         }
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                let u = (x as f32 + 0.5 - left) / px;
-                let v = (y as f32 + 0.5 - top) / px;
+                let dx = x as f32 + 0.5 - center.0;
+                let dy = y as f32 + 0.5 - center.1;
+                let local_x = dx * cos + dy * sin;
+                let local_y = -dx * sin + dy * cos;
+                let u = local_x / px_w + 0.5;
+                let v = local_y / px_h + 0.5;
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
@@ -638,8 +658,10 @@ pub fn render_textured_view(mesh: &TexturedMesh, view: View, width: u32, height:
                 if center.2 + 1e-4 < depth_buffer[pixel] {
                     continue;
                 }
+                let sample_u = particle.uv_min[0] + u * (particle.uv_max[0] - particle.uv_min[0]);
+                let sample_v = particle.uv_min[1] + v * (particle.uv_max[1] - particle.uv_min[1]);
                 let (sample, texture_alpha) = if let Some(texture) = &particle.texture {
-                    let sample = sample_texture(texture, u, v);
+                    let sample = sample_texture(texture, sample_u, sample_v);
                     ([sample[0], sample[1], sample[2]], sample[3] / 255.0)
                 } else {
                     (
