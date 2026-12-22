@@ -3598,9 +3598,10 @@ fn render_view(
         }
     }
 
-    // Cataclysm per-MCNK blend meshes: terrain-shaded overlays attached to
-    // WMO placements. Observed meshes sit a few yards below the terrain
-    // surface, so use a small depth bias and alpha-blend by the MCBV weight.
+    // Cataclysm per-MCNK blend meshes: inferred terrain-shaded overlays
+    // attached to WMO placements. The 4.3.4 client ignores these chunks.
+    // Observed meshes sit a few yards below the terrain surface, so use a
+    // small depth bias and alpha-blend by the MCBV weight.
     for triangle in cataclysm_blend_meshes {
         let Some(mesh) = chunks.get(triangle.chunk_index) else {
             continue;

@@ -10,13 +10,16 @@
 //! The `map_object_id` matches a `MODF` WMO placement unique ID. Vertex
 //! positions and normals use the same YZX component order relative to the
 //! linked WMO local frame as the MoP `MBNV` blend mesh vertices. The trailing
-//! 12 bytes of each vertex are layed out as one `f32` in `[0.0, 1.0]` and two
+//! 12 bytes of each vertex are laid out as one `f32` in `[0.0, 1.0]` and two
 //! four-byte color records. Observed values are preserved verbatim; their
 //! exact engine meaning is not documented by the 4.3.4 client.
 //!
-//! The 4.3.4 `Wow.exe`/`Wow-64.exe` binaries do not reference these chunk IDs
-//! and `MapChunk.cpp` ignores them, so they are likely editor or prototype data.
-//! The parser exposes them typed for inspection and round-tripping.
+//! Verified against `wowdecomp15595` (4.3.4 build 15595):
+//! `CMapChunk::ProcessIffChunks` (`MapChunk.cpp`, offset `0x0073B0B0`) has no
+//! `MCBB`/`MCBI`/`MCBV` cases, `CMapChunk` stores no blend-mesh fields, and
+//! neither 4.3.4 executable contains the chunk-ID constants. The 4.3.4 client
+//! skips these subchunks, so they are likely editor or prototype data. The
+//! parser exposes them typed for inspection and round-tripping.
 
 use binrw::{BinRead, BinWrite};
 use std::io::Cursor;
