@@ -311,6 +311,59 @@ fn test_blp2_non_dxt_decodes_all_defined_preferred_formats() {
 }
 
 #[test]
+fn test_blp2_encoding_4_decodes_as_raw3() {
+    use wow_blp::convert::blp_to_image;
+    use wow_blp::types::{BlpContent, BlpFlags, Compression};
+
+    let pixel = vec![0x00, 0x00, 0xFF, 0xFF]; // BGRA opaque red
+    let bytes = blp2(4, 8, 2, (1, 1), &[pixel]);
+    let parsed = wow_blp::parser::parse_blp(&bytes).expect("encoding 4 should parse");
+    match parsed.header.flags {
+        BlpFlags::Blp2 { compression, .. } => {
+            assert_eq!(compression, Compression::Raw3Duplicate);
+        }
+        _ => panic!("expected BLP2 flags"),
+    }
+    assert!(matches!(parsed.content, BlpContent::Raw3(_)));
+    let rgba = blp_to_image(&parsed, 0).unwrap().to_rgba8();
+    assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(wow_blp::encode::encode_blp(&parsed).unwrap(), bytes);
+}
+
+#[test]
+fn test_blp2_alpha_depth_flags_normalize_to_effective_bits() {
+    use wow_blp::convert::blp_to_image;
+
+    // The client masks alphaFormat with 0x3F and treats 0x48 as 8-bit alpha.
+    let mut bytes = blp2(1, 0x48, 8, (1, 1), &[vec![0x00, 0x80]]);
+    bytes[148..152].copy_from_slice(&[0x00, 0x00, 0xFF, 0x00]); // BGRX red
+    let parsed = wow_blp::parser::parse_blp(&bytes).expect("0x48 alpha depth should parse");
+    assert_eq!(parsed.header.alpha_bits(), 8);
+    assert_eq!(parsed.alpha_bit_depth(), 8);
+    let rgba = blp_to_image(&parsed, 0).unwrap().to_rgba8();
+    assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 128]);
+    assert_eq!(wow_blp::encode::encode_blp(&parsed).unwrap(), bytes);
+}
+
+#[test]
+fn test_blp2_mipmap_flag_bits() {
+    let pixel = vec![0x00, 0x00, 0xFF, 0xFF]; // BGRA opaque red
+    let mut bytes = blp2(3, 8, 2, (1, 1), &[pixel]);
+    bytes[11] = 0x10; // atlasable flag, no mip levels
+    let parsed = wow_blp::parser::parse_blp(&bytes).unwrap();
+    assert!(!parsed.header.has_mipmaps());
+    assert!(parsed.header.is_atlasable());
+    assert_eq!(parsed.header.mipmaps_count(), 0);
+    assert_eq!(wow_blp::encode::encode_blp(&parsed).unwrap(), bytes);
+
+    bytes[11] = 0x11; // atlasable + mip level 1
+    let parsed = wow_blp::parser::parse_blp(&bytes).unwrap();
+    assert!(parsed.header.has_mipmaps());
+    assert!(parsed.header.is_atlasable());
+    assert_eq!(wow_blp::encode::encode_blp(&parsed).unwrap(), bytes);
+}
+
+#[test]
 fn test_blp_checked_encode_gates_invalid_mutations() {
     use image::DynamicImage;
     use wow_blp::convert::{Blp2Format, BlpTarget, FilterType, image_to_blp};

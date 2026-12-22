@@ -1,5 +1,6 @@
 pub use super::locator::MipmapLocator;
 pub use super::version::BlpVersion;
+use super::image::cube_face_size;
 use std::fmt;
 
 /// The content field determines how the image data is stored. CONTENT_JPEG
@@ -67,7 +68,10 @@ impl BlpHeader {
     /// Calculate needed count of mipmaps for the defined size
     pub fn mipmaps_count(&self) -> usize {
         if self.has_mipmaps() {
-            let width_n = (self.width as f32).log2() as usize;
+            // A horizontal six-face cube strip shrinks by face size, not by
+            // the width of all six faces combined.
+            let width = cube_face_size(self.width, self.height).unwrap_or(self.width);
+            let width_n = (width as f32).log2() as usize;
             let height_n = (self.height as f32).log2() as usize;
             width_n.max(height_n)
         } else {
@@ -78,6 +82,11 @@ impl BlpHeader {
     /// Returns 'true' if the header defines that the image has mipmaps
     pub fn has_mipmaps(&self) -> bool {
         self.flags.has_mipmaps()
+    }
+
+    /// Returns 'true' when the BLP2 mipmap flags mark the texture atlasable.
+    pub fn is_atlasable(&self) -> bool {
+        self.flags.is_atlasable()
     }
 
     /// Return expected size of mipmap for the given mipmap level.
@@ -276,10 +285,13 @@ pub enum Compression {
     Jpeg, // adhoc compression, never met in BLP2
     /// Palettized 256-color format
     Raw1,
-    /// Uncompressed RGBA format
+    /// Uncompressed BGRA format
     Raw3,
     /// DXT compression (S3TC)
     Dxtc,
+    /// Duplicate uncompressed BGRA encoding (encoding value 4,
+    /// `COLOR_ARGB8888_2`)
+    Raw3Duplicate,
 }
 
 /// Error type for unknown compression values
@@ -301,6 +313,7 @@ impl TryFrom<u8> for Compression {
             1 => Ok(Compression::Raw1),
             2 => Ok(Compression::Dxtc),
             3 => Ok(Compression::Raw3),
+            4 => Ok(Compression::Raw3Duplicate),
             _ => Err(UnknownCompression(val)),
         }
     }
@@ -313,6 +326,7 @@ impl From<Compression> for u8 {
             Compression::Raw1 => 1,
             Compression::Dxtc => 2,
             Compression::Raw3 => 3,
+            Compression::Raw3Duplicate => 4,
         }
     }
 }
@@ -356,16 +370,32 @@ impl BlpFlags {
     /// Returns 'true' if the header defines that the image has mipmaps
     pub fn has_mipmaps(&self) -> bool {
         match self {
-            BlpFlags::Blp2 { has_mipmaps, .. } => *has_mipmaps != 0,
+            // BLP2 stores the mipmap level in the low nibble and the atlasable
+            // flag in bit 0x10.
+            BlpFlags::Blp2 { has_mipmaps, .. } => (*has_mipmaps & 0x0F) != 0,
             BlpFlags::Old { has_mipmaps, .. } => *has_mipmaps != 0,
+        }
+    }
+
+    /// Returns 'true' when BLP2 mipmap flags mark the texture atlasable.
+    pub fn is_atlasable(&self) -> bool {
+        match self {
+            BlpFlags::Blp2 { has_mipmaps, .. } => (*has_mipmaps & 0x10) != 0,
+            BlpFlags::Old { .. } => false,
         }
     }
 
     /// Get count of bits alpha channel is encoded in content
     pub fn alpha_bits(&self) -> u32 {
         match self {
-            BlpFlags::Blp2 { compression, .. } if *compression == Compression::Raw3 => 4,
-            BlpFlags::Blp2 { alpha_bits, .. } => *alpha_bits as u32,
+            // Uncompressed BGRA pixels always contain an 8-bit alpha channel.
+            BlpFlags::Blp2 {
+                compression: Compression::Raw3 | Compression::Raw3Duplicate,
+                ..
+            } => 8,
+            // BLP2 alpha depth can carry flag bits; the low six bits hold the
+            // effective depth (for example 0x48 is 8-bit alpha in the client).
+            BlpFlags::Blp2 { alpha_bits, .. } => u32::from(alpha_bits & 0x3F),
             BlpFlags::Old { alpha_bits, .. } => *alpha_bits,
         }
     }
@@ -451,11 +481,62 @@ mod tests {
         };
         assert_eq!(header.mipmaps_count(), 2);
 
+        // 768x128 is a 6:1 cube-map strip; mip count follows the 128px face.
         let header = BlpHeader {
             width: 768,
             height: 128,
             ..Default::default()
         };
-        assert_eq!(header.mipmaps_count(), 9);
+        assert_eq!(header.mipmaps_count(), 7);
+
+        let header = BlpHeader {
+            width: 1536,
+            height: 256,
+            flags: BlpFlags::Blp2 {
+                compression: Compression::Raw3,
+                alpha_bits: 8,
+                alpha_type: AlphaType::Argb8888,
+                has_mipmaps: 1,
+            },
+            version: BlpVersion::Blp2,
+            ..Default::default()
+        };
+        assert_eq!(header.mipmaps_count(), 8);
+    }
+
+    #[test]
+    fn test_blp2_effective_alpha_bits_and_flags() {
+        let flags = BlpFlags::Blp2 {
+            compression: Compression::Raw3,
+            alpha_bits: 0,
+            alpha_type: AlphaType::Argb8888,
+            has_mipmaps: 0x10,
+        };
+        assert!(!flags.has_mipmaps());
+        assert!(flags.is_atlasable());
+        assert_eq!(flags.alpha_bits(), 8);
+
+        let flags = BlpFlags::Blp2 {
+            compression: Compression::Raw3Duplicate,
+            alpha_bits: 0,
+            alpha_type: AlphaType::Argb8888,
+            has_mipmaps: 0x11,
+        };
+        assert!(flags.has_mipmaps());
+        assert!(flags.is_atlasable());
+        assert_eq!(flags.alpha_bits(), 8);
+
+        let flags = BlpFlags::Blp2 {
+            compression: Compression::Raw1,
+            alpha_bits: 0x48,
+            alpha_type: AlphaType::Argb8888,
+            has_mipmaps: 0,
+        };
+        assert_eq!(flags.alpha_bits(), 8);
+        assert_eq!(
+            Compression::try_from(4).unwrap(),
+            Compression::Raw3Duplicate
+        );
+        assert_eq!(u8::from(Compression::Raw3Duplicate), 4);
     }
 }
