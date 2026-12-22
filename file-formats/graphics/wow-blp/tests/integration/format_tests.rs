@@ -364,6 +364,24 @@ fn test_blp2_mipmap_flag_bits() {
 }
 
 #[test]
+fn test_blp2_cube_map_parse_stops_at_face_mip_count() {
+    // 48x8 is a six-face cube strip with 8px faces, so the chain has four
+    // levels (mip extras 0..=3). A trailing non-empty mip slot beyond the
+    // face-derived chain must not be parsed.
+    let levels = vec![
+        vec![0u8; 48 * 8 * 4],
+        vec![0u8; 24 * 4 * 4],
+        vec![0u8; 12 * 2 * 4],
+        vec![0u8; 6 * 4],
+        vec![0u8; 8],
+    ];
+    let bytes = blp2(3, 8, 2, (48, 8), &levels);
+    let parsed = wow_blp::parser::parse_blp(&bytes).unwrap();
+    assert_eq!(parsed.image_count(), 4);
+    assert_eq!(parsed.header.mipmaps_count(), 3);
+}
+
+#[test]
 fn test_blp_checked_encode_gates_invalid_mutations() {
     use image::DynamicImage;
     use wow_blp::convert::{Blp2Format, BlpTarget, FilterType, image_to_blp};
