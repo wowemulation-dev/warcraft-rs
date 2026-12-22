@@ -2595,12 +2595,23 @@ fn load_wmo_template(
                 batches.push(batch);
             }
         } else {
-            for batch in &group.render_batches {
-                if let Some(template) = material_batch(
-                    batch.start_index as usize,
-                    batch.count as usize,
-                    batch.material_id as usize,
-                ) {
+            for (index, batch) in group.render_batches.iter().enumerate() {
+                let (start, count, material_id) =
+                    if group.additional_render_batches.len() == group.render_batches.len() {
+                        let override_batch = &group.additional_render_batches[index];
+                        (
+                            override_batch.start_index as usize,
+                            override_batch.index_count as usize,
+                            override_batch.material_id as usize,
+                        )
+                    } else {
+                        (
+                            batch.start_index as usize,
+                            batch.count as usize,
+                            batch.material_id as usize,
+                        )
+                    };
+                if let Some(template) = material_batch(start, count, material_id) {
                     batches.push(template);
                 }
             }
