@@ -441,7 +441,7 @@ impl BoneTransformComputer {
             let local_bone_transform = self.pivots[i].mul(&self.scratch);
 
             let parent_idx = self.parents[i];
-            let is_billboard = self.bones[i].is_spherical_billboard;
+            let is_billboard = self.flags[i].is_billboard() || self.bones[i].is_spherical_billboard;
 
             if parent_idx >= 0 && (parent_idx as usize) < count {
                 let parent_idx = parent_idx as usize;

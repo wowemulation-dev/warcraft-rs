@@ -164,8 +164,9 @@ pub mod version;
 pub use anim::{AnimFile, AnimFormat, AnimMetadata, AnimSection, MemoryUsage};
 pub use animation::{
     AnimSequence, AnimationManager, AnimationManagerBuilder, AnimationSkinner, AnimationState,
-    BoneFlags, BoneTransformComputer, ComputedBone, Fixedi16, Lerp, Mat4 as AnimMat4, Quat,
-    ResolvedBone, ResolvedTrack, SkinnedVertex, Vec3 as AnimVec3,
+    BillboardInfluence, BillboardMode, BoneFlags, BoneTransformComputer, ComputedBone, Fixedi16,
+    Lerp, Mat4 as AnimMat4, Quat, ResolvedBone, ResolvedTrack, SkinnedBillboardVertex,
+    SkinnedVertex, Vec3 as AnimVec3,
 };
 pub use chunks::particle_emitter::{M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags};
 pub use chunks::vertex::ValidationMode;

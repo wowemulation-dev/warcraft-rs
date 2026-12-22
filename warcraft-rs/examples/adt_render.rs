@@ -49,8 +49,8 @@ use wow_m2::effects::{
     sample_ribbons, sphere_map_uv,
 };
 use wow_m2::{
-    AnimationManagerBuilder, AnimationSkinner, model_path_candidates, parse_m2, parse_skin,
-    skin_path_for_model,
+    AnimationManagerBuilder, AnimationSkinner, BillboardMode, model_path_candidates, parse_m2,
+    parse_skin, skin_path_for_model,
 };
 use wow_mpq::Archive;
 use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES};
@@ -1110,11 +1110,40 @@ fn shade_water_pixel(
     )
 }
 
+#[derive(Clone)]
+struct BillboardPartTemplate {
+    mode: BillboardMode,
+    weight: f32,
+    anchor: [f32; 3],
+    offset: [f32; 3],
+    normal: [f32; 3],
+}
+
 struct ModelVertexTemplate {
     position: [f32; 3],
     normal: [f32; 3],
+    base_position: [f32; 3],
+    base_normal: [f32; 3],
+    billboards: Vec<BillboardPartTemplate>,
     uv: [f32; 2],
     uv2: Option<[f32; 2]>,
+    color: [f32; 4],
+}
+
+#[derive(Clone)]
+struct BillboardPart {
+    mode: BillboardMode,
+    weight: f32,
+    anchor: [f32; 3],
+    offset: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[derive(Clone)]
+struct BillboardVertex {
+    base_position: [f32; 3],
+    base_normal: [f32; 3],
+    parts: Vec<BillboardPart>,
 }
 
 #[derive(Clone, Copy)]
@@ -1133,7 +1162,9 @@ struct ModelBatchTemplate {
     two_sided: bool,
     color: [f32; 3],
     alpha: f32,
+    emissive: [f32; 3],
     shader_id: u16,
+    wmo_shader: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -1147,13 +1178,17 @@ struct TriangleTextureLayer {
 struct ModelTriangle {
     positions: [[f32; 3]; 3],
     normals: [[f32; 3]; 3],
+    billboard_vertices: Option<Box<[BillboardVertex; 3]>>,
     layers: Vec<TriangleTextureLayer>,
     blend: BlendOp,
     unlit: bool,
     two_sided: bool,
     color: [f32; 3],
     alpha: f32,
+    vertex_colors: [[f32; 4]; 3],
+    emissive: [f32; 3],
     shader_id: u16,
+    wmo_shader: Option<u16>,
 }
 
 struct BlendMeshTriangle {
@@ -1264,11 +1299,19 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     let mut vertices: Vec<ModelVertexTemplate> = model
         .vertices
         .iter()
-        .map(|vertex| ModelVertexTemplate {
-            position: [vertex.position.x, vertex.position.y, vertex.position.z],
-            normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
-            uv: [vertex.tex_coords.x, vertex.tex_coords.y],
-            uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
+        .map(|vertex| {
+            let position = [vertex.position.x, vertex.position.y, vertex.position.z];
+            let normal = [vertex.normal.x, vertex.normal.y, vertex.normal.z];
+            ModelVertexTemplate {
+                position,
+                normal,
+                base_position: position,
+                base_normal: normal,
+                billboards: Vec::new(),
+                uv: [vertex.tex_coords.x, vertex.tex_coords.y],
+                uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
+                color: [1.0; 4],
+            }
         })
         .collect();
     let skin = if vertices.is_empty() {
@@ -1313,9 +1356,51 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
     if let Some(manager) = animation.as_ref() {
         let skinner = AnimationSkinner::from_animation(manager);
         for (vertex, source) in vertices.iter_mut().zip(&model.vertices) {
-            let skinned = skinner.skin_vertex(source);
-            vertex.position = [skinned.position.x, skinned.position.y, skinned.position.z];
-            vertex.normal = [skinned.normal.x, skinned.normal.y, skinned.normal.z];
+            let skinned = skinner.skin_vertex_detailed(source);
+            let base_position = [
+                skinned.base_position.x,
+                skinned.base_position.y,
+                skinned.base_position.z,
+            ];
+            let base_normal = [
+                skinned.base_normal.x,
+                skinned.base_normal.y,
+                skinned.base_normal.z,
+            ];
+            let mut approximate_position = base_position;
+            let mut approximate_normal = base_normal;
+            vertex.base_position = base_position;
+            vertex.base_normal = base_normal;
+            vertex.billboards = skinned
+                .billboards
+                .iter()
+                .map(|influence| {
+                    let anchor = [influence.anchor.x, influence.anchor.y, influence.anchor.z];
+                    let offset = [influence.offset.x, influence.offset.y, influence.offset.z];
+                    for axis in 0..3 {
+                        approximate_position[axis] +=
+                            influence.weight * (anchor[axis] + offset[axis]);
+                    }
+                    approximate_normal[0] += influence.weight * influence.normal.x;
+                    approximate_normal[1] += influence.weight * influence.normal.y;
+                    approximate_normal[2] += influence.weight * influence.normal.z;
+                    BillboardPartTemplate {
+                        mode: influence.mode,
+                        weight: influence.weight,
+                        anchor,
+                        offset,
+                        normal: [influence.normal.x, influence.normal.y, influence.normal.z],
+                    }
+                })
+                .collect();
+            let normal_length = dot(approximate_normal, approximate_normal).sqrt();
+            if normal_length > 1e-6 {
+                for value in &mut approximate_normal {
+                    *value /= normal_length;
+                }
+            }
+            vertex.position = approximate_position;
+            vertex.normal = approximate_normal;
         }
     }
 
@@ -1373,7 +1458,9 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                     two_sided: resolved.two_sided,
                     color: resolved.color,
                     alpha: resolved.alpha,
+                    emissive: [0.0; 3],
                     shader_id: resolved.shader_id,
+                    wmo_shader: None,
                 });
             }
         }
@@ -1409,7 +1496,9 @@ fn load_m2_template(name: &str, loader: &mut TextureLoader, time_ms: f64) -> Opt
                 two_sided: false,
                 color: [1.0, 1.0, 1.0],
                 alpha: 1.0,
+                emissive: [0.0; 3],
                 shader_id: 0,
+                wmo_shader: None,
             });
         }
     }
@@ -1536,11 +1625,26 @@ fn load_wmo_template(
                 .texture_coords
                 .get(index)
                 .map_or([0.0, 0.0], |t| [t.u, t.v]);
+            let color = group
+                .vertex_colors
+                .get(index)
+                .map_or([0.0, 0.0, 0.0, 1.0], |color| {
+                    [
+                        f32::from(color.r) / 255.0,
+                        f32::from(color.g) / 255.0,
+                        f32::from(color.b) / 255.0,
+                        f32::from(color.a) / 255.0,
+                    ]
+                });
             vertices.push(ModelVertexTemplate {
                 position: [position.x, position.y, position.z],
                 normal,
+                base_position: [position.x, position.y, position.z],
+                base_normal: normal,
+                billboards: Vec::new(),
                 uv,
                 uv2: None,
+                color,
             });
         }
 
@@ -1563,36 +1667,62 @@ fn load_wmo_template(
                     return None;
                 }
                 let resolved = root.resolve_material(material_id, time_ms);
-                let blend = resolved
-                    .as_ref()
+                let material = resolved.as_ref();
+                let blend = material
                     .and_then(|material| BlendOp::from_egx_index(material.blend_mode.egx_index()))
                     .unwrap_or(BlendOp::Opaque);
-                let texture_name = resolved
-                    .as_ref()
-                    .and_then(|material| material.texture_name.as_deref());
+                let shader = material.map_or(0, |material| material.shader);
+                let mut layers = Vec::new();
+                let texture_name = material.and_then(|material| material.texture_name.as_deref());
                 let texture_id = texture_name.and_then(|name| loader.get(name));
-                let fallback = texture_fallback(texture_name, material_id);
-                Some(ModelBatchTemplate {
-                    triangles,
-                    layers: vec![BatchTextureLayer {
-                        texture_id,
-                        fallback,
-                        mapping: TextureMapping::Uv0,
+                layers.push(BatchTextureLayer {
+                    texture_id,
+                    fallback: texture_fallback(texture_name, material_id),
+                    mapping: TextureMapping::Uv0,
+                    uv_transform: UvTransform {
+                        translation: material.map_or([0.0; 2], |material| material.uv_offsets[0]),
+                        ..UvTransform::identity()
+                    },
+                });
+                // WMO shader types 3/5 (environment), 6/8 (two-layer), and
+                // 9 (diffuse + emissive) sample a second texture.
+                if matches!(shader, 3 | 5 | 6 | 8 | 9)
+                    && let Some(texture2) =
+                        material.and_then(|material| material.texture2_name.as_deref())
+                {
+                    let mapping = if matches!(shader, 3 | 5) {
+                        TextureMapping::EnvironmentMap
+                    } else {
+                        TextureMapping::Uv0
+                    };
+                    layers.push(BatchTextureLayer {
+                        texture_id: loader.get(texture2),
+                        fallback: texture_fallback(Some(texture2), material_id),
+                        mapping,
                         uv_transform: UvTransform {
-                            translation: resolved
-                                .as_ref()
-                                .map_or([0.0; 2], |material| material.uv_offsets[0]),
+                            translation: material
+                                .map_or([0.0; 2], |material| material.uv_offsets[1]),
                             ..UvTransform::identity()
                         },
-                    }],
+                    });
+                }
+                let diffuse = material.map_or([1.0; 4], |material| material.diffuse_color);
+                let emissive = material.map_or([0.0; 4], |material| material.emissive_color);
+                Some(ModelBatchTemplate {
+                    triangles,
+                    layers,
                     blend,
-                    unlit: resolved.as_ref().is_some_and(|material| material.unlit),
-                    two_sided: resolved.as_ref().is_some_and(|material| material.two_sided),
-                    color: [1.0, 1.0, 1.0],
-                    alpha: 1.0,
-                    shader_id: resolved
-                        .as_ref()
-                        .map_or(0, |material| material.shader as u16),
+                    unlit: material.is_some_and(|material| material.unlit),
+                    two_sided: material.is_some_and(|material| material.two_sided),
+                    color: [diffuse[0], diffuse[1], diffuse[2]],
+                    alpha: diffuse[3],
+                    emissive: [
+                        emissive[0] * emissive[3],
+                        emissive[1] * emissive[3],
+                        emissive[2] * emissive[3],
+                    ],
+                    shader_id: shader as u16,
+                    wmo_shader: Some(shader as u16),
                 })
             };
 
@@ -1711,6 +1841,49 @@ fn add_template_geometry(
             )
         })
         .collect();
+    let placement_origin = placement.transform_point([0.0, 0.0, 0.0]);
+    let world_billboards: Vec<Option<BillboardVertex>> = template
+        .vertices
+        .iter()
+        .map(|vertex| {
+            if vertex.billboards.is_empty() {
+                return None;
+            }
+            let billboard_weight: f32 = vertex.billboards.iter().map(|part| part.weight).sum();
+            let transformed_base = placement.transform_point(vertex.base_position);
+            let base_position = [
+                transformed_base[0] - placement_origin[0] * billboard_weight,
+                transformed_base[1] - placement_origin[1] * billboard_weight,
+                transformed_base[2] - placement_origin[2] * billboard_weight,
+            ];
+            let base_normal_length = dot(vertex.base_normal, vertex.base_normal).sqrt();
+            let transformed_normal = placement.transform_normal(vertex.base_normal);
+            let base_normal = [
+                transformed_normal[0] * base_normal_length,
+                transformed_normal[1] * base_normal_length,
+                transformed_normal[2] * base_normal_length,
+            ];
+            Some(BillboardVertex {
+                base_position,
+                base_normal,
+                parts: vertex
+                    .billboards
+                    .iter()
+                    .map(|part| BillboardPart {
+                        mode: part.mode,
+                        weight: part.weight,
+                        anchor: placement.transform_point(part.anchor),
+                        offset: [
+                            part.offset[0] * placement.scale,
+                            part.offset[1] * placement.scale,
+                            part.offset[2] * placement.scale,
+                        ],
+                        normal: part.normal,
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
     for batch in &template.batches {
         for triangle in &batch.triangles {
             let [a, b, c] = *triangle;
@@ -1730,6 +1903,26 @@ fn add_template_geometry(
                 let face = face_normal(pa, pb, pc);
                 normals = [face; 3];
             }
+            let has_billboards = [a, b, c].iter().any(|index| {
+                world_billboards
+                    .get(*index as usize)
+                    .is_some_and(Option::is_some)
+            });
+            let billboard_vertices = has_billboards.then(|| {
+                Box::new([a, b, c].map(|index| {
+                    world_billboards
+                        .get(index as usize)
+                        .and_then(Clone::clone)
+                        .unwrap_or_else(|| {
+                            let (position, normal) = transformed[index as usize];
+                            BillboardVertex {
+                                base_position: position,
+                                base_normal: normal,
+                                parts: Vec::new(),
+                            }
+                        })
+                }))
+            });
             let layers = batch
                 .layers
                 .iter()
@@ -1753,13 +1946,21 @@ fn add_template_geometry(
             out_triangles.push(ModelTriangle {
                 positions,
                 normals,
+                billboard_vertices,
                 layers,
                 blend: batch.blend,
                 unlit: batch.unlit,
                 two_sided: batch.two_sided,
                 color: batch.color,
                 alpha: batch.alpha,
+                vertex_colors: [
+                    template.vertices[a as usize].color,
+                    template.vertices[b as usize].color,
+                    template.vertices[c as usize].color,
+                ],
+                emissive: batch.emissive,
                 shader_id: batch.shader_id,
+                wmo_shader: batch.wmo_shader,
             });
         }
     }
@@ -2479,6 +2680,104 @@ fn env_map_uv(camera: Camera, normal: [f32; 3]) -> [f32; 2] {
     sphere_map_uv(normal, right, up, to_camera)
 }
 
+fn billboard_basis(mode: BillboardMode, camera: Camera) -> [[f32; 3]; 3] {
+    let (right, up, to_camera) = camera.basis();
+    match mode {
+        BillboardMode::Spherical => [to_camera, right, up],
+        BillboardMode::CylindricalLockX => cylindrical_billboard_basis(0, [1.0, 0.0, 0.0], camera),
+        BillboardMode::CylindricalLockY => cylindrical_billboard_basis(1, [0.0, 1.0, 0.0], camera),
+        BillboardMode::CylindricalLockZ => cylindrical_billboard_basis(2, [0.0, 0.0, 1.0], camera),
+    }
+}
+
+fn cylindrical_billboard_basis(axis_index: usize, axis: [f32; 3], camera: Camera) -> [[f32; 3]; 3] {
+    let (right, _, to_camera) = camera.basis();
+    let projection = dot(to_camera, axis);
+    let mut facing = [
+        to_camera[0] - axis[0] * projection,
+        to_camera[1] - axis[1] * projection,
+        to_camera[2] - axis[2] * projection,
+    ];
+    let mut length = dot(facing, facing).sqrt();
+    if length < 1e-4 {
+        let right_projection = dot(right, axis);
+        facing = [
+            right[0] - axis[0] * right_projection,
+            right[1] - axis[1] * right_projection,
+            right[2] - axis[2] * right_projection,
+        ];
+        length = dot(facing, facing).sqrt();
+    }
+    if length < 1e-4 {
+        facing = match axis_index {
+            0 => [0.0, 1.0, 0.0],
+            1 => [0.0, 0.0, 1.0],
+            _ => [1.0, 0.0, 0.0],
+        };
+        length = 1.0;
+    }
+    facing = [facing[0] / length, facing[1] / length, facing[2] / length];
+    let remaining = [
+        axis[1] * facing[2] - axis[2] * facing[1],
+        axis[2] * facing[0] - axis[0] * facing[2],
+        axis[0] * facing[1] - axis[1] * facing[0],
+    ];
+    let mut basis = [[0.0_f32; 3]; 3];
+    let facing_index = (axis_index + 1) % 3;
+    let remaining_index = 3 - axis_index - facing_index;
+    basis[axis_index] = axis;
+    basis[facing_index] = facing;
+    basis[remaining_index] = remaining;
+    basis
+}
+
+fn transform_by_basis(basis: [[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
+    [
+        basis[0][0] * vector[0] + basis[1][0] * vector[1] + basis[2][0] * vector[2],
+        basis[0][1] * vector[0] + basis[1][1] * vector[1] + basis[2][1] * vector[2],
+        basis[0][2] * vector[0] + basis[1][2] * vector[1] + basis[2][2] * vector[2],
+    ]
+}
+
+fn resolve_model_triangle_geometry(
+    triangle: &ModelTriangle,
+    camera: Camera,
+) -> ([[f32; 3]; 3], [[f32; 3]; 3]) {
+    let Some(vertices) = triangle.billboard_vertices.as_deref() else {
+        return (triangle.positions, triangle.normals);
+    };
+    let bases = [
+        billboard_basis(BillboardMode::Spherical, camera),
+        billboard_basis(BillboardMode::CylindricalLockX, camera),
+        billboard_basis(BillboardMode::CylindricalLockY, camera),
+        billboard_basis(BillboardMode::CylindricalLockZ, camera),
+    ];
+    let basis_for = |mode: BillboardMode| match mode {
+        BillboardMode::Spherical => bases[0],
+        BillboardMode::CylindricalLockX => bases[1],
+        BillboardMode::CylindricalLockY => bases[2],
+        BillboardMode::CylindricalLockZ => bases[3],
+    };
+    let mut positions = [[0.0_f32; 3]; 3];
+    let mut normals = [[0.0_f32; 3]; 3];
+    for (slot, vertex) in vertices.iter().enumerate() {
+        positions[slot] = vertex.base_position;
+        normals[slot] = vertex.base_normal;
+        for part in &vertex.parts {
+            let basis = basis_for(part.mode);
+            let offset = transform_by_basis(basis, part.offset);
+            for axis in 0..3 {
+                positions[slot][axis] += part.weight * (part.anchor[axis] + offset[axis]);
+            }
+            let normal = transform_by_basis(basis, part.normal);
+            for axis in 0..3 {
+                normals[slot][axis] += part.weight * normal[axis];
+            }
+        }
+    }
+    (positions, normals)
+}
+
 fn resolve_layers(triangle: &ModelTriangle, camera: Camera) -> Vec<ResolvedLayer> {
     let env_uvs = triangle
         .layers
@@ -2511,9 +2810,11 @@ fn sample_surface(
     textures: &[Texture],
     weights: [f32; 3],
     shader_id: u16,
-) -> ([f32; 3], f32) {
+    wmo_shader: Option<u16>,
+    vertex_alpha: f32,
+) -> ([f32; 3], f32, [f32; 3]) {
     if layers.is_empty() {
-        return ([255.0, 255.0, 255.0], 1.0);
+        return ([255.0, 255.0, 255.0], 1.0, [0.0; 3]);
     }
     let samples: Vec<[f32; 4]> = layers
         .iter()
@@ -2538,7 +2839,72 @@ fn sample_surface(
             }
         })
         .collect();
-    combine_samples(&samples, shader_id)
+    if let Some(shader) = wmo_shader {
+        sample_wmo_surface(shader, &samples, vertex_alpha)
+    } else {
+        let (color, alpha) = combine_samples(&samples, shader_id);
+        (color, alpha, [0.0; 3])
+    }
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] * (1.0 - t) + b[0] * t,
+        a[1] * (1.0 - t) + b[1] * t,
+        a[2] * (1.0 - t) + b[2] * t,
+    ]
+}
+
+fn sample_wmo_surface(
+    shader: u16,
+    samples: &[[f32; 4]],
+    vertex_alpha: f32,
+) -> ([f32; 3], f32, [f32; 3]) {
+    let Some(first) = samples.first() else {
+        return ([255.0, 255.0, 255.0], 1.0, [0.0; 3]);
+    };
+    let tex1 = [first[0], first[1], first[2]];
+    let alpha1 = (first[3] / 255.0).clamp(0.0, 1.0);
+    let second = samples.get(1).copied();
+    let mut color = tex1;
+    let mut alpha = alpha1;
+    let mut emission = [0.0; 3];
+    if let Some(tex2) = second {
+        let tex2_rgb = [tex2[0], tex2[1], tex2[2]];
+        let tex2_alpha = (tex2[3] / 255.0).clamp(0.0, 1.0);
+        match shader {
+            3 => {
+                emission = [
+                    tex1[0] * tex2_rgb[0] / 255.0,
+                    tex1[1] * tex2_rgb[1] / 255.0,
+                    tex1[2] * tex2_rgb[2] / 255.0,
+                ];
+            }
+            5 => {
+                emission = [
+                    tex1[0] * tex2_rgb[0] / 255.0 * alpha1,
+                    tex1[1] * tex2_rgb[1] / 255.0 * alpha1,
+                    tex1[2] * tex2_rgb[2] / 255.0 * alpha1,
+                ];
+            }
+            6 => {
+                let layer2 = mix3(tex1, tex2_rgb, tex2_alpha);
+                color = mix3(layer2, tex1, vertex_alpha);
+            }
+            8 => {
+                color = mix3(tex1, tex2_rgb, tex2_alpha);
+            }
+            9 => {
+                emission = tex2_rgb;
+            }
+            _ => {}
+        }
+    }
+    if shader != 6 {
+        alpha *= vertex_alpha.clamp(0.0, 1.0);
+    }
+    (color, alpha, emission)
 }
 
 fn build_nav_overlay_triangles(
@@ -2569,6 +2935,7 @@ fn build_nav_overlay_triangles(
         output.push(ModelTriangle {
             positions: points,
             normals: [[0.0, 0.0, 1.0]; 3],
+            billboard_vertices: None,
             layers: vec![TriangleTextureLayer {
                 texture_id: None,
                 fallback: [color[0] as u8, color[1] as u8, color[2] as u8],
@@ -2580,7 +2947,10 @@ fn build_nav_overlay_triangles(
             two_sided: true,
             color: [1.0, 1.0, 1.0],
             alpha: 0.32,
+            vertex_colors: [[1.0; 4]; 3],
+            emissive: [0.0; 3],
             shader_id: 0,
+            wmo_shader: None,
         });
     }
     (output, walkable, non_walkable)
@@ -2780,18 +3150,15 @@ fn render_view(
         .iter()
         .filter(|triangle| !triangle.blend.is_transparent())
     {
-        let face = face_normal(
-            triangle.positions[0],
-            triangle.positions[1],
-            triangle.positions[2],
-        );
+        let (positions, normals) = resolve_model_triangle_geometry(triangle, view.camera);
+        let face = face_normal(positions[0], positions[1], positions[2]);
         if !triangle.two_sided && dot(face, camera_forward) <= 0.0 {
             continue;
         }
         let screen = [
-            view.project(triangle.positions[0]),
-            view.project(triangle.positions[1]),
-            view.project(triangle.positions[2]),
+            view.project(positions[0]),
+            view.project(positions[1]),
+            view.project(positions[2]),
         ];
         let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
         let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
@@ -2806,18 +3173,38 @@ fn render_view(
             (screen[2][0], screen[2][1], screen[2][2]),
         ];
         let layers = resolve_layers(triangle, view.camera);
-        let normals = triangle.normals;
         let blend = triangle.blend;
         let unlit = triangle.unlit || blend.disables_lighting();
         let tint = triangle.color;
+        let vertex_colors = triangle.vertex_colors;
+        let emissive = triangle.emissive;
         let shader_id = triangle.shader_id;
+        let wmo_shader = triangle.wmo_shader;
+        let alpha_key_threshold = if wmo_shader.is_some() {
+            224.0 / 255.0
+        } else {
+            0.5
+        };
         rasterize_triangle(sp, width, height, |x, y, depth, weights| {
             let index = (y * width + x) as usize;
             if depth <= z_buffer[index] {
                 return;
             }
-            let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
-            if blend == BlendOp::AlphaKey && texture_alpha < 0.5 {
+            let mut vertex_color = [0.0_f32; 4];
+            for (channel, value) in vertex_color.iter_mut().enumerate() {
+                *value = weights[0] * vertex_colors[0][channel]
+                    + weights[1] * vertex_colors[1][channel]
+                    + weights[2] * vertex_colors[2][channel];
+            }
+            let (mut color, texture_alpha, texture_emission) = sample_surface(
+                &layers,
+                textures,
+                weights,
+                shader_id,
+                wmo_shader,
+                vertex_color[3],
+            );
+            if blend == BlendOp::AlphaKey && texture_alpha < alpha_key_threshold {
                 return;
             }
             let normal = [
@@ -2843,7 +3230,14 @@ fn render_view(
                 0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs()
             };
             for channel in 0..3 {
-                color[channel] *= shade * tint[channel];
+                let light = if wmo_shader.is_some() {
+                    shade + vertex_color[channel]
+                } else {
+                    shade
+                };
+                color[channel] = (color[channel] * light + texture_emission[channel])
+                    * tint[channel]
+                    + emissive[channel];
             }
             image.put_pixel(
                 x,
@@ -3043,18 +3437,15 @@ fn render_view(
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
     for triangle in transparent {
-        let face = face_normal(
-            triangle.positions[0],
-            triangle.positions[1],
-            triangle.positions[2],
-        );
+        let (positions, normals) = resolve_model_triangle_geometry(triangle, view.camera);
+        let face = face_normal(positions[0], positions[1], positions[2]);
         if !triangle.two_sided && dot(face, camera_forward) <= 0.0 {
             continue;
         }
         let screen = [
-            view.project(triangle.positions[0]),
-            view.project(triangle.positions[1]),
-            view.project(triangle.positions[2]),
+            view.project(positions[0]),
+            view.project(positions[1]),
+            view.project(positions[2]),
         ];
         let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
         let max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
@@ -3069,12 +3460,14 @@ fn render_view(
             (screen[2][0], screen[2][1], screen[2][2]),
         ];
         let layers = resolve_layers(triangle, view.camera);
-        let normals = triangle.normals;
         let blend = triangle.blend;
         let unlit = triangle.unlit || blend.disables_lighting();
         let tint = triangle.color;
         let element_alpha = triangle.alpha;
+        let vertex_colors = triangle.vertex_colors;
+        let emissive = triangle.emissive;
         let shader_id = triangle.shader_id;
+        let wmo_shader = triangle.wmo_shader;
         rasterize_triangle(sp, width, height, |x, y, depth, weights| {
             let index = (y * width + x) as usize;
             // Overlay passes (e.g. env-map details on the same mesh) sit at
@@ -3082,7 +3475,20 @@ fn render_view(
             if depth + 1e-4 < z_buffer[index] {
                 return;
             }
-            let (mut color, texture_alpha) = sample_surface(&layers, textures, weights, shader_id);
+            let mut vertex_color = [0.0_f32; 4];
+            for (channel, value) in vertex_color.iter_mut().enumerate() {
+                *value = weights[0] * vertex_colors[0][channel]
+                    + weights[1] * vertex_colors[1][channel]
+                    + weights[2] * vertex_colors[2][channel];
+            }
+            let (mut color, texture_alpha, texture_emission) = sample_surface(
+                &layers,
+                textures,
+                weights,
+                shader_id,
+                wmo_shader,
+                vertex_color[3],
+            );
             let shade = if unlit {
                 1.0
             } else {
@@ -3106,7 +3512,14 @@ fn render_view(
                 0.55 + 0.45 * (nx * light[0] + ny * light[1] + nz * light[2]).abs()
             };
             for channel in 0..3 {
-                color[channel] *= shade * tint[channel];
+                let light = if wmo_shader.is_some() {
+                    shade + vertex_color[channel]
+                } else {
+                    shade
+                };
+                color[channel] = (color[channel] * light + texture_emission[channel])
+                    * tint[channel]
+                    + emissive[channel];
             }
             let old = image.get_pixel(x, y).0;
             let old = [f32::from(old[0]), f32::from(old[1]), f32::from(old[2])];
