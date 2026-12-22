@@ -29,7 +29,7 @@ pub use camera::{M2Camera, M2CameraFlags};
 pub use color_animation::{M2Color, M2ColorAnimation};
 pub use event::{M2Event, M2EventType};
 pub use file_references::{
-    AnimationFileIds, AnimationTrack, BoneData, BoneFileIds, BoneNode, LodData, PhysicsFileId,
+    AnimationFileIds, BoneData, BoneFileIds, LodData, PhysicsFileId, SkeletonAnimFileId,
     SkeletonData, SkeletonFileId, SkinFileIds, TextureFileIds,
 };
 pub use phys::{

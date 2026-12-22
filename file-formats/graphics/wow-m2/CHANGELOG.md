@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   M2Array offsets inside chunks are honored, `PFDC` reuses the `.phys` parser, and the `PCOL`
   writer emits offsets matching its output arrays. Placeholder nested-emitter and waterfall
   parameter structures were removed (BREAKING)
+- `.skel` parsing now decodes the `SKL1`, `SKS1`, `SKB1`, `SKA1`, `SKPD`, `AFID`, and
+  `BFID` chunk stream, including `M2CompBone` records, key bone lookups, animation sequences,
+  attachments, and the parent skeleton reference. `.bone` parsing now decodes the `BIDA` bone
+  IDs and `BOMT` 4x4 offset matrices. The fabricated `BoneNode`, `AnimationTrack`,
+  `InterpolationType`, and synthetic `.bone` keyframe structures were removed (BREAKING)
 
 ## [0.8.0] - 2026-11-30
 
