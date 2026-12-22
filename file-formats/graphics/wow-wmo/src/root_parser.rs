@@ -57,6 +57,30 @@ pub struct RawStringChunks {
     pub mosb: Option<RawValueChunk>,
 }
 
+/// Texture coordinate mapping used by a resolved WMO material layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoTextureMapping {
+    /// Primary vertex texture coordinates.
+    Uv0,
+    /// Environment-map projection using the surface normal.
+    EnvironmentMap,
+}
+
+/// One resolved texture layer of a WMO material shader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedWmoMaterialLayer {
+    /// Texture filename, if resolved from MOTX.
+    pub texture_name: Option<String>,
+    /// Coordinate mapping for this layer.
+    pub mapping: WmoTextureMapping,
+    /// MOUV translation offset for this layer.
+    pub uv_offset: [f32; 2],
+    /// Clamp texture addressing on S.
+    pub clamp_s: bool,
+    /// Clamp texture addressing on T.
+    pub clamp_t: bool,
+}
+
 /// Render-ready WMO material state resolved from root tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedWmoMaterial {
@@ -87,6 +111,8 @@ pub struct ResolvedWmoMaterial {
     pub sidn_color: [f32; 4],
     /// MOUV translation offsets for both texture layers.
     pub uv_offsets: [[f32; 2]; 2],
+    /// Resolved texture layers selected by the material shader.
+    pub layers: Vec<ResolvedWmoMaterialLayer>,
 }
 
 impl WmoRoot {
@@ -115,16 +141,84 @@ impl WmoRoot {
 
     /// Resolve material flags, textures, colors, shader, and UV offsets for a
     /// material index.
+    /// Resolve the display name for a WMO group index from MOGN/MOGI.
+    #[must_use]
+    pub fn group_name(&self, group_index: usize) -> Option<&str> {
+        if let Some(info) = self.group_info.get(group_index)
+            && info.name_offset >= 0
+        {
+            let offset = info.name_offset as u32;
+            if let Some(index) = self
+                .group_name_offsets
+                .iter()
+                .position(|&candidate| candidate == offset)
+                && let Some(name) = self.group_names.get(index)
+            {
+                return Some(name.as_str());
+            }
+        }
+        self.group_names.get(group_index).map(String::as_str)
+    }
+
+    /// Resolve material flags, textures, colors, shader, and UV offsets for a
+    /// material index.
     pub fn resolve_material(
         &self,
         material_id: usize,
         time_ms: f64,
     ) -> Option<ResolvedWmoMaterial> {
         let material = self.materials.get(material_id)?;
+        let texture_name = self.material_texture_name(material.texture_1);
+        let texture2_name = self.material_texture_name(material.texture_2);
+        let texture3_name = self.material_texture_name(material.texture_3);
+        let uv_offsets = self.material_uv_offsets(material_id, time_ms);
+        let clamp_s = material.flags & 0x20 != 0;
+        let clamp_t = material.flags & 0x40 != 0;
+        let layer_count = wmo_shader_texture_count(material.shader);
+        let mut layers = Vec::with_capacity(layer_count);
+        if let Some(texture_name) = texture_name.clone() {
+            layers.push(ResolvedWmoMaterialLayer {
+                texture_name: Some(texture_name),
+                mapping: WmoTextureMapping::Uv0,
+                uv_offset: uv_offsets[0],
+                clamp_s,
+                clamp_t,
+            });
+        }
+        if layer_count >= 2
+            && let Some(texture_name) = texture2_name.clone()
+        {
+            layers.push(ResolvedWmoMaterialLayer {
+                texture_name: Some(texture_name),
+                mapping: if matches!(material.shader, 3 | 5 | 11 | 12 | 17) {
+                    WmoTextureMapping::EnvironmentMap
+                } else {
+                    WmoTextureMapping::Uv0
+                },
+                uv_offset: uv_offsets[1],
+                clamp_s,
+                clamp_t,
+            });
+        }
+        if layer_count >= 3
+            && let Some(texture_name) = texture3_name.clone()
+        {
+            layers.push(ResolvedWmoMaterialLayer {
+                texture_name: Some(texture_name),
+                mapping: if material.shader == 7 {
+                    WmoTextureMapping::EnvironmentMap
+                } else {
+                    WmoTextureMapping::Uv0
+                },
+                uv_offset: [0.0, 0.0],
+                clamp_s,
+                clamp_t,
+            });
+        }
         Some(ResolvedWmoMaterial {
-            texture_name: self.material_texture_name(material.texture_1),
-            texture2_name: self.material_texture_name(material.texture_2),
-            texture3_name: self.material_texture_name(material.texture_3),
+            texture_name,
+            texture2_name,
+            texture3_name,
             blend_mode: material.blend_mode_kind(),
             unlit: material.is_unlit(),
             two_sided: material.is_two_sided(),
@@ -133,8 +227,19 @@ impl WmoRoot {
             diffuse_color: normalize_bgra(material.diff_color),
             emissive_color: normalize_bgra(material.emissive_color),
             sidn_color: normalize_bgra(material.frame_emissive_color),
-            uv_offsets: self.material_uv_offsets(material_id, time_ms),
+            uv_offsets,
+            layers,
         })
+    }
+}
+
+/// Number of texture layers selected by a WMO material shader id.
+#[must_use]
+pub fn wmo_shader_texture_count(shader: u32) -> usize {
+    match shader {
+        3 | 5 | 6 | 8 | 9 | 13 | 15 | 18 | 19 | 20 => 2,
+        7 | 11 | 12 | 17 => 3,
+        _ => 1,
     }
 }
 

@@ -12,6 +12,11 @@ pub fn model_path_candidates(name: &str) -> Vec<String> {
         ]
     } else if lower.ends_with(".m2") {
         vec![normalized.clone(), format!("{}.mdx", normalized)]
+    } else if lower.ends_with(".mdl") {
+        vec![
+            format!("{}.m2", &normalized[..normalized.len() - 4]),
+            normalized,
+        ]
     } else {
         vec![normalized]
     }
@@ -66,6 +71,13 @@ mod tests {
             vec![
                 "Character\\Human\\Male\\HumanMale.m2".to_string(),
                 "Character\\Human\\Male\\HumanMale.mdx".to_string(),
+            ]
+        );
+        assert_eq!(
+            model_path_candidates("World\\Generic\\CargoNetBoxes.mdl"),
+            vec![
+                "World\\Generic\\CargoNetBoxes.m2".to_string(),
+                "World\\Generic\\CargoNetBoxes.mdl".to_string(),
             ]
         );
     }
