@@ -4,7 +4,7 @@
 //!   cargo run -p warcraft-rs --example wmo_render -- \
 //!     [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] [--time SECONDS] \
 //!     [--size N] [--doodad-set N] [--no-doodads] [--debug-markers] \
-//!     <root-or-group.wmo> [group.wmo...]
+//!     [--top-only] <root-or-group.wmo> [group.wmo...]
 //!
 //! When a root WMO is supplied, sibling group files named
 //! `<root-stem>_NNN.wmo` in the same directory are discovered automatically.
@@ -27,7 +27,7 @@ use common::m2_scene::{ModelTransform, append_m2_instance, load_m2_template};
 use common::textured::{
     DebugMarker, DebugSegment, LiquidKind, MeshBatch, MeshLayer, MeshLiquid, MeshVertex,
     TexturedMesh, Texture, TextureSource, WmoFogLighting, WmoLighting, load_texture,
-    render_textured_two_views, texture_source,
+    render_textured_two_views, render_textured_view, texture_source,
 };
 use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES};
 use wow_m2::effects::{BlendOp, TextureMapping, UvTransform};
@@ -43,6 +43,7 @@ struct Options {
     doodad_set: u16,
     no_doodads: bool,
     debug_markers: bool,
+    top_only: bool,
     inputs: Vec<PathBuf>,
 }
 
@@ -56,6 +57,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         doodad_set: 0,
         no_doodads: false,
         debug_markers: false,
+        top_only: false,
         inputs: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -88,6 +90,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             }
             "--no-doodads" => options.no_doodads = true,
             "--debug-markers" => options.debug_markers = true,
+            "--top-only" => options.top_only = true,
             other => options.inputs.push(PathBuf::from(other)),
         }
     }
@@ -95,7 +98,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         return Err(
             "usage: wmo_render [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] \
              [--time SECONDS] [--size N] [--doodad-set N] [--no-doodads] \
-             [--debug-markers] <root-or-group.wmo> [group.wmo...]"
+             [--debug-markers] [--top-only] <root-or-group.wmo> [group.wmo...]"
                 .into(),
         );
     }
@@ -879,7 +882,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if mesh.vertices.is_empty() || mesh.batches.is_empty() && mesh.liquids.is_empty() {
         return Err("WMO contains no renderable batches".into());
     }
-    let image = render_textured_two_views(&mesh, options.size, options.size);
+    let image = if options.top_only {
+        render_textured_view(
+            &mesh,
+            common::View {
+                horizontal: (0, 1.0),
+                vertical: (1, 1.0),
+                depth: (2, 1.0),
+            },
+            options.size,
+            options.size,
+        )
+    } else {
+        render_textured_two_views(&mesh, options.size, options.size)
+    };
     let name = options.inputs[0]
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
