@@ -96,7 +96,7 @@ impl VertexColor {
 /// - **MoP (5.4.8)**: ✅ Present
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCCV_sub-chunk>
-#[derive(Debug, Clone, BinRead, BinWrite)]
+#[derive(Debug, Clone, PartialEq, BinRead, BinWrite)]
 #[brw(little)]
 pub struct MccvChunk {
     /// Vertex colors (145 BGRA entries)

@@ -190,6 +190,7 @@ pub mod merger;
 pub mod paths;
 mod placement_edit;
 pub mod placement_transform;
+mod shading_edit;
 pub mod split_set;
 pub mod terrain;
 mod texture_edit;

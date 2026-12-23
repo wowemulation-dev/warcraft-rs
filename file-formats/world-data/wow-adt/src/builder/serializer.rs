@@ -816,7 +816,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     let offset = (writer.stream_position()? - mcnk_start) as u32;
-                    if !preserve_layout {
+                    if !header.flags.high_res_holes() {
                         header.multipurpose_field[0..4].copy_from_slice(&offset.to_le_bytes());
                     }
                     writer.write_all(&ChunkId::MCVT.0)?;
@@ -856,7 +856,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     let offset = (writer.stream_position()? - mcnk_start) as u32;
-                    if !preserve_layout {
+                    if !header.flags.high_res_holes() {
                         header.multipurpose_field[4..8].copy_from_slice(&offset.to_le_bytes());
                     }
                     let mcnr_padding: &[u8] = &mcnr.padding;
