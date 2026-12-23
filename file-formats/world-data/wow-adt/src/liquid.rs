@@ -71,6 +71,12 @@ pub struct LiquidSurface {
     pub height: u8,
     /// Optional MH2O exists bitmap for the instance.
     pub exists_bitmap: Option<u64>,
+    /// Raw MCLQ per-tile flags (64 bytes); empty for MH2O surfaces.
+    pub tile_flags: Vec<u8>,
+    /// Raw minimum height metadata stored in the chunk/instance.
+    pub min_height_level: Option<f32>,
+    /// Raw maximum height metadata stored in the chunk/instance.
+    pub max_height_level: Option<f32>,
 }
 
 /// World-space XY position for a liquid chunk grid sample.
@@ -170,6 +176,9 @@ impl MclqChunk {
                 width: 8,
                 height: 8,
                 exists_bitmap: None,
+                tile_flags: self.tile_flags.to_vec(),
+                min_height_level: Some(self.min_height),
+                max_height_level: Some(self.max_height),
             })
         }
     }
@@ -309,6 +318,9 @@ impl Mh2oEntry {
                     width,
                     height,
                     exists_bitmap,
+                    tile_flags: Vec::new(),
+                    min_height_level: Some(instance.min_height_level),
+                    max_height_level: Some(instance.max_height_level),
                 });
             }
         }
@@ -398,6 +410,10 @@ mod tests {
         assert_eq!(surface.vertex_attributes[0].flow, Some([10, 20]));
         assert_eq!(surface.vertex_attributes[0].magma_uv, None);
         assert_eq!(surface.vertex_attributes[1].uv, Some([1.0 / 4.0, 0.0]));
+        assert_eq!(surface.tile_flags.len(), 64);
+        assert_eq!(surface.tile_flags[0], 1);
+        assert_eq!(surface.min_height_level, Some(1.0));
+        assert_eq!(surface.max_height_level, Some(3.0));
     }
 
     #[test]
@@ -468,6 +484,9 @@ mod tests {
         assert_eq!(surfaces[0].positions.len(), 4);
         assert_eq!(surfaces[0].vertex_attributes.len(), 4);
         assert_eq!(surfaces[0].triangles.len(), 2);
+        assert!(surfaces[0].tile_flags.is_empty());
+        assert_eq!(surfaces[0].min_height_level, Some(0.0));
+        assert_eq!(surfaces[0].max_height_level, Some(0.0));
         assert_eq!(surfaces[0].positions[0][2], 0.0);
         assert_eq!(surfaces[0].vertex_attributes[0].depth, 1.0);
         assert_eq!(surfaces[0].vertex_attributes[0].uv, Some([0.0, 0.0]));
