@@ -79,6 +79,28 @@ impl LiquidType {
         }
     }
 
+    /// MCNK header flag bit used for this legacy liquid type.
+    #[must_use]
+    pub const fn mcnk_flag(self) -> u32 {
+        match self {
+            Self::Water => 0x04,
+            Self::Ocean => 0x08,
+            Self::Magma => 0x10,
+            Self::Slime => 0x20,
+        }
+    }
+
+    /// Default `LiquidType.dbc` record id for this liquid kind.
+    #[must_use]
+    pub const fn default_dbc_id(self) -> u16 {
+        match self {
+            Self::Water => 13,
+            Self::Ocean => 14,
+            Self::Magma => 19,
+            Self::Slime => 20,
+        }
+    }
+
     /// Classify an MH2O LiquidType.dbc id into a basic liquid kind.
     ///
     /// The DBC `Type` column classifies records as water (0), ocean (1),

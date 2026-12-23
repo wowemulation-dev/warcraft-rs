@@ -45,6 +45,25 @@ pub struct TerrainMesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// Complete 8x8 terrain cell mesh with editable hole metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainCellMesh {
+    /// Terrain mesh containing all 64 cells (256 triangles), including holes.
+    pub mesh: TerrainMesh,
+    /// Row-major cell hole flags (`cell_y * 8 + cell_x`).
+    pub holes: [bool; 64],
+    /// Whether the source chunk uses the high-resolution hole bitmap.
+    pub high_res_holes: bool,
+}
+
+impl TerrainCellMesh {
+    /// Cell index for a grid coordinate in `[0, 8)`.
+    #[must_use]
+    pub const fn cell_index(x: usize, y: usize) -> usize {
+        y * 8 + x
+    }
+}
+
 impl McnkChunk {
     /// Build the terrain render mesh for this MCNK chunk.
     ///
@@ -151,6 +170,118 @@ impl McnkChunk {
         })
     }
 
+    /// Build the full 8x8 terrain cell mesh and expose hole flags.
+    ///
+    /// Unlike [`Self::terrain_mesh`], this includes all four triangles for every
+    /// cell even when the cell is a hole. The [`Self::holes`] mask records the
+    /// hole state for each row-major cell. This lets tools edit holes without
+    /// losing the surrounding grid geometry.
+    ///
+    /// Positions are in ADT world coordinates (x north, y west, z up).
+    #[must_use]
+    pub fn terrain_cell_mesh(&self) -> Option<TerrainCellMesh> {
+        let heights = self.heights.as_ref()?;
+        if heights.heights.len() != 145 {
+            return None;
+        }
+        let pos = self.header.position;
+        let mut grid = [[u16::MAX; 17]; 17];
+        let mut vertices = Vec::with_capacity(145);
+        let mut height_index = 0usize;
+        for (ly, row) in grid.iter_mut().enumerate() {
+            let xs: Vec<usize> = if ly % 2 == 0 {
+                (0..=16).step_by(2).collect()
+            } else {
+                (1..=15).step_by(2).collect()
+            };
+            for lx in xs {
+                let height = heights.heights.get(height_index).copied().unwrap_or(0.0);
+                let x = pos[0] - ly as f32 * TERRAIN_GRID_STEP;
+                let y = pos[1] - lx as f32 * TERRAIN_GRID_STEP;
+                let z = pos[2] + if height.is_finite() { height } else { 0.0 };
+                let normal = self
+                    .normals
+                    .as_ref()
+                    .and_then(|normals| normals.normals.get(height_index))
+                    .map_or([0.0, 0.0, 1.0], |normal| {
+                        let n = [
+                            f32::from(normal.x) / 127.0,
+                            f32::from(normal.z) / 127.0,
+                            f32::from(normal.y) / 127.0,
+                        ];
+                        let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                        if length > 0.01 {
+                            [n[0] / length, n[1] / length, n[2] / length]
+                        } else {
+                            [0.0, 0.0, 1.0]
+                        }
+                    });
+                let color = self
+                    .vertex_colors
+                    .as_ref()
+                    .and_then(|colors| colors.colors.get(height_index))
+                    .map_or([1.0, 1.0, 1.0], |color| {
+                        let multiplier = color.to_multiplier();
+                        [
+                            multiplier[0].clamp(0.0, 2.0),
+                            multiplier[1].clamp(0.0, 2.0),
+                            multiplier[2].clamp(0.0, 2.0),
+                        ]
+                    });
+                let uv = [lx as f32 / 16.0, ly as f32 / 16.0];
+                row[lx] = vertices.len() as u16;
+                vertices.push(TerrainMeshVertex {
+                    position: [x, y, z],
+                    normal,
+                    color,
+                    uv,
+                });
+                height_index += 1;
+            }
+        }
+        let high_res_holes = self.header.flags.high_res_holes();
+        let mut holes = [false; 64];
+        let mut triangles = Vec::with_capacity(256);
+        for cell_y in 0..8 {
+            for cell_x in 0..8 {
+                let is_hole = if high_res_holes {
+                    self.header.is_hole_high_res(cell_x, cell_y)
+                } else {
+                    self.header.is_hole_low_res(cell_x / 2, cell_y / 2)
+                };
+                holes[cell_y * 8 + cell_x] = is_hole;
+                let tl = grid[cell_y * 2][cell_x * 2];
+                let tr = grid[cell_y * 2][cell_x * 2 + 2];
+                let bl = grid[cell_y * 2 + 2][cell_x * 2];
+                let br = grid[cell_y * 2 + 2][cell_x * 2 + 2];
+                let center = grid[cell_y * 2 + 1][cell_x * 2 + 1];
+                if [tl, tr, bl, br, center].contains(&u16::MAX) {
+                    continue;
+                }
+                for indices in [
+                    [tl, center, tr],
+                    [tr, center, br],
+                    [br, center, bl],
+                    [bl, center, tl],
+                ] {
+                    triangles.push([
+                        u32::from(indices[0]),
+                        u32::from(indices[1]),
+                        u32::from(indices[2]),
+                    ]);
+                }
+            }
+        }
+        Some(TerrainCellMesh {
+            mesh: TerrainMesh {
+                vertices,
+                triangles,
+            },
+            holes,
+            high_res_holes,
+        })
+    }
+
     /// Build upward-facing terrain collision triangles for this MCNK chunk.
     ///
     /// Positions are in ADT world coordinates (x north, y west, z up). Holes
@@ -209,6 +340,31 @@ mod tests {
                 .flatten()
                 .all(|&index| (index as usize) < mesh.vertices.len())
         );
+    }
+
+    #[test]
+    fn terrain_cell_mesh_keeps_hole_faces_and_reports_mask() {
+        let mut header = crate::chunks::McnkHeader {
+            position: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        header.set_holes_low_res(1);
+        let chunk = McnkChunk {
+            header,
+            heights: Some(McvtChunk {
+                heights: vec![0.0; 145],
+            }),
+            ..Default::default()
+        };
+        let cell_mesh = chunk.terrain_cell_mesh().expect("cell mesh");
+        assert_eq!(cell_mesh.mesh.triangles.len(), 256);
+        assert!(!cell_mesh.high_res_holes);
+        assert!(cell_mesh.holes[0]);
+        assert!(cell_mesh.holes[1]);
+        assert!(cell_mesh.holes[8]);
+        assert!(cell_mesh.holes[9]);
+        assert!(!cell_mesh.holes[2]);
+        assert!(!cell_mesh.holes[5]);
     }
 
     #[test]

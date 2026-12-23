@@ -8,6 +8,15 @@ use crate::terrain::TERRAIN_CHUNK_SIZE;
 /// Spacing between neighboring liquid grid samples in world units.
 pub const LIQUID_GRID_STEP: f32 = TERRAIN_CHUNK_SIZE / 8.0;
 
+/// Format source of a triangulated liquid surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiquidSurfaceSource {
+    /// Legacy MCLQ subchunk embedded in an MCNK chunk.
+    Mclq,
+    /// Global MH2O chunk instance layer.
+    Mh2o,
+}
+
 /// Per-vertex detail carried by a [`LiquidSurface`].
 ///
 /// The vector of these values on a surface is aligned with its `positions`.
@@ -46,6 +55,33 @@ pub struct LiquidSurface {
     pub vertex_attributes: Vec<LiquidVertexInfo>,
     /// Triangle indices into `positions`.
     pub triangles: Vec<[u32; 3]>,
+    /// Index of the owning MCNK chunk in [`RootAdt::mcnk_chunks`].
+    pub chunk_index: usize,
+    /// MH2O layer index within the chunk entry. `None` for MCLQ surfaces.
+    pub layer_index: Option<usize>,
+    /// Source format of this surface.
+    pub source: LiquidSurfaceSource,
+    /// Tile-grid X offset within the chunk (0 for MCLQ).
+    pub x_offset: u8,
+    /// Tile-grid Y offset within the chunk (0 for MCLQ).
+    pub y_offset: u8,
+    /// Tile-grid width in 8x8 cells (8 for MCLQ).
+    pub width: u8,
+    /// Tile-grid height in 8x8 cells (8 for MCLQ).
+    pub height: u8,
+    /// Optional MH2O exists bitmap for the instance.
+    pub exists_bitmap: Option<u64>,
+}
+
+/// World-space XY position for a liquid chunk grid sample.
+///
+/// `grid_x` and `grid_y` are chunk-local grid indices in `[0, 8]`.
+#[must_use]
+pub fn liquid_grid_world_xy(chunk_position: [f32; 3], grid_x: usize, grid_y: usize) -> [f32; 2] {
+    [
+        chunk_position[0] - grid_y as f32 * LIQUID_GRID_STEP,
+        chunk_position[1] - grid_x as f32 * LIQUID_GRID_STEP,
+    ]
 }
 
 impl MclqChunk {
@@ -126,6 +162,14 @@ impl MclqChunk {
                 positions,
                 vertex_attributes,
                 triangles,
+                chunk_index: 0,
+                layer_index: None,
+                source: LiquidSurfaceSource::Mclq,
+                x_offset: 0,
+                y_offset: 0,
+                width: 8,
+                height: 8,
+                exists_bitmap: None,
             })
         }
     }
@@ -257,6 +301,14 @@ impl Mh2oEntry {
                     positions,
                     vertex_attributes,
                     triangles,
+                    chunk_index: 0,
+                    layer_index: Some(layer_index),
+                    source: LiquidSurfaceSource::Mh2o,
+                    x_offset,
+                    y_offset,
+                    width,
+                    height,
+                    exists_bitmap,
                 });
             }
         }
@@ -276,8 +328,9 @@ impl RootAdt {
             let position = chunk.header.position;
 
             if let Some(liquid) = &chunk.liquid
-                && let Some(surface) = liquid.liquid_surface(position)
+                && let Some(mut surface) = liquid.liquid_surface(position)
             {
+                surface.chunk_index = chunk_index;
                 surfaces.push(surface);
             }
 
@@ -295,7 +348,10 @@ impl RootAdt {
             let Some(entry) = entry else {
                 continue;
             };
-            surfaces.extend(entry.liquid_surfaces(position));
+            for mut surface in entry.liquid_surfaces(position) {
+                surface.chunk_index = chunk_index;
+                surfaces.push(surface);
+            }
         }
         surfaces
     }

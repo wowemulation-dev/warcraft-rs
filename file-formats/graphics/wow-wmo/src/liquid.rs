@@ -61,7 +61,61 @@ pub struct WmoLiquidMesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// World-space position for a WMO MLIQ grid vertex.
+///
+/// Coordinates are the header corner plus grid index times
+/// [`WMO_LIQUID_TILE_SIZE`]; `height` overrides the grid Z coordinate.
+#[must_use]
+pub fn wmo_liquid_vertex_position(
+    x_corner: f32,
+    y_corner: f32,
+    x: usize,
+    y: usize,
+    height: f32,
+) -> [f32; 3] {
+    [
+        x_corner + x as f32 * WMO_LIQUID_TILE_SIZE,
+        y_corner + y as f32 * WMO_LIQUID_TILE_SIZE,
+        height,
+    ]
+}
+
 impl WmoLiquidSurface {
+    /// Serialize this surface back to an `MLIQ` chunk payload.
+    ///
+    /// Layout: 30-byte header, `x_verts * y_verts` vertex records
+    /// (`[u8; 4]` data + `f32` height), then `x_tiles * y_tiles` tile flags.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let header = &self.header;
+        let mut data = Vec::with_capacity(
+            30 + self.vertices.len() * 8 + (header.x_tiles as usize) * (header.y_tiles as usize),
+        );
+        data.extend_from_slice(&header.x_verts.to_le_bytes());
+        data.extend_from_slice(&header.y_verts.to_le_bytes());
+        data.extend_from_slice(&header.x_tiles.to_le_bytes());
+        data.extend_from_slice(&header.y_tiles.to_le_bytes());
+        data.extend_from_slice(&header.x_corner.to_le_bytes());
+        data.extend_from_slice(&header.y_corner.to_le_bytes());
+        data.extend_from_slice(&header.z_corner.to_le_bytes());
+        data.extend_from_slice(&header.material_id.to_le_bytes());
+        let vertex_count = (header.x_verts as usize) * (header.y_verts as usize);
+        for index in 0..vertex_count {
+            if let Some(vertex) = self.vertices.get(index) {
+                data.extend_from_slice(&vertex.data);
+                data.extend_from_slice(&vertex.height.to_le_bytes());
+            } else {
+                data.extend_from_slice(&[0, 0, 0, 0]);
+                data.extend_from_slice(&header.z_corner.to_le_bytes());
+            }
+        }
+        let tile_count = (header.x_tiles as usize) * (header.y_tiles as usize);
+        for index in 0..tile_count {
+            data.push(self.tile_flags.get(index).copied().unwrap_or(0));
+        }
+        data
+    }
+
     /// Build the liquid surface using a flat height at the header corner Z.
     ///
     /// This matches the common WoW/namigator behavior where WMO liquid is
@@ -210,6 +264,19 @@ fn basic_liquid_type(value: u32, ocean: bool) -> u32 {
     }
 }
 
+/// Return `(group_liquid, uses_ocean_flag)` for a basic liquid kind.
+///
+/// `kind`: 0 water, 1 ocean, 2 magma, 3 slime.
+#[must_use]
+pub fn wmo_liquid_group_fields(root_flags: u16, kind: u8) -> (u32, bool) {
+    let kind = kind & 3;
+    if root_flags & 0x04 != 0 {
+        (u32::from(kind) + 1, kind == 1)
+    } else {
+        (u32::from(kind), kind == 1)
+    }
+}
+
 /// Parse an `MLIQ` chunk payload.
 #[must_use]
 pub fn parse_liquid_surface(data: &[u8]) -> Option<WmoLiquidSurface> {
@@ -348,5 +415,37 @@ mod tests {
         assert_eq!(resolve_liquid_type(15, 0x00, false, Some(0x47)), 20);
         assert_eq!(resolve_liquid_type(15, 0x00, true, Some(0x40)), 14);
         assert_eq!(resolve_liquid_type(15, 0x00, false, None), 15);
+    }
+    #[test]
+    fn liquid_surface_roundtrips_bytes() {
+        let header = crate::chunks::MliqHeader {
+            x_verts: 3,
+            y_verts: 2,
+            x_tiles: 2,
+            y_tiles: 1,
+            x_corner: 1.0,
+            y_corner: 2.0,
+            z_corner: 3.0,
+            material_id: 5,
+        };
+        let vertices = vec![
+            MliqVertex {
+                data: [1, 2, 3, 4],
+                height: 6.0,
+            };
+            6
+        ];
+        let surface = WmoLiquidSurface {
+            header: header.clone(),
+            vertices,
+            heights: vec![6.0; 6],
+            tile_flags: vec![0x00, 0x0f],
+        };
+        let encoded = surface.to_bytes();
+        let parsed = parse_liquid_surface(&encoded).expect("surface");
+        assert_eq!(parsed, surface);
+        assert_eq!(wmo_liquid_group_fields(0, 2), (2, false));
+        assert_eq!(wmo_liquid_group_fields(0x04, 2), (3, false));
+        assert_eq!(wmo_liquid_group_fields(0, 1), (1, true));
     }
 }
