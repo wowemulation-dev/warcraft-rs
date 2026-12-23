@@ -35,9 +35,9 @@ pub use placement::{DoodadPlacement, MddfChunk, ModfChunk, WmoPlacement};
 // Re-export MCNK chunk structures
 pub use mcnk::{
     AlphaFormat, AlphaMap, CataclysmBlendBatch, CataclysmBlendChunk, CataclysmBlendVertex,
-    LiquidType, McalChunk, MccvChunk, MclqChunk, MclqFlowVector, MclyChunk, MclyFlags, MclyLayer,
-    McnkChunk, McnkFlags, McnkHeader, McnrChunk, McrfChunk, McseChunk, McshChunk,
-    LegacySoundEmitter, McvtChunk, SoundEmitter, VertexColor, VertexNormal,
+    BlendBatch, LegacySoundEmitter, LiquidType, McalChunk, McbbChunk, MccvChunk, MclqChunk,
+    MclqFlowVector, MclyChunk, MclyFlags, MclyLayer, McnkChunk, McnkFlags, McnkHeader, McnrChunk,
+    McrfChunk, McseChunk, McshChunk, McvtChunk, SoundEmitter, VertexColor, VertexNormal,
 };
 
 // Re-export MH2O chunk structures

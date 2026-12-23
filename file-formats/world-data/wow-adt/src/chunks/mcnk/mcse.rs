@@ -23,7 +23,7 @@ use std::io::{Read, Seek, Write};
 /// WotLK+ uses this 28-byte layout. TBC 2.4.3 has no MCSE chunks.
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCSE_sub-chunk>
-#[derive(Debug, Clone, Copy, BinRead, BinWrite)]
+#[derive(Debug, Clone, Copy, PartialEq, BinRead, BinWrite)]
 #[brw(little)]
 pub struct SoundEmitter {
     /// Sound ID from SoundEntries.dbc

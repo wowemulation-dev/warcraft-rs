@@ -178,6 +178,7 @@ pub mod api;
 pub mod blend_mesh;
 pub mod builder;
 pub mod chunk_discovery;
+mod chunk_edit;
 pub mod chunk_header;
 pub mod chunk_id;
 pub mod chunks;
@@ -211,6 +212,7 @@ pub use blend_mesh::{
 };
 pub use builder::{AdtBuilder, BuiltAdt, SplitAdtFiles};
 pub use chunk_discovery::{ChunkDiscovery, ChunkLocation, discover_chunks};
+pub use chunk_edit::ChunkMetadataSpec;
 pub use chunk_header::ChunkHeader;
 pub use chunk_id::ChunkId;
 pub use combined_alpha_map::CombinedAlphaMap;
@@ -245,6 +247,7 @@ pub use chunks::{
     // Simple chunks
     MampChunk,
     McalChunk,
+    BlendBatch,
     CataclysmBlendBatch,
     CataclysmBlendChunk,
     CataclysmBlendVertex,
@@ -252,6 +255,14 @@ pub use chunks::{
     MalpEntry,
     MasdChunk,
     MasdSample,
+    MbbbChunk,
+    MbbbEntry,
+    MbmhChunk,
+    MbmhEntry,
+    MbmiChunk,
+    MbnvChunk,
+    MbnvVertex,
+    McbbChunk,
     MccvChunk,
     McinChunk,
     MlllChunk,
@@ -287,6 +298,7 @@ pub use chunks::{
     Mh2oHeader,
     Mh2oInstance,
     MhdrChunk,
+    LegacySoundEmitter,
     // String chunks
     MmdxChunk,
     MmidChunk,

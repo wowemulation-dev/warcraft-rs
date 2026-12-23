@@ -977,7 +977,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     header.ofs_snd_emitters = (writer.stream_position()? - mcnk_start) as u32;
-                    header.n_snd_emitters = mcse.emitters.len() as u32;
+                    header.n_snd_emitters = mcse.count() as u32;
                     write_chunk(writer, ChunkId::MCSE, mcse)?;
                 }
             }
