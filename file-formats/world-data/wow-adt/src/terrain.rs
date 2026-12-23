@@ -23,6 +23,36 @@ pub fn tile_world_bounds(tile_x: u32, tile_y: u32) -> [f32; 4] {
     ]
 }
 
+/// World-space position of an MCNK chunk origin for a tile coordinate.
+///
+/// `index_x` and `index_y` are the chunk header grid coordinates in `[0, 16)`.
+#[must_use]
+pub fn tile_chunk_position(
+    tile_x: u32,
+    tile_y: u32,
+    index_x: u32,
+    index_y: u32,
+    base_z: f32,
+) -> [f32; 3] {
+    let bounds = tile_world_bounds(tile_x, tile_y);
+    [
+        bounds[1] - index_y as f32 * TERRAIN_CHUNK_SIZE,
+        bounds[3] - index_x as f32 * TERRAIN_CHUNK_SIZE,
+        base_z,
+    ]
+}
+
+/// World-space XY of a terrain sample at chunk-local grid coordinates.
+///
+/// `lx` and `ly` are in `[0, 16]` and follow the MCVT checkerboard layout.
+#[must_use]
+pub fn terrain_grid_vertex_xy(chunk_position: [f32; 3], lx: usize, ly: usize) -> [f32; 2] {
+    [
+        chunk_position[0] - ly as f32 * TERRAIN_GRID_STEP,
+        chunk_position[1] - lx as f32 * TERRAIN_GRID_STEP,
+    ]
+}
+
 /// One vertex in a terrain chunk render mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainMeshVertex {

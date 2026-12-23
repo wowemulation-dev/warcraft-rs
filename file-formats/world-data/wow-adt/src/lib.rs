@@ -221,7 +221,7 @@ pub use paths::{AdtTileName, adt_file_name, parse_adt_tile_name};
 pub use placement_transform::{PlacementTransform, ZEROPOINT};
 pub use terrain::{
     TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, TerrainCellMesh, TerrainMesh,
-    TerrainMeshVertex, tile_world_bounds,
+    TerrainMeshVertex, terrain_grid_vertex_xy, tile_chunk_position, tile_world_bounds,
 };
 pub use version::AdtVersion;
 

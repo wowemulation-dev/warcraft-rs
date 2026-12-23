@@ -354,6 +354,21 @@ impl BuiltAdt {
         }
     }
 
+    /// Create a canonical `BuiltAdt` from a newly constructed `RootAdt`.
+    ///
+    /// Unlike [`Self::from_root_adt`], this clears parsed-layout preservation
+    /// state so offsets and header fields are regenerated canonically by the
+    /// serializer.
+    #[must_use]
+    pub fn from_new_root_adt(root: RootAdt, version: AdtVersion) -> Self {
+        let mut built = Self::from_root_adt(root, Some(version));
+        built.preserve_mcnk_layout = false;
+        built.original_mhdr = None;
+        built.extra_chunks.clear();
+        built.chunk_order.clear();
+        built
+    }
+
     /// Whether this ADT is serialized as a Cataclysm+ split root file.
     #[must_use]
     pub fn is_split_root(&self) -> bool {
