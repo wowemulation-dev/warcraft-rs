@@ -1,0 +1,454 @@
+//! Terrain texture layer and alpha-map editing helpers.
+
+use crate::api::{McnkChunkTexture, RootAdt, Tex0Adt};
+use crate::chunks::mcnk::{McalChunk, MclyChunk, MclyFlags, MclyLayer};
+use crate::chunks::{MtxfChunk, MtxpChunk, TextureHeightParams};
+use crate::error::{AdtError, Result};
+
+/// Editable description of one terrain texture layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureLayerSpec {
+    /// Archive path of the terrain texture.
+    pub texture: String,
+    /// Raw MCLY layer flags.
+    pub flags: u32,
+    /// MCLY ground-effect identifier.
+    pub effect_id: u32,
+}
+
+const USE_ALPHA: u32 = 0x100;
+const ALPHA_COMPRESSED: u32 = 0x200;
+
+fn ensure_texture_name(
+    textures: &mut Vec<String>,
+    texture_flags: &mut Option<MtxfChunk>,
+    texture_params: &mut Option<MtxpChunk>,
+    name: &str,
+) -> Result<u32> {
+    if name.is_empty() {
+        return Err(AdtError::ValidationFailed(
+            "terrain texture path must not be empty".to_string(),
+        ));
+    }
+    if name.contains('\0') {
+        return Err(AdtError::ValidationFailed(
+            "terrain texture path must not contain a null byte".to_string(),
+        ));
+    }
+    if let Some(index) = textures.iter().position(|existing| existing == name) {
+        return Ok(index as u32);
+    }
+    textures.push(name.to_string());
+    if let Some(flags) = texture_flags {
+        flags.flags.push(0);
+    }
+    if let Some(params) = texture_params {
+        params.entries.push(TextureHeightParams {
+            flags: 0,
+            height_scale: 0.0,
+            height_offset: 1.0,
+            padding: 0,
+        });
+    }
+    Ok((textures.len() - 1) as u32)
+}
+
+fn existing_alpha_big(layers: Option<&MclyChunk>, alpha: Option<&McalChunk>) -> bool {
+    let (Some(layers), Some(alpha)) = (layers, alpha) else {
+        return true;
+    };
+    let mut found_small = false;
+    for (index, layer) in layers.layers.iter().enumerate().skip(1) {
+        if !layer.flags.use_alpha_map() {
+            continue;
+        }
+        if layer.flags.alpha_map_compressed() {
+            return true;
+        }
+        let offset = layer.offset_in_mcal as usize;
+        let next = layers
+            .layers
+            .iter()
+            .skip(index + 1)
+            .map(|next| next.offset_in_mcal as usize)
+            .filter(|&next| next > offset)
+            .min()
+            .unwrap_or(alpha.data.len());
+        let size = next.saturating_sub(offset);
+        if size >= 4096 {
+            return true;
+        }
+        if size > 0 {
+            found_small = true;
+        }
+    }
+    !found_small
+}
+
+fn build_layers(
+    specs: &[TextureLayerSpec],
+    combined_alpha: Option<&[u8]>,
+    big_alpha: bool,
+) -> Result<(Option<MclyChunk>, Option<McalChunk>)> {
+    if specs.len() > 4 {
+        return Err(AdtError::ValidationFailed(format!(
+            "terrain chunk has {} texture layers; maximum is 4",
+            specs.len()
+        )));
+    }
+    if specs.is_empty() {
+        return Ok((None, None));
+    }
+    if specs.len() == 1 {
+        let flags = MclyFlags {
+            value: specs[0].flags & !(USE_ALPHA | ALPHA_COMPRESSED),
+        };
+        return Ok((
+            Some(MclyChunk {
+                layers: vec![MclyLayer {
+                    texture_id: 0,
+                    flags,
+                    offset_in_mcal: 0,
+                    effect_id: specs[0].effect_id,
+                }],
+            }),
+            None,
+        ));
+    }
+    let combined = combined_alpha.ok_or_else(|| {
+        AdtError::ValidationFailed(
+            "combined 64x64 alpha map is required for multiple terrain layers".to_string(),
+        )
+    })?;
+    if combined.len() != 64 * 64 * 4 {
+        return Err(AdtError::ValidationFailed(format!(
+            "combined alpha map must be {} bytes, found {}",
+            64 * 64 * 4,
+            combined.len()
+        )));
+    }
+    let mut layers = Vec::with_capacity(specs.len());
+    let mut alpha_data = Vec::new();
+    for (layer_index, spec) in specs.iter().enumerate() {
+        if layer_index == 0 {
+            layers.push(MclyLayer {
+                texture_id: 0,
+                flags: MclyFlags {
+                    value: spec.flags & !(USE_ALPHA | ALPHA_COMPRESSED),
+                },
+                offset_in_mcal: 0,
+                effect_id: spec.effect_id,
+            });
+            continue;
+        }
+        let offset = alpha_data.len() as u32;
+        let channel = layer_index - 1;
+        let mut decoded = Vec::with_capacity(64 * 64);
+        for pixel in 0..64 * 64 {
+            decoded.push(combined[pixel * 4 + channel]);
+        }
+        if big_alpha {
+            alpha_data.extend_from_slice(&decoded);
+        } else {
+            for pair in decoded.as_chunks::<2>().0 {
+                let low = (pair[0] >> 4) & 0x0F;
+                let high = (pair[1] >> 4) & 0x0F;
+                alpha_data.push((high << 4) | low);
+            }
+        }
+        layers.push(MclyLayer {
+            texture_id: 0,
+            flags: MclyFlags {
+                value: (spec.flags | USE_ALPHA) & !ALPHA_COMPRESSED,
+            },
+            offset_in_mcal: offset,
+            effect_id: spec.effect_id,
+        });
+    }
+    Ok((Some(MclyChunk { layers }), Some(McalChunk::new(alpha_data))))
+}
+
+fn chunk_combined_big(layers: Option<&MclyChunk>, alpha: Option<&McalChunk>) -> bool {
+    existing_alpha_big(layers, alpha)
+}
+
+impl RootAdt {
+    /// Replace a monolithic terrain chunk's texture layers and MCAL alpha data.
+    ///
+    /// Returns `true` when the rebuilt alpha data uses the 8-bit 4096-byte
+    /// layout and `false` for the legacy 4-bit 2048-byte layout.
+    pub fn set_chunk_texture_layers(
+        &mut self,
+        chunk_index: usize,
+        specs: &[TextureLayerSpec],
+        combined_alpha: Option<&[u8]>,
+    ) -> Result<bool> {
+        if chunk_index >= self.mcnk_chunks.len() {
+            return Err(AdtError::ValidationFailed(format!(
+                "terrain chunk index {chunk_index} is out of range"
+            )));
+        }
+        let existing_layers = self.mcnk_chunks[chunk_index].layers.clone();
+        let existing_alpha = self.mcnk_chunks[chunk_index].alpha.clone();
+        let big_alpha = chunk_combined_big(existing_layers.as_ref(), existing_alpha.as_ref());
+        let (mut layers, alpha) = build_layers(specs, combined_alpha, big_alpha)?;
+        if let Some(layers) = &mut layers {
+            for (layer, spec) in layers.layers.iter_mut().zip(specs) {
+                layer.texture_id = ensure_texture_name(
+                    &mut self.textures,
+                    &mut self.texture_flags,
+                    &mut self.texture_params,
+                    &spec.texture,
+                )?;
+            }
+        }
+        let chunk = &mut self.mcnk_chunks[chunk_index];
+        chunk.header.n_layers = specs.len() as u32;
+        chunk.layers = layers;
+        chunk.alpha = alpha;
+        if specs.len() > 1 {
+            if big_alpha {
+                chunk.header.flags.value &= !0x8000;
+            } else {
+                chunk.header.flags.value |= 0x8000;
+            }
+        }
+        Ok(big_alpha)
+    }
+}
+
+impl Tex0Adt {
+    /// Replace a split texture companion chunk's texture layers and alpha maps.
+    ///
+    /// Returns `true` when the rebuilt alpha data uses the 8-bit 4096-byte
+    /// layout and `false` for the legacy 4-bit 2048-byte layout.
+    pub fn set_chunk_texture_layers(
+        &mut self,
+        chunk_index: usize,
+        specs: &[TextureLayerSpec],
+        combined_alpha: Option<&[u8]>,
+    ) -> Result<bool> {
+        if chunk_index >= 256 {
+            return Err(AdtError::ValidationFailed(format!(
+                "texture chunk index {chunk_index} exceeds the 16x16 grid"
+            )));
+        }
+        while self.mcnk_textures.len() <= chunk_index {
+            let index = self.mcnk_textures.len();
+            self.mcnk_textures.push(McnkChunkTexture {
+                index,
+                layers: None,
+                alpha_maps: None,
+                materials: None,
+                shadow: None,
+            });
+        }
+        let existing_layers = self.mcnk_textures[chunk_index].layers.clone();
+        let existing_alpha = self.mcnk_textures[chunk_index].alpha_maps.clone();
+        let big_alpha = chunk_combined_big(existing_layers.as_ref(), existing_alpha.as_ref());
+        let (mut layers, alpha) = build_layers(specs, combined_alpha, big_alpha)?;
+        if let Some(layers) = &mut layers {
+            for (layer, spec) in layers.layers.iter_mut().zip(specs) {
+                layer.texture_id = ensure_texture_name(
+                    &mut self.textures,
+                    &mut self.texture_flags,
+                    &mut self.texture_params,
+                    &spec.texture,
+                )?;
+            }
+        }
+        let chunk = &mut self.mcnk_textures[chunk_index];
+        chunk.layers = layers;
+        chunk.alpha_maps = alpha;
+        Ok(big_alpha)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::RootAdt;
+    use crate::combined_alpha_map::CombinedAlphaMap;
+    use crate::chunks::McinChunk;
+    use crate::chunks::mcnk::McnkChunk;
+    use crate::version::AdtVersion;
+
+    fn root() -> RootAdt {
+        RootAdt {
+            version: AdtVersion::WotLK,
+            mhdr: Default::default(),
+            mcin: McinChunk::default(),
+            textures: vec!["old.blp".to_string()],
+            models: Vec::new(),
+            model_indices: Vec::new(),
+            wmos: Vec::new(),
+            wmo_indices: Vec::new(),
+            doodad_placements: Vec::new(),
+            wmo_placements: Vec::new(),
+            mcnk_chunks: vec![McnkChunk::default(); 256],
+            flight_bounds: None,
+            water_data: None,
+            texture_flags: Some(MtxfChunk { flags: vec![0] }),
+            texture_amplifier: None,
+            texture_params: None,
+            blend_mesh_headers: None,
+            blend_mesh_bounds: None,
+            blend_mesh_vertices: None,
+            blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
+        }
+    }
+
+    fn tex() -> Tex0Adt {
+        Tex0Adt {
+            version: AdtVersion::Cataclysm,
+            textures: vec!["old.blp".to_string()],
+            texture_amplifier: None,
+            texture_params: None,
+            texture_flags: Some(MtxfChunk { flags: vec![0] }),
+            mcnk_textures: (0..256)
+                .map(|index| McnkChunkTexture {
+                    index,
+                    layers: None,
+                    alpha_maps: None,
+                    materials: None,
+                    shadow: None,
+                })
+                .collect(),
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
+        }
+    }
+
+    fn combined(red: u8, green: u8, blue: u8) -> Vec<u8> {
+        let mut data = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..64 * 64 {
+            data.extend([red, green, blue, 255]);
+        }
+        data
+    }
+
+    #[test]
+    fn monolithic_layers_and_alpha_roundtrip() {
+        let mut root = root();
+        let specs = vec![
+            TextureLayerSpec {
+                texture: "base.blp".to_string(),
+                flags: 0x80,
+                effect_id: 0,
+            },
+            TextureLayerSpec {
+                texture: "second.blp".to_string(),
+                flags: 0x80,
+                effect_id: 5,
+            },
+            TextureLayerSpec {
+                texture: "third.blp".to_string(),
+                flags: 0,
+                effect_id: 7,
+            },
+        ];
+        let alpha = combined(128, 64, 0);
+        assert!(
+            root.set_chunk_texture_layers(3, &specs, Some(&alpha))
+                .unwrap()
+        );
+        assert_eq!(
+            root.textures,
+            vec!["old.blp", "base.blp", "second.blp", "third.blp"]
+        );
+        assert_eq!(root.texture_flags.as_ref().unwrap().flags.len(), 4);
+        let chunk = &root.mcnk_chunks[3];
+        let layers = chunk.layers.as_ref().unwrap();
+        assert_eq!(layers.layers.len(), 3);
+        assert_eq!(layers.layers[0].flags.value, 0x80);
+        assert_eq!(layers.layers[1].flags.value, 0x180);
+        assert_eq!(layers.layers[1].offset_in_mcal, 0);
+        assert_eq!(layers.layers[2].offset_in_mcal, 4096);
+        assert_eq!(chunk.header.n_layers, 3);
+        assert_eq!(chunk.alpha.as_ref().unwrap().data.len(), 8192);
+        let decoded = CombinedAlphaMap::for_chunk(chunk);
+        assert_eq!(&decoded.as_slice()[..4], &[128, 64, 0, 255]);
+
+        let reduced = specs[..1].to_vec();
+        assert!(root.set_chunk_texture_layers(3, &reduced, None).unwrap());
+        assert!(root.mcnk_chunks[3].alpha.is_none());
+        assert_eq!(root.mcnk_chunks[3].header.n_layers, 1);
+        assert_eq!(root.mcnk_chunks[3].layers.as_ref().unwrap().layers.len(), 1);
+    }
+
+    #[test]
+    fn split_tex_layers_and_alpha_roundtrip() {
+        let mut tex = tex();
+        let specs = vec![
+            TextureLayerSpec {
+                texture: "old.blp".to_string(),
+                flags: 0,
+                effect_id: 0,
+            },
+            TextureLayerSpec {
+                texture: "blend.blp".to_string(),
+                flags: 0x40,
+                effect_id: 9,
+            },
+        ];
+        let alpha = combined(200, 0, 0);
+        assert!(
+            tex.set_chunk_texture_layers(4, &specs, Some(&alpha))
+                .unwrap()
+        );
+        assert_eq!(tex.textures, vec!["old.blp", "blend.blp"]);
+        let chunk = &tex.mcnk_textures[4];
+        let layer = &chunk.layers.as_ref().unwrap().layers[1];
+        assert_eq!(layer.texture_id, 1);
+        assert_eq!(layer.flags.value, 0x140);
+        assert_eq!(layer.effect_id, 9);
+        assert_eq!(chunk.alpha_maps.as_ref().unwrap().data.len(), 4096);
+        let merged = McnkChunk {
+            layers: chunk.layers.clone(),
+            alpha: chunk.alpha_maps.clone(),
+            ..Default::default()
+        };
+        let decoded = CombinedAlphaMap::for_chunk(&merged);
+        assert_eq!(&decoded.as_slice()[..4], &[200, 0, 0, 255]);
+        assert!(tex.set_chunk_texture_layers(4, &specs[..1], None).unwrap());
+        assert!(tex.mcnk_textures[4].alpha_maps.is_none());
+    }
+    #[test]
+    fn old_alpha_edits_keep_legacy_2048_layout() {
+        let mut root = root();
+        root.mcnk_chunks[1].layers = Some(MclyChunk {
+            layers: vec![
+                MclyLayer::default(),
+                MclyLayer {
+                    flags: MclyFlags { value: 0x100 },
+                    ..MclyLayer::default()
+                },
+            ],
+        });
+        root.mcnk_chunks[1].alpha = Some(McalChunk::new(vec![0; 2048]));
+        let specs = vec![
+            TextureLayerSpec {
+                texture: "old.blp".to_string(),
+                flags: 0,
+                effect_id: 0,
+            },
+            TextureLayerSpec {
+                texture: "old.blp".to_string(),
+                flags: 0,
+                effect_id: 0,
+            },
+        ];
+        let alpha = combined(255, 0, 0);
+        assert!(
+            !root
+                .set_chunk_texture_layers(1, &specs, Some(&alpha))
+                .unwrap()
+        );
+        assert_eq!(root.mcnk_chunks[1].alpha.as_ref().unwrap().data.len(), 2048);
+        assert_eq!(root.mcnk_chunks[1].header.flags.value & 0x8000, 0x8000);
+        let decoded = CombinedAlphaMap::for_chunk(&root.mcnk_chunks[1]);
+        assert_eq!(&decoded.as_slice()[..4], &[240, 0, 0, 255]);
+    }
+}

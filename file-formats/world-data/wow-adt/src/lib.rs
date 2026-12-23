@@ -191,6 +191,7 @@ mod placement_edit;
 pub mod placement_transform;
 pub mod split_set;
 pub mod terrain;
+mod texture_edit;
 pub mod version;
 
 // Internal parser modules
@@ -224,6 +225,7 @@ pub use terrain::{
     TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, TerrainCellMesh, TerrainMesh,
     TerrainMeshVertex, terrain_grid_vertex_xy, tile_chunk_position, tile_world_bounds,
 };
+pub use texture_edit::TextureLayerSpec;
 pub use version::AdtVersion;
 
 // Chunk structure re-exports
