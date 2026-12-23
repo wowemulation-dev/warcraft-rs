@@ -1783,3 +1783,78 @@ fn test_lod_adt_malformed_chunk_warns_and_preserves_raw() {
     assert!(metadata.warnings.iter().any(|w| w.contains("MLHD")));
     assert_eq!(lod.to_bytes().unwrap(), bytes);
 }
+
+#[test]
+fn test_adt_set_from_split_root_creates_cataclysm_and_mop_companions() {
+    use wow_adt::adt_set::AdtSet;
+    use wow_adt::chunks::McnkChunk;
+
+    for (version, expect_mop) in [(AdtVersion::Cataclysm, false), (AdtVersion::MoP, true)] {
+        let root = RootAdt {
+            version,
+            mhdr: Default::default(),
+            mcin: McinChunk { entries: vec![] },
+            textures: vec!["terrain/grass.blp".to_string()],
+            models: vec!["doodad/tree.m2".to_string()],
+            model_indices: vec![0],
+            wmos: vec![],
+            wmo_indices: vec![],
+            doodad_placements: vec![],
+            wmo_placements: vec![],
+            mcnk_chunks: vec![McnkChunk::default(); 256],
+            flight_bounds: None,
+            water_data: None,
+            texture_flags: None,
+            texture_amplifier: Some(MampChunk { amplifier: 0 }),
+            texture_params: if expect_mop {
+                Some(MtxpChunk { entries: vec![] })
+            } else {
+                None
+            },
+            blend_mesh_headers: None,
+            blend_mesh_bounds: None,
+            blend_mesh_vertices: None,
+            blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
+        };
+        let mut set = AdtSet::from_split_root(root, version).unwrap();
+        assert_eq!(set.version(), version);
+        let tex0 = set.texture.as_ref().unwrap();
+        assert_eq!(tex0.textures, vec!["terrain/grass.blp".to_string()]);
+        assert_eq!(tex0.mcnk_textures.len(), 256);
+        assert_eq!(tex0.texture_amplifier.unwrap().amplifier, 0);
+        assert_eq!(tex0.texture_params.is_some(), expect_mop);
+        let obj0 = set.object.as_ref().unwrap();
+        assert_eq!(obj0.models, vec!["doodad/tree.m2".to_string()]);
+        assert_eq!(obj0.mcnk_objects.len(), 256);
+
+        let base_files = set.to_files_checked().unwrap();
+        let base_root = base_files.root.clone();
+        let base_obj = base_files.object.clone().unwrap();
+
+        set.texture.as_mut().unwrap().textures[0] = "terrain/dirt.blp".to_string();
+        set.texture.as_mut().unwrap().texture_amplifier = Some(MampChunk { amplifier: 1 });
+        set.object.as_mut().unwrap().models[0] = "doodad/rock.m2".to_string();
+        let files = set.to_files_checked().unwrap();
+        assert_eq!(files.root, base_root, "root must stay byte-identical");
+        assert_ne!(files.object.as_ref().unwrap(), &base_obj);
+        assert_ne!(
+            files.texture.as_ref().unwrap(),
+            &base_files.texture.unwrap()
+        );
+        let ParsedAdt::Tex0(reparsed) =
+            parse_adt(&mut Cursor::new(files.texture.unwrap())).unwrap()
+        else {
+            panic!("expected tex0 companion");
+        };
+        assert_eq!(reparsed.textures, vec!["terrain/dirt.blp".to_string()]);
+        assert_eq!(reparsed.texture_amplifier.unwrap().amplifier, 1);
+        let ParsedAdt::Obj0(reparsed_obj) =
+            parse_adt(&mut Cursor::new(files.object.unwrap())).unwrap()
+        else {
+            panic!("expected obj0 companion");
+        };
+        assert_eq!(reparsed_obj.models, vec!["doodad/rock.m2".to_string()]);
+    }
+}

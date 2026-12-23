@@ -184,6 +184,39 @@ fn parse_serialized_files(files: &AdtSetFiles) -> Result<AdtSet> {
 }
 
 impl AdtSet {
+    /// Build a checked Cataclysm/MoP split set from a new root ADT.
+    ///
+    /// Generates the primary `_tex0.adt` and `_obj0.adt` companions from the
+    /// root data, then reparses and validates every component. The root is
+    /// expected to carry terrain geometry only; texture and object data are
+    /// copied into their split owners by the serializer.
+    pub fn from_split_root(root: RootAdt, version: crate::version::AdtVersion) -> Result<Self> {
+        if version < crate::version::AdtVersion::Cataclysm {
+            return Err(AdtError::ValidationFailed(format!(
+                "split ADT sets require Cataclysm or newer, got {version:?}"
+            )));
+        }
+        let built = BuiltAdt::from_new_root_adt(root, version);
+        let split = built.to_split_files()?;
+        let files = AdtSetFiles {
+            root: split.root,
+            texture: Some(split.texture),
+            texture_lod1: None,
+            object: Some(split.object),
+            object_lod1: None,
+            lod: None,
+        };
+        let set = parse_serialized_files(&files)?;
+        let errors = set.validate();
+        if !errors.is_empty() {
+            return Err(AdtError::ValidationFailed(format!(
+                "new split ADT set failed validation: {}",
+                errors.join("; ")
+            )));
+        }
+        Ok(set)
+    }
+
     /// Load complete ADT set from filesystem.
     ///
     /// Given a root ADT file path, this method automatically discovers and loads
