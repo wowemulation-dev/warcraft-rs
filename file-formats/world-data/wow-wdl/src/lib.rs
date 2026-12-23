@@ -82,6 +82,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod conversion;
+pub mod edit;
 pub mod error;
 pub mod parser;
 pub mod types;
