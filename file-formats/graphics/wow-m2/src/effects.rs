@@ -1234,8 +1234,7 @@ pub fn sample_ribbons(
                     .values
                     .data
                     .first()
-                    .copied()
-                    .unwrap_or(1.0);
+                    .map_or(1.0, |&value| f32::from(value) / 32767.0);
                 let above = ribbon
                     .height_above_animation
                     .track

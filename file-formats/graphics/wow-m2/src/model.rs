@@ -263,9 +263,10 @@ impl RibbonTrackType {
     pub fn value_size(&self) -> usize {
         match self {
             RibbonTrackType::Color => 12,      // M2Color (3 floats)
+            RibbonTrackType::Alpha => 2,       // u16 fixed-point
             RibbonTrackType::TextureSlot => 2, // u16
             RibbonTrackType::Visibility => 1,  // u8
-            _ => 4,                            // f32
+            RibbonTrackType::HeightAbove | RibbonTrackType::HeightBelow => 4, // f32
         }
     }
 }
@@ -2602,7 +2603,7 @@ fn collect_ribbon_animation_data<R: Read + Seek>(
             animation_data.push(data);
         }
 
-        // Collect alpha track (f32 = 4 bytes)
+        // Collect alpha track (u16 fixed-point = 2 bytes)
         if let Some(data) = collect_ribbon_track_data(
             reader,
             &emitter.alpha_animation,
@@ -6822,7 +6823,7 @@ impl M2Model {
             use RibbonTrackType as R;
             match raw.track_type {
                 R::Color => convert_block_raw!(raw, emitter.color_animation, 12),
-                R::Alpha => convert_block_raw!(raw, emitter.alpha_animation, 4),
+                R::Alpha => convert_block_raw!(raw, emitter.alpha_animation, 2),
                 R::HeightAbove => convert_block_raw!(raw, emitter.height_above_animation, 4),
                 R::HeightBelow => convert_block_raw!(raw, emitter.height_below_animation, 4),
                 R::TextureSlot => convert_block_raw!(raw, emitter.texture_slot_animation, 2),

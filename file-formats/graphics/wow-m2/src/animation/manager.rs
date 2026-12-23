@@ -1043,7 +1043,7 @@ impl AnimationManagerBuilder {
                     &mut cursor,
                     num_sequences,
                     model.header.version,
-                    |alpha: f32| alpha,
+                    |alpha: u16| alpha as f32 / 32767.0,
                 )?,
                 height_above: Self::resolve_animation_track(
                     &ribbon.height_above_animation,

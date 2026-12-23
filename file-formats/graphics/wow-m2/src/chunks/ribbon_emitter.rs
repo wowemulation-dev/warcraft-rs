@@ -22,8 +22,8 @@ pub struct M2RibbonEmitter {
     pub material_indices: M2Array<u16>,
     /// Color animation data
     pub color_animation: M2AnimationBlock<M2Color>,
-    /// Alpha animation data
-    pub alpha_animation: M2AnimationBlock<f32>,
+    /// Alpha animation data (u16 fixed-point normalized over 32767)
+    pub alpha_animation: M2AnimationBlock<u16>,
     /// Height above animation data
     pub height_above_animation: M2AnimationBlock<f32>,
     /// Height below animation data

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use wow_m2::M2Model;
 use wow_m2::animation::AnimationManagerBuilder;
+use wow_m2::effects::sample_ribbons;
 use wow_m2::skin::SkinFile;
 
 fn test_data_dir() -> PathBuf {
@@ -1098,6 +1099,49 @@ fn test_real_m2_model_conversions() {
     }
     if tested == 0 {
         eprintln!("no real M2 fixtures present under {}", dir.display());
+    }
+}
+
+#[test]
+fn test_real_ribbon_models_sample_visible_segments() {
+    let dir = test_data_dir();
+    if !dir.exists() {
+        eprintln!("skipping missing M2 fixture dir: {}", dir.display());
+        return;
+    }
+    let mut tested = 0;
+    for rel in [
+        "vanilla/FireLightTotem.m2",
+        "tbc/FireLightTotem.m2",
+        "wotlk/FireLightTotem.m2",
+    ] {
+        let path = dir.join(rel);
+        if !path.exists() {
+            continue;
+        }
+        let data = fs::read(&path).expect("read M2 ribbon fixture");
+        let model = M2Model::parse(&mut Cursor::new(&data))
+            .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        assert!(
+            !model.ribbon_emitters.is_empty(),
+            "{} should contain ribbon emitters",
+            path.display()
+        );
+        let segments = sample_ribbons(&model, &data, None, None, 0.0);
+        assert!(
+            !segments.is_empty(),
+            "{} should sample visible ribbon segments",
+            path.display()
+        );
+        assert!(
+            segments.iter().all(|segment| segment.alpha > 0.0),
+            "{} sampled a zero-alpha ribbon segment",
+            path.display()
+        );
+        tested += 1;
+    }
+    if tested == 0 {
+        eprintln!("no ribbon M2 fixtures present under {}", dir.display());
     }
 }
 
