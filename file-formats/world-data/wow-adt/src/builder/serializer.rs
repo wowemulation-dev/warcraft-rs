@@ -776,7 +776,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
         header.n_snd_emitters = 0;
         header.flags.value &= !(0x01 | 0x40);
     }
-    if !preserve_layout {
+    if !preserve_layout && !header.flags.high_res_holes() {
         header.multipurpose_field = [0u8; 8]; // ofs_height and ofs_normal will be set when written
     }
     if split_root {
