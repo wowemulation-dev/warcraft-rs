@@ -115,9 +115,137 @@ impl WdtFile {
         }
     }
 
+    /// Create a new terrain map with version-appropriate chunks and flags.
+    ///
+    /// Pre-Cataclysm terrain WDT files carry an empty `MWMO` chunk. The
+    /// default flags match the standard terrain shader setup used by the
+    /// client for new pre-6.x maps.
+    #[must_use]
+    pub fn new_terrain(version: WowVersion) -> Self {
+        let mut wdt = Self::new(version);
+        wdt.mphd.flags = chunks::MphdFlags::ADT_HAS_MCCV;
+        if version >= WowVersion::WotLK {
+            wdt.mphd.flags |= chunks::MphdFlags::ADT_HAS_BIG_ALPHA
+                | chunks::MphdFlags::ADT_HAS_DOODADREFS_SORTED_BY_SIZE_CAT;
+        }
+        if version >= WowVersion::Cataclysm {
+            wdt.mphd.flags |= chunks::MphdFlags::UNK_FIRELANDS;
+        }
+        if version.has_terrain_mwmo() {
+            wdt.mwmo = Some(MwmoChunk::new());
+        }
+        wdt
+    }
+
+    /// Create a new WMO-only map with one global WMO placement.
+    pub fn new_wmo_only(version: WowVersion, wmo_name: impl Into<String>) -> Result<Self> {
+        let name = validate_wmo_name(wmo_name.into())?;
+        let mut wdt = Self::new_terrain(version);
+        wdt.mphd.flags |= chunks::MphdFlags::WDT_USES_GLOBAL_MAP_OBJ;
+        wdt.mwmo = Some(MwmoChunk {
+            filenames: vec![name],
+        });
+        wdt.modf = Some(ModfChunk {
+            entries: vec![chunks::ModfEntry::for_version(version)],
+        });
+        Ok(wdt)
+    }
+
     /// Check if this is a WMO-only map
     pub fn is_wmo_only(&self) -> bool {
         self.mphd.is_wmo_only()
+    }
+
+    /// Replace the global WMO name and placement for a WMO-only map.
+    pub fn set_global_wmo(
+        &mut self,
+        wmo_name: impl Into<String>,
+        placement: chunks::ModfEntry,
+    ) -> Result<()> {
+        if !self.is_wmo_only() {
+            return Err(Error::validation(
+                "global WMO requires the WDT_USES_GLOBAL_MAP_OBJ flag",
+            ));
+        }
+        let name = validate_wmo_name(wmo_name.into())?;
+        self.mwmo = Some(MwmoChunk {
+            filenames: vec![name],
+        });
+        self.modf = Some(ModfChunk {
+            entries: vec![placement],
+        });
+        Ok(())
+    }
+
+    /// Remove the global WMO and return to a terrain map layout.
+    pub fn remove_global_wmo(&mut self) {
+        self.mphd
+            .flags
+            .remove(chunks::MphdFlags::WDT_USES_GLOBAL_MAP_OBJ);
+        self.modf = None;
+        self.mwmo = if self.version().has_terrain_mwmo() {
+            Some(MwmoChunk::new())
+        } else {
+            None
+        };
+    }
+
+    /// Mark a tile as present or absent in the `MAIN` table.
+    pub fn set_tile_present(&mut self, x: usize, y: usize, present: bool) -> Result<()> {
+        let entry = self.tile_entry_mut(x, y)?;
+        entry.set_has_adt(present);
+        Ok(())
+    }
+
+    /// Replace the flags and area value for an existing `MAIN` tile entry.
+    pub fn set_tile_state(
+        &mut self,
+        x: usize,
+        y: usize,
+        present: bool,
+        flags: u32,
+        area_id: u32,
+    ) -> Result<()> {
+        let entry = self.tile_entry_mut(x, y)?;
+        entry.flags = flags;
+        entry.set_has_adt(present);
+        entry.area_id = area_id;
+        Ok(())
+    }
+
+    /// Set the per-tile area value in the `MAIN` table.
+    pub fn set_tile_area_id(&mut self, x: usize, y: usize, area_id: u32) -> Result<()> {
+        self.tile_entry_mut(x, y)?.area_id = area_id;
+        Ok(())
+    }
+
+    /// Get a mutable `MAIN` entry with bounds checks.
+    pub fn tile_entry_mut(&mut self, x: usize, y: usize) -> Result<&mut chunks::MainEntry> {
+        self.main.get_mut(x, y).ok_or_else(|| {
+            Error::invalid_data(
+                "MAIN",
+                format!(
+                    "tile coordinates ({x}, {y}) are outside the {}x{} grid",
+                    chunks::WDT_MAP_SIZE,
+                    chunks::WDT_MAP_SIZE
+                ),
+            )
+        })
+    }
+
+    /// List every `MAIN` entry that has ADT data.
+    pub fn existing_tiles(&self) -> Vec<TileInfo> {
+        let mut tiles = Vec::new();
+        for y in 0..chunks::WDT_MAP_SIZE {
+            for x in 0..chunks::WDT_MAP_SIZE {
+                if let Some(tile) = self.get_tile(x, y)
+                    && tile.has_adt
+                {
+                    tiles.push(tile);
+                }
+            }
+        }
+        tiles
     }
 
     /// Count tiles with ADT data
@@ -173,6 +301,65 @@ impl WdtFile {
                     chunks::WDT_MAP_SIZE,
                     self.main.entries.len()
                 ),
+            ));
+        }
+        if let Some(mwmo) = &self.mwmo {
+            for name in &mwmo.filenames {
+                if name.is_empty() {
+                    return Err(Error::invalid_data(
+                        "MWMO",
+                        "WMO filename must not be empty",
+                    ));
+                }
+                if name.contains('\0') {
+                    return Err(Error::invalid_data(
+                        "MWMO",
+                        "WMO filename must not contain a null character",
+                    ));
+                }
+            }
+        }
+        if self.is_wmo_only() {
+            let Some(mwmo) = &self.mwmo else {
+                return Err(Error::invalid_data(
+                    "MWMO",
+                    "WMO-only map is missing the MWMO chunk",
+                ));
+            };
+            if mwmo.is_empty() {
+                return Err(Error::invalid_data(
+                    "MWMO",
+                    "WMO-only map has no WMO filename",
+                ));
+            }
+            let Some(modf) = &self.modf else {
+                return Err(Error::invalid_data(
+                    "MODF",
+                    "WMO-only map is missing the MODF chunk",
+                ));
+            };
+            if modf.entries.is_empty() {
+                return Err(Error::invalid_data(
+                    "MODF",
+                    "WMO-only map has no global WMO placement",
+                ));
+            }
+            for entry in &modf.entries {
+                if entry.id as usize >= mwmo.filenames.len() {
+                    return Err(Error::invalid_data(
+                        "MODF",
+                        format!(
+                            "placement references WMO id {} but MWMO has {} filename(s)",
+                            entry.id,
+                            mwmo.filenames.len()
+                        ),
+                    ));
+                }
+            }
+        } else if self.modf.is_some() {
+            return Err(Error::invalid_data(
+                "MODF",
+                "terrain map must not contain a MODF chunk",
             ));
         }
         Ok(())
@@ -430,7 +617,9 @@ impl<R: Read + Seek> WdtReader<R> {
         if is_wmo_only && wdt.modf.is_some() {
             // Both chunks present, check flag sophistication
             let flags = wdt.mphd.flags.bits();
-            if flags > 0x000F {
+            if (flags & 0x0040) != 0 {
+                return WowVersion::Cataclysm;
+            } else if flags > 0x000F {
                 return WowVersion::WotLK;
             } else if flags > 1 {
                 return WowVersion::TBC;
@@ -528,6 +717,18 @@ impl<W: Write> WdtWriter<W> {
         self.writer.write_all(&buffer)?;
         Ok(())
     }
+}
+
+fn validate_wmo_name(name: String) -> Result<String> {
+    if name.is_empty() {
+        return Err(Error::validation("global WMO name must not be empty"));
+    }
+    if name.contains('\0') {
+        return Err(Error::validation(
+            "global WMO name must not contain a null character",
+        ));
+    }
+    Ok(name)
 }
 
 /// Convert ADT tile coordinates to world coordinates

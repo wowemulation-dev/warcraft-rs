@@ -375,6 +375,15 @@ impl ModfEntry {
             scale: 0, // 0 in early versions, 1024 (1.0) in later
         }
     }
+
+    /// Create a placement with the version-specific padding defaults.
+    pub fn for_version(version: crate::version::WowVersion) -> Self {
+        Self {
+            unique_id: version.expected_modf_unique_id(),
+            scale: version.expected_modf_scale(),
+            ..Self::new()
+        }
+    }
 }
 
 impl Default for ModfEntry {

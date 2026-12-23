@@ -491,3 +491,100 @@ fn test_wdt_write_checked_gates_invalid_mutations() {
     WdtWriter::new(&mut raw).write(&wdt).unwrap();
     assert_eq!(raw, data);
 }
+
+#[test]
+fn test_new_terrain_wdt_version_layout() {
+    let wotlk = WdtFile::new_terrain(WowVersion::WotLK);
+    assert!(wotlk.mwmo.is_some());
+    assert!(wotlk.mwmo.as_ref().unwrap().is_empty());
+    assert!(wotlk.mphd.flags.contains(MphdFlags::ADT_HAS_MCCV));
+    assert!(wotlk.mphd.flags.contains(MphdFlags::ADT_HAS_BIG_ALPHA));
+    assert!(
+        wotlk
+            .mphd
+            .flags
+            .contains(MphdFlags::ADT_HAS_DOODADREFS_SORTED_BY_SIZE_CAT)
+    );
+    assert!(!wotlk.mphd.flags.contains(MphdFlags::UNK_FIRELANDS));
+    assert!(wotlk.validate_structure().is_ok());
+
+    let cata = WdtFile::new_terrain(WowVersion::Cataclysm);
+    assert!(cata.mwmo.is_none());
+    assert!(cata.mphd.flags.contains(MphdFlags::UNK_FIRELANDS));
+    assert!(cata.validate_structure().is_ok());
+}
+
+#[test]
+fn test_new_wmo_only_wdt_roundtrip() {
+    let mut wdt = WdtFile::new_wmo_only(
+        WowVersion::WotLK,
+        "World\\wmo\\Dungeon\\KL_Orgrimmar\\KL_Orgrimmar.wmo",
+    )
+    .unwrap();
+    assert!(wdt.is_wmo_only());
+    let global = wdt.global_wmo().unwrap();
+    assert_eq!(global.placement.unique_id, 0xFFFFFFFF);
+    assert_eq!(global.placement.scale, 0);
+
+    let mut output = Vec::new();
+    WdtWriter::new(&mut output).write_checked(&wdt).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(&output), WowVersion::WotLK);
+    let reparsed = reader.read().unwrap();
+    assert!(reparsed.is_wmo_only());
+    assert_eq!(
+        reparsed.global_wmo().unwrap().name,
+        "World\\wmo\\Dungeon\\KL_Orgrimmar\\KL_Orgrimmar.wmo"
+    );
+    assert!(WdtFile::new_wmo_only(WowVersion::WotLK, "").is_err());
+
+    let mut entry = ModfEntry::for_version(WowVersion::WotLK);
+    entry.position = [10.0, -20.0, 30.0];
+    wdt.set_global_wmo("World\\wmo\\test.wmo", entry).unwrap();
+    let mut output = Vec::new();
+    WdtWriter::new(&mut output).write_checked(&wdt).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(&output), WowVersion::WotLK);
+    let reparsed = reader.read().unwrap();
+    let global = reparsed.global_wmo().unwrap();
+    assert_eq!(global.name, "World\\wmo\\test.wmo");
+    assert_eq!(global.placement.position, [10.0, -20.0, 30.0]);
+
+    wdt.remove_global_wmo();
+    assert!(!wdt.is_wmo_only());
+    assert!(wdt.modf.is_none());
+    assert!(wdt.mwmo.as_ref().is_some_and(|chunk| chunk.is_empty()));
+}
+
+#[test]
+fn test_tile_editing_and_validation() {
+    let mut wdt = WdtFile::new_terrain(WowVersion::WotLK);
+    wdt.set_tile_state(32, 33, true, 1, 1519).unwrap();
+    assert!(wdt.get_tile(32, 33).unwrap().has_adt);
+    assert_eq!(wdt.get_tile(32, 33).unwrap().area_id, 1519);
+    assert_eq!(wdt.existing_tiles().len(), 1);
+    wdt.set_tile_area_id(32, 33, 1637).unwrap();
+    assert_eq!(wdt.get_tile(32, 33).unwrap().area_id, 1637);
+    wdt.set_tile_present(32, 33, false).unwrap();
+    assert!(!wdt.get_tile(32, 33).unwrap().has_adt);
+    assert!(wdt.set_tile_present(64, 0, true).is_err());
+    assert!(wdt.set_tile_state(0, 64, true, 1, 0).is_err());
+
+    let mut output = Vec::new();
+    WdtWriter::new(&mut output).write_checked(&wdt).unwrap();
+
+    let mut invalid = WdtFile::new(WowVersion::WotLK);
+    invalid.mphd.flags |= MphdFlags::WDT_USES_GLOBAL_MAP_OBJ;
+    assert!(invalid.validate_structure().is_err());
+    let mut rejected = Vec::new();
+    assert!(
+        WdtWriter::new(&mut rejected)
+            .write_checked(&invalid)
+            .is_err()
+    );
+    assert!(rejected.is_empty());
+
+    let mut terrain_with_modf = WdtFile::new_terrain(WowVersion::WotLK);
+    terrain_with_modf.modf = Some(wow_wdt::chunks::ModfChunk {
+        entries: vec![ModfEntry::for_version(WowVersion::WotLK)],
+    });
+    assert!(terrain_with_modf.validate_structure().is_err());
+}
