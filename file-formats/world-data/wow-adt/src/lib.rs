@@ -187,6 +187,7 @@ pub mod file_type;
 pub mod liquid;
 pub mod merger;
 pub mod paths;
+mod placement_edit;
 pub mod placement_transform;
 pub mod split_set;
 pub mod terrain;

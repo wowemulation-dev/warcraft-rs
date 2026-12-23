@@ -57,6 +57,137 @@ impl PlacementTransform {
             [0.0, 0.0, 0.0]
         }
     }
+
+    /// Return world-space origin and raw-basis images without large-coordinate
+    /// subtraction in the caller.
+    #[must_use]
+    pub fn world_basis(&self) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+        let origin = self.transform_point([0.0, 0.0, 0.0]);
+        let delta = |v: [f32; 3]| -> [f32; 3] {
+            let r = rotate_euler_yzx(v, self.rotation);
+            [-r[2], -r[0], r[1]]
+        };
+        (
+            origin,
+            delta([self.scale, 0.0, 0.0]),
+            delta([0.0, 0.0, -self.scale]),
+            delta([0.0, self.scale, 0.0]),
+        )
+    }
+
+    /// Recover a placement transform from a world-space origin and raw basis images.
+    ///
+    /// `origin` and the axis vectors are ADT world-space coordinates matching
+    /// `transform_point([0, 0, 0])` and the differences for `[1, 0, 0]`,
+    /// `[0, 1, 0]`, and `[0, 0, 1]`. Non-uniform scale or shear returns `None`.
+    #[must_use]
+    pub fn from_world_basis(
+        origin: [f32; 3],
+        x_axis: [f32; 3],
+        y_axis: [f32; 3],
+        z_axis: [f32; 3],
+    ) -> Option<Self> {
+        let finite = origin
+            .iter()
+            .chain(x_axis.iter())
+            .chain(y_axis.iter())
+            .chain(z_axis.iter())
+            .all(|value| value.is_finite());
+        if !finite {
+            return None;
+        }
+        let to_file = |delta: [f32; 3]| -> [f32; 3] { [-delta[1], delta[2], -delta[0]] };
+        let file_x = to_file(x_axis);
+        let file_y = to_file(y_axis);
+        let file_z = to_file(z_axis);
+        let length = |value: [f32; 3]| -> f32 {
+            (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt()
+        };
+        let scale = length(file_x);
+        if scale <= 1e-6 || !scale.is_finite() {
+            return None;
+        }
+        let scale_y = length(file_y);
+        let scale_z = length(file_z);
+        let tolerance = scale * 1e-2;
+        if (scale_y - scale).abs() > tolerance || (scale_z - scale).abs() > tolerance {
+            return None;
+        }
+        let dot = |left: [f32; 3], right: [f32; 3]| -> f32 {
+            left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+        };
+        let limit = scale * scale * 1e-2;
+        if dot(file_x, file_y).abs() > limit
+            || dot(file_x, file_z).abs() > limit
+            || dot(file_y, file_z).abs() > limit
+        {
+            return None;
+        }
+
+        // Columns of the pure Euler rotation matrix R = Ry * Rz * Rx.
+        let c0 = [file_x[0] / scale, file_x[1] / scale, file_x[2] / scale];
+        let c1 = [file_z[0] / scale, file_z[1] / scale, file_z[2] / scale];
+        let c2 = [-file_y[0] / scale, -file_y[1] / scale, -file_y[2] / scale];
+
+        let b = c0[1].clamp(-1.0, 1.0).asin();
+        let cb = b.cos();
+        let (a, c) = if cb.abs() > 1e-6 {
+            ((-c0[2]).atan2(c0[0]), (-c2[1]).atan2(c1[1]))
+        } else {
+            (c2[0].atan2(c2[2]), 0.0)
+        };
+        let rotation = [(-b).to_degrees(), a.to_degrees() + 90.0, c.to_degrees()];
+        let position = [ZEROPOINT - origin[1], origin[2], ZEROPOINT - origin[0]];
+        Some(Self::new(position, rotation, scale))
+    }
+}
+
+fn scale_field(scale: f32) -> u16 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return 1024;
+    }
+    (scale * 1024.0).round().clamp(1.0, f32::from(u16::MAX)) as u16
+}
+
+impl DoodadPlacement {
+    /// Apply an edited placement transform while preserving an unchanged raw scale field.
+    pub fn apply_transform(&mut self, transform: &PlacementTransform) {
+        self.position = transform.position;
+        self.rotation = transform.rotation;
+        let old_scale = if self.scale == 0 {
+            1.0
+        } else {
+            f32::from(self.scale) / 1024.0
+        };
+        if (old_scale - transform.scale).abs() > 1e-4 {
+            self.scale = scale_field(transform.scale);
+        }
+    }
+}
+
+impl WmoPlacement {
+    /// Apply an edited placement transform while preserving an unchanged raw scale field.
+    pub fn apply_transform(&mut self, transform: &PlacementTransform) {
+        let delta = [
+            transform.position[0] - self.position[0],
+            transform.position[1] - self.position[1],
+            transform.position[2] - self.position[2],
+        ];
+        self.position = transform.position;
+        self.rotation = transform.rotation;
+        let old_scale = if self.scale == 0 {
+            1.0
+        } else {
+            f32::from(self.scale) / 1024.0
+        };
+        if (old_scale - transform.scale).abs() > 1e-4 {
+            self.scale = scale_field(transform.scale);
+        }
+        for index in 0..3 {
+            self.extents_min[index] += delta[index];
+            self.extents_max[index] += delta[index];
+        }
+    }
 }
 
 /// Rotate by `Ry(rot.y - 90°) * Rz(-rot.x) * Rx(rot.z)`.
