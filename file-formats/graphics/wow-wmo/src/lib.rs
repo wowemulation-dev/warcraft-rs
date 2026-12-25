@@ -125,6 +125,7 @@ pub mod parser;
 pub mod paths;
 pub mod portal;
 pub mod root_parser;
+pub mod semantic_diff;
 pub mod types;
 pub mod validator;
 pub mod version;
@@ -144,6 +145,9 @@ pub mod visualizer;
 mod missing_chunks_test;
 
 pub use converter::WmoConverter;
+pub use semantic_diff::{
+    WmoGroupSemanticDiff, WmoRootSemanticDiff, compare_wmo_groups, compare_wmo_roots,
+};
 pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
 pub use doodads::{WmoDoodadPlacement, resolve_doodad_placement};

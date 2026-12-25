@@ -156,6 +156,7 @@ pub mod model_animation_resolver;
 pub mod model_enhanced;
 pub mod particles;
 pub mod paths;
+pub mod semantic_diff;
 pub mod skin;
 pub mod skinning;
 pub mod version;
@@ -172,6 +173,7 @@ pub use chunks::particle_emitter::{M2ParticleEmitter, M2ParticleEmitterType, M2P
 pub use chunks::vertex::ValidationMode;
 pub use collision::{M2CollisionMesh, decode_collision_mesh};
 pub use converter::M2Converter;
+pub use semantic_diff::{M2SemanticDiff, M2SkinSemanticDiff, compare_m2};
 pub use coordinate::{
     CoordinateSystem, CoordinateTransformer, transform_position, transform_quaternion,
 };

@@ -2,11 +2,12 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use wow_blp::parser::load_blp;
 use wow_m2::{
-    AnimFile, M2Converter, M2Model, M2Version, SkinFile,
+    AnimFile, M2Converter, M2Model, M2Version, SkinFile, parse_m2,
     skin::{OldSkinHeader, SkinG, SkinHeaderT},
 };
 
@@ -45,6 +46,15 @@ pub enum M2Commands {
         /// Target version (e.g., "3.3.5a", "WotLK", "MoP")
         #[arg(long)]
         version: String,
+    },
+
+    /// Compare semantic content of two M2 models and their skin profiles
+    Compare {
+        /// Source M2 file
+        source: PathBuf,
+
+        /// Target M2 file
+        target: PathBuf,
     },
 
     /// Display M2 file structure as a tree
@@ -134,6 +144,7 @@ pub fn execute(cmd: M2Commands) -> Result<()> {
             output,
             version,
         } => handle_convert(input, output, version),
+        M2Commands::Compare { source, target } => handle_compare(source, target),
         M2Commands::Validate { file, warnings } => handle_validate(file, warnings),
         M2Commands::Tree {
             file,
@@ -162,6 +173,89 @@ pub fn execute(cmd: M2Commands) -> Result<()> {
         } => handle_anim_convert(input, output, version),
         M2Commands::BlpInfo { file, detailed } => handle_blp_info(file, detailed),
     }
+}
+
+fn load_m2_and_skins(path: &PathBuf) -> Result<(M2Model, Vec<SkinFile>)> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let format = parse_m2(&mut Cursor::new(&bytes))
+        .with_context(|| format!("Failed to parse M2 model {}", path.display()))?;
+    let model = format.model().clone();
+    let skins = if model.header.version <= 263 {
+        model.parse_all_embedded_skins(&bytes).unwrap_or_default()
+    } else {
+        let count = model
+            .header
+            .num_skin_profiles
+            .map_or(model.header.views.count as usize, |value| value as usize);
+        let mut skins = Vec::with_capacity(count);
+        for index in 0..count {
+            let skin_path = skin_path_for(path, index);
+            if let Ok(skin) = SkinFile::load(&skin_path) {
+                skins.push(skin);
+            }
+        }
+        skins
+    };
+    Ok((model, skins))
+}
+
+fn handle_compare(source_path: PathBuf, target_path: PathBuf) -> Result<()> {
+    let (source, source_skins) = load_m2_and_skins(&source_path)?;
+    let (target, target_skins) = load_m2_and_skins(&target_path)?;
+    let diff = wow_m2::compare_m2(&source, &target, &source_skins, &target_skins);
+
+    println!("M2 Semantic Diff");
+    println!("=================");
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("source_version: {}", diff.source_version);
+    println!("target_version: {}", diff.target_version);
+    println!("source_vertices: {}", diff.source_vertices);
+    println!("target_vertices: {}", diff.target_vertices);
+    println!("source_bones: {}", diff.source_bones);
+    println!("target_bones: {}", diff.target_bones);
+    println!("source_animations: {}", diff.source_animations);
+    println!("target_animations: {}", diff.target_animations);
+    println!("source_textures: {}", diff.source_textures);
+    println!("target_textures: {}", diff.target_textures);
+    println!("source_materials: {}", diff.source_materials);
+    println!("target_materials: {}", diff.target_materials);
+    println!("vertices_equal: {}", diff.vertices_equal);
+    println!("bones_equal: {}", diff.bones_equal);
+    println!("animations_equal: {}", diff.animations_equal);
+    println!("global_sequences_equal: {}", diff.global_sequences_equal);
+    println!("animation_lookup_equal: {}", diff.animation_lookup_equal);
+    println!("key_bone_lookup_equal: {}", diff.key_bone_lookup_equal);
+    println!("textures_equal: {}", diff.textures_equal);
+    println!("materials_equal: {}", diff.materials_equal);
+    println!(
+        "texture_animations_equal: {}",
+        diff.texture_animations_equal
+    );
+    println!("color_animations_equal: {}", diff.color_animations_equal);
+    println!(
+        "transparency_animations_equal: {}",
+        diff.transparency_animations_equal
+    );
+    println!("events_equal: {}", diff.events_equal);
+    println!("attachments_equal: {}", diff.attachments_equal);
+    println!("cameras_equal: {}", diff.cameras_equal);
+    println!("lights_equal: {}", diff.lights_equal);
+    println!("particles_equal: {}", diff.particles_equal);
+    println!("ribbons_equal: {}", diff.ribbons_equal);
+    println!("skin_source_profiles: {}", diff.skins.source_profiles);
+    println!("skin_target_profiles: {}", diff.skins.target_profiles);
+    println!("skin_profiles_compared: {}", diff.skins.profiles_compared);
+    println!("skin_profiles_differing: {}", diff.skins.profiles_differing);
+    println!("skin_indices_equal: {}", diff.skins.indices_equal);
+    println!("skin_triangles_equal: {}", diff.skins.triangles_equal);
+    println!("skin_submeshes_equal: {}", diff.skins.submeshes_equal);
+    println!("skin_batches_equal: {}", diff.skins.batches_equal);
+    Ok(())
 }
 
 fn handle_info(path: PathBuf, detailed: bool) -> Result<()> {

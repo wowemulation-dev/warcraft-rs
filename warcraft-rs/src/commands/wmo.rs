@@ -50,6 +50,15 @@ pub enum WmoCommands {
         version: String,
     },
 
+    /// Compare semantic content of two WMO files (root or group)
+    Compare {
+        /// Source WMO file
+        source: String,
+
+        /// Target WMO file
+        target: String,
+    },
+
     /// Export WMO data
     Export {
         /// Path to the WMO file
@@ -140,6 +149,7 @@ pub fn execute(command: WmoCommands) -> Result<()> {
             output,
             version,
         } => convert(&input, &output, &version),
+        WmoCommands::Compare { source, target } => compare(&source, &target),
         WmoCommands::Export { .. } => {
             anyhow::bail!("WMO export functionality not yet implemented");
         }
@@ -165,6 +175,81 @@ pub fn execute(command: WmoCommands) -> Result<()> {
             detailed,
         ),
     }
+}
+
+fn compare(source_path: &str, target_path: &str) -> Result<()> {
+    let source_file = File::open(source_path)
+        .with_context(|| format!("Failed to open source WMO: {source_path}"))?;
+    let source = parse_wmo_with_metadata(&mut BufReader::new(source_file))
+        .with_context(|| format!("Failed to parse source WMO: {source_path}"))?
+        .wmo;
+    let target_file = File::open(target_path)
+        .with_context(|| format!("Failed to open target WMO: {target_path}"))?;
+    let target = parse_wmo_with_metadata(&mut BufReader::new(target_file))
+        .with_context(|| format!("Failed to parse target WMO: {target_path}"))?
+        .wmo;
+
+    println!("WMO Semantic Diff");
+    println!("=================");
+    match (source, target) {
+        (ParsedWmo::Root(source), ParsedWmo::Root(target)) => {
+            let diff = wow_wmo::compare_wmo_roots(&source, &target);
+            println!("file_type: root");
+            println!(
+                "content_fields_preserved: {}",
+                diff.content_fields_preserved()
+            );
+            println!("content_preserved: {}", diff.content_preserved());
+            println!("source_materials: {}", diff.source_materials);
+            println!("target_materials: {}", diff.target_materials);
+            println!("source_groups: {}", diff.source_groups);
+            println!("target_groups: {}", diff.target_groups);
+            println!("materials_equal: {}", diff.materials_equal);
+            println!("groups_equal: {}", diff.groups_equal);
+            println!("portals_equal: {}", diff.portals_equal);
+            println!("portal_references_equal: {}", diff.portal_references_equal);
+            println!("visible_blocks_equal: {}", diff.visible_blocks_equal);
+            println!("lights_equal: {}", diff.lights_equal);
+            println!("doodad_defs_equal: {}", diff.doodad_defs_equal);
+            println!("doodad_sets_equal: {}", diff.doodad_sets_equal);
+            println!("doodad_names_equal: {}", diff.doodad_names_equal);
+            println!("textures_equal: {}", diff.textures_equal);
+            println!("fogs_equal: {}", diff.fogs_equal);
+            println!("bounding_box_equal: {}", diff.bounding_box_equal);
+            println!("skybox_equal: {}", diff.skybox_equal);
+            println!("convex_volume_equal: {}", diff.convex_volume_equal);
+            println!("header_flags_equal: {}", diff.header_flags_equal);
+        }
+        (ParsedWmo::Group(source), ParsedWmo::Group(target)) => {
+            let diff = wow_wmo::compare_wmo_groups(&source, &target);
+            println!("file_type: group");
+            println!(
+                "content_fields_preserved: {}",
+                diff.content_fields_preserved()
+            );
+            println!("content_preserved: {}", diff.content_preserved());
+            println!("source_vertices: {}", diff.source_vertices);
+            println!("target_vertices: {}", diff.target_vertices);
+            println!("source_indices: {}", diff.source_indices);
+            println!("target_indices: {}", diff.target_indices);
+            println!("source_batches: {}", diff.source_batches);
+            println!("target_batches: {}", diff.target_batches);
+            println!("header_flags_equal: {}", diff.header_flags_equal);
+            println!("materials_equal: {}", diff.materials_equal);
+            println!("vertices_equal: {}", diff.vertices_equal);
+            println!("normals_equal: {}", diff.normals_equal);
+            println!("tex_coords_equal: {}", diff.tex_coords_equal);
+            println!("batches_equal: {}", diff.batches_equal);
+            println!("indices_equal: {}", diff.indices_equal);
+            println!("vertex_colors_equal: {}", diff.vertex_colors_equal);
+            println!("bsp_nodes_equal: {}", diff.bsp_nodes_equal);
+            println!("liquid_equal: {}", diff.liquid_equal);
+            println!("doodad_refs_equal: {}", diff.doodad_refs_equal);
+            println!("light_refs_equal: {}", diff.light_refs_equal);
+        }
+        _ => anyhow::bail!("Cannot compare different WMO file types (root vs group)"),
+    }
+    Ok(())
 }
 
 fn info(path: &str, detailed: bool) -> Result<()> {
