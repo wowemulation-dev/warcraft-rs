@@ -261,6 +261,10 @@ fn test_lod_adt_chunk_roundtrip() {
         liquid_vertices: Vec::new(),
         liquid_patches: None,
         shore_distance: None,
+        m2_placements: Vec::new(),
+        m2_visibility: Vec::new(),
+        wmo_placements: Vec::new(),
+        wmo_visibility: Vec::new(),
         chunks: chunks.clone(),
     };
     let bytes = lod.to_bytes().unwrap();

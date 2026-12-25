@@ -887,6 +887,14 @@ pub struct LodAdt {
     pub liquid_patches: Option<crate::chunks::lod::MalpChunk>,
     /// `MASD` LOD liquid shore distance field (WoW Forever+).
     pub shore_distance: Option<crate::chunks::lod::MasdChunk>,
+    /// `_obj1` `MLDD` typed M2 object-LOD placements.
+    pub m2_placements: Vec<crate::chunks::Obj1M2Placement>,
+    /// `_obj1` `MLDX` typed M2 object-LOD visibility records.
+    pub m2_visibility: Vec<crate::chunks::Obj1VisibilityInfo>,
+    /// `_obj1` `MLMD` typed WMO object-LOD placements.
+    pub wmo_placements: Vec<crate::chunks::Obj1WmoPlacement>,
+    /// `_obj1` `MLMX` typed WMO object-LOD visibility records.
+    pub wmo_visibility: Vec<crate::chunks::Obj1VisibilityInfo>,
     /// All chunks in file order, including MVER and unknown chunks.
     pub chunks: Vec<LodChunk>,
 }

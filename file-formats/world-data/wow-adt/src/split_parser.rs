@@ -405,6 +405,7 @@ pub fn parse_lod_adt<R: Read + Seek>(
         MalpChunk, MasdChunk, MlllChunk, MlliChunk, MllnChunk, MllvChunk, MlhdChunk, MlndChunk,
         MlsiChunk, MlviChunk, MlvhChunk,
     };
+    use crate::chunks::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
 
     reader.seek(SeekFrom::Start(0))?;
     let mut chunks = Vec::new();
@@ -437,6 +438,10 @@ pub fn parse_lod_adt<R: Read + Seek>(
     let mut liquid_vertices = Vec::new();
     let mut liquid_patches = None;
     let mut shore_distance = None;
+    let mut m2_placements = Vec::new();
+    let mut m2_visibility = Vec::new();
+    let mut wmo_placements = Vec::new();
+    let mut wmo_visibility = Vec::new();
 
     for chunk in &chunks {
         let data = chunk.data.as_slice();
@@ -518,6 +523,38 @@ pub fn parse_lod_adt<R: Read + Seek>(
                     data.len()
                 )),
             },
+            ChunkId::MLDD => match Obj1M2Placement::parse_all(data) {
+                Some(value) => m2_placements = value,
+                None => warnings.push(format!(
+                    "MLDD chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1M2Placement::SIZE
+                )),
+            },
+            ChunkId::MLDX => match Obj1VisibilityInfo::parse_all(data) {
+                Some(value) => m2_visibility = value,
+                None => warnings.push(format!(
+                    "MLDX chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1VisibilityInfo::SIZE
+                )),
+            },
+            ChunkId::MLMD => match Obj1WmoPlacement::parse_all(data) {
+                Some(value) => wmo_placements = value,
+                None => warnings.push(format!(
+                    "MLMD chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1WmoPlacement::SIZE
+                )),
+            },
+            ChunkId::MLMX => match Obj1VisibilityInfo::parse_all(data) {
+                Some(value) => wmo_visibility = value,
+                None => warnings.push(format!(
+                    "MLMX chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1VisibilityInfo::SIZE
+                )),
+            },
             _ => {}
         }
     }
@@ -536,6 +573,10 @@ pub fn parse_lod_adt<R: Read + Seek>(
             liquid_vertices,
             liquid_patches,
             shore_distance,
+            m2_placements,
+            m2_visibility,
+            wmo_placements,
+            wmo_visibility,
             chunks,
         },
         warnings,
@@ -1203,5 +1244,69 @@ mod tests {
         assert_eq!(tex.mcnk_textures[0].index, 0);
         assert!(tex.mcnk_textures[0].layers.is_none());
         assert!(tex.mcnk_textures[0].alpha_maps.is_none());
+    }
+
+    #[test]
+    fn test_parse_obj1_typed_object_lod_chunks() {
+        use crate::chunks::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+
+        let m2 = Obj1M2Placement {
+            m2_id: 7549691,
+            id: 10508,
+            position: [17241.5, 78.15, 26078.11],
+            rotation: [0.0, 232.0, 0.0],
+            scale: 1244,
+            flags: 608,
+        }
+        .to_bytes();
+        data.extend_from_slice(&ChunkId::MLDD.0);
+        data.extend_from_slice(&(m2.len() as u32).to_le_bytes());
+        data.extend_from_slice(&m2);
+
+        let visibility = Obj1VisibilityInfo {
+            bounds_min: [1.0, 2.0, 3.0],
+            bounds_max: [4.0, 5.0, 6.0],
+            radius: 7.0,
+        }
+        .to_bytes();
+        data.extend_from_slice(&ChunkId::MLDX.0);
+        data.extend_from_slice(&(visibility.len() as u32).to_le_bytes());
+        data.extend_from_slice(&visibility);
+
+        let wmo = Obj1WmoPlacement {
+            wmo_id: 108104,
+            id: 10544,
+            position: [17110.6, 87.93, 26123.3],
+            rotation: [0.0, 352.0, 0.0],
+            flags: 12,
+            doodad_set: 0,
+            name_set: 0,
+            scale: 1024,
+        }
+        .to_bytes();
+        data.extend_from_slice(&ChunkId::MLMD.0);
+        data.extend_from_slice(&(wmo.len() as u32).to_le_bytes());
+        data.extend_from_slice(&wmo);
+
+        data.extend_from_slice(&ChunkId::MLMX.0);
+        data.extend_from_slice(&(visibility.len() as u32).to_le_bytes());
+        data.extend_from_slice(&visibility);
+
+        let original = data.clone();
+        let parsed = crate::parse_adt(&mut Cursor::new(data)).unwrap();
+        let crate::ParsedAdt::Lod(lod) = parsed else {
+            panic!("expected object-LOD file to classify as Lod");
+        };
+        assert_eq!(lod.m2_placements.len(), 1);
+        assert_eq!(lod.m2_visibility.len(), 1);
+        assert_eq!(lod.wmo_placements.len(), 1);
+        assert_eq!(lod.wmo_visibility.len(), 1);
+        assert_eq!(lod.m2_placements[0].m2_id, 7549691);
+        assert_eq!(lod.wmo_placements[0].wmo_id, 108104);
+        assert_eq!(lod.to_bytes().unwrap(), original);
     }
 }

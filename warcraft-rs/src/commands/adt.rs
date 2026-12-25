@@ -908,14 +908,18 @@ fn execute_tree(
         ParsedAdt::Lod(lod) => {
             root = root.add_child(TreeNode::new(
                 format!(
-                    "LOD file ({} chunks, {} heights, {} indices)",
+                    "LOD file ({} chunks, {} heights, {} indices, {} M2 placements, {} M2 visibility, {} WMO placements, {} WMO visibility)",
                     lod.chunks.len(),
                     lod.heights
                         .as_ref()
                         .map_or(0, |heights| heights.heights.len()),
                     lod.indices
                         .as_ref()
-                        .map_or(0, |indices| indices.indices.len())
+                        .map_or(0, |indices| indices.indices.len()),
+                    lod.m2_placements.len(),
+                    lod.m2_visibility.len(),
+                    lod.wmo_placements.len(),
+                    lod.wmo_visibility.len()
                 ),
                 NodeType::Data,
             ));

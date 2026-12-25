@@ -16,6 +16,7 @@ pub mod blend_mesh;
 pub mod lod;
 pub mod mcnk;
 pub mod mh2o;
+pub mod obj1;
 pub mod placement;
 pub mod simple;
 pub mod strings;
@@ -30,6 +31,7 @@ pub use simple::{
 pub use strings::{MmdxChunk, MmidChunk, MtexChunk, MwidChunk, MwmoChunk};
 
 // Re-export placement chunk structures
+pub use obj1::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
 pub use placement::{DoodadPlacement, MddfChunk, ModfChunk, WmoPlacement};
 
 // Re-export MCNK chunk structures
