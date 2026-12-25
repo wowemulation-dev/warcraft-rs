@@ -31,7 +31,9 @@ pub use simple::{
 pub use strings::{MmdxChunk, MmidChunk, MtexChunk, MwidChunk, MwmoChunk};
 
 // Re-export placement chunk structures
-pub use obj1::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
+pub use obj1::{
+    Obj1LiquidHeights, Obj1LodLevels, Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement,
+};
 pub use placement::{DoodadPlacement, MddfChunk, ModfChunk, WmoPlacement};
 
 // Re-export MCNK chunk structures

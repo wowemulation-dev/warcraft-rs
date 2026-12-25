@@ -405,7 +405,9 @@ pub fn parse_lod_adt<R: Read + Seek>(
         MalpChunk, MasdChunk, MlllChunk, MlliChunk, MllnChunk, MllvChunk, MlhdChunk, MlndChunk,
         MlsiChunk, MlviChunk, MlvhChunk,
     };
-    use crate::chunks::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
+    use crate::chunks::{
+        Obj1LiquidHeights, Obj1LodLevels, Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement,
+    };
 
     reader.seek(SeekFrom::Start(0))?;
     let mut chunks = Vec::new();
@@ -438,6 +440,8 @@ pub fn parse_lod_adt<R: Read + Seek>(
     let mut liquid_vertices = Vec::new();
     let mut liquid_patches = None;
     let mut shore_distance = None;
+    let mut object_lod_levels = None;
+    let mut m2_liquid_heights = None;
     let mut m2_placements = Vec::new();
     let mut m2_visibility = Vec::new();
     let mut wmo_placements = Vec::new();
@@ -523,6 +527,21 @@ pub fn parse_lod_adt<R: Read + Seek>(
                     data.len()
                 )),
             },
+            ChunkId::MLFD => match Obj1LodLevels::parse(data) {
+                Some(value) => object_lod_levels = Some(Box::new(value)),
+                None => warnings.push(format!(
+                    "MLFD chunk has unexpected size {} (expected {})",
+                    data.len(),
+                    Obj1LodLevels::SIZE
+                )),
+            },
+            ChunkId::MLDL => match Obj1LiquidHeights::parse(data) {
+                Some(value) => m2_liquid_heights = Some(Box::new(value)),
+                None => warnings.push(format!(
+                    "MLDL chunk size {} is not a multiple of 4",
+                    data.len()
+                )),
+            },
             ChunkId::MLDD => match Obj1M2Placement::parse_all(data) {
                 Some(value) => m2_placements = value,
                 None => warnings.push(format!(
@@ -573,6 +592,8 @@ pub fn parse_lod_adt<R: Read + Seek>(
             liquid_vertices,
             liquid_patches,
             shore_distance,
+            object_lod_levels,
+            m2_liquid_heights,
             m2_placements,
             m2_visibility,
             wmo_placements,
@@ -1248,11 +1269,32 @@ mod tests {
 
     #[test]
     fn test_parse_obj1_typed_object_lod_chunks() {
-        use crate::chunks::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
+        use crate::chunks::{
+            Obj1LiquidHeights, Obj1LodLevels, Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement,
+        };
         let mut data = Vec::new();
         data.extend_from_slice(&ChunkId::MVER.0);
         data.extend_from_slice(&4u32.to_le_bytes());
         data.extend_from_slice(&18u32.to_le_bytes());
+
+        let levels_value = Obj1LodLevels {
+            m2_lod_offset: [0, 0, 0],
+            m2_lod_length: [1, 0, 0],
+            wmo_lod_offset: [0, 0, 1],
+            wmo_lod_length: [1, 0, 1],
+        };
+        let levels = levels_value.to_bytes();
+        data.extend_from_slice(&ChunkId::MLFD.0);
+        data.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+        data.extend_from_slice(&levels);
+
+        let liquid_value = Obj1LiquidHeights {
+            heights: vec![70.201_01],
+        };
+        let liquid = liquid_value.to_bytes();
+        data.extend_from_slice(&ChunkId::MLDL.0);
+        data.extend_from_slice(&(liquid.len() as u32).to_le_bytes());
+        data.extend_from_slice(&liquid);
 
         let m2 = Obj1M2Placement {
             m2_id: 7549691,
@@ -1301,6 +1343,8 @@ mod tests {
         let crate::ParsedAdt::Lod(lod) = parsed else {
             panic!("expected object-LOD file to classify as Lod");
         };
+        assert_eq!(lod.object_lod_levels.as_deref(), Some(&levels_value));
+        assert_eq!(lod.m2_liquid_heights.as_deref(), Some(&liquid_value));
         assert_eq!(lod.m2_placements.len(), 1);
         assert_eq!(lod.m2_visibility.len(), 1);
         assert_eq!(lod.wmo_placements.len(), 1);

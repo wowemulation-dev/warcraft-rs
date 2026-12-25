@@ -887,6 +887,10 @@ pub struct LodAdt {
     pub liquid_patches: Option<crate::chunks::lod::MalpChunk>,
     /// `MASD` LOD liquid shore distance field (WoW Forever+).
     pub shore_distance: Option<crate::chunks::lod::MasdChunk>,
+    /// `_obj1` `MLFD` typed object-LOD band ranges.
+    pub object_lod_levels: Option<Box<crate::chunks::Obj1LodLevels>>,
+    /// `_obj1` `MLDL` per-M2-placement liquid surface heights.
+    pub m2_liquid_heights: Option<Box<crate::chunks::Obj1LiquidHeights>>,
     /// `_obj1` `MLDD` typed M2 object-LOD placements.
     pub m2_placements: Vec<crate::chunks::Obj1M2Placement>,
     /// `_obj1` `MLDX` typed M2 object-LOD visibility records.
