@@ -268,6 +268,18 @@ impl CombinedAlphaMap {
         self.current_y < 64
     }
 
+    /// Whether the source alpha maps use the 8-bit (big) weight layout.
+    #[must_use]
+    pub fn has_big_alpha(&self) -> bool {
+        self.has_big_alpha
+    }
+
+    /// Whether the small-alpha 63×63 edge fixup was applied.
+    #[must_use]
+    pub fn fix_alpha(&self) -> bool {
+        self.fix_alpha
+    }
+
     /// View underlying RGBA bytes.
     pub fn as_slice(&self) -> &[u8] {
         unsafe {
@@ -306,6 +318,8 @@ mod tests {
             ..Default::default()
         };
         let combined = CombinedAlphaMap::for_chunk(&chunk);
+        assert!(combined.has_big_alpha());
+        assert!(!combined.fix_alpha());
         assert_eq!(&combined.as_slice()[..4], &[128, 0, 0, 255]);
     }
 }
