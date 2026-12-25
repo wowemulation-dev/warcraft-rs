@@ -668,6 +668,7 @@ fn execute_compare(source_path: &str, target_path: &str) -> Result<()> {
     println!("positions_differing: {}", diff.positions_differing);
     println!("header_flags_differing: {}", diff.header_flags_differing);
     println!("area_ids_differing: {}", diff.area_ids_differing);
+    println!("holes_differing: {}", diff.holes_differing);
     println!("heights_differing: {}", diff.heights_differing);
     println!("normals_differing: {}", diff.normals_differing);
     println!("layer_counts_differing: {}", diff.layer_counts_differing);

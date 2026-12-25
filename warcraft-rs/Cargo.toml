@@ -118,6 +118,10 @@ name = "adt_render"
 required-features = ["adt", "blp", "dbc", "m2", "wdt", "wmo"]
 
 [[example]]
+name = "adt_mutate"
+required-features = ["adt"]
+
+[[example]]
 name = "m2_item_render"
 required-features = ["blp", "m2"]
 

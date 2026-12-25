@@ -20,6 +20,7 @@ pub struct AdtSemanticDiff {
     pub positions_differing: usize,
     pub header_flags_differing: usize,
     pub area_ids_differing: usize,
+    pub holes_differing: usize,
     pub heights_differing: usize,
     pub normals_differing: usize,
     pub layer_counts_differing: usize,
@@ -53,6 +54,7 @@ impl AdtSemanticDiff {
             && self.positions_differing == 0
             && self.header_flags_differing == 0
             && self.area_ids_differing == 0
+            && self.holes_differing == 0
             && self.heights_differing == 0
             && self.normals_differing == 0
             && self.layer_counts_differing == 0
@@ -137,6 +139,7 @@ pub fn compare_root_adt(source: &RootAdt, target: &RootAdt) -> AdtSemanticDiff {
         positions_differing: 0,
         header_flags_differing: 0,
         area_ids_differing: 0,
+        holes_differing: 0,
         heights_differing: 0,
         normals_differing: 0,
         layer_counts_differing: 0,
@@ -171,6 +174,11 @@ pub fn compare_root_adt(source: &RootAdt, target: &RootAdt) -> AdtSemanticDiff {
         }
         if source_chunk.header.area_id != target_chunk.header.area_id {
             diff.area_ids_differing += 1;
+        }
+        if source_chunk.header.holes_low_res != target_chunk.header.holes_low_res
+            || source_chunk.header.holes_high_res() != target_chunk.header.holes_high_res()
+        {
+            diff.holes_differing += 1;
         }
 
         let source_heights = source_chunk
