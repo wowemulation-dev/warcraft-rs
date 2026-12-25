@@ -35,6 +35,9 @@ pub enum WdlVersion {
     /// Dragonflight version
     Dragonflight,
 
+    /// WoW Forever / modern 1.x line (1.13+/1.60.x)
+    Forever,
+
     /// Latest (most recent) version
     #[default]
     Latest,
@@ -61,6 +64,7 @@ impl WdlVersion {
             WdlVersion::Bfa => 18,
             WdlVersion::Shadowlands => 18,
             WdlVersion::Dragonflight => 18,
+            WdlVersion::Forever => 18,
             WdlVersion::Latest => 18,
         }
     }
@@ -87,6 +91,7 @@ impl WdlVersion {
             | WdlVersion::Bfa
             | WdlVersion::Shadowlands
             | WdlVersion::Dragonflight
+            | WdlVersion::Forever
             | WdlVersion::Latest => false,
         }
     }
@@ -104,6 +109,7 @@ impl WdlVersion {
             WdlVersion::Bfa => true,
             WdlVersion::Shadowlands => true,
             WdlVersion::Dragonflight => true,
+            WdlVersion::Forever => true,
             WdlVersion::Latest => true,
         }
     }
@@ -121,6 +127,7 @@ impl WdlVersion {
             WdlVersion::Bfa => true,
             WdlVersion::Shadowlands => true,
             WdlVersion::Dragonflight => true,
+            WdlVersion::Forever => true,
             WdlVersion::Latest => true,
         }
     }
@@ -145,6 +152,7 @@ impl fmt::Display for WdlVersion {
             WdlVersion::Bfa => write!(f, "Battle for Azeroth"),
             WdlVersion::Shadowlands => write!(f, "Shadowlands"),
             WdlVersion::Dragonflight => write!(f, "Dragonflight"),
+            WdlVersion::Forever => write!(f, "Forever"),
             WdlVersion::Latest => write!(f, "Latest"),
         }
     }

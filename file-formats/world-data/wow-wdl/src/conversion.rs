@@ -484,3 +484,25 @@ mod tests {
         assert_eq!(wmo.position.z, 6.0);
     }
 }
+
+#[cfg(test)]
+mod forever_tests {
+    use super::*;
+    use crate::semantic_diff::compare_wdl;
+
+    #[test]
+    fn test_forever_version_capabilities_and_conversion() {
+        assert_eq!(WdlVersion::Forever.version_number(), 18);
+        assert!(!WdlVersion::Forever.has_wmo_chunks());
+        assert!(WdlVersion::Forever.has_ml_chunks());
+        assert!(WdlVersion::Forever.has_maho_chunk());
+
+        let mut source = WdlFile::with_version(WdlVersion::Tbc);
+        source.map_tile_offsets[0] = 1;
+        let target =
+            convert_wdl_file(&source, WdlVersion::Forever).expect("TBC -> Forever conversion");
+        assert_eq!(target.version, WdlVersion::Forever);
+        let diff = compare_wdl(&source, &target);
+        assert!(diff.content_fields_preserved());
+    }
+}

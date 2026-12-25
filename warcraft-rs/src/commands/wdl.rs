@@ -97,19 +97,32 @@ fn parse_version(version_str: &str) -> Result<WdlVersion> {
         "bfa" | "bfazeroth" | "battle_for_azeroth" | "battleforazeroth" => Ok(WdlVersion::Bfa),
         "sl" | "shadowlands" => Ok(WdlVersion::Shadowlands),
         "df" | "dragonflight" => Ok(WdlVersion::Dragonflight),
+        "forever" | "wowf" => Ok(WdlVersion::Forever),
         "latest" => Ok(WdlVersion::Latest),
         _ => {
             // Try parsing as numeric version for compatibility
-            match version_str.split('.').next().unwrap_or("").parse::<u32>() {
-                Ok(1) => Ok(WdlVersion::Vanilla),       // 1.x (Classic)
-                Ok(2) => Ok(WdlVersion::Tbc),           // 2.x (TBC)
-                Ok(3) => Ok(WdlVersion::Wotlk),         // 3.x (WotLK)
-                Ok(4) => Ok(WdlVersion::Cataclysm),     // 4.x (Cataclysm)
-                Ok(5) => Ok(WdlVersion::Mop),           // 5.x (MoP)
-                Ok(6) => Ok(WdlVersion::Wod),           // 6.x (WoD)
-                Ok(7) => Ok(WdlVersion::Legion),        // 7.x (Legion)
-                Ok(8) => Ok(WdlVersion::Bfa),           // 8.x (BfA)
-                Ok(9) => Ok(WdlVersion::Shadowlands),   // 9.x (Shadowlands)
+            let mut parts = version_str.split('.');
+            let major = parts.next().unwrap_or("").parse::<u32>();
+            let minor = parts
+                .next()
+                .map(|value| {
+                    value
+                        .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            match major {
+                Ok(1) if minor >= 13 => Ok(WdlVersion::Forever),
+                Ok(1) => Ok(WdlVersion::Vanilla),   // 1.x (Classic)
+                Ok(2) => Ok(WdlVersion::Tbc),       // 2.x (TBC)
+                Ok(3) => Ok(WdlVersion::Wotlk),     // 3.x (WotLK)
+                Ok(4) => Ok(WdlVersion::Cataclysm), // 4.x (Cataclysm)
+                Ok(5) => Ok(WdlVersion::Mop),       // 5.x (MoP)
+                Ok(6) => Ok(WdlVersion::Wod),       // 6.x (WoD)
+                Ok(7) => Ok(WdlVersion::Legion),    // 7.x (Legion)
+                Ok(8) => Ok(WdlVersion::Bfa),       // 8.x (BfA)
+                Ok(9) => Ok(WdlVersion::Shadowlands), // 9.x (Shadowlands)
                 Ok(10) => Ok(WdlVersion::Dragonflight), // 10.x (Dragonflight)
                 _ => anyhow::bail!("Unknown version: {}", version_str),
             }
