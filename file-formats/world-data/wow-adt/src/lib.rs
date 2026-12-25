@@ -217,7 +217,7 @@ pub use chunk_discovery::{ChunkDiscovery, ChunkLocation, discover_chunks};
 pub use chunk_edit::ChunkMetadataSpec;
 pub use chunk_header::ChunkHeader;
 pub use chunk_id::ChunkId;
-pub use combined_alpha_map::CombinedAlphaMap;
+pub use combined_alpha_map::{AlphaPlane, ChunkAlphaPlanes, CombinedAlphaMap};
 pub use error::{AdtError, Result};
 pub use file_type::AdtFileType;
 pub use liquid::{
