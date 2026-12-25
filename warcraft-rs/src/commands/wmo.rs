@@ -615,6 +615,18 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
     let parsed = parse_wmo_with_metadata(&mut reader)
         .with_context(|| format!("Failed to parse WMO file: {}", input_path))?
         .wmo;
+    let validator = WmoValidator::new();
+    let report = match &parsed {
+        ParsedWmo::Root(root) => validator.validate_parsed_root(root)?,
+        ParsedWmo::Group(group) => validator.validate_parsed_group(group)?,
+    };
+    if report.has_errors() {
+        anyhow::bail!(
+            "Invalid source WMO file '{}': {} validation error(s)",
+            input_path,
+            report.errors.len()
+        );
+    }
 
     let output_file = File::create(output_path)
         .with_context(|| format!("Failed to create output file: {}", output_path))?;
