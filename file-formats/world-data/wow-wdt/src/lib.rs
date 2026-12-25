@@ -44,7 +44,9 @@ pub mod version;
 
 pub use semantic_diff::{WdtSemanticDiff, compare_wdt};
 
-use crate::chunks::{Chunk, MaidChunk, MainChunk, ModfChunk, MphdChunk, MverChunk, MwmoChunk};
+use crate::chunks::{
+    Chunk, MaidChunk, Mai2Chunk, MainChunk, ModfChunk, MphdChunk, MverChunk, MwmoChunk,
+};
 use crate::error::{Error, Result};
 use crate::version::{VersionConfig, WowVersion};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -72,6 +74,9 @@ pub struct WdtFile {
 
     /// FileDataIDs for map files (BfA+ only)
     pub maid: Option<MaidChunk>,
+
+    /// Extended FileDataIDs (Forever+); first word is liquid-flow texture
+    pub mai2: Option<Mai2Chunk>,
 
     /// Global WMO filename (WMO-only maps, or pre-4.x terrain maps)
     pub mwmo: Option<MwmoChunk>,
@@ -111,6 +116,7 @@ impl WdtFile {
             mphd: MphdChunk::new(),
             main: MainChunk::new(),
             maid: None,
+            mai2: None,
             mwmo: None,
             modf: None,
             version_config: VersionConfig::new(version),
@@ -444,6 +450,9 @@ impl WdtFile {
         } else if !self.mphd.has_maid() && self.maid.is_some() {
             warnings.push("MAID chunk present but not indicated in MPHD flags".to_string());
         }
+        if self.mai2.is_some() && self.maid.is_none() {
+            warnings.push("MAI2 chunk present without MAID chunk".to_string());
+        }
 
         for chunk in &self.unknown_chunks {
             let reversed = [
@@ -529,6 +538,9 @@ impl<R: Read + Seek> WdtReader<R> {
                         }
                         b"DIAM" => {
                             wdt.maid = Some(MaidChunk::read(&mut self.reader, size)?);
+                        }
+                        b"2IAM" => {
+                            wdt.mai2 = Some(Mai2Chunk::read(&mut self.reader, size)?);
                         }
                         b"OMWM" => {
                             wdt.mwmo = Some(MwmoChunk::read(&mut self.reader, size)?);
@@ -671,6 +683,10 @@ impl<W: Write> WdtWriter<W> {
             maid.write_chunk(&mut self.writer)?;
         }
 
+        if let Some(ref mai2) = wdt.mai2 {
+            mai2.write_chunk(&mut self.writer)?;
+        }
+
         // Write MWMO only if appropriate for the version and map type
         if let Some(ref mwmo) = wdt.mwmo {
             let should_write = wdt
@@ -708,6 +724,7 @@ impl<W: Write> WdtWriter<W> {
             && wdt.mphd == reparsed.mphd
             && wdt.main == reparsed.main
             && wdt.maid == reparsed.maid
+            && wdt.mai2 == reparsed.mai2
             && wdt.mwmo == reparsed.mwmo
             && wdt.modf == reparsed.modf
             && wdt.unknown_chunks == reparsed.unknown_chunks;

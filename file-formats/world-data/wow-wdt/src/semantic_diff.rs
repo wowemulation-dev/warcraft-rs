@@ -1,6 +1,7 @@
 //! Semantic comparison of parsed WDT files.
 
 use crate::chunks::MaidChunk;
+use crate::chunks::Mai2Chunk;
 use crate::chunks::ModfChunk;
 use crate::WdtFile;
 
@@ -21,15 +22,16 @@ pub struct WdtSemanticDiff {
     pub modf_equal: bool,
     pub maid_equal: bool,
     pub maid_removed_empty: bool,
+    pub mai2_equal: bool,
 }
 
 impl WdtSemanticDiff {
-    /// True when map tile data, WMO names, placements and MAID file IDs are
-    /// preserved. Version flag changes and removal of an empty MWMO are
+    /// True when map tile data, WMO names, placements and MAID/MAI2 file IDs
+    /// are preserved. Version flag changes and removal of an empty MWMO are
     /// treated as expected container changes.
     #[must_use]
     pub fn content_fields_preserved(&self) -> bool {
-        self.tiles_equal && self.mwmo_equal && self.modf_equal && self.maid_equal
+        self.tiles_equal && self.mwmo_equal && self.modf_equal && self.maid_equal && self.mai2_equal
     }
 
     /// Alias used by conversion reports; WDT has no other lossy fields.
@@ -61,6 +63,23 @@ fn maid_equal(source: Option<&MaidChunk>, target: Option<&MaidChunk>) -> bool {
                         if left.get(section, x, y) != right.get(section, x, y) {
                             return false;
                         }
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+fn mai2_equal(source: Option<&Mai2Chunk>, target: Option<&Mai2Chunk>) -> bool {
+    match (source, target) {
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+        (Some(left), Some(right)) => {
+            for y in 0..64 {
+                for x in 0..64 {
+                    if left.get(x, y) != right.get(x, y) {
+                        return false;
                     }
                 }
             }
@@ -123,5 +142,6 @@ pub fn compare_wdt(source: &WdtFile, target: &WdtFile) -> WdtSemanticDiff {
         modf_equal: modf_equal(source.modf.as_ref(), target.modf.as_ref()),
         maid_equal: maid_equal(source_maid, target_maid),
         maid_removed_empty,
+        mai2_equal: mai2_equal(source.mai2.as_ref(), target.mai2.as_ref()),
     }
 }

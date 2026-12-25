@@ -4,7 +4,7 @@ use std::io::Cursor;
 use wow_wdt::chunks::maid::MaidSection;
 use wow_wdt::{
     WdtFile, WdtReader, WdtWriter,
-    chunks::{MaidChunk, ModfEntry, MphdFlags, mphd::FileDataIds},
+    chunks::{MaidChunk, Mai2Chunk, ModfEntry, MphdFlags, mphd::FileDataIds},
     conversion::{convert_wdt, get_conversion_summary},
     tile_to_world,
     version::WowVersion,
@@ -172,6 +172,23 @@ fn test_bfa_format_with_maid() {
     let maid = read_wdt.maid.unwrap();
     assert_eq!(maid.get(MaidSection::RootAdt, 10, 20), Some(777332));
     assert_eq!(maid.get(MaidSection::Tex0Adt, 10, 20), Some(777335));
+}
+
+#[test]
+fn test_mai2_roundtrip() {
+    let mut wdt = WdtFile::new(WowVersion::BfA);
+    wdt.mphd.flags |= MphdFlags::WDT_HAS_MAID;
+    wdt.maid = Some(MaidChunk::new());
+    let mut mai2 = Mai2Chunk::new();
+    mai2.set_liquid_flow_texture(32, 48, 7_771_414).unwrap();
+    wdt.mai2 = Some(mai2);
+
+    let mut buffer = Vec::new();
+    WdtWriter::new(&mut buffer).write(&wdt).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(buffer), WowVersion::BfA);
+    let read_wdt = reader.read().unwrap();
+    let read_mai2 = read_wdt.mai2.expect("MAI2 chunk");
+    assert_eq!(read_mai2.liquid_flow_texture(32, 48), Some(7_771_414));
 }
 
 #[test]

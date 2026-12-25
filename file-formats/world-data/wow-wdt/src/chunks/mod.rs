@@ -3,11 +3,13 @@
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
 
+pub mod mai2;
 pub mod maid;
 pub mod mphd;
 
 // Re-export chunk types
 pub use maid::MaidChunk;
+pub use mai2::{Mai2Chunk, Mai2Entry};
 pub use mphd::{MphdChunk, MphdFlags};
 
 /// WDT file version (always 18)

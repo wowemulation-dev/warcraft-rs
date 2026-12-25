@@ -38,6 +38,7 @@ fn assert_roundtrip(original: &wow_wdt::WdtFile, reparsed: &wow_wdt::WdtFile) {
     assert_eq!(original.mphd, reparsed.mphd);
     assert_eq!(original.main, reparsed.main);
     assert_eq!(original.maid, reparsed.maid);
+    assert_eq!(original.mai2, reparsed.mai2);
     assert_eq!(original.mwmo, reparsed.mwmo);
     assert_eq!(original.modf, reparsed.modf);
 }
