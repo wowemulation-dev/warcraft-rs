@@ -599,6 +599,15 @@ impl BuiltAdt {
                 shadow: mcnk.and_then(|m| m.shadow.clone()),
             });
         }
+        let texture_flags = if self.texture_flags.is_some() {
+            self.texture_flags.clone()
+        } else if self.emit_mtxf {
+            Some(crate::chunks::MtxfChunk {
+                flags: vec![0; self.textures.len()],
+            })
+        } else {
+            None
+        };
         Tex0Adt {
             texture_file_data_ids: Vec::new(),
             height_file_data_ids: Vec::new(),
@@ -606,7 +615,7 @@ impl BuiltAdt {
             textures: self.textures.clone(),
             texture_amplifier: self.texture_amplifier,
             texture_params: self.texture_params.clone(),
-            texture_flags: self.texture_flags.clone(),
+            texture_flags,
             mcnk_textures,
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),
@@ -734,6 +743,19 @@ mod tests {
         assert!(adt.water_data().is_none());
         assert!(adt.texture_amplifier().is_none());
         assert!(adt.texture_params().is_none());
+    }
+
+    #[test]
+    fn test_split_tex0_emits_default_mtxf_during_upgrade() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Cataclysm;
+        adt.emit_mtxf = true;
+        adt.texture_flags = None;
+        let tex0 = adt.tex0_data();
+        let flags = tex0.texture_flags.expect("default MTXF emitted");
+        assert_eq!(flags.flags, vec![0]);
+        let files = adt.to_split_files().expect("split files");
+        assert!(files.texture.windows(4).any(|window| window == b"FXTM"));
     }
 
     #[test]

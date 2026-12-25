@@ -46,9 +46,18 @@ pub enum AdtCommands {
         /// Output ADT file
         output: String,
 
-        /// Target WoW version (classic, tbc, wotlk, cataclysm)
+        /// Target WoW version (classic, tbc, wotlk, cataclysm, mop)
         #[arg(short, long)]
         to: String,
+    },
+
+    /// Compare semantic content of two root ADT files (split sets merged)
+    Compare {
+        /// Source ADT file
+        source: String,
+
+        /// Target ADT file
+        target: String,
     },
 
     /// Extract data from ADT files
@@ -141,6 +150,7 @@ pub fn execute(command: AdtCommands) -> Result<()> {
             warnings,
         } => execute_validate(&file, &level, warnings),
         AdtCommands::Convert { input, output, to } => execute_convert(&input, &output, &to),
+        AdtCommands::Compare { source, target } => execute_compare(&source, &target),
         #[cfg(feature = "extract")]
         AdtCommands::Extract {
             file,
@@ -625,6 +635,86 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
     } else {
         println!("Validation passed with warnings");
     }
+    Ok(())
+}
+
+fn execute_compare(source_path: &str, target_path: &str) -> Result<()> {
+    let source = AdtSet::load_from_path(source_path)
+        .with_context(|| format!("Failed to load source ADT: {source_path}"))?
+        .merge_primary()
+        .with_context(|| format!("Failed to merge source ADT set: {source_path}"))?;
+    let target = AdtSet::load_from_path(target_path)
+        .with_context(|| format!("Failed to load target ADT: {target_path}"))?
+        .merge_primary()
+        .with_context(|| format!("Failed to merge target ADT set: {target_path}"))?;
+    let diff = wow_adt::compare_root_adt(&source, &target);
+
+    println!("ADT Semantic Diff");
+    println!("=================");
+    println!("source_version: {}", diff.source_version);
+    println!("target_version: {}", diff.target_version);
+    println!("chunks: {}/{}", diff.source_chunks, diff.target_chunks);
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("chunks_equal: {}", diff.chunks_equal);
+    println!("textures_equal: {}", diff.textures_equal);
+    println!("models_equal: {}", diff.models_equal);
+    println!("wmos_equal: {}", diff.wmos_equal);
+    println!("doodad_placements_equal: {}", diff.doodad_placements_equal);
+    println!("wmo_placements_equal: {}", diff.wmo_placements_equal);
+    println!("positions_differing: {}", diff.positions_differing);
+    println!("header_flags_differing: {}", diff.header_flags_differing);
+    println!("area_ids_differing: {}", diff.area_ids_differing);
+    println!("heights_differing: {}", diff.heights_differing);
+    println!("normals_differing: {}", diff.normals_differing);
+    println!("layer_counts_differing: {}", diff.layer_counts_differing);
+    println!(
+        "layer_texture_ids_differing: {}",
+        diff.layer_texture_ids_differing
+    );
+    println!("layer_flags_differing: {}", diff.layer_flags_differing);
+    println!("layer_offsets_differing: {}", diff.layer_offsets_differing);
+    println!("alpha_maps_differing: {}", diff.alpha_maps_differing);
+    println!("shadows_differing: {}", diff.shadows_differing);
+    println!("vertex_colors_differing: {}", diff.vertex_colors_differing);
+    println!(
+        "vertex_lighting_differing: {}",
+        diff.vertex_lighting_differing
+    );
+    println!("materials_differing: {}", diff.materials_differing);
+    println!("liquid_differing: {}", diff.liquid_differing);
+    println!("object_refs_differing: {}", diff.object_refs_differing);
+    println!(
+        "sound_emitters_differing: {}",
+        diff.sound_emitters_differing
+    );
+    println!(
+        "lost_fields: {}",
+        if diff.lost_fields.is_empty() {
+            "none".to_string()
+        } else {
+            diff.lost_fields.join(",")
+        }
+    );
+    println!(
+        "changed_fields: {}",
+        if diff.changed_fields.is_empty() {
+            "none".to_string()
+        } else {
+            diff.changed_fields.join(",")
+        }
+    );
+    println!(
+        "added_fields: {}",
+        if diff.added_fields.is_empty() {
+            "none".to_string()
+        } else {
+            diff.added_fields.join(",")
+        }
+    );
     Ok(())
 }
 

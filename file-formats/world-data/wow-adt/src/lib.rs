@@ -198,6 +198,7 @@ pub mod version;
 
 // Internal parser modules
 pub(crate) mod root_parser;
+mod semantic_diff;
 pub(crate) mod split_parser;
 mod split_serializer;
 
@@ -223,6 +224,7 @@ pub use liquid::{
     LIQUID_GRID_STEP, LiquidSurface, LiquidSurfaceSource, LiquidVertexInfo, liquid_grid_world_xy,
 };
 pub use paths::{AdtTileName, adt_file_name, parse_adt_tile_name};
+pub use semantic_diff::{AdtSemanticDiff, compare_root_adt};
 pub use placement_transform::{PlacementTransform, ZEROPOINT};
 pub use terrain::{
     TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, TerrainCellMesh, TerrainMesh,
