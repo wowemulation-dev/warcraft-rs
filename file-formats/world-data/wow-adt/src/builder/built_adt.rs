@@ -600,6 +600,8 @@ impl BuiltAdt {
             });
         }
         Tex0Adt {
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             version: self.version,
             textures: self.textures.clone(),
             texture_amplifier: self.texture_amplifier,

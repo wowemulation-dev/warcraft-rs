@@ -80,6 +80,12 @@ impl ChunkId {
     /// Texture amplitude/scale (Cataclysm 4.0+)
     pub const MAMP: Self = Self(*b"PMAM");
 
+    /// Texture FileDataIDs (modern split texture file, 1.60.1/retail)
+    pub const MDID: Self = Self(*b"DIDM");
+
+    /// Height texture FileDataIDs (modern split texture file, 1.60.1/retail)
+    pub const MHID: Self = Self(*b"DIHM");
+
     /// Texture parameters (MoP 5.0+) - advanced texture properties
     pub const MTXP: Self = Self(*b"PXTM");
 

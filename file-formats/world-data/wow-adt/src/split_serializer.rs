@@ -18,6 +18,8 @@ fn is_known_tex_chunk(id: ChunkId) -> bool {
         id,
         ChunkId::MVER
             | ChunkId::MAMP
+            | ChunkId::MDID
+            | ChunkId::MHID
             | ChunkId::MTEX
             | ChunkId::MTXP
             | ChunkId::MTXF
@@ -183,9 +185,31 @@ pub(crate) fn write_tex_adt<W: Write + Seek>(writer: &mut W, adt: &Tex0Adt) -> R
         write_chunk(writer, ChunkId::MAMP, &mamp.amplifier.to_le_bytes())?;
     }
 
-    extras.before(writer, ChunkId::MTEX)?;
-    let (mtex, _) = build_string_chunk(&adt.textures, None);
-    write_chunk(writer, ChunkId::MTEX, &mtex)?;
+    if !adt.texture_file_data_ids.is_empty() {
+        extras.before(writer, ChunkId::MDID)?;
+        let mut data = Vec::with_capacity(adt.texture_file_data_ids.len() * 4);
+        for id in &adt.texture_file_data_ids {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+        write_chunk(writer, ChunkId::MDID, &data)?;
+    }
+
+    if !adt.height_file_data_ids.is_empty() {
+        extras.before(writer, ChunkId::MHID)?;
+        let mut data = Vec::with_capacity(adt.height_file_data_ids.len() * 4);
+        for id in &adt.height_file_data_ids {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+        write_chunk(writer, ChunkId::MHID, &data)?;
+    }
+
+    let has_mtex_chunk = adt.chunk_order.contains(&ChunkId::MTEX)
+        || adt.extra_chunks.iter().any(|(id, _)| *id == ChunkId::MTEX);
+    if !adt.textures.is_empty() || has_mtex_chunk {
+        extras.before(writer, ChunkId::MTEX)?;
+        let (mtex, _) = build_string_chunk(&adt.textures, None);
+        write_chunk(writer, ChunkId::MTEX, &mtex)?;
+    }
 
     for chunk in &adt.mcnk_textures {
         extras.before(writer, ChunkId::MCNK)?;

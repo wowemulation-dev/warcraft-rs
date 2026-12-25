@@ -86,6 +86,8 @@ fn test_split_root_serialization_roundtrip() {
 #[test]
 fn test_tex0_serialization_roundtrip() {
     let tex = Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
         texture_flags: None,
         textures: vec![
@@ -417,6 +419,8 @@ fn test_mcnk_edge_subchunks_and_unknown_preservation() {
 #[test]
 fn test_tex1_short_mcsh_roundtrip() {
     let tex = Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
         texture_flags: None,
         textures: vec!["terrain/lod.blp".to_string()],
@@ -554,6 +558,8 @@ fn test_adt_set_to_files_preserves_secondary_split_files() {
         .unwrap();
 
     let make_tex = |name: &str, shadow: u8, params: bool| Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
         texture_flags: None,
         textures: vec![name.to_string()],
@@ -705,6 +711,8 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
     use wow_adt::chunks::{DoodadPlacement, McalChunk, McshChunk, McvtChunk};
 
     let make_tex = |texture_name: &str| Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
         texture_flags: None,
         textures: vec![texture_name.to_string()],
@@ -1095,6 +1103,8 @@ fn test_adt_validation_rejects_invalid_references() {
     }
 
     let tex = Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
         texture_flags: None,
         textures: vec!["terrain/grass.blp".to_string()],
@@ -1167,6 +1177,8 @@ fn test_adt_set_write_removes_stale_companions_and_preserves_target_on_error() {
     use wow_adt::chunks::McnkChunk;
 
     let make_tex = || Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::Cataclysm,
         texture_flags: None,
         textures: vec!["base.blp".to_string()],
@@ -1280,6 +1292,8 @@ fn test_adt_set_mcnk_count_mutation_requires_matching_companions() {
     use wow_adt::chunks::McnkChunk;
 
     let make_tex = |count: usize| Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::Cataclysm,
         texture_flags: None,
         textures: vec!["base.blp".to_string()],

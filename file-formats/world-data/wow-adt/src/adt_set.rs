@@ -755,6 +755,8 @@ mod tests {
 
     fn create_test_tex() -> Tex0Adt {
         Tex0Adt {
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             version: AdtVersion::Cataclysm,
             textures: vec!["texture1.blp".to_string()],
             texture_amplifier: None,

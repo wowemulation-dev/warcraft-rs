@@ -47,11 +47,34 @@ fn is_known_tex_chunk(id: ChunkId) -> bool {
         id,
         ChunkId::MVER
             | ChunkId::MAMP
+            | ChunkId::MDID
+            | ChunkId::MHID
             | ChunkId::MTEX
             | ChunkId::MTXP
             | ChunkId::MTXF
             | ChunkId::MCNK
     )
+}
+
+fn parse_u32_chunk<R: Read + Seek>(
+    reader: &mut R,
+    discovery: &ChunkDiscovery,
+    id: ChunkId,
+) -> Result<Vec<u32>> {
+    let Some(chunks) = discovery.get_chunks(id) else {
+        return Ok(Vec::new());
+    };
+    let Some(chunk_info) = chunks.first() else {
+        return Ok(Vec::new());
+    };
+    reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+    let mut data = vec![0u8; chunk_info.size as usize];
+    reader.read_exact(&mut data)?;
+    let (chunks, _) = data.as_chunks::<4>();
+    Ok(chunks
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect())
 }
 
 fn is_known_obj_chunk(id: ChunkId) -> bool {
@@ -131,6 +154,10 @@ pub fn parse_tex_adt<R: Read + Seek>(
         Vec::new()
     };
 
+    // Parse MDID/MHID FileDataID tables (modern split texture files).
+    let texture_file_data_ids = parse_u32_chunk(reader, discovery, ChunkId::MDID)?;
+    let height_file_data_ids = parse_u32_chunk(reader, discovery, ChunkId::MHID)?;
+
     // Parse MAMP chunk (texture amplifier, Cataclysm+)
     let texture_amplifier = if let Some(chunks) = discovery.get_chunks(ChunkId::MAMP) {
         if let Some(chunk_info) = chunks.first() {
@@ -190,6 +217,8 @@ pub fn parse_tex_adt<R: Read + Seek>(
     let tex = Tex0Adt {
         version,
         textures,
+        texture_file_data_ids,
+        height_file_data_ids,
         texture_amplifier,
         texture_params,
         texture_flags,
@@ -782,6 +811,42 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes());
 
         data
+    }
+
+    #[test]
+    fn test_parse_modern_tex_adt_mdid_mhid() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+
+        data.extend_from_slice(&ChunkId::MAMP.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        data.extend_from_slice(&ChunkId::MDID.0);
+        data.extend_from_slice(&12u32.to_le_bytes());
+        for id in [187138u32, 187115, 187127] {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+
+        data.extend_from_slice(&ChunkId::MHID.0);
+        data.extend_from_slice(&8u32.to_le_bytes());
+        for id in [0u32, 0] {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+
+        let mut cursor = Cursor::new(data.clone());
+        let (parsed, metadata) = crate::api::parse_adt_with_metadata(&mut cursor).unwrap();
+        assert_eq!(metadata.file_type, crate::file_type::AdtFileType::Tex0);
+        let crate::api::ParsedAdt::Tex0(tex) = parsed else {
+            panic!("expected tex0");
+        };
+        assert!(tex.textures.is_empty());
+        assert_eq!(tex.texture_file_data_ids, vec![187138, 187115, 187127]);
+        assert_eq!(tex.height_file_data_ids, vec![0, 0]);
+        assert!(tex.extra_chunks.is_empty());
+        assert_eq!(tex.to_bytes().unwrap(), data);
     }
 
     #[test]

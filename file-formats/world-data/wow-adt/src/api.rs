@@ -625,6 +625,15 @@ pub struct Tex0Adt {
     /// Texture filenames from MTEX chunk
     pub textures: Vec<String>,
 
+    /// Texture FileDataIDs from MDID chunk (modern split texture files).
+    ///
+    /// Indexed by each MCLY layer's `texture_id`. In 1.60.1 this replaces the
+    /// legacy MTEX filename table.
+    pub texture_file_data_ids: Vec<u32>,
+
+    /// Height-texture FileDataIDs from MHID chunk (modern split texture files).
+    pub height_file_data_ids: Vec<u32>,
+
     /// MAMP - Texture amplifier (Cataclysm+)
     pub texture_amplifier: Option<MampChunk>,
 
@@ -1290,6 +1299,8 @@ mod tests {
     #[test]
     fn test_parsed_adt_is_split() {
         let tex = Tex0Adt {
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             version: AdtVersion::Cataclysm,
             textures: vec![],
             texture_amplifier: None,

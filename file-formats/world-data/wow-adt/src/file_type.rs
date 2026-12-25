@@ -130,6 +130,11 @@ impl AdtFileType {
         let has_mcnk = chunks.contains_key(&ChunkId::MCNK);
         let has_mhdr = chunks.contains_key(&ChunkId::MHDR);
         let has_mtex = chunks.contains_key(&ChunkId::MTEX);
+        let has_mdid = chunks.contains_key(&ChunkId::MDID);
+        let has_mhid = chunks.contains_key(&ChunkId::MHID);
+        let has_mamp = chunks.contains_key(&ChunkId::MAMP);
+        let has_mtxp = chunks.contains_key(&ChunkId::MTXP);
+        let has_mtxf = chunks.contains_key(&ChunkId::MTXF);
         let has_mddf = chunks.contains_key(&ChunkId::MDDF);
         let has_modf = chunks.contains_key(&ChunkId::MODF);
         let has_mmdx = chunks.contains_key(&ChunkId::MMDX);
@@ -143,8 +148,10 @@ impl AdtFileType {
         if has_mhdr && has_mcnk {
             // Root file - has header and terrain chunks
             Self::Root
-        } else if has_mtex && !has_mhdr {
-            // Texture file - has textures but no header (split file)
+        } else if (has_mtex || has_mdid || has_mhid || has_mamp || has_mtxp || has_mtxf)
+            && !has_mhdr
+        {
+            // Texture file - has texture-data chunks but no header (split file)
             Self::Tex0
         } else if (has_mddf || has_modf || has_mmdx || has_mwmo) && !has_mhdr {
             // Object file - has placements but no header (split file)
@@ -350,6 +357,34 @@ mod tests {
             vec![ChunkLocation {
                 offset: 512,
                 size: 200,
+            }],
+        );
+
+        assert_eq!(AdtFileType::detect_from_chunks(&chunks), AdtFileType::Tex0);
+    }
+
+    #[test]
+    fn detect_modern_texture_file_from_mdid() {
+        let mut chunks = HashMap::new();
+        chunks.insert(
+            ChunkId::MCNK,
+            vec![ChunkLocation {
+                offset: 1024,
+                size: 100,
+            }],
+        );
+        chunks.insert(
+            ChunkId::MDID,
+            vec![ChunkLocation {
+                offset: 512,
+                size: 28,
+            }],
+        );
+        chunks.insert(
+            ChunkId::MHID,
+            vec![ChunkLocation {
+                offset: 540,
+                size: 28,
             }],
         );
 
