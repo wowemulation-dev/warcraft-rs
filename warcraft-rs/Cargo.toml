@@ -122,6 +122,14 @@ name = "adt_mutate"
 required-features = ["adt"]
 
 [[example]]
+name = "wmo_mutate"
+required-features = ["wmo"]
+
+[[example]]
+name = "m2_mutate"
+required-features = ["m2"]
+
+[[example]]
 name = "m2_item_render"
 required-features = ["blp", "m2"]
 
