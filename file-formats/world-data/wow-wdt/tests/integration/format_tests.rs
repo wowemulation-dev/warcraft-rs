@@ -690,3 +690,26 @@ fn test_forever_conversion_adds_and_removes_mai2() {
     let summary = get_conversion_summary(WowVersion::Classic, WowVersion::Forever, false);
     assert!(summary.iter().any(|line| line.contains("MAI2")));
 }
+
+#[test]
+fn test_forever_conversion_semantic_diff_preserves_content() {
+    let mut source = WdtFile::new(WowVersion::Classic);
+    source.main.get_mut(32, 48).unwrap().set_has_adt(true);
+    source.main.get_mut(32, 48).unwrap().area_id = 9;
+    let mut target = source.clone();
+    convert_wdt(&mut target, WowVersion::Classic, WowVersion::Forever).unwrap();
+    let diff = wow_wdt::compare_wdt(&source, &target);
+    assert!(diff.maid_added_empty);
+    assert!(diff.mai2_added_empty);
+    assert!(diff.content_fields_preserved());
+
+    let mut down = target.clone();
+    convert_wdt(&mut down, WowVersion::Forever, WowVersion::Classic).unwrap();
+    let diff_down = wow_wdt::compare_wdt(&target, &down);
+    assert!(diff_down.maid_removed_empty);
+    assert!(diff_down.mai2_removed_empty);
+    assert!(diff_down.content_fields_preserved());
+
+    assert_eq!(target.count_existing_tiles(), 1);
+    assert!(target.get_tile(32, 48).is_some_and(|tile| tile.has_adt));
+}

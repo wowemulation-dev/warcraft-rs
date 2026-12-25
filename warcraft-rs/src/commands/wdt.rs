@@ -445,6 +445,10 @@ fn execute_compare(
     println!("modf_equal: {}", diff.modf_equal);
     println!("maid_equal: {}", diff.maid_equal);
     println!("maid_removed_empty: {}", diff.maid_removed_empty);
+    println!("maid_added_empty: {}", diff.maid_added_empty);
+    println!("mai2_equal: {}", diff.mai2_equal);
+    println!("mai2_removed_empty: {}", diff.mai2_removed_empty);
+    println!("mai2_added_empty: {}", diff.mai2_added_empty);
     Ok(())
 }
 

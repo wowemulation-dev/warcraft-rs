@@ -63,6 +63,14 @@ impl Mai2Chunk {
         }
     }
 
+    /// Check whether every entry in the table is zero.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(|entry| {
+            entry.liquid_flow_texture == 0 && entry.unknown.iter().all(|&value| value == 0)
+        })
+    }
+
     /// Get the entry for a tile coordinate.
     #[must_use]
     pub fn get(&self, x: usize, y: usize) -> Option<&Mai2Entry> {

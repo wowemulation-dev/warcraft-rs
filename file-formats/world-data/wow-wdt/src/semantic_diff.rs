@@ -22,7 +22,10 @@ pub struct WdtSemanticDiff {
     pub modf_equal: bool,
     pub maid_equal: bool,
     pub maid_removed_empty: bool,
+    pub maid_added_empty: bool,
     pub mai2_equal: bool,
+    pub mai2_removed_empty: bool,
+    pub mai2_added_empty: bool,
 }
 
 impl WdtSemanticDiff {
@@ -31,7 +34,9 @@ impl WdtSemanticDiff {
     /// treated as expected container changes.
     #[must_use]
     pub fn content_fields_preserved(&self) -> bool {
-        self.tiles_equal && self.mwmo_equal && self.modf_equal && self.maid_equal && self.mai2_equal
+        let maid_preserved = self.maid_equal || self.maid_removed_empty || self.maid_added_empty;
+        let mai2_preserved = self.mai2_equal || self.mai2_removed_empty || self.mai2_added_empty;
+        self.tiles_equal && self.mwmo_equal && self.modf_equal && maid_preserved && mai2_preserved
     }
 
     /// Alias used by conversion reports; WDT has no other lossy fields.
@@ -124,7 +129,12 @@ pub fn compare_wdt(source: &WdtFile, target: &WdtFile) -> WdtSemanticDiff {
     let mwmo_removed_empty = source_mwmo_present && !target_mwmo_present && source_mwmo.is_empty();
     let source_maid = source.maid.as_ref();
     let target_maid = target.maid.as_ref();
-    let maid_removed_empty = source_maid.is_some() && target_maid.is_none();
+    let maid_removed_empty = source_maid.is_some_and(MaidChunk::is_empty) && target_maid.is_none();
+    let maid_added_empty = source_maid.is_none() && target_maid.is_some_and(MaidChunk::is_empty);
+    let source_mai2 = source.mai2.as_ref();
+    let target_mai2 = target.mai2.as_ref();
+    let mai2_removed_empty = source_mai2.is_some_and(Mai2Chunk::is_empty) && target_mai2.is_none();
+    let mai2_added_empty = source_mai2.is_none() && target_mai2.is_some_and(Mai2Chunk::is_empty);
     let source_flags = source.mphd.flags.bits();
     let target_flags = target.mphd.flags.bits();
     WdtSemanticDiff {
@@ -142,6 +152,9 @@ pub fn compare_wdt(source: &WdtFile, target: &WdtFile) -> WdtSemanticDiff {
         modf_equal: modf_equal(source.modf.as_ref(), target.modf.as_ref()),
         maid_equal: maid_equal(source_maid, target_maid),
         maid_removed_empty,
-        mai2_equal: mai2_equal(source.mai2.as_ref(), target.mai2.as_ref()),
+        maid_added_empty,
+        mai2_equal: mai2_equal(source_mai2, target_mai2),
+        mai2_removed_empty,
+        mai2_added_empty,
     }
 }

@@ -259,7 +259,9 @@ impl WdtFile {
 
     /// Count tiles with ADT data
     pub fn count_existing_tiles(&self) -> usize {
-        if let Some(ref maid) = self.maid {
+        if let Some(ref maid) = self.maid
+            && !maid.is_empty()
+        {
             maid.count_existing_tiles()
         } else {
             self.main.count_existing_tiles()
@@ -270,7 +272,9 @@ impl WdtFile {
     pub fn get_tile(&self, x: usize, y: usize) -> Option<TileInfo> {
         let main_entry = self.main.get(x, y)?;
 
-        let has_adt = if let Some(ref maid) = self.maid {
+        let has_adt = if let Some(ref maid) = self.maid
+            && !maid.is_empty()
+        {
             maid.has_tile(x, y)
         } else {
             main_entry.has_adt()
