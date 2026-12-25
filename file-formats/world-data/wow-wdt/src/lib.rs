@@ -595,7 +595,10 @@ impl<R: Read + Seek> WdtReader<R> {
         // 2. MWMO presence rules (Cataclysm+ breaking change)
         // 3. Flag usage patterns
 
-        // Check for MAID chunk (Battle for Azeroth+)
+        // Check for MAI2 chunk (Forever+) before MAID (BfA+)
+        if wdt.mai2.is_some() {
+            return WowVersion::Forever;
+        }
         if wdt.maid.is_some() {
             return WowVersion::BfA;
         }

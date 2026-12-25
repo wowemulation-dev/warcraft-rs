@@ -2,7 +2,7 @@
 
 use crate::{
     WdtFile,
-    chunks::{MaidChunk, MphdFlags, MwmoChunk},
+    chunks::{MaidChunk, Mai2Chunk, MphdFlags, MwmoChunk},
     error::Result,
     version::WowVersion,
 };
@@ -35,6 +35,14 @@ pub fn convert_wdt(
     // Handle BfA+ to pre-BfA conversion
     if from_version >= WowVersion::BfA && to_version < WowVersion::BfA {
         convert_bfa_to_pre_bfa(wdt)?;
+    }
+
+    // Handle Forever+ MAI2 conversion
+    if from_version < WowVersion::Forever && to_version >= WowVersion::Forever {
+        convert_to_forever(wdt)?;
+    }
+    if from_version >= WowVersion::Forever && to_version < WowVersion::Forever {
+        convert_from_forever(wdt)?;
     }
 
     // Update version config
@@ -126,6 +134,24 @@ fn convert_bfa_to_pre_bfa(wdt: &mut WdtFile) -> Result<()> {
     Ok(())
 }
 
+/// Convert to Forever+: ensure MAID and MAI2 tables exist.
+fn convert_to_forever(wdt: &mut WdtFile) -> Result<()> {
+    if wdt.maid.is_none() {
+        wdt.maid = Some(MaidChunk::new());
+        wdt.mphd.flags |= MphdFlags::WDT_HAS_MAID;
+    }
+    if wdt.mai2.is_none() {
+        wdt.mai2 = Some(Mai2Chunk::new());
+    }
+    Ok(())
+}
+
+/// Convert from Forever+: remove the MAI2 table.
+fn convert_from_forever(wdt: &mut WdtFile) -> Result<()> {
+    wdt.mai2 = None;
+    Ok(())
+}
+
 /// Update flags based on target version
 fn update_flags_for_version(wdt: &mut WdtFile, version: WowVersion) {
     // Remove flags that shouldn't exist in the target version
@@ -196,6 +222,14 @@ pub fn get_conversion_summary(
         changes.push("Remove MAID chunk".to_string());
         changes.push("Remove flag 0x0200 (WDT_HAS_MAID)".to_string());
         changes.push("Clear FileDataID fields in MPHD".to_string());
+    }
+
+    // Forever+ MAI2 transitions
+    if from_version < WowVersion::Forever && to_version >= WowVersion::Forever {
+        changes.push("Add MAI2 extended FileDataID chunk (populate liquid-flow IDs)".to_string());
+    }
+    if from_version >= WowVersion::Forever && to_version < WowVersion::Forever {
+        changes.push("Remove MAI2 chunk".to_string());
     }
 
     // MODF changes

@@ -605,3 +605,88 @@ fn test_tile_editing_and_validation() {
     });
     assert!(terrain_with_modf.validate_structure().is_err());
 }
+
+#[test]
+fn test_forever_version_parsing_and_capabilities() {
+    assert_eq!(
+        WowVersion::from_expansion_name("1.60.1").unwrap(),
+        WowVersion::Forever
+    );
+    assert_eq!(
+        WowVersion::from_expansion_name("forever").unwrap(),
+        WowVersion::Forever
+    );
+    assert_eq!(
+        WowVersion::from_expansion_name("1.12.1").unwrap(),
+        WowVersion::Classic
+    );
+    assert!(WowVersion::Forever.has_maid_chunk());
+    assert!(WowVersion::Forever.has_mai2_chunk());
+    assert!(!WowVersion::Forever.has_terrain_mwmo());
+}
+
+#[test]
+fn test_forever_mai2_roundtrip_and_detection() {
+    let mut wdt = WdtFile::new_terrain(WowVersion::Forever);
+    wdt.mphd.flags |= MphdFlags::WDT_HAS_MAID
+        | MphdFlags::ADT_HAS_MCCV
+        | MphdFlags::ADT_HAS_BIG_ALPHA
+        | MphdFlags::ADT_HAS_DOODADREFS_SORTED_BY_SIZE_CAT
+        | MphdFlags::ADT_HAS_HEIGHT_TEXTURING;
+    wdt.main.get_mut(32, 48).unwrap().set_has_adt(true);
+    wdt.main.get_mut(32, 48).unwrap().area_id = 9;
+    let mut maid = MaidChunk::new();
+    maid.set(MaidSection::RootAdt, 32, 48, 778027).unwrap();
+    maid.set(MaidSection::Tex0Adt, 32, 48, 778030).unwrap();
+    wdt.maid = Some(maid);
+    let mut mai2 = Mai2Chunk::new();
+    mai2.set_liquid_flow_texture(31, 49, 7_878_620).unwrap();
+    wdt.mai2 = Some(mai2);
+
+    let mut bytes = Vec::new();
+    WdtWriter::new(&mut bytes).write(&wdt).unwrap();
+
+    let read = WdtReader::new(Cursor::new(&bytes), WowVersion::Classic)
+        .read()
+        .unwrap();
+    assert_eq!(read.version_config.version, WowVersion::Forever);
+    assert_eq!(
+        read.maid
+            .as_ref()
+            .and_then(|chunk| chunk.get(MaidSection::RootAdt, 32, 48)),
+        Some(778027)
+    );
+    assert_eq!(
+        read.mai2
+            .as_ref()
+            .and_then(|chunk| chunk.liquid_flow_texture(31, 49)),
+        Some(7_878_620)
+    );
+    assert_eq!(read.main.get(32, 48).unwrap().area_id, 9);
+    assert!(
+        !read
+            .mphd
+            .flags
+            .contains(MphdFlags::ADT_HAS_LIGHTING_VERTICES)
+    );
+
+    let mut rewritten = Vec::new();
+    WdtWriter::new(&mut rewritten).write(&read).unwrap();
+    assert_eq!(bytes, rewritten);
+}
+
+#[test]
+fn test_forever_conversion_adds_and_removes_mai2() {
+    let mut wdt = WdtFile::new(WowVersion::Classic);
+    wdt.main.get_mut(32, 48).unwrap().set_has_adt(true);
+    convert_wdt(&mut wdt, WowVersion::Classic, WowVersion::Forever).unwrap();
+    assert!(wdt.maid.is_some());
+    assert!(wdt.mai2.is_some());
+    assert!(wdt.mphd.flags.contains(MphdFlags::WDT_HAS_MAID));
+    convert_wdt(&mut wdt, WowVersion::Forever, WowVersion::Classic).unwrap();
+    assert!(wdt.maid.is_none());
+    assert!(wdt.mai2.is_none());
+    assert!(wdt.main.get(32, 48).unwrap().has_adt());
+    let summary = get_conversion_summary(WowVersion::Classic, WowVersion::Forever, false);
+    assert!(summary.iter().any(|line| line.contains("MAI2")));
+}
