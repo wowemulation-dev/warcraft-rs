@@ -85,6 +85,7 @@ struct Options {
     time: f32,
     untextured: bool,
     mesh_only: bool,
+    albedo_only: bool,
     no_models: bool,
     top_only: bool,
     fixed_tile: bool,
@@ -115,6 +116,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         time: 0.0,
         untextured: false,
         mesh_only: false,
+        albedo_only: false,
         no_models: false,
         top_only: false,
         fixed_tile: false,
@@ -168,6 +170,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             }
             "--untextured" => opts.untextured = true,
             "--mesh-only" => opts.mesh_only = true,
+            "--albedo-only" => opts.albedo_only = true,
             "--no-models" => opts.no_models = true,
             "--top-only" => opts.top_only = true,
             "--fixed-tile" => opts.fixed_tile = true,
@@ -240,6 +243,12 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
     }
     if opts.fixed_tile && !opts.top_only {
         return Err("--fixed-tile requires --top-only".into());
+    }
+    if opts.albedo_only && opts.mesh_only {
+        return Err("--albedo-only cannot be combined with --mesh-only".into());
+    }
+    if opts.albedo_only && opts.untextured {
+        return Err("--albedo-only cannot be combined with --untextured".into());
     }
     Ok(opts)
 }
@@ -4326,6 +4335,7 @@ struct RenderScene<'a> {
     water: &'a [WaterSurface],
     textures: &'a [Texture],
     mesh_only: bool,
+    albedo_only: bool,
     debug_markers: &'a [DebugMarker],
     debug_segments: &'a [DebugSegment],
 }
@@ -4347,6 +4357,7 @@ fn render_view(
         water,
         textures,
         mesh_only,
+        albedo_only,
         debug_markers,
         debug_segments,
     } = *scene;
@@ -4476,10 +4487,12 @@ fn render_view(
                 } else {
                     sample_layers(mesh, textures, u, v, lods, alpha_lod, reflection)
                 };
-                for value in &mut color {
-                    *value *= shade;
+                if !albedo_only {
+                    for value in &mut color {
+                        *value *= shade;
+                    }
                 }
-                if !mesh_only {
+                if !mesh_only && !albedo_only {
                     let shadow = mesh.shadows.as_deref().map_or(1.0, |shadows| {
                         let shadow_size = mesh.alpha_mips.first().map_or(64, |mip| mip.width);
                         shadow_factor(shadows, u, v, shadow_size)
@@ -5569,6 +5582,7 @@ fn render_zone(
         water: &water,
         textures,
         mesh_only: false,
+        albedo_only: options.albedo_only,
         debug_markers: if options.debug_markers {
             &model_geometry.debug_markers
         } else {
@@ -5698,6 +5712,7 @@ fn render_wmo_only_map(
         water: &water,
         textures,
         mesh_only: options.mesh_only,
+        albedo_only: options.albedo_only,
         debug_markers: if options.debug_markers {
             &model_geometry.debug_markers
         } else {
@@ -5900,6 +5915,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let tile_coords = parse_tile_coords(path);
         let mut model_geometry = TileGeometry::default();
         if !options.mesh_only
+            && !options.albedo_only
             && !options.no_models
             && let Some(loader) = loader.as_mut()
         {
@@ -5985,13 +6001,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 chunks.push(mesh);
             }
         }
-        let cataclysm_blend_meshes = build_cataclysm_blend_triangles(&root, &chunk_map);
+        let cataclysm_blend_meshes = if options.albedo_only {
+            Vec::new()
+        } else {
+            build_cataclysm_blend_triangles(&root, &chunk_map)
+        };
         if chunks.is_empty() {
             eprintln!("skipping {}: no renderable terrain heights", path.display());
             continue;
         }
 
-        let mut water = if options.mesh_only {
+        let mut water = if options.mesh_only || options.albedo_only {
             Vec::new()
         } else {
             build_water_surfaces(
@@ -6002,7 +6022,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 options.time,
             )
         };
-        if !options.mesh_only {
+        if !options.mesh_only && !options.albedo_only {
             water.extend(build_wmo_water_surfaces(
                 &model_geometry.wmo_liquids,
                 options.z_scale,
@@ -6030,6 +6050,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             water: &water,
             textures,
             mesh_only: options.mesh_only,
+            albedo_only: options.albedo_only,
             debug_markers: if options.debug_markers {
                 &model_geometry.debug_markers
             } else {
