@@ -39,7 +39,10 @@
 pub mod chunks;
 pub mod conversion;
 pub mod error;
+pub mod semantic_diff;
 pub mod version;
+
+pub use semantic_diff::{WdtSemanticDiff, compare_wdt};
 
 use crate::chunks::{Chunk, MaidChunk, MainChunk, ModfChunk, MphdChunk, MverChunk, MwmoChunk};
 use crate::error::{Error, Result};

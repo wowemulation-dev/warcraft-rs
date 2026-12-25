@@ -66,6 +66,23 @@ pub enum WdtCommands {
         preview: bool,
     },
 
+    /// Compare semantic content of two WDT files
+    Compare {
+        /// Source WDT file
+        source: PathBuf,
+
+        /// Target WDT file
+        target: PathBuf,
+
+        /// Source WoW version (e.g., "1.12.1", "WotLK", "TBC", "MoP")
+        #[arg(long)]
+        from_version: String,
+
+        /// Target WoW version (e.g., "1.12.1", "WotLK", "TBC", "MoP")
+        #[arg(long)]
+        to_version: String,
+    },
+
     /// List all tiles with ADT data
     Tiles {
         /// Path to the WDT file
@@ -126,6 +143,12 @@ pub fn execute(command: WdtCommands) -> Result<()> {
             to_version,
             preview,
         } => execute_convert(input, output, from_version, to_version, preview),
+        WdtCommands::Compare {
+            source,
+            target,
+            from_version,
+            to_version,
+        } => execute_compare(source, target, from_version, to_version),
         WdtCommands::Tiles {
             file,
             version,
@@ -381,6 +404,47 @@ fn execute_convert(
 
     println!("{} Conversion complete!", style("✓").green());
 
+    Ok(())
+}
+
+fn execute_compare(
+    source_path: PathBuf,
+    target_path: PathBuf,
+    from_str: String,
+    to_str: String,
+) -> Result<()> {
+    let from_version =
+        WowVersion::from_expansion_name(&from_str).context("Invalid source version")?;
+    let to_version = WowVersion::from_expansion_name(&to_str).context("Invalid target version")?;
+    let source_file = File::open(&source_path).context("Failed to open source WDT file")?;
+    let mut source_reader = WdtReader::new(BufReader::new(source_file), from_version);
+    let source = source_reader.read().context("Failed to parse source WDT")?;
+    let target_file = File::open(&target_path).context("Failed to open target WDT file")?;
+    let mut target_reader = WdtReader::new(BufReader::new(target_file), to_version);
+    let target = target_reader.read().context("Failed to parse target WDT")?;
+    let diff = wow_wdt::compare_wdt(&source, &target);
+
+    println!("WDT Semantic Diff");
+    println!("=================");
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("source_tiles: {}", diff.source_tiles);
+    println!("target_tiles: {}", diff.target_tiles);
+    println!("tiles_equal: {}", diff.tiles_equal);
+    println!("tiles_differing: {}", diff.tiles_differing);
+    println!("source_flags: 0x{:08X}", diff.source_flags);
+    println!("target_flags: 0x{:08X}", diff.target_flags);
+    println!("flags_changed: {}", diff.flags_changed);
+    println!("source_mwmo_present: {}", diff.source_mwmo_present);
+    println!("target_mwmo_present: {}", diff.target_mwmo_present);
+    println!("mwmo_removed_empty: {}", diff.mwmo_removed_empty);
+    println!("mwmo_equal: {}", diff.mwmo_equal);
+    println!("modf_equal: {}", diff.modf_equal);
+    println!("maid_equal: {}", diff.maid_equal);
+    println!("maid_removed_empty: {}", diff.maid_removed_empty);
     Ok(())
 }
 

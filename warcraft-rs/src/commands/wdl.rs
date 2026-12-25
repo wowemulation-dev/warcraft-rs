@@ -47,6 +47,15 @@ pub enum WdlCommands {
         to: String,
     },
 
+    /// Compare semantic content of two WDL files
+    Compare {
+        /// Source WDL file
+        source: PathBuf,
+
+        /// Target WDL file
+        target: PathBuf,
+    },
+
     /// Show tree structure of a WDL file
     Tree {
         /// Path to the WDL file
@@ -117,6 +126,7 @@ pub fn execute(command: WdlCommands) -> Result<()> {
             from,
             to,
         } => execute_convert(input, output, from, to),
+        WdlCommands::Compare { source, target } => execute_compare(source, target),
         WdlCommands::Info { file } => execute_info(file),
         WdlCommands::Tree {
             file,
@@ -223,6 +233,54 @@ fn execute_convert(
         style(&target_version).green()
     );
 
+    Ok(())
+}
+
+fn execute_compare(source_path: PathBuf, target_path: PathBuf) -> Result<()> {
+    let source_file = File::open(&source_path)
+        .with_context(|| format!("Failed to open: {}", source_path.display()))?;
+    let source = WdlParser::new()
+        .parse(&mut BufReader::new(source_file))
+        .with_context(|| format!("Failed to parse WDL: {}", source_path.display()))?;
+    let target_file = File::open(&target_path)
+        .with_context(|| format!("Failed to open: {}", target_path.display()))?;
+    let target = WdlParser::new()
+        .parse(&mut BufReader::new(target_file))
+        .with_context(|| format!("Failed to parse WDL: {}", target_path.display()))?;
+    let diff = wow_wdl::compare_wdl(&source, &target);
+
+    println!("WDL Semantic Diff");
+    println!("=================");
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("source_version: {}", diff.source_version);
+    println!("target_version: {}", diff.target_version);
+    println!("source_tiles: {}", diff.source_tiles);
+    println!("target_tiles: {}", diff.target_tiles);
+    println!("tile_presence_equal: {}", diff.tile_presence_equal);
+    println!("tiles_differing: {}", diff.tiles_differing);
+    println!("source_heightmap_tiles: {}", diff.source_heightmap_tiles);
+    println!("target_heightmap_tiles: {}", diff.target_heightmap_tiles);
+    println!("heightmap_differing: {}", diff.heightmap_differing);
+    println!("holes_equal: {}", diff.holes_equal);
+    println!("holes_differing: {}", diff.holes_differing);
+    println!("holes_lost_nonzero_mask: {}", diff.holes_lost_nonzero_mask);
+    println!("wmo_filenames_equal: {}", diff.wmo_filenames_equal);
+    println!("wmo_indices_equal: {}", diff.wmo_indices_equal);
+    println!("wmo_placements_equal: {}", diff.wmo_placements_equal);
+    println!("m2_placements_equal: {}", diff.m2_placements_equal);
+    println!("m2_visibility_equal: {}", diff.m2_visibility_equal);
+    println!(
+        "wmo_legion_placements_equal: {}",
+        diff.wmo_legion_placements_equal
+    );
+    println!(
+        "wmo_legion_visibility_equal: {}",
+        diff.wmo_legion_visibility_equal
+    );
     Ok(())
 }
 

@@ -85,9 +85,12 @@ pub mod conversion;
 pub mod edit;
 pub mod error;
 pub mod parser;
+pub mod semantic_diff;
 pub mod types;
 pub mod validation;
 pub mod version;
+
+pub use semantic_diff::{WdlSemanticDiff, compare_wdl};
 
 // Re-export primary types
 pub use error::{Result, WdlError};
