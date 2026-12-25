@@ -3,15 +3,18 @@
 //!
 //! Usage:
 //!   cargo run -p warcraft-rs --example adt_render -- \
-//!     [--out DIR] [--mpq ARCHIVE]... [--untextured] [--mesh-only] [--no-models] \
-//!     [--top-only] [--fixed-tile] [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... \
-//!     [--zone NAME] [--tile-pixels N] [--nav-overlay] [--nav-agent PROFILE] \
+//!     [--out DIR] [--mpq ARCHIVE]... [--texture-dir DIR]... [--untextured] \
+//!     [--mesh-only] [--no-models] [--top-only] [--fixed-tile] \
+//!     [--focus X,Y,Z,RADIUS] [--hide-model PATTERN]... [--zone NAME] \
+//!     [--tile-pixels N] [--nav-overlay] [--nav-agent PROFILE] \
 //!     [--nav-cs F] [--debug-markers] [--stats] [--lod 0|1] <root.adt|map.wdt>...
 //!
 //! Each input produces an oblique view and a north-up top-down view combined
 //! side by side. Split Cataclysm+ ADT companions (`_tex0`, `_obj0`, ...) are
 //! loaded automatically by `AdtSet`. Textures are resolved from the supplied
-//! MPQ archives, including their stored mipmaps; missing textures fall back to
+//! MPQ archives, including their stored mipmaps; `--texture-dir` adds loose
+//! texture directories for CASC-extracted fixtures and modern split-ADT
+//! `MDID` FileDataIDs (`<fdid>.blp`). Missing textures fall back to
 //! colors derived from their names. Liquid surfaces use `LiquidType.dbc`
 //! texture frames, depth, and UV metadata when the archives provide them, with
 //! fallback colors otherwise. Placed M2 doodads and WMO buildings are
@@ -72,6 +75,7 @@ use wow_wdt::WdtReader;
 struct Options {
     out_dir: PathBuf,
     mpqs: Vec<PathBuf>,
+    texture_dirs: Vec<PathBuf>,
     width: u32,
     height: u32,
     yaw_deg: f32,
@@ -101,6 +105,7 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
     let mut opts = Options {
         out_dir: PathBuf::from("."),
         mpqs: Vec::new(),
+        texture_dirs: Vec::new(),
         width: 800,
         height: 640,
         yaw_deg: -35.0,
@@ -134,6 +139,11 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--mpq" => {
                 opts.mpqs
                     .push(PathBuf::from(args.next().ok_or("--mpq requires a path")?));
+            }
+            "--texture-dir" => {
+                opts.texture_dirs.push(PathBuf::from(
+                    args.next().ok_or("--texture-dir requires a path")?,
+                ));
             }
             "--width" => {
                 opts.width = args.next().ok_or("--width requires a value")?.parse()?;
@@ -258,12 +268,14 @@ impl Texture {
 struct TextureLoader {
     archives: Vec<Archive>,
     loose_dbc_dirs: Vec<PathBuf>,
+    loose_textures_by_path: HashMap<String, PathBuf>,
+    loose_textures_by_name: HashMap<String, PathBuf>,
     cache: HashMap<String, Option<usize>>,
     textures: Vec<Texture>,
 }
 
 impl TextureLoader {
-    fn new(paths: &[PathBuf]) -> Result<Self, Box<dyn Error>> {
+    fn new(paths: &[PathBuf], texture_dirs: &[PathBuf]) -> Result<Self, Box<dyn Error>> {
         let mut archives = Vec::with_capacity(paths.len());
         let mut loose_dbc_dirs = Vec::new();
         for path in paths {
@@ -283,11 +295,76 @@ impl TextureLoader {
                 }
             }
         }
+        let mut loose_textures_by_path = HashMap::new();
+        let mut loose_textures_by_name = HashMap::new();
+        for dir in texture_dirs {
+            collect_loose_textures(
+                dir,
+                dir,
+                &mut loose_textures_by_path,
+                &mut loose_textures_by_name,
+            );
+        }
         Ok(Self {
             archives,
             loose_dbc_dirs,
+            loose_textures_by_path,
+            loose_textures_by_name,
             cache: HashMap::new(),
             textures: Vec::new(),
+        })
+    }
+
+    fn decode_blp(&mut self, bytes: &[u8]) -> Option<usize> {
+        let blp = parse_blp(bytes).ok()?;
+        let mut mips: Vec<MipLevel> = Vec::new();
+        for level in 0..blp.image_count() {
+            let Ok(image) = blp_to_image(&blp, level) else {
+                break;
+            };
+            let rgba = image.to_rgba8();
+            let width = rgba.width() as usize;
+            let height = rgba.height() as usize;
+            if width == 0 || height == 0 {
+                break;
+            }
+            if let Some(previous) = mips.last()
+                && width >= previous.width
+                && height >= previous.height
+            {
+                break;
+            }
+            mips.push(MipLevel {
+                width,
+                height,
+                pixels: rgba.pixels().map(|pixel| pixel.0).collect(),
+            });
+        }
+        if mips.is_empty() {
+            return None;
+        }
+        while let Some(last) = mips.last() {
+            if last.width <= 1 && last.height <= 1 {
+                break;
+            }
+            let next = downsample_level(last);
+            mips.push(next);
+        }
+        self.textures.push(Texture {
+            mips,
+            cube_map: blp.is_cube_map(),
+        });
+        Some(self.textures.len() - 1)
+    }
+
+    fn find_loose(&self, name: &str) -> Option<&PathBuf> {
+        let normalized = name.replace('\\', "/").to_ascii_lowercase();
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+        self.loose_textures_by_path.get(trimmed).or_else(|| {
+            trimmed
+                .rsplit('/')
+                .next()
+                .and_then(|basename| self.loose_textures_by_name.get(basename))
         })
     }
 
@@ -297,55 +374,82 @@ impl TextureLoader {
             return cached;
         }
         let mut result = None;
-        for archive in &mut self.archives {
-            let Ok(bytes) = archive.read_file(name) else {
+        for archive_index in 0..self.archives.len() {
+            let Ok(bytes) = self.archives[archive_index].read_file(name) else {
                 continue;
             };
-            let Ok(blp) = parse_blp(&bytes) else {
-                continue;
-            };
-            let mut mips: Vec<MipLevel> = Vec::new();
-            for level in 0..blp.image_count() {
-                let Ok(image) = blp_to_image(&blp, level) else {
-                    break;
-                };
-                let rgba = image.to_rgba8();
-                let width = rgba.width() as usize;
-                let height = rgba.height() as usize;
-                if width == 0 || height == 0 {
-                    break;
-                }
-                if let Some(previous) = mips.last()
-                    && width >= previous.width
-                    && height >= previous.height
-                {
-                    break;
-                }
-                mips.push(MipLevel {
-                    width,
-                    height,
-                    pixels: rgba.pixels().map(|pixel| pixel.0).collect(),
-                });
+            if let Some(id) = self.decode_blp(&bytes) {
+                result = Some(id);
+                break;
             }
-            if mips.is_empty() {
-                continue;
-            }
-            while let Some(last) = mips.last() {
-                if last.width <= 1 && last.height <= 1 {
-                    break;
-                }
-                let next = downsample_level(last);
-                mips.push(next);
-            }
-            self.textures.push(Texture {
-                mips,
-                cube_map: blp.is_cube_map(),
-            });
-            result = Some(self.textures.len() - 1);
-            break;
+        }
+        if result.is_none()
+            && let Some(path) = self.find_loose(name).cloned()
+            && let Ok(bytes) = fs::read(path)
+        {
+            result = self.decode_blp(&bytes);
         }
         self.cache.insert(key, result);
         result
+    }
+
+    fn get_fdid(&mut self, fdid: u32) -> Option<usize> {
+        let key = format!("fdid:{fdid}");
+        if let Some(&cached) = self.cache.get(&key) {
+            return cached;
+        }
+        let mut result = None;
+        for candidate in [format!("{fdid}.blp"), fdid.to_string()] {
+            let Some(path) = self.loose_textures_by_name.get(&candidate).cloned() else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(path) else {
+                continue;
+            };
+            if let Some(id) = self.decode_blp(&bytes) {
+                result = Some(id);
+                break;
+            }
+        }
+        self.cache.insert(key, result);
+        result
+    }
+}
+
+fn collect_loose_textures(
+    root: &Path,
+    current: &Path,
+    by_path: &mut HashMap<String, PathBuf>,
+    by_name: &mut HashMap<String, PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_loose_textures(root, &path, by_path, by_name);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(relative) = path.strip_prefix(root).ok() else {
+            continue;
+        };
+        let relative_key = relative
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        by_path.entry(relative_key).or_insert_with(|| path.clone());
+        if let Some(basename) = path.file_name() {
+            by_name
+                .entry(basename.to_string_lossy().to_ascii_lowercase())
+                .or_insert(path);
+        }
     }
 }
 
@@ -5227,7 +5331,12 @@ fn combine_side_by_side(left: &image::RgbImage, right: &image::RgbImage) -> imag
     combined
 }
 
-fn load_terrain(path: &Path, lod: usize) -> Result<RootAdt, Box<dyn Error>> {
+struct LoadedTerrain {
+    root: RootAdt,
+    texture_file_data_ids: Vec<u32>,
+}
+
+fn load_terrain(path: &Path, lod: usize) -> Result<LoadedTerrain, Box<dyn Error>> {
     let set = AdtSet::load_from_path(path)?;
     let AdtSet {
         root,
@@ -5242,7 +5351,54 @@ fn load_terrain(path: &Path, lod: usize) -> Result<RootAdt, Box<dyn Error>> {
     } else {
         (texture, object)
     };
-    wow_adt::merger::merge_split_files(root, texture, object).map_err(Into::into)
+    let texture_file_data_ids = texture
+        .as_ref()
+        .map(|tex| tex.texture_file_data_ids.clone())
+        .unwrap_or_default();
+    let root = wow_adt::merger::merge_split_files(root, texture, object)?;
+    Ok(LoadedTerrain {
+        root,
+        texture_file_data_ids,
+    })
+}
+
+enum TerrainTextureRef {
+    Name(String),
+    FileDataId(u32),
+}
+
+impl TerrainTextureRef {
+    fn from_terrain(root: &RootAdt, file_data_ids: &[u32]) -> Vec<Self> {
+        if !root.textures.is_empty() {
+            return root.textures.iter().cloned().map(Self::Name).collect();
+        }
+        file_data_ids
+            .iter()
+            .copied()
+            .map(Self::FileDataId)
+            .collect()
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::FileDataId(fdid) => format!("filedataid:{fdid}"),
+        }
+    }
+
+    fn resolve(&self, loader: &mut TextureLoader) -> Option<usize> {
+        match self {
+            Self::Name(name) => loader.get(name),
+            Self::FileDataId(fdid) => loader.get_fdid(*fdid),
+        }
+    }
+
+    fn height_texture(&self, loader: &mut TextureLoader) -> Option<usize> {
+        match self {
+            Self::Name(name) => loader.get(&height_texture_name(name)),
+            Self::FileDataId(_) => None,
+        }
+    }
 }
 
 fn alpha_resolution(root: &RootAdt) -> usize {
@@ -5288,7 +5444,10 @@ fn render_zone(
     let mut tile_count = 0usize;
 
     for path in &options.inputs {
-        let root = load_terrain(path, options.lod)?;
+        let loaded_terrain = load_terrain(path, options.lod)?;
+        let root = loaded_terrain.root;
+        let texture_refs =
+            TerrainTextureRef::from_terrain(&root, &loaded_terrain.texture_file_data_ids);
         let (tx, ty) = parse_tile_coords(path).ok_or_else(|| {
             format!(
                 "--zone needs <Map>_<x>_<y>.adt filenames: {}",
@@ -5305,8 +5464,8 @@ fn render_zone(
         let alpha_size = alpha_resolution(&root);
         let mtxp = root.texture_params.as_ref().map(|p| p.entries.as_slice());
         let mtxf = root.texture_flags.as_ref().map(|f| f.flags.as_slice());
-        let mut texture_infos = Vec::with_capacity(root.textures.len());
-        for (index, name) in root.textures.iter().enumerate() {
+        let mut texture_infos = Vec::with_capacity(texture_refs.len());
+        for (index, texture_ref) in texture_refs.iter().enumerate() {
             let params = mtxp.and_then(|e| e.get(index));
             let flags = params
                 .map(|e| e.flags)
@@ -5315,26 +5474,26 @@ fn render_zone(
             let height_scale = params.map_or(0.0, |e| e.height_scale);
             let height_offset = params.map_or(1.0, |e| e.height_offset);
             let uses_height = height_scale != 0.0 || height_offset != 1.0;
-            let loaded_id = loader.get(name);
+            let loaded_id = texture_ref.resolve(loader);
             if loaded_id.is_some() {
                 loaded += 1;
             }
             let height_id = if uses_height {
-                loader.get(&height_texture_name(name))
+                texture_ref.height_texture(loader)
             } else {
                 None
             };
             texture_infos.push(TextureInfo {
                 loaded_id,
                 height_id,
-                fallback: fallback_color(name, index),
+                fallback: fallback_color(&texture_ref.label(), index),
                 flags,
                 height_scale,
                 height_offset,
                 uses_height,
             });
         }
-        total_textures += root.textures.len();
+        total_textures += texture_refs.len();
 
         load_tile_models(
             &root,
@@ -5627,7 +5786,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut loader = if options.untextured || options.mesh_only {
         None
     } else {
-        Some(TextureLoader::new(&options.mpqs)?)
+        Some(TextureLoader::new(&options.mpqs, &options.texture_dirs)?)
     };
     let mut liquid_library = LiquidLibrary::new(loader.as_mut());
     let terrain_materials = load_terrain_material_table(loader.as_mut());
@@ -5685,7 +5844,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
         let tile_start = Instant::now();
-        let root = load_terrain(path, options.lod)?;
+        let loaded_terrain = load_terrain(path, options.lod)?;
+        let root = loaded_terrain.root;
+        let texture_refs =
+            TerrainTextureRef::from_terrain(&root, &loaded_terrain.texture_file_data_ids);
         let big_alpha = detect_big_alpha(path, &root);
         let alpha_size = alpha_resolution(&root);
         let mtxp = root
@@ -5696,9 +5858,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             .texture_flags
             .as_ref()
             .map(|flags| flags.flags.as_slice());
-        let mut texture_infos = Vec::with_capacity(root.textures.len());
+        let mut texture_infos = Vec::with_capacity(texture_refs.len());
         let mut loaded = 0usize;
-        for (index, name) in root.textures.iter().enumerate() {
+        for (index, texture_ref) in texture_refs.iter().enumerate() {
             let params = mtxp.and_then(|entries| entries.get(index));
             let flags = params
                 .map(|entry| entry.flags)
@@ -5709,8 +5871,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             let uses_height = height_scale != 0.0 || height_offset != 1.0;
             let loaded_id = if options.untextured || options.mesh_only {
                 None
+            } else if let Some(loader) = loader.as_mut() {
+                texture_ref.resolve(loader)
             } else {
-                loader.as_mut().and_then(|loader| loader.get(name))
+                None
             };
             if loaded_id.is_some() {
                 loaded += 1;
@@ -5718,14 +5882,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             let height_id = if uses_height && !options.untextured && !options.mesh_only {
                 loader
                     .as_mut()
-                    .and_then(|loader| loader.get(&height_texture_name(name)))
+                    .and_then(|loader| texture_ref.height_texture(loader))
             } else {
                 None
             };
             texture_infos.push(TextureInfo {
                 loaded_id,
                 height_id,
-                fallback: fallback_color(name, index),
+                fallback: fallback_color(&texture_ref.label(), index),
                 flags,
                 height_scale,
                 height_offset,
@@ -5759,9 +5923,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             {
                 let bounds = tile_world_bounds(tile_x, tile_y);
                 for neighbor_path in neighbor_tile_paths(path, tile_x, tile_y) {
-                    if let Ok(neighbor_root) = load_terrain(&neighbor_path, options.lod) {
+                    if let Ok(neighbor) = load_terrain(&neighbor_path, options.lod) {
                         load_tile_models(
-                            &neighbor_root,
+                            &neighbor.root,
                             loader,
                             time_ms,
                             &mut cache,
@@ -5942,7 +6106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             total_triangles,
             water_triangles,
             loaded,
-            root.textures.len(),
+            texture_refs.len(),
             height_layers,
             output.display()
         );
@@ -5960,7 +6124,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 total_triangles,
                 water_triangles,
                 loaded,
-                root.textures.len()
+                texture_refs.len()
             );
         }
     }
