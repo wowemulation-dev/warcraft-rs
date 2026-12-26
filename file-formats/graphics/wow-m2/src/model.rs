@@ -815,6 +815,11 @@ pub struct M2RawData {
     /// Legacy pre-Legion MD20 files have no top-level chunk stream; this is
     /// only populated by the chunked parser.
     pub unknown_chunks: Vec<([u8; 4], Vec<u8>)>,
+    /// Whether the model was parsed from an MD21 chunked container.
+    pub chunked: bool,
+    /// All non-MD21 top-level chunk payloads in original order, preserved
+    /// verbatim for MD21 container rewrites.
+    pub container_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 /// Parse an M2 model, automatically detecting format
@@ -3485,6 +3490,7 @@ impl M2Model {
         let mut collision_mesh_data = None;
         let mut physics_file_data = None;
         let mut unknown_chunks = Vec::new();
+        let mut container_chunks = Vec::new();
 
         // Read all chunks
         loop {
@@ -3495,6 +3501,13 @@ impl M2Model {
             };
 
             chunks.push(header.clone());
+            if &header.magic != b"MD21" {
+                let payload_start = reader.stream_position()?;
+                let mut payload = vec![0u8; header.size as usize];
+                reader.read_exact(&mut payload)?;
+                reader.seek(SeekFrom::Start(payload_start))?;
+                container_chunks.push((header.magic, payload));
+            }
 
             match &header.magic {
                 b"MD21" => {
@@ -3964,6 +3977,8 @@ impl M2Model {
         model.collision_mesh_data = collision_mesh_data;
         model.physics_file_data = physics_file_data;
         model.raw_data.unknown_chunks = unknown_chunks;
+        model.raw_data.chunked = true;
+        model.raw_data.container_chunks = container_chunks;
 
         Ok(model)
     }
@@ -4357,6 +4372,8 @@ impl M2Model {
             && raw.texture_flipbooks == reparsed_raw.texture_flipbooks
             && raw.blend_map_overrides == reparsed_raw.blend_map_overrides
             && raw.texture_combiner_combos == reparsed_raw.texture_combiner_combos
+            && raw.chunked == reparsed_raw.chunked
+            && raw.container_chunks == reparsed_raw.container_chunks
     }
 
     /// Validate, serialize, reparse, and revalidate an M2 model before writing.
@@ -4366,6 +4383,36 @@ impl M2Model {
     /// files used by clients through 5.4.8.
     pub fn write_checked<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
         self.validate()?;
+        if self.raw_data.chunked {
+            let mut payload = Cursor::new(Vec::new());
+            self.write(&mut payload)?;
+            let payload = payload.into_inner();
+            let mut buffer = Cursor::new(Vec::new());
+            self.write_chunked_with_payload(&mut buffer, &payload)?;
+            let bytes = buffer.into_inner();
+            let reparsed_format = parse_m2(&mut Cursor::new(&bytes))?;
+            if !reparsed_format.is_chunked() {
+                return Err(M2Error::ValidationError(
+                    "chunked M2 reparse did not return chunked container".to_string(),
+                ));
+            }
+            let reparsed = reparsed_format.model();
+            reparsed.validate()?;
+            if !self.checked_fields_match(reparsed) {
+                return Err(M2Error::ValidationError(
+                    "serialized chunked M2 model changed semantic fields after reparse".to_string(),
+                ));
+            }
+            let mut second = Cursor::new(Vec::new());
+            reparsed.write_chunked(&mut second)?;
+            if second.into_inner() != bytes {
+                return Err(M2Error::ValidationError(
+                    "serialized chunked M2 model is not idempotent after reparse".to_string(),
+                ));
+            }
+            writer.write_all(&bytes)?;
+            return Ok(());
+        }
         let mut buffer = Cursor::new(Vec::new());
         self.write(&mut buffer)?;
         let bytes = buffer.into_inner();
@@ -4384,6 +4431,38 @@ impl M2Model {
             ));
         }
         writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Write an MD21 chunked container with a fresh MD20 payload and preserved
+    /// non-MD21 chunk payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization errors for the inner MD20 payload or chunk-size
+    /// overflow.
+    pub fn write_chunked<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let mut payload = Cursor::new(Vec::new());
+        self.write(&mut payload)?;
+        let payload = payload.into_inner();
+        self.write_chunked_with_payload(writer, &payload)
+    }
+
+    fn write_chunked_with_payload<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()> {
+        let payload_size = u32::try_from(payload.len()).map_err(|_| {
+            M2Error::ValidationError("chunked MD21 payload exceeds u32 size".to_string())
+        })?;
+        writer.write_all(&M2_MAGIC_CHUNKED)?;
+        writer.write_all(&payload_size.to_le_bytes())?;
+        writer.write_all(payload)?;
+        for (magic, chunk_payload) in &self.raw_data.container_chunks {
+            let chunk_size = u32::try_from(chunk_payload.len()).map_err(|_| {
+                M2Error::ValidationError("chunk payload exceeds u32 size".to_string())
+            })?;
+            writer.write_all(magic)?;
+            writer.write_all(&chunk_size.to_le_bytes())?;
+            writer.write_all(chunk_payload)?;
+        }
         Ok(())
     }
 
@@ -7865,6 +7944,36 @@ mod tests {
         let format = result.unwrap();
         assert!(format.is_legacy());
         assert!(!format.is_chunked());
+    }
+
+    #[test]
+    fn test_chunked_write_checked_preserves_side_chunks() {
+        let payload = minimal_md20_payload(272);
+        let mut data = chunked_file(&payload);
+        data.extend_from_slice(b"SFID");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&123u32.to_le_bytes());
+        data.extend_from_slice(b"TXID");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&456u32.to_le_bytes());
+        let format = parse_m2(&mut Cursor::new(&data)).expect("parse chunked M2");
+        assert!(format.is_chunked());
+        let mut output = Cursor::new(Vec::new());
+        format
+            .model()
+            .write_chunked(&mut output)
+            .expect("chunked container write");
+        let bytes = output.into_inner();
+        assert_eq!(&bytes[..4], b"MD21");
+        let reparsed = parse_m2(&mut Cursor::new(&bytes)).expect("reparse chunked M2");
+        assert!(reparsed.is_chunked());
+        assert_eq!(
+            reparsed.model().raw_data.container_chunks,
+            vec![
+                (*b"SFID", 123u32.to_le_bytes().to_vec()),
+                (*b"TXID", 456u32.to_le_bytes().to_vec())
+            ]
+        );
     }
 
     #[test]
