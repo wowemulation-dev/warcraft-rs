@@ -150,7 +150,10 @@ pub use semantic_diff::{
 };
 pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
-pub use doodads::{WmoDoodadPlacement, resolve_doodad_placement};
+pub use doodads::{
+    DoodadSetMembershipChange, WmoDoodadPlacement, reassign_doodad_set_membership,
+    resolve_doodad_placement,
+};
 pub use group_parser::{WmoCollisionMesh, WmoGroupParser};
 pub use liquid::{
     MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,

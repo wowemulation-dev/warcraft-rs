@@ -1,6 +1,7 @@
 //! WMO internal doodad resolution and placement transforms.
 
-use crate::chunks::ModdEntry;
+use crate::chunks::{ModdEntry, ModsEntry};
+use crate::error::{Result, WmoError};
 use crate::root_parser::WmoRoot;
 
 /// A resolved WMO internal doodad placement in WMO-local space.
@@ -56,6 +57,129 @@ fn rotate_quaternion(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
         v[1] + 2.0 * (q[3] * uv[1] + uuv[1]),
         v[2] + 2.0 * (q[3] * uv[2] + uuv[2]),
     ]
+}
+
+/// Result of reassigning one `MODD` doodad to a different `MODS` doodad set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoodadSetMembershipChange {
+    /// Original `MODD` index of the reassigned doodad.
+    pub doodad_index: usize,
+    /// New `MODD` index after set-order normalization.
+    pub new_index: usize,
+    /// Source `MODS` set index.
+    pub from_set: usize,
+    /// Target `MODS` set index.
+    pub to_set: usize,
+    /// Old `MODD` index for each new index (`order[new] = old`).
+    pub order: Vec<usize>,
+}
+
+/// Reassign one `MODD` doodad to a target `MODS` set while keeping all
+/// `MODS` ranges contiguous.
+///
+/// `MODS` only stores start/count ranges, so an individual doodad cannot move
+/// between set ranges in place. This function requires the sets to form a
+/// contiguous partition of `doodad_defs`, removes the doodad from its source
+/// set, appends it to the target set, reorders `doodad_defs` by set order, and
+/// rewrites each set's `start_index`/`count`.
+///
+/// Returns `Ok(None)` when the doodad is already in the target set.
+///
+/// # Errors
+///
+/// Returns [`WmoError::ValidationError`] when indexes are out of bounds or
+/// when the existing sets are not a contiguous partition of the definitions.
+pub fn reassign_doodad_set_membership(
+    doodad_defs: &mut [ModdEntry],
+    doodad_sets: &mut [ModsEntry],
+    doodad_index: usize,
+    target_set_index: usize,
+) -> Result<Option<DoodadSetMembershipChange>> {
+    if target_set_index >= doodad_sets.len() {
+        return Err(WmoError::ValidationError(format!(
+            "WMO doodad set index {target_set_index} out of bounds for {} sets",
+            doodad_sets.len()
+        )));
+    }
+    if doodad_index >= doodad_defs.len() {
+        return Err(WmoError::ValidationError(format!(
+            "WMO doodad index {doodad_index} out of bounds for {} doodads",
+            doodad_defs.len()
+        )));
+    }
+    let mut cursor = 0usize;
+    for (index, set) in doodad_sets.iter().enumerate() {
+        if set.start_index as usize != cursor {
+            return Err(WmoError::ValidationError(format!(
+                "WMO doodad set {index} start {} is not contiguous (expected {cursor})",
+                set.start_index
+            )));
+        }
+        let end = cursor
+            .checked_add(set.count as usize)
+            .filter(|end| *end <= doodad_defs.len())
+            .ok_or_else(|| {
+                WmoError::ValidationError(format!(
+                    "WMO doodad set {index} range {cursor}.. exceeds {} doodads",
+                    doodad_defs.len()
+                ))
+            })?;
+        cursor = end;
+    }
+    if cursor != doodad_defs.len() {
+        return Err(WmoError::ValidationError(format!(
+            "WMO doodad sets cover {cursor} of {} doodads; per-doodad reassignment requires a contiguous partition",
+            doodad_defs.len()
+        )));
+    }
+    let from_set = doodad_sets
+        .iter()
+        .position(|set| {
+            let start = set.start_index as usize;
+            let end = start + set.count as usize;
+            doodad_index >= start && doodad_index < end
+        })
+        .expect("contiguous partition covers every doodad index");
+    if from_set == target_set_index {
+        return Ok(None);
+    }
+    let mut groups: Vec<Vec<usize>> = doodad_sets
+        .iter()
+        .map(|set| {
+            let start = set.start_index as usize;
+            (start..start + set.count as usize).collect()
+        })
+        .collect();
+    let source_offset = doodad_index - doodad_sets[from_set].start_index as usize;
+    let moved = groups[from_set].remove(source_offset);
+    let new_index: usize = groups
+        .iter()
+        .take(target_set_index)
+        .map(Vec::len)
+        .sum::<usize>()
+        + groups[target_set_index].len();
+    groups[target_set_index].push(moved);
+    let order: Vec<usize> = groups.iter().flatten().copied().collect();
+    let reordered: Vec<ModdEntry> = order
+        .iter()
+        .map(|&old_index| doodad_defs[old_index].clone())
+        .collect();
+    for (destination, source) in doodad_defs.iter_mut().zip(reordered) {
+        *destination = source;
+    }
+    let mut cursor = 0u32;
+    for (set, group) in doodad_sets.iter_mut().zip(&groups) {
+        set.start_index = cursor;
+        set.count = group.len() as u32;
+        cursor += set.count;
+    }
+    Ok(Some(DoodadSetMembershipChange {
+        doodad_index,
+        new_index,
+        from_set,
+        to_set: target_set_index,
+        order,
+    }))
 }
 
 impl WmoRoot {
@@ -142,5 +266,90 @@ mod tests {
             color: [0, 0, 0, 255],
         };
         assert_eq!(placement.transform_point([1.0, -1.0, 0.5]), [3.0, 0.0, 4.0]);
+    }
+
+    #[test]
+    fn reassigns_single_doodad_between_contiguous_sets() {
+        let def = |name_index: u32| ModdEntry {
+            name_index_and_flags: name_index,
+            position: [name_index as f32, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+            color: [255, 255, 255, 255],
+        };
+        let mut defs: Vec<ModdEntry> = (0..6).map(def).collect();
+        let set = |start_index: u32, count: u32| ModsEntry {
+            name: [0; 20],
+            start_index,
+            count,
+            padding: 0,
+        };
+        let mut sets = vec![set(0, 4), set(4, 2)];
+        let change = reassign_doodad_set_membership(&mut defs, &mut sets, 1, 1)
+            .expect("reassign doodad")
+            .expect("membership changed");
+        assert_eq!(change.doodad_index, 1);
+        assert_eq!(change.new_index, 5);
+        assert_eq!(change.from_set, 0);
+        assert_eq!(change.to_set, 1);
+        assert_eq!(change.order, vec![0, 2, 3, 4, 5, 1]);
+        assert_eq!(
+            defs.iter()
+                .map(|entry| entry.name_index())
+                .collect::<Vec<_>>(),
+            vec![0, 2, 3, 4, 5, 1]
+        );
+        assert_eq!((sets[0].start_index, sets[0].count), (0, 3));
+        assert_eq!((sets[1].start_index, sets[1].count), (3, 3));
+        assert!(
+            reassign_doodad_set_membership(&mut defs, &mut sets, 4, 1)
+                .expect("noop membership")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reassign_rejects_non_partition_sets_and_invalid_indexes() {
+        let defs_entry = ModdEntry {
+            name_index_and_flags: 0,
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+            color: [0; 4],
+        };
+        let mut defs = vec![defs_entry; 4];
+        let set = |start_index: u32, count: u32| ModsEntry {
+            name: [0; 20],
+            start_index,
+            count,
+            padding: 0,
+        };
+        let mut gap = vec![set(0, 2), set(3, 1)];
+        assert!(
+            reassign_doodad_set_membership(&mut defs, &mut gap, 0, 1)
+                .expect_err("gap must reject")
+                .to_string()
+                .contains("not contiguous")
+        );
+        let mut short = vec![set(0, 2)];
+        assert!(
+            reassign_doodad_set_membership(&mut defs, &mut short, 0, 0)
+                .expect_err("uncovered doodads must reject")
+                .to_string()
+                .contains("cover 2 of 4")
+        );
+        let mut valid = vec![set(0, 2), set(2, 2)];
+        assert!(
+            reassign_doodad_set_membership(&mut defs, &mut valid, 9, 0)
+                .expect_err("bad doodad index")
+                .to_string()
+                .contains("out of bounds for 4 doodads")
+        );
+        assert!(
+            reassign_doodad_set_membership(&mut defs, &mut valid, 0, 9)
+                .expect_err("bad set index")
+                .to_string()
+                .contains("out of bounds for 2 sets")
+        );
     }
 }
