@@ -50,7 +50,7 @@ use crate::chunks::{
     DoodadPlacement, MampChunk, MbbbChunk, MbmhChunk, MbmiChunk, MbnvChunk, McalChunk, McinChunk,
     MclyChunk, McnkChunk, McshChunk, MfboChunk, MhdrChunk, MtxfChunk, MtxpChunk, WmoPlacement,
 };
-use crate::error::Result;
+use crate::error::{AdtError, Result};
 use crate::file_type::AdtFileType;
 use crate::version::AdtVersion;
 
@@ -1019,6 +1019,111 @@ impl LodAdt {
         errors
     }
 
+    fn replace_lod_chunk_data(
+        &mut self,
+        id: crate::chunk_id::ChunkId,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let Some(chunk) = self.chunks.iter_mut().find(|chunk| chunk.id == id) else {
+            return Err(AdtError::ValidationFailed(format!(
+                "object-LOD file has no {} chunk",
+                id.as_str()
+            )));
+        };
+        chunk.data = data;
+        Ok(())
+    }
+
+    /// Update an object-LOD M2 placement position and keep MLDD/MLDX in sync.
+    pub fn set_m2_placement_position(&mut self, index: usize, position: [f32; 3]) -> Result<bool> {
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err(AdtError::ValidationFailed(
+                "M2 placement position must be finite".to_string(),
+            ));
+        }
+        let count = self.m2_placements.len();
+        let placement = self.m2_placements.get_mut(index).ok_or_else(|| {
+            AdtError::ValidationFailed(format!(
+                "M2 object-LOD placement {index} is out of range ({count} placements)"
+            ))
+        })?;
+        if placement.position == position {
+            return Ok(false);
+        }
+        let delta = [
+            position[0] - placement.position[0],
+            position[1] - placement.position[1],
+            position[2] - placement.position[2],
+        ];
+        placement.position = position;
+        if let Some(visibility) = self.m2_visibility.get_mut(index) {
+            for axis in 0..3 {
+                visibility.bounds_min[axis] += delta[axis];
+                visibility.bounds_max[axis] += delta[axis];
+            }
+        }
+        let mldd = self
+            .m2_placements
+            .iter()
+            .flat_map(crate::chunks::Obj1M2Placement::to_bytes)
+            .collect();
+        self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLDD, mldd)?;
+        if !self.m2_visibility.is_empty() {
+            let mldx = self
+                .m2_visibility
+                .iter()
+                .flat_map(crate::chunks::Obj1VisibilityInfo::to_bytes)
+                .collect();
+            self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLDX, mldx)?;
+        }
+        Ok(true)
+    }
+
+    /// Update an object-LOD WMO placement position and keep MLMD/MLMX in sync.
+    pub fn set_wmo_placement_position(&mut self, index: usize, position: [f32; 3]) -> Result<bool> {
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err(AdtError::ValidationFailed(
+                "WMO placement position must be finite".to_string(),
+            ));
+        }
+        let count = self.wmo_placements.len();
+        let placement = self.wmo_placements.get_mut(index).ok_or_else(|| {
+            AdtError::ValidationFailed(format!(
+                "WMO object-LOD placement {index} is out of range ({count} placements)"
+            ))
+        })?;
+        if placement.position == position {
+            return Ok(false);
+        }
+        let delta = [
+            position[0] - placement.position[0],
+            position[1] - placement.position[1],
+            position[2] - placement.position[2],
+        ];
+        placement.position = position;
+        if let Some(visibility) = self.wmo_visibility.get_mut(index) {
+            for axis in 0..3 {
+                visibility.bounds_min[axis] += delta[axis];
+                visibility.bounds_max[axis] += delta[axis];
+            }
+        }
+        let mlmd = self
+            .wmo_placements
+            .iter()
+            .flat_map(crate::chunks::Obj1WmoPlacement::to_bytes)
+            .collect();
+        self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLMD, mlmd)?;
+        if !self.wmo_visibility.is_empty() {
+            let mlmx = self
+                .wmo_visibility
+                .iter()
+                .flat_map(crate::chunks::Obj1VisibilityInfo::to_bytes)
+                .collect();
+            self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLMX, mlmx)?;
+        }
+        Ok(true)
+    }
+
     /// Serialize this LOD file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut output = std::io::Cursor::new(Vec::new());
@@ -1387,6 +1492,97 @@ pub fn parse_adt_with_metadata<R: Read + Seek>(reader: &mut R) -> Result<(Parsed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_lod_adt_object_placement_position_sync() {
+        use crate::api::{LodChunk, ParsedAdt, parse_adt};
+        use crate::chunk_id::ChunkId;
+        use crate::chunks::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
+
+        let m2 = Obj1M2Placement {
+            m2_id: 1,
+            id: 2,
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: 1024,
+            flags: 0,
+        };
+        let visibility = Obj1VisibilityInfo {
+            bounds_min: [0.0, 1.0, 2.0],
+            bounds_max: [2.0, 3.0, 4.0],
+            radius: 1.0,
+        };
+        let wmo = Obj1WmoPlacement {
+            wmo_id: 3,
+            id: 4,
+            position: [5.0, 6.0, 7.0],
+            rotation: [0.0; 3],
+            flags: 0,
+            doodad_set: 0,
+            name_set: 0,
+            scale: 1024,
+        };
+        let mut lod = LodAdt {
+            version: AdtVersion::Cataclysm,
+            header: None,
+            heights: None,
+            indices: None,
+            lod_levels: None,
+            quad_tree: None,
+            skirt_indices: None,
+            liquid_headers: Vec::new(),
+            liquid_indices: Vec::new(),
+            liquid_vertices: Vec::new(),
+            liquid_patches: None,
+            shore_distance: None,
+            object_lod_levels: None,
+            m2_liquid_heights: None,
+            m2_placements: vec![m2],
+            m2_visibility: vec![visibility],
+            wmo_placements: vec![wmo],
+            wmo_visibility: Vec::new(),
+            chunks: vec![
+                LodChunk {
+                    id: ChunkId::MVER,
+                    data: 18u32.to_le_bytes().to_vec(),
+                },
+                LodChunk {
+                    id: ChunkId::MLDD,
+                    data: Vec::new(),
+                },
+                LodChunk {
+                    id: ChunkId::MLDX,
+                    data: Vec::new(),
+                },
+                LodChunk {
+                    id: ChunkId::MLMD,
+                    data: Vec::new(),
+                },
+            ],
+        };
+        assert!(
+            lod.set_m2_placement_position(0, [10.0, 20.0, 30.0])
+                .unwrap()
+        );
+        assert!(
+            !lod.set_m2_placement_position(0, [10.0, 20.0, 30.0])
+                .unwrap()
+        );
+        assert_eq!(lod.m2_visibility[0].bounds_min, [9.0, 19.0, 29.0]);
+        assert!(
+            lod.set_wmo_placement_position(0, [-1.0, -2.0, -3.0])
+                .unwrap()
+        );
+        let bytes = lod.to_bytes().unwrap();
+        let ParsedAdt::Lod(reparsed) = parse_adt(&mut std::io::Cursor::new(bytes)).unwrap() else {
+            panic!("expected LOD ADT");
+        };
+        assert_eq!(reparsed.m2_placements[0].position, [10.0, 20.0, 30.0]);
+        assert_eq!(reparsed.m2_visibility[0].bounds_min, [9.0, 19.0, 29.0]);
+        assert_eq!(reparsed.wmo_placements[0].position, [-1.0, -2.0, -3.0]);
+        assert!(lod.set_m2_placement_position(9, [0.0; 3]).is_err());
+        assert!(lod.set_wmo_placement_position(9, [0.0; 3]).is_err());
+    }
 
     #[test]
     fn test_parsed_adt_is_root() {
