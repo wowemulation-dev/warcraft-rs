@@ -43,8 +43,31 @@ pub fn convert_wdl_file(file: &WdlFile, target_version: WdlVersion) -> Result<Wd
         .cloned()
         .collect();
 
+    // Preserve source presence of empty Legion+ ML chunks when the target
+    // supports them. Real 1.60.1 WDL files carry zero-length MLDD/MLDX/
+    // MLMD/MLMX placeholders; they are semantically empty but still part of
+    // the container layout.
+    let source_ml_magics: Vec<[u8; 4]> = file
+        .chunks
+        .iter()
+        .filter(|chunk| {
+            matches!(
+                chunk.magic,
+                MLDD_MAGIC | MLDX_MAGIC | MLMD_MAGIC | MLMX_MAGIC
+            )
+        })
+        .map(|chunk| chunk.magic)
+        .collect();
+
     // Rebuild chunks list
     rebuild_chunks(&mut new_file)?;
+    if target_version.has_ml_chunks() {
+        for magic in source_ml_magics {
+            if !new_file.chunks.iter().any(|chunk| chunk.magic == magic) {
+                new_file.chunks.push(Chunk::new(magic, Vec::new()));
+            }
+        }
+    }
 
     Ok(new_file)
 }
@@ -504,5 +527,21 @@ mod forever_tests {
         assert_eq!(target.version, WdlVersion::Forever);
         let diff = compare_wdl(&source, &target);
         assert!(diff.content_fields_preserved());
+    }
+
+    #[test]
+    fn test_forever_conversion_preserves_empty_ml_chunk_presence() {
+        let mut source = WdlFile::with_version(WdlVersion::Forever);
+        for magic in [MLDD_MAGIC, MLDX_MAGIC, MLMD_MAGIC, MLMX_MAGIC] {
+            source.chunks.push(Chunk::new(magic, Vec::new()));
+        }
+        let target =
+            convert_wdl_file(&source, WdlVersion::Forever).expect("Forever -> Forever conversion");
+        for magic in [MLDD_MAGIC, MLDX_MAGIC, MLMD_MAGIC, MLMX_MAGIC] {
+            assert!(
+                target.chunks.iter().any(|chunk| chunk.magic == magic),
+                "missing empty ML chunk {magic:?}"
+            );
+        }
     }
 }

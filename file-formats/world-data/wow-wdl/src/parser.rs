@@ -411,7 +411,7 @@ impl WdlParser {
         // Write Legion+ chunks if supported
         if file.version.has_ml_chunks() {
             // Write MLDD chunk (M2 placements)
-            if !file.m2_placements.is_empty() {
+            if !file.m2_placements.is_empty() || source_has_chunk(MLDD_MAGIC) {
                 let mut mldd_data = Vec::new();
                 for placement in &file.m2_placements {
                     placement.write(&mut mldd_data).map_err(WdlError::Io)?;
@@ -420,7 +420,7 @@ impl WdlParser {
             }
 
             // Write MLDX chunk (M2 visibility info)
-            if !file.m2_visibility.is_empty() {
+            if !file.m2_visibility.is_empty() || source_has_chunk(MLDX_MAGIC) {
                 let mut mldx_data = Vec::new();
                 for info in &file.m2_visibility {
                     info.write(&mut mldx_data).map_err(WdlError::Io)?;
@@ -429,7 +429,7 @@ impl WdlParser {
             }
 
             // Write MLMD chunk (WMO Legion placements)
-            if !file.wmo_legion_placements.is_empty() {
+            if !file.wmo_legion_placements.is_empty() || source_has_chunk(MLMD_MAGIC) {
                 let mut mlmd_data = Vec::new();
                 for placement in &file.wmo_legion_placements {
                     placement.write(&mut mlmd_data).map_err(WdlError::Io)?;
@@ -438,7 +438,7 @@ impl WdlParser {
             }
 
             // Write MLMX chunk (WMO Legion visibility info)
-            if !file.wmo_legion_visibility.is_empty() {
+            if !file.wmo_legion_visibility.is_empty() || source_has_chunk(MLMX_MAGIC) {
                 let mut mlmx_data = Vec::new();
                 for info in &file.wmo_legion_visibility {
                     info.write(&mut mlmx_data).map_err(WdlError::Io)?;
