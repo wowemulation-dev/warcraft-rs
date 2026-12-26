@@ -1,7 +1,7 @@
 //! CPU vertex skinning from a sampled M2 animation pose.
 
 use super::bone_transform::{BoneFlags, BoneTransformComputer, Mat4};
-use super::manager::AnimationManager;
+use super::manager::{AnimationManager, ResolvedBone};
 use super::types::{Quat, Vec3};
 use crate::chunks::vertex::M2Vertex;
 use crate::common::C3Vector;
@@ -86,6 +86,76 @@ impl AnimationSkinner {
     #[must_use]
     pub fn from_animation(manager: &AnimationManager) -> Self {
         let bones = manager.bones();
+        let translations: Vec<Vec3> = (0..bones.len())
+            .map(|index| manager.get_bone_translation(index))
+            .collect();
+        let rotations: Vec<Quat> = (0..bones.len())
+            .map(|index| manager.get_bone_rotation(index))
+            .collect();
+        let scales: Vec<Vec3> = (0..bones.len())
+            .map(|index| manager.get_bone_scale(index))
+            .collect();
+        Self::from_bone_values(bones, &translations, &rotations, &scales)
+    }
+
+    /// Build a model-space skinning pose by blending two animation poses per
+    /// bone before computing hierarchy transforms.
+    ///
+    /// Translations and scales interpolate linearly; rotations use quaternion
+    /// slerp. This blends bone tracks before skinning instead of interpolating
+    /// final skinned vertex positions, matching client-style per-track blend
+    /// behavior. `weight` is clamped to `0..=1`; endpoints match
+    /// [`AnimationSkinner::from_animation`] for `from` and `to` respectively.
+    #[must_use]
+    pub fn from_animation_blend(
+        from: &AnimationManager,
+        to: &AnimationManager,
+        weight: f32,
+    ) -> Self {
+        let bones = from.bones();
+        if bones.len() != to.bones().len() {
+            return Self::from_animation(from);
+        }
+        let weight = weight.clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * weight;
+        let translations: Vec<Vec3> = (0..bones.len())
+            .map(|index| {
+                let from_value = from.get_bone_translation(index);
+                let to_value = to.get_bone_translation(index);
+                Vec3::new(
+                    lerp(from_value.x, to_value.x),
+                    lerp(from_value.y, to_value.y),
+                    lerp(from_value.z, to_value.z),
+                )
+            })
+            .collect();
+        let rotations: Vec<Quat> = (0..bones.len())
+            .map(|index| {
+                let from_value = from.get_bone_rotation(index);
+                let to_value = to.get_bone_rotation(index);
+                from_value.slerp(&to_value, weight)
+            })
+            .collect();
+        let scales: Vec<Vec3> = (0..bones.len())
+            .map(|index| {
+                let from_value = from.get_bone_scale(index);
+                let to_value = to.get_bone_scale(index);
+                Vec3::new(
+                    lerp(from_value.x, to_value.x),
+                    lerp(from_value.y, to_value.y),
+                    lerp(from_value.z, to_value.z),
+                )
+            })
+            .collect();
+        Self::from_bone_values(bones, &translations, &rotations, &scales)
+    }
+
+    fn from_bone_values(
+        bones: &[ResolvedBone],
+        translations: &[Vec3],
+        rotations: &[Quat],
+        scales: &[Vec3],
+    ) -> Self {
         if bones.is_empty() {
             return Self {
                 bone_transforms: Vec::new(),
@@ -104,21 +174,11 @@ impl AnimationSkinner {
             .map(|bone| bone.flags & !(0x08 | 0x10 | 0x20 | 0x40))
             .collect();
         let mut computer = BoneTransformComputer::new(&pivots, &parents, &flags);
-
-        let translations: Vec<Vec3> = (0..bones.len())
-            .map(|index| manager.get_bone_translation(index))
-            .collect();
-        let rotations: Vec<Quat> = (0..bones.len())
-            .map(|index| manager.get_bone_rotation(index))
-            .collect();
-        let scales: Vec<Vec3> = (0..bones.len())
-            .map(|index| manager.get_bone_scale(index))
-            .collect();
-        computer.update(&translations, &rotations, &scales);
+        computer.update(translations, rotations, scales);
 
         let raw_flags: Vec<u32> = bones.iter().map(|bone| bone.flags).collect();
         let mut billboard_computer = BoneTransformComputer::new(&pivots, &parents, &raw_flags);
-        billboard_computer.update(&translations, &rotations, &scales);
+        billboard_computer.update(translations, rotations, scales);
         let billboard_modes = bones
             .iter()
             .enumerate()
@@ -658,5 +718,44 @@ mod tests {
         assert!((detailed.billboards[0].anchor.z - 2.0).abs() < 1e-4);
         assert!((detailed.billboards[0].offset.y - 1.0).abs() < 1e-4);
         assert!((detailed.billboards[0].offset.z - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn blends_bone_transforms_per_track_with_exact_endpoints() {
+        let track = |value: Vec3| ResolvedTrack {
+            interpolation_type: crate::chunks::animation::M2InterpolationType::Linear as u16,
+            global_sequence: -1,
+            timestamps: vec![vec![0, 100]],
+            values: vec![vec![value, value]],
+        };
+        let make_manager = |offset: f32| {
+            let bone = ResolvedBone {
+                bone_id: 0,
+                flags: 0,
+                parent_bone: -1,
+                translation: track(Vec3::new(offset, 0.0, 0.0)),
+                rotation: ResolvedTrack::empty(),
+                scale: track(Vec3::ONE),
+                pivot: Vec3::ZERO,
+            };
+            let mut manager =
+                AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone]);
+            manager.update(0.0);
+            manager
+        };
+        let from = make_manager(0.0);
+        let to = make_manager(10.0);
+        let start = AnimationSkinner::from_animation_blend(&from, &to, 0.0);
+        let mid = AnimationSkinner::from_animation_blend(&from, &to, 0.5);
+        let end = AnimationSkinner::from_animation_blend(&from, &to, 1.0);
+        let direct_from = AnimationSkinner::from_animation(&from);
+        let direct_to = AnimationSkinner::from_animation(&to);
+        assert_eq!(start.bone_transforms(), direct_from.bone_transforms());
+        assert_eq!(end.bone_transforms(), direct_to.bone_transforms());
+        let vertex = test_vertex([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let mid_skinned = mid.skin_vertex(&vertex);
+        assert!((mid_skinned.position.x - 5.0).abs() < 1e-4);
+        assert!((start.skin_vertex(&vertex).position.x).abs() < 1e-4);
+        assert!((end.skin_vertex(&vertex).position.x - 10.0).abs() < 1e-4);
     }
 }
