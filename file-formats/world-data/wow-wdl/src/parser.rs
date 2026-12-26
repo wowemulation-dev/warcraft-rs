@@ -653,24 +653,22 @@ impl WdlParser {
 
                 file.heightmap_tiles.insert((x as u32, y as u32), heightmap);
 
-                // Check for MAHO chunk
+                // Check for MAHO chunk. 1.60.1 WDL files can insert a
+                // per-tile MAOE chunk between MARE and MAHO; skip unknown
+                // tile metadata until MAHO or the next tile's MARE.
                 if file.version.has_maho_chunk() {
-                    match Chunk::read(reader) {
-                        Ok(chunk) => {
-                            if chunk.magic == MAHO_MAGIC {
-                                let mut cursor = Cursor::new(&chunk.data);
-                                let holes = HolesData::read(&mut cursor).map_err(WdlError::Io)?;
-
-                                file.holes_data.insert((x as u32, y as u32), holes);
-                            } else {
-                                // Seek back, this wasn't a MAHO chunk
-                                reader
-                                    .seek(SeekFrom::Current(-(8 + chunk.size as i64)))
-                                    .map_err(WdlError::Io)?;
-                            }
+                    while let Ok(chunk) = Chunk::read(reader) {
+                        if chunk.magic == MAHO_MAGIC {
+                            let mut cursor = Cursor::new(&chunk.data);
+                            let holes = HolesData::read(&mut cursor).map_err(WdlError::Io)?;
+                            file.holes_data.insert((x as u32, y as u32), holes);
+                            break;
                         }
-                        Err(_) => {
-                            // No MAHO chunk, that's fine
+                        if chunk.magic == MARE_MAGIC {
+                            reader
+                                .seek(SeekFrom::Current(-(8 + chunk.size as i64)))
+                                .map_err(WdlError::Io)?;
+                            break;
                         }
                     }
                 }
