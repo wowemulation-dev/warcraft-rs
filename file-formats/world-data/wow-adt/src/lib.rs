@@ -186,6 +186,7 @@ pub mod combined_alpha_map;
 pub mod error;
 pub mod file_type;
 pub mod liquid;
+mod liquid_edit;
 pub mod merger;
 pub mod paths;
 mod placement_edit;
