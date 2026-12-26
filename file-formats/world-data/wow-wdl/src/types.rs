@@ -20,6 +20,8 @@ pub const MAOF_MAGIC: [u8; 4] = *b"FOAM";
 pub const MARE_MAGIC: [u8; 4] = *b"ERAM";
 /// Magic number for the MAHO chunk (Map Area Holes)
 pub const MAHO_MAGIC: [u8; 4] = *b"OHAM";
+/// Magic number for the per-tile MAOE metadata chunk observed in 1.60.1 WDL.
+pub const MAOE_MAGIC: [u8; 4] = *b"EOAM";
 /// Magic number for the MLDD chunk (M2 doodad placement, Legion+)
 pub const MLDD_MAGIC: [u8; 4] = *b"DDLM";
 /// Magic number for the MLDX chunk (M2 doodad visibility, Legion+)
@@ -119,6 +121,7 @@ pub(crate) fn is_unknown_wdl_chunk(magic: [u8; 4]) -> bool {
             | MAOF_MAGIC
             | MARE_MAGIC
             | MAHO_MAGIC
+            | MAOE_MAGIC
             | MLDD_MAGIC
             | MLDX_MAGIC
             | MLMD_MAGIC
@@ -622,6 +625,8 @@ pub struct WdlFile {
     pub heightmap_tiles: HashMap<(u32, u32), HeightMapTile>,
     /// Holes data (MAHO chunks)
     pub holes_data: HashMap<(u32, u32), HolesData>,
+    /// Unrecognized per-tile chunks between MARE and MAHO (e.g. 1.60.1 MAOE).
+    pub tile_extra_chunks: HashMap<(u32, u32), Vec<Chunk>>,
     /// WMO filenames (MWMO chunk)
     pub wmo_filenames: Vec<String>,
     /// WMO filename offsets into MWMO data (MWID chunk)
@@ -649,6 +654,7 @@ impl WdlFile {
             map_tile_offsets: [0; 64 * 64],
             heightmap_tiles: HashMap::new(),
             holes_data: HashMap::new(),
+            tile_extra_chunks: HashMap::new(),
             wmo_filenames: Vec::new(),
             wmo_indices: Vec::new(),
             wmo_placements: Vec::new(),

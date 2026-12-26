@@ -489,6 +489,13 @@ impl WdlParser {
                 // Update offset for next chunk
                 current_offset += 8 + (HeightMapTile::TOTAL_COUNT * 2) as u32; // 8 bytes for magic and size, 2 bytes per height value
 
+                // Account for preserved per-tile metadata chunks (e.g. MAOE)
+                if let Some(extra_chunks) = file.tile_extra_chunks.get(&key) {
+                    for chunk in extra_chunks {
+                        current_offset += 8 + chunk.size;
+                    }
+                }
+
                 // Create MAHO chunk if needed
                 if file.version.has_maho_chunk()
                     && let Some(holes) = file.holes_data.get(&key)
@@ -534,6 +541,13 @@ impl WdlParser {
                     .unwrap()
                     .write(writer)
                     .map_err(WdlError::Io)?;
+
+                // Write preserved per-tile metadata chunks before MAHO
+                if let Some(extra_chunks) = file.tile_extra_chunks.get(&key) {
+                    for chunk in extra_chunks {
+                        chunk.write(writer).map_err(WdlError::Io)?;
+                    }
+                }
 
                 // Write MAHO chunk if present
                 if let Some(maho_chunk) = maho_chunks.get(&key) {
@@ -670,6 +684,10 @@ impl WdlParser {
                                 .map_err(WdlError::Io)?;
                             break;
                         }
+                        file.tile_extra_chunks
+                            .entry((x as u32, y as u32))
+                            .or_default()
+                            .push(chunk);
                     }
                 }
             }

@@ -32,6 +32,11 @@ pub fn convert_wdl_file(file: &WdlFile, target_version: WdlVersion) -> Result<Wd
         new_file.holes_data.clear();
     }
 
+    // Carry per-tile metadata chunks (e.g. MAOE) when target supports MAHO.
+    if target_version.has_maho_chunk() {
+        new_file.tile_extra_chunks = file.tile_extra_chunks.clone();
+    }
+
     // Handle model data conversion
     convert_model_data(file, &mut new_file)?;
 
