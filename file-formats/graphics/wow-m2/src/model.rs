@@ -10,7 +10,7 @@ use crate::chunks::attachment::M2Attachment;
 use crate::chunks::bone::M2Bone;
 use crate::chunks::camera::M2Camera;
 use crate::chunks::color_animation::M2ColorAnimation;
-use crate::chunks::event::M2Event;
+use crate::chunks::event::{M2Event, ResolvedM2EventTrack};
 use crate::chunks::infrastructure::{ChunkHeader, ChunkReader};
 use crate::chunks::light::M2Light;
 use crate::chunks::m2_track::{M2CompQuat, M2Track, M2TrackQuat, M2TrackVec3};
@@ -7510,6 +7510,149 @@ impl M2Model {
             || self.collision_mesh_data.is_some()
             || self.physics_file_data.is_some()
     }
+
+    /// Decode event trigger timestamps for every model sequence.
+    ///
+    /// Pre-WotLK event tracks store one global timestamp array sliced by
+    /// per-sequence interpolation ranges; WotLK+ tracks store one timestamp
+    /// array per sequence in the raw event nested-block payload. The result
+    /// preserves one [`ResolvedM2EventTrack`] per model event.
+    #[must_use]
+    pub fn resolved_events(&self) -> Vec<ResolvedM2EventTrack> {
+        let version = self.header.version;
+        let sequence_count = self.animations.len();
+        self.events
+            .iter()
+            .enumerate()
+            .map(|(event_index, event)| {
+                let raw = self
+                    .raw_data
+                    .event_data
+                    .iter()
+                    .find(|raw| raw.event_index == event_index);
+                let sequence_times = raw.map_or_else(
+                    || vec![Vec::new(); sequence_count],
+                    |raw| {
+                        if version >= 264 {
+                            decode_nested_event_times(
+                                &raw.timestamps,
+                                raw.nested_timestamps_outer_count as usize,
+                                sequence_count,
+                                event.global_sequence,
+                            )
+                        } else {
+                            decode_legacy_event_times(
+                                &raw.ranges,
+                                &raw.timestamps,
+                                sequence_count,
+                                event.global_sequence,
+                            )
+                        }
+                    },
+                );
+                ResolvedM2EventTrack {
+                    index: event_index,
+                    identifier: event.identifier,
+                    data: event.data,
+                    bone_index: event.bone_index,
+                    local_position: event.position,
+                    interpolation_type: event.interp_type,
+                    loop_index: event.global_sequence,
+                    sequence_times,
+                }
+            })
+            .collect()
+    }
+}
+
+fn read_event_u32s(bytes: &[u8]) -> Vec<u32> {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn decode_legacy_event_times(
+    raw_ranges: &[u8],
+    raw_timestamps: &[u8],
+    sequence_count: usize,
+    loop_index: i16,
+) -> Vec<Vec<u32>> {
+    let timestamps = read_event_u32s(raw_timestamps);
+    let (range_chunks, _) = raw_ranges.as_chunks::<8>();
+    let ranges: Vec<(u32, u32)> = range_chunks
+        .iter()
+        .map(|chunk| {
+            (
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            )
+        })
+        .collect();
+    let mut sequence_times = vec![Vec::new(); sequence_count];
+    if timestamps.is_empty() {
+        return sequence_times;
+    }
+    if loop_index != -1 || ranges.is_empty() {
+        if sequence_count > 0 {
+            sequence_times[0] = timestamps;
+        }
+        return sequence_times;
+    }
+    for (sequence_index, (minimum, maximum)) in ranges.iter().enumerate().take(sequence_count) {
+        let first = (*minimum as usize).min(timestamps.len());
+        let end = ((*maximum as usize).saturating_add(1)).min(timestamps.len());
+        if end > first {
+            sequence_times[sequence_index] = timestamps[first..end].to_vec();
+        }
+    }
+    sequence_times
+}
+
+fn decode_nested_event_times(
+    raw_timestamps: &[u8],
+    outer_count: usize,
+    sequence_count: usize,
+    loop_index: i16,
+) -> Vec<Vec<u32>> {
+    let mut sequence_times = vec![Vec::new(); sequence_count];
+    if raw_timestamps.is_empty() || outer_count == 0 {
+        return sequence_times;
+    }
+    for (sequence_index, sequence_times_slot) in sequence_times.iter_mut().enumerate() {
+        let slot = if loop_index != -1 { 0 } else { sequence_index };
+        if slot >= outer_count {
+            continue;
+        }
+        let header = slot * 8;
+        if header + 8 > raw_timestamps.len() {
+            continue;
+        }
+        let count = u32::from_le_bytes([
+            raw_timestamps[header],
+            raw_timestamps[header + 1],
+            raw_timestamps[header + 2],
+            raw_timestamps[header + 3],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            raw_timestamps[header + 4],
+            raw_timestamps[header + 5],
+            raw_timestamps[header + 6],
+            raw_timestamps[header + 7],
+        ]) as usize;
+        let Some(bytes_len) = count.checked_mul(4) else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(bytes_len) else {
+            continue;
+        };
+        if count == 0 || offset == 0 || end > raw_timestamps.len() {
+            continue;
+        }
+        *sequence_times_slot = read_event_u32s(&raw_timestamps[offset..end]);
+    }
+    sequence_times
 }
 
 #[cfg(test)]
@@ -8578,5 +8721,29 @@ mod tests {
     #[test]
     fn test_transparency_track_uses_u16_values() {
         assert_eq!(TransparencyTrackType::Alpha.value_size(), 2);
+    }
+    #[test]
+    fn test_resolved_event_times_decode_legacy_ranges() {
+        let times = decode_legacy_event_times(
+            &[1, 0, 0, 0, 1, 0, 0, 0],
+            &[100, 0, 0, 0, 250, 0, 0, 0],
+            1,
+            -1,
+        );
+        assert_eq!(times, vec![vec![250]]);
+    }
+
+    #[test]
+    fn test_resolved_event_times_decode_nested_sequences() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&16u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&400u32.to_le_bytes());
+        let times = decode_nested_event_times(&raw, 2, 2, -1);
+        assert_eq!(times, vec![vec![400], vec![]]);
+        let looped = decode_nested_event_times(&raw, 2, 2, 0);
+        assert_eq!(looped, vec![vec![400], vec![400]]);
     }
 }

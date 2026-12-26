@@ -27,7 +27,7 @@ pub use animation::M2InterpolationType;
 pub use attachment::{M2Attachment, M2AttachmentType};
 pub use camera::{M2Camera, M2CameraFlags};
 pub use color_animation::{M2Color, M2ColorAnimation};
-pub use event::{M2Event, M2EventType};
+pub use event::{M2Event, M2EventType, ResolvedM2EventTrack};
 pub use file_references::{
     AnimationFileIds, BoneData, BoneFileIds, LodData, PhysicsFileId, SkeletonAnimFileId,
     SkeletonData, SkeletonFileId, SkinFileIds, TextureFileIds,
