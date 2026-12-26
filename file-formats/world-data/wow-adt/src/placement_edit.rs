@@ -32,6 +32,41 @@ fn ensure_name(names: &mut Vec<String>, indices: &mut Vec<u32>, name: &str) -> R
         .map_err(|_| AdtError::ValidationFailed("model name table exceeds u32 range".to_string()))
 }
 
+fn validate_doodad_values(placement: &DoodadPlacement) -> Result<()> {
+    if !placement.position.iter().all(|value| value.is_finite()) {
+        return Err(AdtError::ValidationFailed(
+            "doodad placement position must be finite".to_string(),
+        ));
+    }
+    if !placement.rotation.iter().all(|value| value.is_finite()) {
+        return Err(AdtError::ValidationFailed(
+            "doodad placement rotation must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_wmo_values(placement: &WmoPlacement) -> Result<()> {
+    if !placement.position.iter().all(|value| value.is_finite()) {
+        return Err(AdtError::ValidationFailed(
+            "WMO placement position must be finite".to_string(),
+        ));
+    }
+    if !placement.rotation.iter().all(|value| value.is_finite()) {
+        return Err(AdtError::ValidationFailed(
+            "WMO placement rotation must be finite".to_string(),
+        ));
+    }
+    if !placement.extents_min.iter().all(|value| value.is_finite())
+        || !placement.extents_max.iter().all(|value| value.is_finite())
+    {
+        return Err(AdtError::ValidationFailed(
+            "WMO placement extents must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn next_unique_id(doodads: &[DoodadPlacement], wmos: &[WmoPlacement]) -> Result<u32> {
     let max = doodads
         .iter()
@@ -194,6 +229,7 @@ impl RootAdt {
         mut placement: DoodadPlacement,
         unique_id: Option<u32>,
     ) -> Result<usize> {
+        validate_doodad_values(&placement)?;
         placement.name_id = self.ensure_model_name(name)?;
         placement.unique_id = resolve_unique_id(
             &self.doodad_placements,
@@ -226,6 +262,7 @@ impl RootAdt {
         mut placement: WmoPlacement,
         unique_id: Option<u32>,
     ) -> Result<usize> {
+        validate_wmo_values(&placement)?;
         placement.name_id = self.ensure_wmo_name(name)?;
         placement.unique_id = resolve_unique_id(
             &self.doodad_placements,
@@ -257,10 +294,12 @@ impl RootAdt {
         index: usize,
         mut placement: DoodadPlacement,
     ) -> Result<()> {
+        validate_doodad_values(&placement)?;
         let old = *self.doodad_placements.get(index).ok_or_else(|| {
             AdtError::ValidationFailed(format!("doodad placement {index} is out of range"))
         })?;
         placement.name_id = old.name_id;
+        placement.flags = (placement.flags & !0x40) | (old.flags & 0x40);
         validate_unique_id(
             &self.doodad_placements,
             &self.wmo_placements,
@@ -302,10 +341,12 @@ impl RootAdt {
         index: usize,
         mut placement: WmoPlacement,
     ) -> Result<()> {
+        validate_wmo_values(&placement)?;
         let old = *self.wmo_placements.get(index).ok_or_else(|| {
             AdtError::ValidationFailed(format!("WMO placement {index} is out of range"))
         })?;
         placement.name_id = old.name_id;
+        placement.flags = (placement.flags & !0x8) | (old.flags & 0x8);
         validate_unique_id(
             &self.doodad_placements,
             &self.wmo_placements,
@@ -417,6 +458,7 @@ impl Obj0Adt {
         unique_id: Option<u32>,
         chunk_index: usize,
     ) -> Result<usize> {
+        validate_doodad_values(&placement)?;
         placement.name_id = self.ensure_model_name(name)?;
         placement.unique_id = resolve_unique_id(
             &self.doodad_placements,
@@ -442,7 +484,74 @@ impl Obj0Adt {
         unique_id: Option<u32>,
         chunk_index: usize,
     ) -> Result<usize> {
+        validate_wmo_values(&placement)?;
         placement.name_id = self.ensure_wmo_name(name)?;
+        placement.unique_id = resolve_unique_id(
+            &self.doodad_placements,
+            &self.wmo_placements,
+            unique_id,
+            None,
+            None,
+        )?;
+        let index = self.wmo_placements.len();
+        self.wmo_placements.push(placement);
+        let chunk = ensure_object_chunk(&mut self.mcnk_objects, chunk_index)?;
+        if !chunk.wmo_refs.contains(&(index as u32)) {
+            chunk.wmo_refs.push(index as u32);
+        }
+        Ok(index)
+    }
+
+    /// Add a FileDataID-backed M2 placement and reference it from the
+    /// supplied object chunk.
+    pub fn add_doodad_placement_file_data_id(
+        &mut self,
+        file_data_id: u32,
+        mut placement: DoodadPlacement,
+        unique_id: Option<u32>,
+        chunk_index: usize,
+    ) -> Result<usize> {
+        validate_doodad_values(&placement)?;
+        if file_data_id == 0 {
+            return Err(AdtError::ValidationFailed(
+                "M2 placement FileDataID must be non-zero".to_string(),
+            ));
+        }
+        placement.name_id = file_data_id;
+        placement.flags |= 0x40;
+        placement.unique_id = resolve_unique_id(
+            &self.doodad_placements,
+            &self.wmo_placements,
+            unique_id,
+            None,
+            None,
+        )?;
+        let index = self.doodad_placements.len();
+        self.doodad_placements.push(placement);
+        let chunk = ensure_object_chunk(&mut self.mcnk_objects, chunk_index)?;
+        if !chunk.doodad_refs.contains(&(index as u32)) {
+            chunk.doodad_refs.push(index as u32);
+        }
+        Ok(index)
+    }
+
+    /// Add a FileDataID-backed WMO placement and reference it from the
+    /// supplied object chunk.
+    pub fn add_wmo_placement_file_data_id(
+        &mut self,
+        file_data_id: u32,
+        mut placement: WmoPlacement,
+        unique_id: Option<u32>,
+        chunk_index: usize,
+    ) -> Result<usize> {
+        validate_wmo_values(&placement)?;
+        if file_data_id == 0 {
+            return Err(AdtError::ValidationFailed(
+                "WMO placement FileDataID must be non-zero".to_string(),
+            ));
+        }
+        placement.name_id = file_data_id;
+        placement.flags |= 0x8;
         placement.unique_id = resolve_unique_id(
             &self.doodad_placements,
             &self.wmo_placements,
@@ -466,10 +575,12 @@ impl Obj0Adt {
         mut placement: DoodadPlacement,
         chunk_index: Option<usize>,
     ) -> Result<()> {
+        validate_doodad_values(&placement)?;
         let old = *self.doodad_placements.get(index).ok_or_else(|| {
             AdtError::ValidationFailed(format!("doodad placement {index} is out of range"))
         })?;
         placement.name_id = old.name_id;
+        placement.flags = (placement.flags & !0x40) | (old.flags & 0x40);
         validate_unique_id(
             &self.doodad_placements,
             &self.wmo_placements,
@@ -497,10 +608,12 @@ impl Obj0Adt {
         mut placement: WmoPlacement,
         chunk_index: Option<usize>,
     ) -> Result<()> {
+        validate_wmo_values(&placement)?;
         let old = *self.wmo_placements.get(index).ok_or_else(|| {
             AdtError::ValidationFailed(format!("WMO placement {index} is out of range"))
         })?;
         placement.name_id = old.name_id;
+        placement.flags = (placement.flags & !0x8) | (old.flags & 0x8);
         validate_unique_id(
             &self.doodad_placements,
             &self.wmo_placements,
@@ -771,6 +884,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn placement_position_conversion_roundtrips() {
+        for raw in [
+            [17241.5, 78.15, 26078.1],
+            [0.0, 0.0, 0.0],
+            [17066.666, -12.5, 42.0],
+        ] {
+            let world = crate::placement_transform::placement_world_position(raw);
+            let recovered = crate::placement_transform::placement_raw_position(world);
+            for axis in 0..3 {
+                assert!((recovered[axis] - raw[axis]).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn wmo_full_transform_scales_and_translates_extents() {
+        let mut placement = wmo("", [0.0, 0.0, 0.0]);
+        placement.extents_min = [-10.0, -10.0, -10.0];
+        placement.extents_max = [10.0, 10.0, 10.0];
+        let transform = PlacementTransform::new([5.0, 0.0, 0.0], [0.0, 90.0, 0.0], 2.0);
+        placement.apply_transform_with_extents(&transform);
+        assert_eq!(placement.position, [5.0, 0.0, 0.0]);
+        assert_eq!(placement.scale, 2048);
+        assert_eq!(placement.extents_min, [-15.0, -20.0, -20.0]);
+        assert_eq!(placement.extents_max, [25.0, 20.0, 20.0]);
     }
 
     #[test]

@@ -5,6 +5,87 @@ use crate::chunks::{DoodadPlacement, WmoPlacement};
 /// Offset that maps model placement space to ADT world space.
 pub const ZEROPOINT: f32 = 17066.666;
 
+/// Convert raw ADT/WDT placement coordinates to engine ADT world coordinates
+/// (x north, y west, z up).
+#[must_use]
+pub const fn placement_world_position(raw: [f32; 3]) -> [f32; 3] {
+    [ZEROPOINT - raw[2], ZEROPOINT - raw[0], raw[1]]
+}
+
+/// Convert engine ADT world coordinates back to raw placement coordinates.
+#[must_use]
+pub const fn placement_raw_position(world: [f32; 3]) -> [f32; 3] {
+    [ZEROPOINT - world[1], world[2], ZEROPOINT - world[0]]
+}
+
+fn effective_scale(scale: f32) -> f32 {
+    if scale > 0.0 { scale } else { 1.0 }
+}
+
+fn rotation_columns(rotation: [f32; 3]) -> [[f32; 3]; 3] {
+    [
+        rotate_euler_yzx([1.0, 0.0, 0.0], rotation),
+        rotate_euler_yzx([0.0, 1.0, 0.0], rotation),
+        rotate_euler_yzx([0.0, 0.0, 1.0], rotation),
+    ]
+}
+
+fn delta_matrix(
+    old_columns: [[f32; 3]; 3],
+    new_columns: [[f32; 3]; 3],
+    scale_ratio: f32,
+) -> [[f32; 3]; 3] {
+    let mut matrix = [[0.0f32; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            let mut sum = 0.0f32;
+            for axis in 0..3 {
+                sum += new_columns[axis][row] * old_columns[col][axis];
+            }
+            matrix[row][col] = sum * scale_ratio;
+        }
+    }
+    matrix
+}
+
+fn apply_matrix(matrix: [[f32; 3]; 3], value: [f32; 3]) -> [f32; 3] {
+    [
+        matrix[0][0] * value[0] + matrix[0][1] * value[1] + matrix[0][2] * value[2],
+        matrix[1][0] * value[0] + matrix[1][1] * value[1] + matrix[1][2] * value[2],
+        matrix[2][0] * value[0] + matrix[2][1] * value[1] + matrix[2][2] * value[2],
+    ]
+}
+
+fn transform_aabb(
+    matrix: [[f32; 3]; 3],
+    old_origin: [f32; 3],
+    new_origin: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let mut out_min = [f32::INFINITY; 3];
+    let mut out_max = [f32::NEG_INFINITY; 3];
+    for index in 0..8u8 {
+        let corner = [
+            if index & 1 == 0 { min[0] } else { max[0] },
+            if index & 2 == 0 { min[1] } else { max[1] },
+            if index & 4 == 0 { min[2] } else { max[2] },
+        ];
+        let relative = [
+            corner[0] - old_origin[0],
+            corner[1] - old_origin[1],
+            corner[2] - old_origin[2],
+        ];
+        let transformed = apply_matrix(matrix, relative);
+        for axis in 0..3 {
+            let value = new_origin[axis] + transformed[axis];
+            out_min[axis] = out_min[axis].min(value);
+            out_max[axis] = out_max[axis].max(value);
+        }
+    }
+    (out_min, out_max)
+}
+
 /// Transform from model local space to world space for an ADT/WDT placement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacementTransform {
@@ -56,6 +137,62 @@ impl PlacementTransform {
         } else {
             [0.0, 0.0, 0.0]
         }
+    }
+
+    /// Transform a world-space AABB from a previous placement transform to
+    /// the current placement transform.
+    ///
+    /// Bounds are relative to each placement's world origin so large world
+    /// coordinates do not lose precision during rotation or scaling.
+    #[must_use]
+    pub fn transform_world_bounds(
+        previous: &Self,
+        current: &Self,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+    ) -> ([f32; 3], [f32; 3]) {
+        let old_scale = effective_scale(previous.scale);
+        let new_scale = effective_scale(current.scale);
+        let old_transform = Self::new(previous.position, previous.rotation, old_scale);
+        let new_transform = Self::new(current.position, current.rotation, new_scale);
+        let (old_origin, old_x, old_y, old_z) = old_transform.world_basis();
+        let (new_origin, new_x, new_y, new_z) = new_transform.world_basis();
+        let old_columns = [
+            [
+                old_x[0] / old_scale,
+                old_x[1] / old_scale,
+                old_x[2] / old_scale,
+            ],
+            [
+                old_y[0] / old_scale,
+                old_y[1] / old_scale,
+                old_y[2] / old_scale,
+            ],
+            [
+                old_z[0] / old_scale,
+                old_z[1] / old_scale,
+                old_z[2] / old_scale,
+            ],
+        ];
+        let new_columns = [
+            [
+                new_x[0] / new_scale,
+                new_x[1] / new_scale,
+                new_x[2] / new_scale,
+            ],
+            [
+                new_y[0] / new_scale,
+                new_y[1] / new_scale,
+                new_y[2] / new_scale,
+            ],
+            [
+                new_z[0] / new_scale,
+                new_z[1] / new_scale,
+                new_z[2] / new_scale,
+            ],
+        ];
+        let matrix = delta_matrix(old_columns, new_columns, new_scale / old_scale);
+        transform_aabb(matrix, old_origin, new_origin, bounds_min, bounds_max)
     }
 
     /// Return world-space origin and raw-basis images without large-coordinate
@@ -187,6 +324,34 @@ impl WmoPlacement {
             self.extents_min[index] += delta[index];
             self.extents_max[index] += delta[index];
         }
+    }
+
+    /// Apply a placement transform and update the raw MODF extents around the
+    /// placement position for position, rotation, and scale changes.
+    pub fn apply_transform_with_extents(&mut self, transform: &PlacementTransform) {
+        let old_scale = if self.scale == 0 {
+            1.0
+        } else {
+            f32::from(self.scale) / 1024.0
+        };
+        let new_scale = effective_scale(transform.scale);
+        let old_columns = rotation_columns(self.rotation);
+        let new_columns = rotation_columns(transform.rotation);
+        let matrix = delta_matrix(old_columns, new_columns, new_scale / old_scale);
+        let (min, max) = transform_aabb(
+            matrix,
+            self.position,
+            transform.position,
+            self.extents_min,
+            self.extents_max,
+        );
+        self.position = transform.position;
+        self.rotation = transform.rotation;
+        if (old_scale - new_scale).abs() > 1e-4 {
+            self.scale = scale_field(new_scale);
+        }
+        self.extents_min = min;
+        self.extents_max = max;
     }
 }
 

@@ -188,6 +188,7 @@ pub mod file_type;
 pub mod liquid;
 mod liquid_edit;
 pub mod merger;
+mod object_lod_edit;
 pub mod paths;
 mod placement_edit;
 pub mod placement_transform;

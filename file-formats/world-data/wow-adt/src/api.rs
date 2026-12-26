@@ -1019,7 +1019,7 @@ impl LodAdt {
         errors
     }
 
-    fn replace_lod_chunk_data(
+    pub(crate) fn replace_lod_chunk_data(
         &mut self,
         id: crate::chunk_id::ChunkId,
         data: Vec<u8>,
