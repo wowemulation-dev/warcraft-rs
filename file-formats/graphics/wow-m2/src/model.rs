@@ -7511,6 +7511,175 @@ impl M2Model {
             || self.physics_file_data.is_some()
     }
 
+    /// Replace trigger timestamps for one event and sequence.
+    ///
+    /// Pre-WotLK tracks are re-encoded as flat timestamps plus per-sequence
+    /// interpolation ranges; WotLK+ tracks rebuild the nested per-sequence
+    /// timestamp blob. The original offset keys are preserved so
+    /// [`M2Model::write`] relocates the updated arrays on serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range event/sequence index, a global
+    /// event sequence other than index 0, or sequence-count overflow.
+    pub fn set_event_sequence_timestamps(
+        &mut self,
+        event_index: usize,
+        sequence_index: usize,
+        timestamps: &[u32],
+    ) -> Result<()> {
+        let event = self.events.get(event_index).cloned().ok_or_else(|| {
+            M2Error::ValidationError(format!(
+                "event index {event_index} out of range (model has {} events)",
+                self.events.len()
+            ))
+        })?;
+        let sequence_count = self.animations.len();
+        if sequence_index >= sequence_count {
+            return Err(M2Error::ValidationError(format!(
+                "sequence index {sequence_index} out of range (model has {sequence_count} sequences)"
+            )));
+        }
+        if event.global_sequence != -1 && sequence_index != 0 {
+            return Err(M2Error::ValidationError(
+                "global event tracks only use sequence index 0".to_string(),
+            ));
+        }
+        let raw_position = self
+            .raw_data
+            .event_data
+            .iter()
+            .position(|raw| raw.event_index == event_index);
+        let mut raw = raw_position.map_or_else(
+            || EventRaw {
+                event_index,
+                original_ranges_offset: event.ranges.offset,
+                original_timestamps_offset: event.times.offset,
+                ..EventRaw::default()
+            },
+            |position| self.raw_data.event_data[position].clone(),
+        );
+        let version = self.header.version;
+        if version >= 264 {
+            let existing_outer = raw.nested_timestamps_outer_count as usize;
+            let outer_count = if event.global_sequence != -1 {
+                1
+            } else {
+                sequence_count
+                    .max(event.times.count as usize)
+                    .max(existing_outer)
+            };
+            let mut arrays = if !raw.timestamps.is_empty() && existing_outer > 0 {
+                decode_nested_arrays(&raw.timestamps, existing_outer as u32, 4)
+            } else {
+                Vec::new()
+            };
+            arrays.resize_with(outer_count, Vec::new);
+            let slot = if event.global_sequence != -1 {
+                0
+            } else {
+                sequence_index
+            };
+            arrays[slot] = encode_event_u32s(timestamps);
+            raw.timestamps = encode_nested_arrays(&arrays, 4);
+            raw.nested_timestamps_outer_count = u32::try_from(outer_count).map_err(|_| {
+                M2Error::ValidationError("event sequence count overflow".to_string())
+            })?;
+            raw.nested_values_outer_count = 0;
+            let event = self.events.get_mut(event_index).ok_or_else(|| {
+                M2Error::ValidationError(format!("event index {event_index} disappeared"))
+            })?;
+            event.times = M2Array::new(
+                u32::try_from(outer_count).map_err(|_| {
+                    M2Error::ValidationError("event sequence count overflow".to_string())
+                })?,
+                raw.original_timestamps_offset,
+            );
+        } else {
+            let slot = if event.global_sequence != -1 {
+                0
+            } else {
+                sequence_index
+            };
+            let mut sequences = decode_legacy_event_times(
+                &raw.ranges,
+                &raw.timestamps,
+                sequence_count,
+                event.global_sequence,
+            );
+            if sequences.len() <= slot {
+                sequences.resize(slot + 1, Vec::new());
+            }
+            sequences[slot] = timestamps.to_vec();
+            if event.global_sequence != -1 || raw.ranges.is_empty() {
+                let flat: Vec<u32> = if event.global_sequence != -1 {
+                    timestamps.to_vec()
+                } else {
+                    sequences.iter().flatten().copied().collect()
+                };
+                raw.ranges.clear();
+                raw.timestamps = encode_event_u32s(&flat);
+                let event = self.events.get_mut(event_index).ok_or_else(|| {
+                    M2Error::ValidationError(format!("event index {event_index} disappeared"))
+                })?;
+                event.times = M2Array::new(
+                    u32::try_from(flat.len()).map_err(|_| {
+                        M2Error::ValidationError("event timestamp count overflow".to_string())
+                    })?,
+                    raw.original_timestamps_offset,
+                );
+                if event.global_sequence != -1 {
+                    event.ranges = M2Array::default();
+                }
+            } else {
+                let existing_range_count = raw.ranges.len() / 8;
+                let mut flat = Vec::new();
+                let mut range_bytes = Vec::new();
+                let range_count = existing_range_count.max(sequences.len());
+                for index in 0..range_count {
+                    match sequences.get(index) {
+                        Some(sequence) if !sequence.is_empty() => {
+                            let start = u32::try_from(flat.len()).unwrap_or(u32::MAX);
+                            flat.extend_from_slice(sequence);
+                            let end =
+                                u32::try_from(flat.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                            range_bytes.extend_from_slice(&start.to_le_bytes());
+                            range_bytes.extend_from_slice(&end.to_le_bytes());
+                        }
+                        _ => {
+                            range_bytes.extend_from_slice(&1u32.to_le_bytes());
+                            range_bytes.extend_from_slice(&0u32.to_le_bytes());
+                        }
+                    }
+                }
+                raw.ranges = range_bytes;
+                raw.timestamps = encode_event_u32s(&flat);
+                let event = self.events.get_mut(event_index).ok_or_else(|| {
+                    M2Error::ValidationError(format!("event index {event_index} disappeared"))
+                })?;
+                event.times = M2Array::new(
+                    u32::try_from(flat.len()).map_err(|_| {
+                        M2Error::ValidationError("event timestamp count overflow".to_string())
+                    })?,
+                    raw.original_timestamps_offset,
+                );
+                event.ranges = M2Array::new(
+                    u32::try_from(range_count).map_err(|_| {
+                        M2Error::ValidationError("event range count overflow".to_string())
+                    })?,
+                    raw.original_ranges_offset,
+                );
+            }
+        }
+        if let Some(position) = raw_position {
+            self.raw_data.event_data[position] = raw;
+        } else {
+            self.raw_data.event_data.push(raw);
+            self.raw_data.event_data.sort_by_key(|raw| raw.event_index);
+        }
+        Ok(())
+    }
+
     /// Decode event trigger timestamps for every model sequence.
     ///
     /// Pre-WotLK event tracks store one global timestamp array sliced by
@@ -7571,6 +7740,14 @@ fn read_event_u32s(bytes: &[u8]) -> Vec<u32> {
         .iter()
         .map(|chunk| u32::from_le_bytes(*chunk))
         .collect()
+}
+
+fn encode_event_u32s(values: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
 fn decode_legacy_event_times(
@@ -8745,5 +8922,52 @@ mod tests {
         assert_eq!(times, vec![vec![400], vec![]]);
         let looped = decode_nested_event_times(&raw, 2, 2, 0);
         assert_eq!(looped, vec![vec![400], vec![400]]);
+    }
+
+    #[test]
+    fn test_set_event_sequence_timestamps_rebuilds_nested_blob() {
+        let mut model = M2Model::default();
+        model.header.version = 272;
+        for id in 0..2u16 {
+            model
+                .animations
+                .push(crate::chunks::animation::M2Animation {
+                    animation_id: id,
+                    sub_animation_id: 0,
+                    start_timestamp: 1500,
+                    end_timestamp: None,
+                    movement_speed: 0.0,
+                    flags: 0,
+                    frequency: 0,
+                    padding: 0,
+                    replay: None,
+                    blend_time: 0,
+                    minimum_extent: None,
+                    maximum_extent: None,
+                    extent_radius: None,
+                    next_animation: None,
+                    aliasing: None,
+                });
+        }
+        let mut event = M2Event::new(*b"$TST", 0);
+        event.times = M2Array::new(2, 1234);
+        model.events.push(event);
+        let raw = EventRaw {
+            event_index: 0,
+            original_timestamps_offset: 1234,
+            nested_timestamps_outer_count: 2,
+            timestamps: encode_nested_arrays(&[encode_event_u32s(&[100]), Vec::new()], 4),
+            ..EventRaw::default()
+        };
+        model.raw_data.event_data.push(raw);
+        model
+            .set_event_sequence_timestamps(0, 1, &[200, 300])
+            .expect("set timestamps");
+        let resolved = model.resolved_events();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].timestamps_for_sequence(0), &[100]);
+        assert_eq!(resolved[0].timestamps_for_sequence(1), &[200, 300]);
+        assert!(model.set_event_sequence_timestamps(0, 2, &[1]).is_err());
+        assert!(model.set_event_sequence_timestamps(3, 0, &[1]).is_err());
     }
 }
