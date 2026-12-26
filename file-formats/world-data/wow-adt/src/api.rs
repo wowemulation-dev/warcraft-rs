@@ -332,6 +332,9 @@ impl RootAdt {
         }
 
         for (i, placement) in self.doodad_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.models.len() {
                 errors.push(format!(
                     "MDDF entry {i} references invalid model index {} (count {})",
@@ -341,6 +344,9 @@ impl RootAdt {
             }
         }
         for (i, placement) in self.wmo_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.wmos.len() {
                 errors.push(format!(
                     "MODF entry {i} references invalid WMO index {} (count {})",
@@ -805,6 +811,9 @@ impl Obj0Adt {
             ));
         }
         for (i, placement) in self.doodad_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.models.len() {
                 errors.push(format!(
                     "MDDF entry {i} references invalid model index {} (count {})",
@@ -814,6 +823,9 @@ impl Obj0Adt {
             }
         }
         for (i, placement) in self.wmo_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.wmos.len() {
                 errors.push(format!(
                     "MODF entry {i} references invalid WMO index {} (count {})",
@@ -904,6 +916,109 @@ pub struct LodAdt {
 }
 
 impl LodAdt {
+    /// Validate structural and cross-chunk invariants for LOD and object-LOD data.
+    #[must_use]
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(levels) = &self.object_lod_levels {
+            for (band, (&offset, &length)) in levels
+                .m2_lod_offset
+                .iter()
+                .zip(&levels.m2_lod_length)
+                .enumerate()
+            {
+                let end = offset as usize + length as usize;
+                if end > self.m2_placements.len() {
+                    errors.push(format!(
+                        "MLFD M2 band {band} [{offset}, +{length}) exceeds {} MLDD placements",
+                        self.m2_placements.len()
+                    ));
+                }
+            }
+            for (band, (&offset, &length)) in levels
+                .wmo_lod_offset
+                .iter()
+                .zip(&levels.wmo_lod_length)
+                .enumerate()
+            {
+                let end = offset as usize + length as usize;
+                if end > self.wmo_placements.len() {
+                    errors.push(format!(
+                        "MLFD WMO band {band} [{offset}, +{length}) exceeds {} MLMD placements",
+                        self.wmo_placements.len()
+                    ));
+                }
+            }
+        }
+        if let Some(heights) = &self.m2_liquid_heights {
+            if !self.m2_placements.is_empty() && heights.heights.len() != self.m2_placements.len() {
+                errors.push(format!(
+                    "MLDL has {} heights for {} MLDD placements",
+                    heights.heights.len(),
+                    self.m2_placements.len()
+                ));
+            }
+            if heights.heights.iter().any(|height| !height.is_finite()) {
+                errors.push("MLDL contains a non-finite height".to_string());
+            }
+        }
+        if !self.m2_visibility.is_empty() && self.m2_visibility.len() != self.m2_placements.len() {
+            errors.push(format!(
+                "MLDX has {} visibility records for {} MLDD placements",
+                self.m2_visibility.len(),
+                self.m2_placements.len()
+            ));
+        }
+        if !self.wmo_visibility.is_empty() && self.wmo_visibility.len() != self.wmo_placements.len()
+        {
+            errors.push(format!(
+                "MLMX has {} visibility records for {} MLMD placements",
+                self.wmo_visibility.len(),
+                self.wmo_placements.len()
+            ));
+        }
+        if let Some(heights) = &self.heights {
+            if heights.heights.iter().any(|height| !height.is_finite()) {
+                errors.push("MLVH contains a non-finite height".to_string());
+            }
+            if let Some(indices) = &self.indices
+                && let Some(&bad) = indices
+                    .indices
+                    .iter()
+                    .find(|&&index| index as usize >= heights.heights.len())
+            {
+                errors.push(format!(
+                    "MLVI index {bad} exceeds {} MLVH heights",
+                    heights.heights.len()
+                ));
+            }
+        }
+        if let Some(levels) = &self.lod_levels {
+            let index_len = self
+                .indices
+                .as_ref()
+                .map_or(0, |indices| indices.indices.len());
+            for (i, entry) in levels.entries.iter().enumerate() {
+                let height_end = entry.height_index as usize + entry.height_length as usize;
+                if height_end > index_len {
+                    errors.push(format!(
+                        "MLLL level {i} height range {}+{} exceeds {} MLVI indices",
+                        entry.height_index, entry.height_length, index_len
+                    ));
+                }
+                let low_end =
+                    entry.map_area_low_index as usize + entry.map_area_low_length as usize;
+                if low_end > index_len {
+                    errors.push(format!(
+                        "MLLL level {i} low range {}+{} exceeds {} MLVI indices",
+                        entry.map_area_low_index, entry.map_area_low_length, index_len
+                    ));
+                }
+            }
+        }
+        errors
+    }
+
     /// Serialize this LOD file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut output = std::io::Cursor::new(Vec::new());

@@ -802,6 +802,7 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
         texture_lod1: Some(make_tex("secondary.blp")),
         object: Some(make_obj("tree.m2", 10.0)),
         object_lod1: Some(make_obj("rock.m2", 20.0)),
+        object_lod: None,
         lod: None,
     };
     assert!(set.validate().is_empty(), "{:?}", set.validate());
@@ -1247,6 +1248,7 @@ fn test_adt_set_write_removes_stale_companions_and_preserves_target_on_error() {
         texture_lod1: Some(make_tex()),
         object: Some(make_obj()),
         object_lod1: Some(make_obj()),
+        object_lod: None,
         lod: None,
     };
     assert!(set.validate().is_empty(), "{:?}", set.validate());
@@ -1371,6 +1373,7 @@ fn test_adt_set_mcnk_count_mutation_requires_matching_companions() {
         texture_lod1: None,
         object: Some(make_obj(1)),
         object_lod1: None,
+        object_lod: None,
         lod: None,
     };
 
@@ -1490,6 +1493,7 @@ fn test_mcnk_mutation_updates_declared_sizes_and_duplicate_extras() {
         texture_lod1: None,
         object: None,
         object_lod1: None,
+        object_lod: None,
         lod: None,
     };
     assert!(set.validate().is_empty(), "{:?}", set.validate());

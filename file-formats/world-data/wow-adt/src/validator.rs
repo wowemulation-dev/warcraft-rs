@@ -214,6 +214,9 @@ fn xref_validation(adt: &Adt, report: &mut ValidationReport) -> Result<()> {
     if let Some(ref mddf) = adt.mddf {
         if let Some(ref mmid) = adt.mmid {
             for (i, doodad) in mddf.doodads.iter().enumerate() {
+                if doodad.uses_file_data_id() {
+                    continue;
+                }
                 if doodad.name_id as usize >= mmid.offsets.len() {
                     report.add_error(format!(
                         "MDDF entry {} references invalid MMID index: {}",
@@ -230,6 +233,9 @@ fn xref_validation(adt: &Adt, report: &mut ValidationReport) -> Result<()> {
     if let Some(ref modf) = adt.modf {
         if let Some(ref mwid) = adt.mwid {
             for (i, model) in modf.models.iter().enumerate() {
+                if model.uses_file_data_id() {
+                    continue;
+                }
                 if model.name_id as usize >= mwid.offsets.len() {
                     report.add_error(format!(
                         "MODF entry {} references invalid MWID index: {}",

@@ -558,6 +558,9 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                             if let Some(obj) = &set.object_lod1 {
                                 errors.extend(obj.validate());
                             }
+                            if let Some(lod) = &set.object_lod {
+                                errors.extend(lod.validate());
+                            }
                             match set.merge_primary() {
                                 Ok(merged) => {
                                     println!(
@@ -598,7 +601,9 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
             ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => {
                 errors.extend(obj.validate());
             }
-            ParsedAdt::Lod(_) => {}
+            ParsedAdt::Lod(lod) => {
+                errors.extend(lod.validate());
+            }
         }
     }
 
@@ -777,7 +782,7 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
         if set.texture_lod1.is_some() {
             secondary.push("_tex1.adt");
         }
-        if set.object_lod1.is_some() {
+        if set.object_lod1.is_some() || set.object_lod.is_some() {
             secondary.push("_obj1.adt");
         }
         if set.lod.is_some() {

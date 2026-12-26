@@ -244,68 +244,99 @@ pub(crate) fn write_tex_adt<W: Write + Seek>(writer: &mut W, adt: &Tex0Adt) -> R
 pub(crate) fn write_obj_adt<W: Write + Seek>(writer: &mut W, adt: &Obj0Adt) -> Result<()> {
     let mut extras =
         ExtraChunkEmitter::new(&adt.chunk_order, &adt.extra_chunks, is_known_obj_chunk);
+    let has_chunk = |id: ChunkId| {
+        adt.chunk_order.is_empty()
+            || adt.chunk_order.contains(&id)
+            || adt.extra_chunks.iter().any(|(extra_id, _)| *extra_id == id)
+    };
     extras.before(writer, ChunkId::MVER)?;
     write_chunk(writer, ChunkId::MVER, &18u32.to_le_bytes())?;
 
-    extras.before(writer, ChunkId::MMDX)?;
-    let (mmdx, offsets) = build_string_chunk(&adt.models, Some(&adt.model_indices));
-    write_chunk(writer, ChunkId::MMDX, &mmdx)?;
-    let mut data = Vec::with_capacity(offsets.len() * 4);
-    for offset in offsets {
-        data.extend_from_slice(&offset.to_le_bytes());
+    if !adt.models.is_empty() || has_chunk(ChunkId::MMDX) {
+        extras.before(writer, ChunkId::MMDX)?;
+        let (mmdx, offsets) = build_string_chunk(&adt.models, Some(&adt.model_indices));
+        write_chunk(writer, ChunkId::MMDX, &mmdx)?;
+        if !adt.model_indices.is_empty() || has_chunk(ChunkId::MMID) {
+            let mut data = Vec::with_capacity(offsets.len() * 4);
+            for offset in offsets {
+                data.extend_from_slice(&offset.to_le_bytes());
+            }
+            extras.before(writer, ChunkId::MMID)?;
+            write_chunk(writer, ChunkId::MMID, &data)?;
+        }
+    } else if !adt.model_indices.is_empty() || has_chunk(ChunkId::MMID) {
+        extras.before(writer, ChunkId::MMID)?;
+        let mut data = Vec::with_capacity(adt.model_indices.len() * 4);
+        for offset in &adt.model_indices {
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        write_chunk(writer, ChunkId::MMID, &data)?;
     }
-    extras.before(writer, ChunkId::MMID)?;
-    write_chunk(writer, ChunkId::MMID, &data)?;
 
-    extras.before(writer, ChunkId::MWMO)?;
-    let (mwmo, offsets) = build_string_chunk(&adt.wmos, Some(&adt.wmo_indices));
-    write_chunk(writer, ChunkId::MWMO, &mwmo)?;
-    let mut data = Vec::with_capacity(offsets.len() * 4);
-    for offset in offsets {
-        data.extend_from_slice(&offset.to_le_bytes());
+    if !adt.wmos.is_empty() || has_chunk(ChunkId::MWMO) {
+        extras.before(writer, ChunkId::MWMO)?;
+        let (mwmo, offsets) = build_string_chunk(&adt.wmos, Some(&adt.wmo_indices));
+        write_chunk(writer, ChunkId::MWMO, &mwmo)?;
+        if !adt.wmo_indices.is_empty() || has_chunk(ChunkId::MWID) {
+            let mut data = Vec::with_capacity(offsets.len() * 4);
+            for offset in offsets {
+                data.extend_from_slice(&offset.to_le_bytes());
+            }
+            extras.before(writer, ChunkId::MWID)?;
+            write_chunk(writer, ChunkId::MWID, &data)?;
+        }
+    } else if !adt.wmo_indices.is_empty() || has_chunk(ChunkId::MWID) {
+        extras.before(writer, ChunkId::MWID)?;
+        let mut data = Vec::with_capacity(adt.wmo_indices.len() * 4);
+        for offset in &adt.wmo_indices {
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        write_chunk(writer, ChunkId::MWID, &data)?;
     }
-    extras.before(writer, ChunkId::MWID)?;
-    write_chunk(writer, ChunkId::MWID, &data)?;
 
-    let mut data = Vec::with_capacity(adt.doodad_placements.len() * 36);
-    for placement in &adt.doodad_placements {
-        data.extend_from_slice(&placement.name_id.to_le_bytes());
-        data.extend_from_slice(&placement.unique_id.to_le_bytes());
-        for value in placement.position {
-            data.extend_from_slice(&value.to_le_bytes());
+    if !adt.doodad_placements.is_empty() || has_chunk(ChunkId::MDDF) {
+        let mut data = Vec::with_capacity(adt.doodad_placements.len() * 36);
+        for placement in &adt.doodad_placements {
+            data.extend_from_slice(&placement.name_id.to_le_bytes());
+            data.extend_from_slice(&placement.unique_id.to_le_bytes());
+            for value in placement.position {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in placement.rotation {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&placement.scale.to_le_bytes());
+            data.extend_from_slice(&placement.flags.to_le_bytes());
         }
-        for value in placement.rotation {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&placement.scale.to_le_bytes());
-        data.extend_from_slice(&placement.flags.to_le_bytes());
+        extras.before(writer, ChunkId::MDDF)?;
+        write_chunk(writer, ChunkId::MDDF, &data)?;
     }
-    extras.before(writer, ChunkId::MDDF)?;
-    write_chunk(writer, ChunkId::MDDF, &data)?;
 
-    let mut data = Vec::with_capacity(adt.wmo_placements.len() * 64);
-    for placement in &adt.wmo_placements {
-        data.extend_from_slice(&placement.name_id.to_le_bytes());
-        data.extend_from_slice(&placement.unique_id.to_le_bytes());
-        for value in placement.position {
-            data.extend_from_slice(&value.to_le_bytes());
+    if !adt.wmo_placements.is_empty() || has_chunk(ChunkId::MODF) {
+        let mut data = Vec::with_capacity(adt.wmo_placements.len() * 64);
+        for placement in &adt.wmo_placements {
+            data.extend_from_slice(&placement.name_id.to_le_bytes());
+            data.extend_from_slice(&placement.unique_id.to_le_bytes());
+            for value in placement.position {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in placement.rotation {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in placement.extents_min {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in placement.extents_max {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&placement.flags.to_le_bytes());
+            data.extend_from_slice(&placement.doodad_set.to_le_bytes());
+            data.extend_from_slice(&placement.name_set.to_le_bytes());
+            data.extend_from_slice(&placement.scale.to_le_bytes());
         }
-        for value in placement.rotation {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in placement.extents_min {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in placement.extents_max {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&placement.flags.to_le_bytes());
-        data.extend_from_slice(&placement.doodad_set.to_le_bytes());
-        data.extend_from_slice(&placement.name_set.to_le_bytes());
-        data.extend_from_slice(&placement.scale.to_le_bytes());
+        extras.before(writer, ChunkId::MODF)?;
+        write_chunk(writer, ChunkId::MODF, &data)?;
     }
-    extras.before(writer, ChunkId::MODF)?;
-    write_chunk(writer, ChunkId::MODF, &data)?;
 
     for chunk in &adt.mcnk_objects {
         extras.before(writer, ChunkId::MCNK)?;
