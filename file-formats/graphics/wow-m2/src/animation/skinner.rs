@@ -165,6 +165,16 @@ impl AnimationSkinner {
         }
     }
 
+    /// Bone skinning transforms in model space, one per skeleton bone.
+    ///
+    /// Matrices are stored column-major (see `Mat4::as_array`) and match the
+    /// transforms used by [`AnimationSkinner::skin_vertex`]. Exposes the
+    /// palette so GPU skinning can upload the exact same pose.
+    #[must_use]
+    pub fn bone_transforms(&self) -> &[Mat4] {
+        &self.bone_transforms
+    }
+
     /// Transform a model-space point into the current pose of a bone.
     ///
     /// Returns the input point unchanged when the bone index is out of range
