@@ -248,10 +248,11 @@ fn build_layers_by_id(
     planes: &[Vec<u8>],
     big_alpha: bool,
 ) -> Result<(MclyChunk, Option<McalChunk>)> {
-    if entries.is_empty() || entries.len() > 4 {
+    if entries.is_empty() || entries.len() > MclyChunk::MAX_LAYERS_MIDNIGHT {
         return Err(AdtError::ValidationFailed(format!(
-            "terrain chunk has {} texture layers; expected 1..=4",
-            entries.len()
+            "terrain chunk has {} texture layers; expected 1..={}",
+            entries.len(),
+            MclyChunk::MAX_LAYERS_MIDNIGHT
         )));
     }
     if planes.len() != entries.len().saturating_sub(1) {
@@ -469,7 +470,7 @@ impl Tex0Adt {
 impl RootAdt {
     /// Replace a monolithic chunk's texture layers using existing MTEX IDs.
     ///
-    /// Supports 1..=4 layers and one 64x64 alpha plane per blend layer while
+    /// Supports 1..=8 layers and one 64x64 alpha plane per blend layer while
     /// preserving the chunk's existing big/small alpha layout.
     pub fn set_chunk_texture_layers_by_id(
         &mut self,
@@ -1046,6 +1047,46 @@ mod tests {
         tex.texture_file_data_ids = vec![10];
         assert!(
             tex.set_chunk_texture_layers_by_id(7, &bad_id, std::slice::from_ref(&plane))
+                .is_err()
+        );
+    }
+    #[test]
+    fn test_set_layers_by_id_supports_eight_layers() {
+        let mut root = root();
+        root.textures = (0..10).map(|i| format!("texture{i}.blp")).collect();
+        let entries: Vec<RawTextureLayer> = (0..8)
+            .map(|texture_id| RawTextureLayer {
+                texture_id,
+                flags: 0x100,
+                effect_id: 0,
+            })
+            .collect();
+        let planes: Vec<Vec<u8>> = (0..7)
+            .map(|i| vec![u8::try_from(32 + i * 20).unwrap_or(255); 64 * 64])
+            .collect();
+        let big_alpha = root
+            .set_chunk_texture_layers_by_id(4, &entries, &planes)
+            .expect("8-layer edit succeeds");
+        assert!(big_alpha);
+        let layers = root.mcnk_chunks[4].layers.as_ref().expect("layers");
+        assert_eq!(layers.layers.len(), 8);
+        assert_eq!(root.mcnk_chunks[4].header.n_layers, 8);
+        for index in 1..8 {
+            assert_eq!(
+                layers.layers[index].offset_in_mcal as usize,
+                (index - 1) * 4096
+            );
+        }
+        let too_many: Vec<RawTextureLayer> = (0..9)
+            .map(|texture_id| RawTextureLayer {
+                texture_id,
+                flags: 0x100,
+                effect_id: 0,
+            })
+            .collect();
+        let too_many_planes = vec![vec![0u8; 64 * 64]; 8];
+        assert!(
+            root.set_chunk_texture_layers_by_id(4, &too_many, &too_many_planes)
                 .is_err()
         );
     }
