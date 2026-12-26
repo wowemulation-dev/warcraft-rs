@@ -1275,3 +1275,93 @@ fn test_m2_checked_write_rejects_invalid_mutation() {
     }
     assert!(invalid_parent.to_bytes_checked().is_err());
 }
+
+#[test]
+fn test_external_anim_descriptors_preserved_on_roundtrip() {
+    let path = test_data_dir().join("cata/BrokenMale.m2");
+    if !path.exists() {
+        eprintln!("skipping missing M2 fixture: {}", path.display());
+        return;
+    }
+    let data = fs::read(&path).unwrap();
+    let model = M2Model::parse(&mut Cursor::new(&data)).unwrap();
+    let raw = model
+        .raw_data
+        .bone_animation_data
+        .iter()
+        .find(|entry| {
+            entry.bone_index == 1 && entry.track_type == wow_m2::model::TrackType::Translation
+        })
+        .expect("bone 1 translation raw track");
+    let external_index = 49;
+    let inline_index = 0;
+    assert!(
+        raw.external_sequences[external_index],
+        "sequence {external_index} should keep external .anim descriptors"
+    );
+    assert!(
+        !raw.external_sequences[inline_index],
+        "inline sequence {inline_index} must relocate nested offsets"
+    );
+    let outer_offset = raw.original_timestamps_offset as usize;
+    let outer_count = raw.nested_timestamps_outer_count as usize;
+    let external_pos = outer_offset + external_index * 8;
+    let source_count = u32::from_le_bytes(data[external_pos..external_pos + 4].try_into().unwrap());
+    let source_offset =
+        u32::from_le_bytes(data[external_pos + 4..external_pos + 8].try_into().unwrap());
+    let blob_pos = external_index * 8;
+    let blob_count = u32::from_le_bytes(raw.timestamps[blob_pos..blob_pos + 4].try_into().unwrap());
+    let blob_offset = u32::from_le_bytes(
+        raw.timestamps[blob_pos + 4..blob_pos + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(source_count, 19);
+    assert_eq!(source_offset, 0);
+    assert_eq!((blob_count, blob_offset), (source_count, source_offset));
+
+    let inline_blob_offset = u32::from_le_bytes(
+        raw.timestamps[inline_index * 8 + 4..inline_index * 8 + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(
+        inline_blob_offset as usize >= outer_count * 8,
+        "inline nested data must follow its outer descriptor array"
+    );
+
+    let written = model.to_bytes_checked().unwrap();
+    let reparsed = M2Model::parse(&mut Cursor::new(&written)).unwrap();
+    let reparsed_raw = reparsed
+        .raw_data
+        .bone_animation_data
+        .iter()
+        .find(|entry| {
+            entry.bone_index == 1 && entry.track_type == wow_m2::model::TrackType::Translation
+        })
+        .expect("reparsed bone 1 translation raw track");
+    assert_eq!(reparsed_raw.external_sequences, raw.external_sequences);
+    let rewritten_outer = reparsed_raw.original_timestamps_offset as usize;
+    let rewritten_pos = rewritten_outer + external_index * 8;
+    assert_eq!(
+        (
+            u32::from_le_bytes(
+                written[rewritten_pos..rewritten_pos + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            u32::from_le_bytes(
+                written[rewritten_pos + 4..rewritten_pos + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+        ),
+        (source_count, source_offset),
+        "external descriptor bytes must survive M2 rewrite verbatim"
+    );
+    assert_eq!(
+        model.animations.len(),
+        reparsed.animations.len(),
+        "animation table must survive external descriptor rewrite"
+    );
+}

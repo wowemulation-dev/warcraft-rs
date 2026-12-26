@@ -324,6 +324,8 @@ pub struct BoneAnimationRaw {
     pub nested_timestamps_outer_count: u32,
     /// Outer sequence count for nested value blobs
     pub nested_values_outer_count: u32,
+    /// Per-sequence external `.anim` flags for WotLK+ nested descriptors.
+    pub external_sequences: Vec<bool>,
 }
 
 /// Raw embedded skin data for a single ModelView in pre-WotLK M2 files
@@ -846,6 +848,19 @@ fn read_nested_track_raw<R: Read + Seek>(
     outer_offset: u32,
     element_size: usize,
 ) -> Result<Vec<u8>> {
+    read_nested_track_raw_with_external(reader, outer_count, outer_offset, element_size, &[])
+}
+
+/// Reads a WotLK+ nested track blob while preserving inner descriptors for
+/// external `.anim` sequences verbatim (their offsets are relative to the
+/// external `.anim` file, not the M2 file).
+fn read_nested_track_raw_with_external<R: Read + Seek>(
+    reader: &mut R,
+    outer_count: u32,
+    outer_offset: u32,
+    element_size: usize,
+    external_sequences: &[bool],
+) -> Result<Vec<u8>> {
     if outer_count == 0 || outer_offset == 0 {
         return Ok(Vec::new());
     }
@@ -862,6 +877,13 @@ fn read_nested_track_raw<R: Read + Seek>(
     let mut blob = vec![0u8; header_size];
     for (i, (count, offset)) in headers.into_iter().enumerate() {
         let header_pos = i * 8;
+        if external_sequences.get(i).copied().unwrap_or(false) {
+            // Preserve the external descriptor exactly; its offset addresses
+            // the companion .anim file rather than this M2 payload.
+            blob[header_pos..header_pos + 4].copy_from_slice(&count.to_le_bytes());
+            blob[header_pos + 4..header_pos + 8].copy_from_slice(&offset.to_le_bytes());
+            continue;
+        }
         if count == 0 || offset == 0 {
             // Keep the header slot empty.
             continue;
@@ -888,6 +910,24 @@ fn write_raw_track_bytes(
     nested_outer_count: u32,
     offset_map: &HashMap<u32, u32>,
 ) {
+    write_raw_track_bytes_with_external(
+        out,
+        bytes,
+        original_offset,
+        nested_outer_count,
+        offset_map,
+        &[],
+    );
+}
+
+fn write_raw_track_bytes_with_external(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    original_offset: u32,
+    nested_outer_count: u32,
+    offset_map: &HashMap<u32, u32>,
+    external_sequences: &[bool],
+) {
     if nested_outer_count == 0 || bytes.is_empty() {
         out.extend_from_slice(bytes);
         return;
@@ -896,6 +936,9 @@ fn write_raw_track_bytes(
     let base = offset_map.get(&original_offset).copied().unwrap_or(0);
     let mut patched = bytes.to_vec();
     for i in 0..nested_outer_count as usize {
+        if external_sequences.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let off_pos = i * 8 + 4;
         if off_pos + 4 > patched.len() {
             break;
@@ -1778,6 +1821,7 @@ fn collect_track_data<R: Read + Seek, T>(
     value_element_size: usize,
     bone_index: usize,
     track_type: TrackType,
+    external_sequences: &[bool],
 ) -> Result<Option<BoneAnimationRaw>> {
     // Skip empty tracks, but keep pre-WotLK range-only tracks.
     if track.timestamps.is_empty()
@@ -1787,15 +1831,29 @@ fn collect_track_data<R: Read + Seek, T>(
         return Ok(None);
     }
 
+    // Global-sequence tracks store a single inline array; external `.anim`
+    // descriptors only apply to per-animation sequence arrays.
+    let track_external_sequences: &[bool] = if track.base.uses_global_sequence() {
+        &[]
+    } else {
+        external_sequences
+    };
     let (timestamps, values, nested_timestamps_outer_count, nested_values_outer_count) =
         if version >= 264 {
             (
-                read_nested_track_raw(reader, track.timestamps.count, track.timestamps.offset, 4)?,
-                read_nested_track_raw(
+                read_nested_track_raw_with_external(
+                    reader,
+                    track.timestamps.count,
+                    track.timestamps.offset,
+                    4,
+                    track_external_sequences,
+                )?,
+                read_nested_track_raw_with_external(
                     reader,
                     track.values.count,
                     track.values.offset,
                     value_element_size,
+                    track_external_sequences,
                 )?,
                 track.timestamps.count,
                 track.values.count,
@@ -1843,6 +1901,7 @@ fn collect_track_data<R: Read + Seek, T>(
         original_ranges_offset,
         nested_timestamps_outer_count,
         nested_values_outer_count,
+        external_sequences: track_external_sequences.to_vec(),
     }))
 }
 
@@ -1850,11 +1909,129 @@ fn collect_track_data<R: Read + Seek, T>(
 ///
 /// This reads the actual keyframe bytes (timestamps, values, ranges) from the file,
 /// storing them for later serialization with offset relocation.
-fn collect_bone_animation_data<R: Read + Seek>(
+/// Checks whether a nested per-sequence descriptor is laid out inline in the
+/// M2 payload. Inline inner data follows its outer descriptor array; external
+/// `.anim` descriptors use payload-relative offsets from the companion file.
+fn nested_descriptor_is_inline<R: Read + Seek>(
+    reader: &mut R,
+    outer_count: u32,
+    outer_offset: u32,
+    sequence_index: usize,
+    element_size: usize,
+    file_len: u64,
+) -> Result<Option<bool>> {
+    if outer_count == 0 || outer_offset == 0 || sequence_index >= outer_count as usize {
+        return Ok(None);
+    }
+    let descriptor_pos = outer_offset as u64 + sequence_index as u64 * 8;
+    if descriptor_pos + 8 > file_len {
+        return Ok(Some(false));
+    }
+    reader.seek(SeekFrom::Start(descriptor_pos))?;
+    let count = reader.read_u32_le()?;
+    let offset = reader.read_u32_le()?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let min_inline_offset = outer_offset as u64 + outer_count as u64 * 8;
+    let end = offset as u64 + count as u64 * element_size as u64;
+    Ok(Some(offset as u64 >= min_inline_offset && end <= file_len))
+}
+
+fn sequence_track_has_external_descriptors<R: Read + Seek, T>(
+    reader: &mut R,
+    track: &M2Track<T>,
+    sequence_index: usize,
+    value_element_size: usize,
+    file_len: u64,
+) -> Result<bool> {
+    if track.base.uses_global_sequence() {
+        return Ok(false);
+    }
+    for check in [
+        nested_descriptor_is_inline(
+            reader,
+            track.timestamps.count,
+            track.timestamps.offset,
+            sequence_index,
+            4,
+            file_len,
+        )?,
+        nested_descriptor_is_inline(
+            reader,
+            track.values.count,
+            track.values.offset,
+            sequence_index,
+            value_element_size,
+            file_len,
+        )?,
+    ] {
+        if check == Some(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Distinguishes genuine external `.anim` sequence descriptors from inline
+/// nested arrays. Flags alone are insufficient: converted legacy animations
+/// keep their original flags (often zero) while storing inline nested tracks.
+fn sequence_has_external_nested_descriptors<R: Read + Seek>(
     reader: &mut R,
     bones: &[M2Bone],
     version: u32,
+    sequence_index: usize,
+    file_len: u64,
+) -> Result<bool> {
+    let rotation_value_size = if version < 260 { 16 } else { 8 };
+    for bone in bones {
+        if sequence_track_has_external_descriptors(
+            reader,
+            &bone.translation,
+            sequence_index,
+            12,
+            file_len,
+        )? || sequence_track_has_external_descriptors(
+            reader,
+            &bone.rotation,
+            sequence_index,
+            rotation_value_size,
+            file_len,
+        )? || sequence_track_has_external_descriptors(
+            reader,
+            &bone.scale,
+            sequence_index,
+            12,
+            file_len,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_bone_animation_data<R: Read + Seek>(
+    reader: &mut R,
+    bones: &[M2Bone],
+    animations: &[M2Animation],
+    version: u32,
 ) -> Result<Vec<BoneAnimationRaw>> {
+    let external_sequences: Vec<bool> = if version >= 264 {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let mut external = Vec::with_capacity(animations.len());
+        for (index, animation) in animations.iter().enumerate() {
+            if (animation.flags & 0x130) != 0 {
+                external.push(false);
+                continue;
+            }
+            external.push(sequence_has_external_nested_descriptors(
+                reader, bones, version, index, file_len,
+            )?);
+        }
+        external
+    } else {
+        vec![false; animations.len()]
+    };
     let mut animation_data = Vec::new();
 
     for (bone_idx, bone) in bones.iter().enumerate() {
@@ -1866,6 +2043,7 @@ fn collect_bone_animation_data<R: Read + Seek>(
             12,
             bone_idx,
             TrackType::Translation,
+            &external_sequences,
         )? {
             animation_data.push(data);
         }
@@ -1879,14 +2057,21 @@ fn collect_bone_animation_data<R: Read + Seek>(
             rotation_value_size,
             bone_idx,
             TrackType::Rotation,
+            &external_sequences,
         )? {
             animation_data.push(data);
         }
 
         // Collect scale track (C3Vector = 12 bytes per value)
-        if let Some(data) =
-            collect_track_data(reader, &bone.scale, version, 12, bone_idx, TrackType::Scale)?
-        {
+        if let Some(data) = collect_track_data(
+            reader,
+            &bone.scale,
+            version,
+            12,
+            bone_idx,
+            TrackType::Scale,
+            &external_sequences,
+        )? {
             animation_data.push(data);
         }
     }
@@ -4149,7 +4334,8 @@ impl M2Model {
         });
 
         // Collect raw animation keyframe data for bones before constructing raw_data
-        let bone_animation_data = collect_bone_animation_data(reader, &bones, header.version)?;
+        let bone_animation_data =
+            collect_bone_animation_data(reader, &bones, &animations, header.version)?;
 
         // Collect raw animation keyframe data for particle emitters (cosmetic; degrade to empty).
         let particle_animation_data =
@@ -4635,12 +4821,13 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        write_raw_track_bytes(
+                        write_raw_track_bytes_with_external(
                             &mut data_section,
                             &anim.timestamps,
                             anim.original_timestamps_offset,
                             anim.nested_timestamps_outer_count,
                             &offset_map,
+                            &anim.external_sequences,
                         );
                     }
 
@@ -4648,12 +4835,13 @@ impl M2Model {
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        write_raw_track_bytes(
+                        write_raw_track_bytes_with_external(
                             &mut data_section,
                             &anim.values,
                             anim.original_values_offset,
                             anim.nested_values_outer_count,
                             &offset_map,
+                            &anim.external_sequences,
                         );
                     }
 
@@ -6624,6 +6812,16 @@ impl M2Model {
                 $raw.values = converted.values;
                 $raw.nested_timestamps_outer_count = converted.nested_timestamps_outer_count;
                 $raw.nested_values_outer_count = converted.nested_values_outer_count;
+                if target_version < 264 {
+                    $raw.external_sequences.clear();
+                } else if source_version < 264 {
+                    // Legacy-to-WotLK conversion synthesizes inline nested
+                    // arrays; no companion `.anim` descriptors exist.
+                    let outer = $raw
+                        .nested_timestamps_outer_count
+                        .max($raw.nested_values_outer_count) as usize;
+                    $raw.external_sequences = vec![false; outer];
+                }
                 if source_version >= 264 && target_version < 264 {
                     $raw.original_ranges_offset = new_key;
                 } else if target_version >= 264 {
