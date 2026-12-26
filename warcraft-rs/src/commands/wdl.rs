@@ -18,6 +18,10 @@ pub enum WdlCommands {
     Info {
         /// Path to the WDL file
         file: PathBuf,
+
+        /// Explicitly specify the WDL version (e.g., "1.60.1", "Forever", "WotLK")
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
     },
 
     /// Validate a WDL file
@@ -140,7 +144,7 @@ pub fn execute(command: WdlCommands) -> Result<()> {
             to,
         } => execute_convert(input, output, from, to),
         WdlCommands::Compare { source, target } => execute_compare(source, target),
-        WdlCommands::Info { file } => execute_info(file),
+        WdlCommands::Info { file, version } => execute_info(file, version),
         WdlCommands::Tree {
             file,
             version,
@@ -297,7 +301,7 @@ fn execute_compare(source_path: PathBuf, target_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn execute_info(path: PathBuf) -> Result<()> {
+fn execute_info(path: PathBuf, version: Option<String>) -> Result<()> {
     use crate::utils::table::create_table;
     use console::style;
     use prettytable::row;
@@ -308,7 +312,11 @@ fn execute_info(path: PathBuf) -> Result<()> {
 
     let mut reader = BufReader::new(file);
 
-    let parser = WdlParser::new();
+    let parser = if let Some(version_str) = version {
+        WdlParser::with_version(parse_version(&version_str)?)
+    } else {
+        WdlParser::new()
+    };
     let wdl_file = parser
         .parse(&mut reader)
         .with_context(|| format!("Failed to parse WDL file: {}", path.display()))?;
