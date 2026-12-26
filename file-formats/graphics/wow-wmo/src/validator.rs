@@ -460,17 +460,17 @@ impl WmoValidator {
             report.add_error(ValidationError::UnsupportedVersion(wmo.version));
         }
 
+        let doodad_name_count = if wmo.doodad_names.is_empty() && !wmo.doodad_ids.is_empty() {
+            wmo.doodad_ids.iter().filter(|&&id| id != 0).count()
+        } else {
+            wmo.doodad_names.len()
+        };
         let count_checks: [(&str, usize, u32, bool); 7] = [
             ("materials", wmo.materials.len(), wmo.n_materials, true),
             ("groups", wmo.group_info.len(), wmo.n_groups, true),
             ("portals", wmo.portals.len(), wmo.n_portals, true),
             ("lights", wmo.lights.len(), wmo.n_lights, true),
-            (
-                "doodad_names",
-                wmo.doodad_names.len(),
-                wmo.n_doodad_names,
-                true,
-            ),
+            ("doodad_names", doodad_name_count, wmo.n_doodad_names, true),
             // Real Vanilla/WotLK roots often carry a stale MODD count in MOHD.
             (
                 "doodad_defs",
@@ -530,7 +530,8 @@ impl WmoValidator {
         const SPECIAL_OFFSET: u32 = 0xFFFF_FFFF;
         for (i, material) in wmo.materials.iter().enumerate() {
             let offset = material.texture_1;
-            if offset != 0
+            if !wmo.uses_texture_file_data_ids()
+                && offset != 0
                 && offset != SPECIAL_OFFSET
                 && !wmo.texture_offset_index_map.contains_key(&offset)
             {
@@ -603,7 +604,8 @@ impl WmoValidator {
             let name_index = doodad.name_index();
             let valid = name_index == 0x00FF_FFFF
                 || (name_index as usize) < wmo.doodad_names.len()
-                || wmo.doodad_name_offsets.contains(&name_index);
+                || wmo.doodad_name_offsets.contains(&name_index)
+                || wmo.resolve_doodad_file_id(name_index).is_some();
             if !valid {
                 report.add_warning(ValidationWarning::MissingData {
                     field: format!("doodad_def[{i}].name_index"),

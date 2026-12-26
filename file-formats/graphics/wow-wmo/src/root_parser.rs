@@ -71,6 +71,9 @@ pub enum WmoTextureMapping {
 pub struct ResolvedWmoMaterialLayer {
     /// Texture filename, if resolved from MOTX.
     pub texture_name: Option<String>,
+    /// Texture FileDataID for modern roots whose MOMT texture fields are
+    /// FileDataIDs instead of MOTX byte offsets.
+    pub texture_file_data_id: Option<u32>,
     /// Coordinate mapping for this layer.
     pub mapping: WmoTextureMapping,
     /// MOUV translation offset for this layer.
@@ -86,6 +89,9 @@ pub struct ResolvedWmoMaterialLayer {
 pub struct ResolvedWmoMaterial {
     /// First texture filename, if resolved from MOTX.
     pub texture_name: Option<String>,
+    /// Raw MOMT texture fields when the root has no MOTX and stores
+    /// FileDataIDs instead of string-table offsets.
+    pub texture_file_data_ids: [u32; 3],
     /// Second texture filename for multi-layer shaders.
     pub texture2_name: Option<String>,
     /// Third texture filename for multi-layer shaders.
@@ -139,6 +145,29 @@ impl WmoRoot {
             .cloned()
     }
 
+    /// Whether MOMT texture fields carry FileDataIDs rather than MOTX offsets.
+    ///
+    /// Modern roots omit `MOTX`/`MODN` and store texture and doodad references
+    /// as FileDataIDs. Legacy roots always carry a `MOTX` string table.
+    #[must_use]
+    pub fn uses_texture_file_data_ids(&self) -> bool {
+        self.texture_offset_index_map.is_empty()
+            && self
+                .materials
+                .iter()
+                .any(|material| material.texture_1 != 0)
+    }
+
+    /// Resolve a `MODD` name index against the modern `MODI` FileDataID table.
+    #[must_use]
+    pub fn resolve_doodad_file_id(&self, name_index: u32) -> Option<u32> {
+        if name_index == 0x00FF_FFFF {
+            return None;
+        }
+        let id = *self.doodad_ids.get(name_index as usize)?;
+        (id != 0).then_some(id)
+    }
+
     /// Resolve material flags, textures, colors, shader, and UV offsets for a
     /// material index.
     /// Resolve the display name for a WMO group index from MOGN/MOGI.
@@ -168,6 +197,8 @@ impl WmoRoot {
         time_ms: f64,
     ) -> Option<ResolvedWmoMaterial> {
         let material = self.materials.get(material_id)?;
+        let uses_file_data_ids = self.uses_texture_file_data_ids();
+        let texture_file_data_ids = [material.texture_1, material.texture_2, material.texture_3];
         let texture_name = self.material_texture_name(material.texture_1);
         let texture2_name = self.material_texture_name(material.texture_2);
         let texture3_name = self.material_texture_name(material.texture_3);
@@ -176,47 +207,92 @@ impl WmoRoot {
         let clamp_t = material.flags & 0x40 != 0;
         let layer_count = wmo_shader_texture_count(material.shader);
         let mut layers = Vec::with_capacity(layer_count);
-        if let Some(texture_name) = texture_name.clone() {
-            layers.push(ResolvedWmoMaterialLayer {
-                texture_name: Some(texture_name),
-                mapping: WmoTextureMapping::Uv0,
-                uv_offset: uv_offsets[0],
-                clamp_s,
-                clamp_t,
-            });
-        }
-        if layer_count >= 2
-            && let Some(texture_name) = texture2_name.clone()
-        {
-            layers.push(ResolvedWmoMaterialLayer {
-                texture_name: Some(texture_name),
-                mapping: if matches!(material.shader, 3 | 5 | 11 | 12 | 17) {
-                    WmoTextureMapping::EnvironmentMap
-                } else {
-                    WmoTextureMapping::Uv0
-                },
-                uv_offset: uv_offsets[1],
-                clamp_s,
-                clamp_t,
-            });
-        }
-        if layer_count >= 3
-            && let Some(texture_name) = texture3_name.clone()
-        {
-            layers.push(ResolvedWmoMaterialLayer {
-                texture_name: Some(texture_name),
-                mapping: if material.shader == 7 {
-                    WmoTextureMapping::EnvironmentMap
-                } else {
-                    WmoTextureMapping::Uv0
-                },
-                uv_offset: [0.0, 0.0],
-                clamp_s,
-                clamp_t,
-            });
+        if uses_file_data_ids {
+            if material.texture_1 != 0 {
+                layers.push(ResolvedWmoMaterialLayer {
+                    texture_name: None,
+                    texture_file_data_id: Some(material.texture_1),
+                    mapping: WmoTextureMapping::Uv0,
+                    uv_offset: uv_offsets[0],
+                    clamp_s,
+                    clamp_t,
+                });
+            }
+            if layer_count >= 2 && material.texture_2 != 0 {
+                layers.push(ResolvedWmoMaterialLayer {
+                    texture_name: None,
+                    texture_file_data_id: Some(material.texture_2),
+                    mapping: if matches!(material.shader, 3 | 5 | 11 | 12 | 17) {
+                        WmoTextureMapping::EnvironmentMap
+                    } else {
+                        WmoTextureMapping::Uv0
+                    },
+                    uv_offset: uv_offsets[1],
+                    clamp_s,
+                    clamp_t,
+                });
+            }
+            if layer_count >= 3 && material.texture_3 != 0 {
+                layers.push(ResolvedWmoMaterialLayer {
+                    texture_name: None,
+                    texture_file_data_id: Some(material.texture_3),
+                    mapping: if material.shader == 7 {
+                        WmoTextureMapping::EnvironmentMap
+                    } else {
+                        WmoTextureMapping::Uv0
+                    },
+                    uv_offset: [0.0, 0.0],
+                    clamp_s,
+                    clamp_t,
+                });
+            }
+        } else {
+            if let Some(texture_name) = texture_name.clone() {
+                layers.push(ResolvedWmoMaterialLayer {
+                    texture_name: Some(texture_name),
+                    texture_file_data_id: None,
+                    mapping: WmoTextureMapping::Uv0,
+                    uv_offset: uv_offsets[0],
+                    clamp_s,
+                    clamp_t,
+                });
+            }
+            if layer_count >= 2
+                && let Some(texture_name) = texture2_name.clone()
+            {
+                layers.push(ResolvedWmoMaterialLayer {
+                    texture_name: Some(texture_name),
+                    texture_file_data_id: None,
+                    mapping: if matches!(material.shader, 3 | 5 | 11 | 12 | 17) {
+                        WmoTextureMapping::EnvironmentMap
+                    } else {
+                        WmoTextureMapping::Uv0
+                    },
+                    uv_offset: uv_offsets[1],
+                    clamp_s,
+                    clamp_t,
+                });
+            }
+            if layer_count >= 3
+                && let Some(texture_name) = texture3_name.clone()
+            {
+                layers.push(ResolvedWmoMaterialLayer {
+                    texture_name: Some(texture_name),
+                    texture_file_data_id: None,
+                    mapping: if material.shader == 7 {
+                        WmoTextureMapping::EnvironmentMap
+                    } else {
+                        WmoTextureMapping::Uv0
+                    },
+                    uv_offset: [0.0, 0.0],
+                    clamp_s,
+                    clamp_t,
+                });
+            }
         }
         Some(ResolvedWmoMaterial {
             texture_name,
+            texture_file_data_ids,
             texture2_name,
             texture3_name,
             blend_mode: material.blend_mode_kind(),

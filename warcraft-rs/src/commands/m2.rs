@@ -684,8 +684,10 @@ fn handle_validate(path: PathBuf, show_warnings: bool) -> Result<()> {
         }
     }
 
+    let texture_file_ids = model.get_texture_file_ids();
     for (i, texture) in model.textures.iter().enumerate() {
-        if texture.filename.is_empty() {
+        let has_file_id = texture_file_ids.is_some_and(|ids| ids.get(i).is_some_and(|&id| id != 0));
+        if texture.filename.is_empty() && !has_file_id {
             warnings.push(format!("texture {i}: empty filename"));
         }
     }

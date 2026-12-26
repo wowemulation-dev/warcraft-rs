@@ -297,4 +297,65 @@ mod tests {
         assert_eq!(root.doodad_names[0], "doodad1.m2");
         assert_eq!(root.doodad_names[1], "doodad2.m2");
     }
+    #[test]
+    fn test_modern_root_file_data_resolution() {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+
+        let mver_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MVER"),
+            size: 4,
+        };
+        mver_header.write(&mut cursor).unwrap();
+        cursor.write_all(&17u32.to_le_bytes()).unwrap();
+
+        let mut mohd = [0u8; 64];
+        mohd[0..4].copy_from_slice(&1u32.to_le_bytes()); // n_materials
+        mohd[16..20].copy_from_slice(&1u32.to_le_bytes()); // n_doodad_names
+        let mohd_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MOHD"),
+            size: 64,
+        };
+        mohd_header.write(&mut cursor).unwrap();
+        cursor.write_all(&mohd).unwrap();
+
+        let mut momt = [0u8; 64];
+        momt[12..16].copy_from_slice(&12345u32.to_le_bytes()); // texture_1 FileDataID
+        let momt_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MOMT"),
+            size: 64,
+        };
+        momt_header.write(&mut cursor).unwrap();
+        cursor.write_all(&momt).unwrap();
+
+        let mut modi = Vec::new();
+        for id in [0u32, 777u32, 0u32] {
+            modi.extend_from_slice(&id.to_le_bytes());
+        }
+        let modi_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MODI"),
+            size: modi.len() as u32,
+        };
+        modi_header.write(&mut cursor).unwrap();
+        cursor.write_all(&modi).unwrap();
+
+        let mut read_cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut read_cursor).unwrap();
+        read_cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let root = parse_root_file(&mut read_cursor, discovery).unwrap();
+        assert!(root.uses_texture_file_data_ids());
+        let material = root.resolve_material(0, 0.0).expect("resolved material");
+        assert_eq!(material.texture_file_data_ids[0], 12345);
+        assert_eq!(material.texture_name, None);
+        assert_eq!(material.layers.len(), 1);
+        assert_eq!(material.layers[0].texture_name, None);
+        assert_eq!(material.layers[0].texture_file_data_id, Some(12345));
+        assert_eq!(root.resolve_doodad_file_id(1), Some(777));
+        assert_eq!(root.resolve_doodad_file_id(0), None);
+        assert_eq!(root.resolve_doodad_file_id(2), None);
+        let report = crate::validator::WmoValidator::new()
+            .validate_parsed_root(&root)
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
 }
