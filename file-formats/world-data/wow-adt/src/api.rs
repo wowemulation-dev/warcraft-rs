@@ -276,10 +276,11 @@ impl RootAdt {
                 ));
             }
             if let Some(layers) = &chunk.layers {
-                if layers.layers.len() > 4 {
+                if layers.layers.len() > crate::MclyChunk::MAX_LAYERS_MIDNIGHT {
                     errors.push(format!(
-                        "MCNK chunk {i} has {} texture layers; maximum is 4",
-                        layers.layers.len()
+                        "MCNK chunk {i} has {} texture layers; maximum is {}",
+                        layers.layers.len(),
+                        crate::MclyChunk::MAX_LAYERS_MIDNIGHT
                     ));
                 }
                 if layers.layers.len() != header.n_layers as usize {
@@ -679,10 +680,11 @@ impl Tex0Adt {
         }
         for (i, chunk) in self.mcnk_textures.iter().enumerate() {
             if let Some(layers) = &chunk.layers {
-                if layers.layers.len() > 4 {
+                if layers.layers.len() > crate::MclyChunk::MAX_LAYERS_MIDNIGHT {
                     errors.push(format!(
-                        "Texture MCNK {i} has {} texture layers; maximum is 4",
-                        layers.layers.len()
+                        "Texture MCNK {i} has {} texture layers; maximum is {}",
+                        layers.layers.len(),
+                        crate::MclyChunk::MAX_LAYERS_MIDNIGHT
                     ));
                 }
                 if !self.textures.is_empty() {
