@@ -713,3 +713,37 @@ fn test_forever_conversion_semantic_diff_preserves_content() {
     assert_eq!(target.count_existing_tiles(), 1);
     assert!(target.get_tile(32, 48).is_some_and(|tile| tile.has_adt));
 }
+
+#[test]
+fn test_semantic_diff_marks_nonempty_table_removal_as_lossy() {
+    let mut source = WdtFile::new(WowVersion::Forever);
+    source.maid = Some(MaidChunk::new());
+    source.mai2 = Some(Mai2Chunk::new());
+    source
+        .maid
+        .as_mut()
+        .unwrap()
+        .set(MaidSection::RootAdt, 32, 48, 778027)
+        .unwrap();
+    source
+        .mai2
+        .as_mut()
+        .unwrap()
+        .set_liquid_flow_texture(32, 48, 7_771_414)
+        .unwrap();
+
+    let mut bfa = source.clone();
+    convert_wdt(&mut bfa, WowVersion::Forever, WowVersion::BfA).unwrap();
+    let diff = wow_wdt::compare_wdt(&source, &bfa);
+    assert!(diff.maid_equal);
+    assert!(diff.mai2_removed_nonempty);
+    assert!(!diff.mai2_removed_empty);
+    assert!(!diff.content_fields_preserved());
+
+    let mut classic = bfa.clone();
+    convert_wdt(&mut classic, WowVersion::BfA, WowVersion::Classic).unwrap();
+    let diff_down = wow_wdt::compare_wdt(&bfa, &classic);
+    assert!(diff_down.maid_removed_nonempty);
+    assert!(!diff_down.maid_removed_empty);
+    assert!(!diff_down.content_fields_preserved());
+}
