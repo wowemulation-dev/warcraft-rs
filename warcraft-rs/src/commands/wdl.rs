@@ -58,6 +58,14 @@ pub enum WdlCommands {
 
         /// Target WDL file
         target: PathBuf,
+
+        /// Source version (if not auto-detected, e.g., "1.60.1", "Forever", "WotLK")
+        #[arg(long, value_name = "VERSION")]
+        from_version: Option<String>,
+
+        /// Target version (if not auto-detected, e.g., "1.60.1", "Forever", "WotLK")
+        #[arg(long, value_name = "VERSION")]
+        to_version: Option<String>,
     },
 
     /// Show tree structure of a WDL file
@@ -143,7 +151,12 @@ pub fn execute(command: WdlCommands) -> Result<()> {
             from,
             to,
         } => execute_convert(input, output, from, to),
-        WdlCommands::Compare { source, target } => execute_compare(source, target),
+        WdlCommands::Compare {
+            source,
+            target,
+            from_version,
+            to_version,
+        } => execute_compare(source, target, from_version, to_version),
         WdlCommands::Info { file, version } => execute_info(file, version),
         WdlCommands::Tree {
             file,
@@ -253,15 +266,30 @@ fn execute_convert(
     Ok(())
 }
 
-fn execute_compare(source_path: PathBuf, target_path: PathBuf) -> Result<()> {
+fn execute_compare(
+    source_path: PathBuf,
+    target_path: PathBuf,
+    from_version: Option<String>,
+    to_version: Option<String>,
+) -> Result<()> {
+    let source_parser = if let Some(version_str) = from_version {
+        WdlParser::with_version(parse_version(&version_str)?)
+    } else {
+        WdlParser::new()
+    };
+    let target_parser = if let Some(version_str) = to_version {
+        WdlParser::with_version(parse_version(&version_str)?)
+    } else {
+        WdlParser::new()
+    };
     let source_file = File::open(&source_path)
         .with_context(|| format!("Failed to open: {}", source_path.display()))?;
-    let source = WdlParser::new()
+    let source = source_parser
         .parse(&mut BufReader::new(source_file))
         .with_context(|| format!("Failed to parse WDL: {}", source_path.display()))?;
     let target_file = File::open(&target_path)
         .with_context(|| format!("Failed to open: {}", target_path.display()))?;
-    let target = WdlParser::new()
+    let target = target_parser
         .parse(&mut BufReader::new(target_file))
         .with_context(|| format!("Failed to parse WDL: {}", target_path.display()))?;
     let diff = wow_wdl::compare_wdl(&source, &target);
