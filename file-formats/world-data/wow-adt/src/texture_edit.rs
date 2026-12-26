@@ -16,6 +16,17 @@ pub struct TextureLayerSpec {
     pub effect_id: u32,
 }
 
+/// Editable terrain layer referencing an existing MTEX/MDID texture ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTextureLayer {
+    /// Existing texture table ID (MTEX index or MDID slot).
+    pub texture_id: u32,
+    /// Raw MCLY layer flags.
+    pub flags: u32,
+    /// MCLY ground-effect identifier.
+    pub effect_id: u32,
+}
+
 const USE_ALPHA: u32 = 0x100;
 const ALPHA_COMPRESSED: u32 = 0x200;
 
@@ -232,6 +243,49 @@ fn encode_alpha_planes(
     Ok(McalChunk::new(data))
 }
 
+fn build_layers_by_id(
+    entries: &[RawTextureLayer],
+    planes: &[Vec<u8>],
+    big_alpha: bool,
+) -> Result<(MclyChunk, Option<McalChunk>)> {
+    if entries.is_empty() || entries.len() > 4 {
+        return Err(AdtError::ValidationFailed(format!(
+            "terrain chunk has {} texture layers; expected 1..=4",
+            entries.len()
+        )));
+    }
+    if planes.len() != entries.len().saturating_sub(1) {
+        return Err(AdtError::ValidationFailed(format!(
+            "alpha plane count {} does not match {} blend layers",
+            planes.len(),
+            entries.len().saturating_sub(1)
+        )));
+    }
+    let mut layers = MclyChunk {
+        layers: entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| MclyLayer {
+                texture_id: entry.texture_id,
+                flags: MclyFlags {
+                    value: if index == 0 {
+                        entry.flags & !(USE_ALPHA | ALPHA_COMPRESSED)
+                    } else {
+                        entry.flags
+                    },
+                },
+                offset_in_mcal: 0,
+                effect_id: entry.effect_id,
+            })
+            .collect(),
+    };
+    if entries.len() == 1 {
+        return Ok((layers, None));
+    }
+    let alpha = encode_alpha_planes(&mut layers, planes, big_alpha)?;
+    Ok((layers, Some(alpha)))
+}
+
 fn replace_alpha_plane(
     layers: &mut MclyChunk,
     alpha: &mut McalChunk,
@@ -408,6 +462,110 @@ impl Tex0Adt {
         let chunk = &mut self.mcnk_textures[chunk_index];
         chunk.layers = layers;
         chunk.alpha_maps = alpha;
+        Ok(big_alpha)
+    }
+}
+
+impl RootAdt {
+    /// Replace a monolithic chunk's texture layers using existing MTEX IDs.
+    ///
+    /// Supports 1..=4 layers and one 64x64 alpha plane per blend layer while
+    /// preserving the chunk's existing big/small alpha layout.
+    pub fn set_chunk_texture_layers_by_id(
+        &mut self,
+        chunk_index: usize,
+        entries: &[RawTextureLayer],
+        planes: &[Vec<u8>],
+    ) -> Result<bool> {
+        if chunk_index >= self.mcnk_chunks.len() {
+            return Err(AdtError::ValidationFailed(format!(
+                "terrain chunk index {chunk_index} is out of range"
+            )));
+        }
+        if !self.textures.is_empty() {
+            for entry in entries {
+                if entry.texture_id as usize >= self.textures.len() {
+                    return Err(AdtError::ValidationFailed(format!(
+                        "texture ID {} exceeds MTEX texture count {}",
+                        entry.texture_id,
+                        self.textures.len()
+                    )));
+                }
+            }
+        }
+        let existing_layers = self.mcnk_chunks[chunk_index].layers.clone();
+        let existing_alpha = self.mcnk_chunks[chunk_index].alpha.clone();
+        let big_alpha = chunk_combined_big(existing_layers.as_ref(), existing_alpha.as_ref());
+        let (layers, alpha) = build_layers_by_id(entries, planes, big_alpha)?;
+        let chunk = &mut self.mcnk_chunks[chunk_index];
+        chunk.header.n_layers = entries.len() as u32;
+        chunk.layers = Some(layers);
+        chunk.alpha = alpha;
+        if entries.len() > 1 {
+            if big_alpha {
+                chunk.header.flags.value &= !0x8000;
+            } else {
+                chunk.header.flags.value |= 0x8000;
+            }
+        }
+        Ok(big_alpha)
+    }
+}
+
+impl Tex0Adt {
+    /// Replace a split texture chunk's layers using existing MTEX/MDID IDs.
+    ///
+    /// Supports 1..=4 layers and one 64x64 alpha plane per blend layer while
+    /// preserving the chunk's existing big/small alpha layout.
+    pub fn set_chunk_texture_layers_by_id(
+        &mut self,
+        chunk_index: usize,
+        entries: &[RawTextureLayer],
+        planes: &[Vec<u8>],
+    ) -> Result<bool> {
+        if chunk_index >= 256 {
+            return Err(AdtError::ValidationFailed(format!(
+                "texture chunk index {chunk_index} exceeds the 16x16 grid"
+            )));
+        }
+        let texture_count = if self.texture_file_data_ids.is_empty() {
+            self.textures.len()
+        } else {
+            self.texture_file_data_ids.len()
+        };
+        for entry in entries {
+            if entry.texture_id as usize >= texture_count {
+                return Err(AdtError::ValidationFailed(format!(
+                    "texture ID {} exceeds split texture count {texture_count}",
+                    entry.texture_id
+                )));
+            }
+        }
+        while self.mcnk_textures.len() <= chunk_index {
+            let index = self.mcnk_textures.len();
+            self.mcnk_textures.push(McnkChunkTexture {
+                index,
+                layers: None,
+                alpha_maps: None,
+                materials: None,
+                shadow: None,
+            });
+        }
+        let entry = self
+            .mcnk_textures
+            .iter_mut()
+            .find(|entry| entry.index == chunk_index)
+            .ok_or_else(|| {
+                AdtError::ValidationFailed(format!(
+                    "split texture chunk index {chunk_index} is out of range"
+                ))
+            })?;
+        let existing_layers = entry.layers.clone();
+        let existing_alpha = entry.alpha_maps.clone();
+        let big_alpha = chunk_combined_big(existing_layers.as_ref(), existing_alpha.as_ref());
+        let (layers, alpha) = build_layers_by_id(entries, planes, big_alpha)?;
+        entry.layers = Some(layers);
+        entry.alpha_maps = alpha;
         Ok(big_alpha)
     }
 }
@@ -743,5 +901,152 @@ mod tests {
         assert!(root.set_chunk_layer_alpha_plane(3, 0, &plane).is_err());
         assert!(root.set_chunk_layer_alpha_plane(3, 2, &plane).is_err());
         assert!(root.set_chunk_layer_alpha_plane(3, 1, &[0u8; 16]).is_err());
+    }
+    #[test]
+    fn raw_layer_add_remove_roundtrip_root_and_split() {
+        let mut root = root();
+        root.textures = vec![
+            "base.blp".to_string(),
+            "second.blp".to_string(),
+            "third.blp".to_string(),
+        ];
+        root.texture_flags = Some(MtxfChunk { flags: vec![0; 3] });
+        let entries = vec![
+            RawTextureLayer {
+                texture_id: 0,
+                flags: 0x80,
+                effect_id: 1,
+            },
+            RawTextureLayer {
+                texture_id: 1,
+                flags: 0x40,
+                effect_id: 2,
+            },
+            RawTextureLayer {
+                texture_id: 2,
+                flags: 0x20,
+                effect_id: 3,
+            },
+        ];
+        let planes = vec![vec![100u8; 4096], vec![200u8; 4096]];
+        assert!(
+            root.set_chunk_texture_layers_by_id(4, &entries, &planes)
+                .expect("set root layers")
+        );
+        let chunk = &root.mcnk_chunks[4];
+        let layers = chunk.layers.as_ref().expect("root layers");
+        assert_eq!(layers.layers.len(), 3);
+        assert_eq!(
+            layers
+                .layers
+                .iter()
+                .map(|layer| layer.texture_id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(layers.layers[0].flags.value, 0x80);
+        assert_eq!(layers.layers[1].flags.value, 0x140);
+        assert_eq!(layers.layers[2].flags.value, 0x120);
+        assert_eq!(layers.layers[1].offset_in_mcal, 0);
+        assert_eq!(layers.layers[2].offset_in_mcal, 4096);
+        assert_eq!(chunk.header.n_layers, 3);
+        let decoded = crate::ChunkAlphaPlanes::for_chunk(chunk);
+        assert!(decoded.planes[0].iter().all(|&value| value == 100));
+        assert!(decoded.planes[1].iter().all(|&value| value == 200));
+
+        let removed = vec![entries[0].clone(), entries[2].clone()];
+        let removed_planes = std::slice::from_ref(&planes[1]);
+        assert!(
+            root.set_chunk_texture_layers_by_id(4, &removed, removed_planes)
+                .expect("remove root blend layer")
+        );
+        let chunk = &root.mcnk_chunks[4];
+        let layers = chunk.layers.as_ref().expect("root layers");
+        assert_eq!(layers.layers.len(), 2);
+        assert_eq!(layers.layers[1].texture_id, 2);
+        assert_eq!(layers.layers[1].offset_in_mcal, 0);
+        assert_eq!(chunk.header.n_layers, 2);
+        let decoded = crate::ChunkAlphaPlanes::for_chunk(chunk);
+        assert_eq!(decoded.planes.len(), 1);
+        assert!(decoded.planes[0].iter().all(|&value| value == 200));
+
+        assert!(
+            root.set_chunk_texture_layers_by_id(4, &entries[..1], &[])
+                .expect("collapse to base layer")
+        );
+        let chunk = &root.mcnk_chunks[4];
+        assert_eq!(chunk.header.n_layers, 1);
+        assert!(chunk.alpha.is_none());
+        assert_eq!(chunk.layers.as_ref().expect("layers").layers.len(), 1);
+
+        let mut tex = tex();
+        tex.texture_file_data_ids = vec![10, 20, 30];
+        tex.textures.clear();
+        assert!(
+            tex.set_chunk_texture_layers_by_id(6, &entries, &planes)
+                .expect("set split layers")
+        );
+        let entry = &tex.mcnk_textures[6];
+        let layers = entry.layers.as_ref().expect("split layers");
+        assert_eq!(layers.layers.len(), 3);
+        assert_eq!(
+            layers
+                .layers
+                .iter()
+                .map(|layer| layer.texture_id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(entry.alpha_maps.as_ref().expect("alpha").data.len(), 8192);
+        assert!(
+            tex.set_chunk_texture_layers_by_id(6, &removed, removed_planes)
+                .expect("remove split layer")
+        );
+        let entry = &tex.mcnk_textures[6];
+        assert_eq!(entry.layers.as_ref().expect("layers").layers.len(), 2);
+        assert_eq!(entry.alpha_maps.as_ref().expect("alpha").data.len(), 4096);
+    }
+
+    #[test]
+    fn raw_layer_methods_reject_invalid_counts_ids_and_planes() {
+        let mut root = root();
+        root.textures = vec!["base.blp".to_string(), "second.blp".to_string()];
+        let one = RawTextureLayer {
+            texture_id: 0,
+            flags: 0,
+            effect_id: 0,
+        };
+        let too_many: Vec<RawTextureLayer> = (0..9).map(|_| one.clone()).collect();
+        let empty_planes: Vec<Vec<u8>> = vec![Vec::new(); 8];
+        assert!(
+            root.set_chunk_texture_layers_by_id(2, &too_many, &empty_planes)
+                .is_err()
+        );
+        assert!(root.set_chunk_texture_layers_by_id(2, &[], &[]).is_err());
+        let two = vec![one.clone(), one.clone()];
+        assert!(root.set_chunk_texture_layers_by_id(2, &two, &[]).is_err());
+        assert!(
+            root.set_chunk_texture_layers_by_id(2, &two, &[vec![0u8; 16]])
+                .is_err()
+        );
+        let bad_id = vec![
+            one.clone(),
+            RawTextureLayer {
+                texture_id: 9,
+                flags: 0,
+                effect_id: 0,
+            },
+        ];
+        let plane = vec![0u8; 4096];
+        assert!(
+            root.set_chunk_texture_layers_by_id(2, &bad_id, std::slice::from_ref(&plane))
+                .is_err()
+        );
+        let mut tex = tex();
+        tex.texture_file_data_ids = vec![10];
+        assert!(
+            tex.set_chunk_texture_layers_by_id(7, &bad_id, std::slice::from_ref(&plane))
+                .is_err()
+        );
     }
 }

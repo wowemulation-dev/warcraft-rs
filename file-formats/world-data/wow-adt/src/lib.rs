@@ -232,7 +232,7 @@ pub use terrain::{
     TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, TerrainCellMesh, TerrainMesh,
     TerrainMeshVertex, terrain_grid_vertex_xy, tile_chunk_position, tile_world_bounds,
 };
-pub use texture_edit::TextureLayerSpec;
+pub use texture_edit::{RawTextureLayer, TextureLayerSpec};
 pub use version::AdtVersion;
 
 // Chunk structure re-exports
