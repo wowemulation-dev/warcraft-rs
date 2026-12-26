@@ -188,7 +188,10 @@ pub use portal::{
 };
 
 // BSP tree exports
-pub use bsp::{BspAxisType, BspNodeExt, BspTree, point_in_group};
+pub use bsp::{
+    BspAxisType, BspNodeExt, BspTree, WmoBspAxis, WmoBspRayHit, WmoBspSplitNode, WmoBspTree,
+    point_in_group,
+};
 
 /// Re-export of chunk-related types
 pub use chunk::Chunk;
