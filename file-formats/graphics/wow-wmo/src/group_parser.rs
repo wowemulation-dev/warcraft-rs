@@ -146,40 +146,141 @@ pub struct WmoGroupHeaderInfo {
     pub next_split_child: i16,
 }
 
+/// Lightweight BSP/raycast metadata extracted from a WMO group file.
+///
+/// Contains only the chunks needed for `MOBN`/`MOBR` BSP traversal and
+/// downward surface queries (`MOVT` positions and `MOVI` indices).
+#[derive(Debug, Clone, Default)]
+pub struct WmoGroupBspMetadata {
+    pub bsp_nodes: Vec<MobnEntry>,
+    pub bsp_face_indices: Vec<u16>,
+    pub vertex_positions: Vec<MovtEntry>,
+    pub vertex_indices: Vec<u16>,
+}
+
+fn find_mogp_chunk<R: Read + Seek>(reader: &mut R) -> Result<(u64, u32)> {
+    for _ in 0..64 {
+        let header = ChunkHeader::read(reader)
+            .map_err(|err| WmoError::InvalidFormat(format!("group chunk header: {err}")))?;
+        if header.id.as_str() == "MOGP" {
+            return Ok((reader.stream_position()?, header.size));
+        }
+        reader.seek(SeekFrom::Current(i64::from(header.size)))?;
+    }
+    Err(WmoError::MissingRequiredChunk("MOGP".to_string()))
+}
+
 /// Read only the `MOGP` group header without parsing group geometry chunks.
 ///
 /// # Errors
 ///
 /// Returns an error when the chunk stream is invalid or `MOGP` is missing.
 pub fn parse_wmo_group_header<R: Read + Seek>(reader: &mut R) -> Result<WmoGroupHeaderInfo> {
-    for _ in 0..64 {
-        let header = ChunkHeader::read(reader)
-            .map_err(|err| WmoError::InvalidFormat(format!("group chunk header: {err}")))?;
-        if header.id.as_str() == "MOGP" {
-            let header = MogpHeader::read(reader)
-                .map_err(|err| WmoError::InvalidFormat(format!("MOGP header: {err}")))?;
-            return Ok(WmoGroupHeaderInfo {
-                group_name: header.group_name,
-                descriptive_group_name: header.descriptive_group_name,
-                flags: header.flags,
-                bounding_box: header.bounding_box,
-                portal_start: header.portal_start,
-                portal_count: header.portal_count,
-                trans_batch_count: header.trans_batch_count,
-                int_batch_count: header.int_batch_count,
-                ext_batch_count: header.ext_batch_count,
-                batch_type_d: header.padding_or_batch_type_d,
-                fog_ids: header.fog_ids,
-                group_liquid: header.group_liquid,
-                area_table_id: header.unique_id,
-                flags2: header.flags2,
-                parent_split_group: header.parent_or_first_child_split_group_index,
-                next_split_child: header.next_split_child_group_index,
-            });
-        }
-        reader.seek(SeekFrom::Current(i64::from(header.size)))?;
+    let (mogp_data_start, mogp_size) = find_mogp_chunk(reader)?;
+    if mogp_size < 68 {
+        return Err(WmoError::InvalidChunkSize(mogp_size));
     }
-    Err(WmoError::MissingRequiredChunk("MOGP".to_string()))
+    reader.seek(SeekFrom::Start(mogp_data_start))?;
+    let header = MogpHeader::read(reader)
+        .map_err(|err| WmoError::InvalidFormat(format!("MOGP header: {err}")))?;
+    Ok(WmoGroupHeaderInfo {
+        group_name: header.group_name,
+        descriptive_group_name: header.descriptive_group_name,
+        flags: header.flags,
+        bounding_box: header.bounding_box,
+        portal_start: header.portal_start,
+        portal_count: header.portal_count,
+        trans_batch_count: header.trans_batch_count,
+        int_batch_count: header.int_batch_count,
+        ext_batch_count: header.ext_batch_count,
+        batch_type_d: header.padding_or_batch_type_d,
+        fog_ids: header.fog_ids,
+        group_liquid: header.group_liquid,
+        area_table_id: header.unique_id,
+        flags2: header.flags2,
+        parent_split_group: header.parent_or_first_child_split_group_index,
+        next_split_child: header.next_split_child_group_index,
+    })
+}
+
+/// Read only the `MOBN`, `MOBR`, `MOVT`, and `MOVI` chunks from a WMO group.
+///
+/// `MOPY`, `MONR`, `MOTV`, `MOBA`, `MOCV`, `MOBN` adjacency chunks other than
+/// the BSP pair, liquid, and collision chunks are skipped without decoding.
+///
+/// # Errors
+///
+/// Returns an error when the `MOGP` header/nested chunk stream is invalid.
+pub fn parse_wmo_group_bsp_metadata<R: Read + Seek>(reader: &mut R) -> Result<WmoGroupBspMetadata> {
+    let (mogp_data_start, mogp_size) = find_mogp_chunk(reader)?;
+    if mogp_size < 68 {
+        return Err(WmoError::InvalidChunkSize(mogp_size));
+    }
+    let mogp_end = mogp_data_start
+        .checked_add(u64::from(mogp_size))
+        .ok_or(WmoError::InvalidChunkSize(mogp_size))?;
+    reader.seek(SeekFrom::Start(mogp_data_start + 68))?;
+    let mut metadata = WmoGroupBspMetadata::default();
+    while reader.stream_position()? < mogp_end {
+        let chunk_header = ChunkHeader::read(reader)
+            .map_err(|err| WmoError::InvalidFormat(format!("nested chunk header: {err}")))?;
+        let chunk_start = reader.stream_position()?;
+        let chunk_end = chunk_start
+            .checked_add(u64::from(chunk_header.size))
+            .ok_or(WmoError::InvalidChunkSize(chunk_header.size))?;
+        if chunk_end > mogp_end {
+            return Err(WmoError::InvalidChunkSize(chunk_header.size));
+        }
+        match chunk_header.id.as_str() {
+            "MOBN" => {
+                let count = chunk_header.size as usize / 16;
+                metadata.bsp_nodes.reserve(count);
+                for _ in 0..count {
+                    metadata
+                        .bsp_nodes
+                        .push(MobnEntry::read(reader).map_err(|err| {
+                            WmoError::InvalidFormat(format!("MOBN entry: {err}"))
+                        })?);
+                }
+            }
+            "MOBR" => {
+                let count = chunk_header.size as usize / 2;
+                metadata.bsp_face_indices.reserve(count);
+                for _ in 0..count {
+                    metadata
+                        .bsp_face_indices
+                        .push(BinReaderExt::read_le(reader).map_err(|err| {
+                            WmoError::InvalidFormat(format!("MOBR entry: {err}"))
+                        })?);
+                }
+            }
+            "MOVT" => {
+                let count = chunk_header.size as usize / 12;
+                metadata.vertex_positions.reserve(count);
+                for _ in 0..count {
+                    metadata
+                        .vertex_positions
+                        .push(MovtEntry::read(reader).map_err(|err| {
+                            WmoError::InvalidFormat(format!("MOVT entry: {err}"))
+                        })?);
+                }
+            }
+            "MOVI" => {
+                let count = chunk_header.size as usize / 2;
+                metadata.vertex_indices.reserve(count);
+                for _ in 0..count {
+                    metadata
+                        .vertex_indices
+                        .push(BinReaderExt::read_le(reader).map_err(|err| {
+                            WmoError::InvalidFormat(format!("MOVI entry: {err}"))
+                        })?);
+                }
+            }
+            _ => {}
+        }
+        reader.seek(SeekFrom::Start(chunk_end))?;
+    }
+    Ok(metadata)
 }
 
 /// Parse a WMO group file using discovered chunks

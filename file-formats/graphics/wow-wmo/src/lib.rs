@@ -154,7 +154,10 @@ pub use doodads::{
     DoodadSetMembershipChange, DoodadSetNormalization, WmoDoodadPlacement,
     normalize_doodad_set_membership, reassign_doodad_set_membership, resolve_doodad_placement,
 };
-pub use group_parser::{WmoCollisionMesh, WmoGroupHeaderInfo, WmoGroupParser, parse_wmo_group_header};
+pub use group_parser::{
+    WmoCollisionMesh, WmoGroupBspMetadata, WmoGroupHeaderInfo, WmoGroupParser,
+    parse_wmo_group_bsp_metadata, parse_wmo_group_header,
+};
 pub use liquid::{
     MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,
 };
