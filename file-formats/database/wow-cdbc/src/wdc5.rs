@@ -343,6 +343,7 @@ pub struct Wdc5Table {
     pub(crate) non_inline_ids: Vec<u32>,
     pub(crate) string_table: Vec<u8>,
     pub(crate) copy_table: Vec<(u32, u32)>,
+    pub(crate) sparse_field_offsets: Vec<usize>,
 }
 
 impl Wdc5Table {
@@ -354,11 +355,6 @@ impl Wdc5Table {
     /// malformed headers, metadata, sections, or sparse records.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
         let header = Wdc5Header::parse(bytes)?;
-        if header.has_offset_map() {
-            return Err(Error::InvalidHeader(
-                "WDC5 sparse offset-map records are not supported yet".to_string(),
-            ));
-        }
         let mut cursor = WDC5_HEADER_SIZE;
         let section_bytes = usize::try_from(header.section_count)
             .unwrap_or(usize::MAX)
@@ -492,6 +488,24 @@ impl Wdc5Table {
             )));
         }
 
+        let mut sparse_field_offsets = Vec::new();
+        if header.has_offset_map() {
+            let mut offset = 0usize;
+            for (index, column) in columns.iter().enumerate() {
+                sparse_field_offsets.push(offset);
+                let total_bits = column.bit_size as usize;
+                let bytes = if total_bits > 0 {
+                    total_bits.div_ceil(8)
+                } else {
+                    let unused = fields.get(index).map_or(0, |field| field.unused_bits);
+                    usize::try_from(4 - i32::from(unused) / 8)
+                        .unwrap_or(0)
+                        .max(1)
+                };
+                offset = offset.saturating_add(bytes);
+            }
+        }
+
         for (section_index, section) in sections.iter().enumerate() {
             if section.tact_id == 0 {
                 continue;
@@ -514,47 +528,97 @@ impl Wdc5Table {
         let mut non_inline_ids = Vec::new();
         let mut string_table = Vec::with_capacity(header.string_table_size as usize);
         let mut copy_table = Vec::new();
-        for section in &sections {
-            let record_bytes = usize::try_from(section.record_count)
-                .unwrap_or(usize::MAX)
-                .checked_mul(header.record_size as usize)
-                .ok_or_else(|| Error::InvalidHeader("WDC5 section record overflow".to_string()))?;
-            let start = section.file_offset as usize;
-            if start + record_bytes > bytes.len() {
-                return Err(Error::InvalidHeader(
-                    "WDC5 section records exceed file size".to_string(),
-                ));
+        if header.has_offset_map() {
+            for section in &sections {
+                let catalog_start = section.offset_records_end as usize;
+                if catalog_start > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 offset-map catalog offset exceeds file size".to_string(),
+                    ));
+                }
+                let record_region_start = section.file_offset as usize;
+                if record_region_start > catalog_start {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 offset-map variable record region is inverted".to_string(),
+                    ));
+                }
+                let count = section.offset_map_id_count as usize;
+                let mut catalog_cursor = catalog_start;
+                let mut catalog_ids = Vec::with_capacity(count);
+                for _ in 0..count {
+                    catalog_ids.push(read_u32(bytes, catalog_cursor)?);
+                    catalog_cursor += 4;
+                }
+                for _ in 0..section.copy_table_count {
+                    let new_id = read_u32(bytes, catalog_cursor)?;
+                    let source_id = read_u32(bytes, catalog_cursor + 4)?;
+                    copy_table.push((new_id, source_id));
+                    catalog_cursor += 8;
+                }
+                for id in catalog_ids {
+                    let record_offset = read_u32(bytes, catalog_cursor)? as usize;
+                    let record_size = read_u16(bytes, catalog_cursor + 4)? as usize;
+                    catalog_cursor += 6;
+                    if record_offset < record_region_start
+                        || record_offset
+                            .checked_add(record_size)
+                            .is_none_or(|record_end| record_end > catalog_start)
+                    {
+                        return Err(Error::InvalidHeader(format!(
+                            "WDC5 offset-map record {id} exceeds variable record region"
+                        )));
+                    }
+                    records.push(bytes[record_offset..record_offset + record_size].to_vec());
+                    inline_ids.push(None);
+                    non_inline_ids.push(id);
+                }
             }
-            for record in 0..section.record_count as usize {
-                let record_start = start + record * header.record_size as usize;
-                records
-                    .push(bytes[record_start..record_start + header.record_size as usize].to_vec());
-                inline_ids.push(None);
-            }
-            let string_start = start + record_bytes;
-            let string_size = section.string_table_size as usize;
-            if string_start + string_size > bytes.len() {
-                return Err(Error::InvalidHeader(
-                    "WDC5 section string table exceeds file size".to_string(),
-                ));
-            }
-            string_table.extend_from_slice(&bytes[string_start..string_start + string_size]);
-            let mut section_cursor = string_start + string_size;
-            let id_size = section.id_table_size as usize;
-            if id_size % 4 != 0 || section_cursor + id_size > bytes.len() {
-                return Err(Error::InvalidHeader(
-                    "WDC5 section ID table is invalid or truncated".to_string(),
-                ));
-            }
-            for word in 0..id_size / 4 {
-                non_inline_ids.push(read_u32(bytes, section_cursor + word * 4)?);
-            }
-            section_cursor += id_size;
-            for _ in 0..section.copy_table_count {
-                let new_id = read_u32(bytes, section_cursor)?;
-                let source_id = read_u32(bytes, section_cursor + 4)?;
-                copy_table.push((new_id, source_id));
-                section_cursor += 8;
+        } else {
+            for section in &sections {
+                let record_bytes = usize::try_from(section.record_count)
+                    .unwrap_or(usize::MAX)
+                    .checked_mul(header.record_size as usize)
+                    .ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 section record overflow".to_string())
+                    })?;
+                let start = section.file_offset as usize;
+                if start + record_bytes > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section records exceed file size".to_string(),
+                    ));
+                }
+                for record in 0..section.record_count as usize {
+                    let record_start = start + record * header.record_size as usize;
+                    records.push(
+                        bytes[record_start..record_start + header.record_size as usize].to_vec(),
+                    );
+                    inline_ids.push(None);
+                }
+                let string_start = start + record_bytes;
+                let string_size = section.string_table_size as usize;
+                if string_start + string_size > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section string table exceeds file size".to_string(),
+                    ));
+                }
+                string_table.extend_from_slice(&bytes[string_start..string_start + string_size]);
+                let mut section_cursor = string_start + string_size;
+                let id_size = section.id_table_size as usize;
+                if !id_size.is_multiple_of(4) || section_cursor + id_size > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section ID table is invalid or truncated".to_string(),
+                    ));
+                }
+                for word in 0..id_size / 4 {
+                    non_inline_ids.push(read_u32(bytes, section_cursor + word * 4)?);
+                }
+                section_cursor += id_size;
+                for _ in 0..section.copy_table_count {
+                    let new_id = read_u32(bytes, section_cursor)?;
+                    let source_id = read_u32(bytes, section_cursor + 4)?;
+                    copy_table.push((new_id, source_id));
+                    section_cursor += 8;
+                }
             }
         }
         if records.len() != header.record_count as usize {
@@ -585,6 +649,7 @@ impl Wdc5Table {
             non_inline_ids,
             string_table,
             copy_table,
+            sparse_field_offsets,
         };
         if table.header.has_inline_index_field() {
             let index_field = table.header.index_field as usize;
@@ -730,6 +795,11 @@ impl Wdc5Table {
         field: usize,
         array_index: usize,
     ) -> Result<Option<String>> {
+        if self.header.has_offset_map() {
+            return Err(Error::InvalidRecord(
+                "WDC5 sparse inline string fields require a schema-aware reader".to_string(),
+            ));
+        }
         let raw = self.read_u32(record, field, array_index)?;
         if raw == 0 {
             return Ok(None);
@@ -794,6 +864,27 @@ impl Wdc5Table {
                 self.columns.len()
             ))
         })?;
+        if self.header.has_offset_map() {
+            let base = self
+                .sparse_field_offsets
+                .get(field)
+                .copied()
+                .ok_or_else(|| {
+                    Error::OutOfBounds(format!("WDC5 sparse field {field} out of range"))
+                })?;
+            let offset = base + byte_width * array_index;
+            if offset + byte_width > record_bytes.len() {
+                return Err(Error::OutOfBounds(format!(
+                    "WDC5 sparse field {field} array {array_index} exceeds record size {}",
+                    record_bytes.len()
+                )));
+            }
+            let mut value = 0u64;
+            for (byte_index, byte) in record_bytes[offset..offset + byte_width].iter().enumerate() {
+                value |= u64::from(*byte) << (byte_index * 8);
+            }
+            return Ok(value);
+        }
         match column.compression {
             Wdc5ColumnCompression::None => {
                 let offset = usize::from(column.bit_offset / 8) + byte_width * array_index;
@@ -1202,10 +1293,80 @@ mod tests {
         let mut data = wdc5_fixture();
         data[4..8].copy_from_slice(&4u32.to_le_bytes());
         assert!(Wdc5Table::parse_bytes(&data).is_err());
-        let mut data = wdc5_fixture();
-        let flags_at = 136 + 4 * 9;
-        data[flags_at..flags_at + 2].copy_from_slice(&1u16.to_le_bytes());
-        let err = Wdc5Table::parse_bytes(&data).expect_err("sparse rejected");
-        assert!(err.to_string().contains("offset-map"));
+    }
+
+    #[test]
+    fn parses_sparse_offset_map_numeric_records() {
+        let field_count = 3u32;
+        let record_count = 2u32;
+        let header_size = WDC5_HEADER_SIZE;
+        let section_header_size = WDC5_SECTION_HEADER_SIZE;
+        let field_bytes = field_count as usize * WDC5_FIELD_ENTRY_SIZE;
+        let column_bytes = field_count as usize * WDC5_COLUMN_META_SIZE;
+        let metadata_end = header_size + section_header_size + field_bytes + column_bytes;
+        let record_start = metadata_end;
+        let mut data = write_header(
+            record_count,
+            field_count,
+            12,
+            0,
+            0xfaf1_fc05,
+            1,
+            -1,
+            field_count,
+            0,
+            field_count,
+            0,
+            0,
+            1,
+        );
+        let catalog_offset = metadata_end + 24;
+        let mut section = Vec::new();
+        section.extend_from_slice(&0u64.to_le_bytes());
+        for value in [
+            record_start as u32,
+            record_count,
+            0,
+            catalog_offset as u32,
+            0,
+            0,
+            record_count,
+            0,
+        ] {
+            section.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&section);
+        for index in 0..field_count as u16 {
+            data.extend_from_slice(&0i16.to_le_bytes());
+            data.extend_from_slice(&(index * 4).to_le_bytes());
+        }
+        for index in 0..field_count {
+            write_column(&mut data, (index * 32) as u16, 32, 0, 0, 0, 0, 0);
+        }
+        assert_eq!(data.len(), record_start);
+        data.extend_from_slice(&10u32.to_le_bytes());
+        data.extend_from_slice(&200u32.to_le_bytes());
+        data.extend_from_slice(&3000u32.to_le_bytes());
+        data.extend_from_slice(&11u32.to_le_bytes());
+        data.extend_from_slice(&201u32.to_le_bytes());
+        data.extend_from_slice(&3001u32.to_le_bytes());
+        data.extend_from_slice(&10u32.to_le_bytes());
+        data.extend_from_slice(&11u32.to_le_bytes());
+        for (offset, size) in [(record_start as u32, 12u16), (record_start as u32 + 12, 12)] {
+            data.extend_from_slice(&offset.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+        }
+        let table = Wdc5Table::parse_bytes(&data).expect("parse sparse WDC5");
+        assert!(table.header().has_offset_map());
+        assert_eq!(table.record_count(), 2);
+        assert_eq!(table.record_id(0).expect("id 0"), 10);
+        assert_eq!(table.record_id(1).expect("id 1"), 11);
+        assert_eq!(table.read_u32(0, 0, 0).expect("field 0"), 10);
+        assert_eq!(table.read_u32(0, 1, 0).expect("field 1"), 200);
+        assert_eq!(table.read_u32(0, 2, 0).expect("field 2"), 3000);
+        assert_eq!(table.read_u32(1, 0, 0).expect("field 0"), 11);
+        assert_eq!(table.read_u32(1, 1, 0).expect("field 1"), 201);
+        assert_eq!(table.read_u32(1, 2, 0).expect("field 2"), 3001);
+        assert!(table.read_string(0, 0, 0).is_err());
     }
 }
