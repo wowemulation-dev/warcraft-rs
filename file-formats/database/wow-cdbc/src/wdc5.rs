@@ -261,6 +261,67 @@ pub struct Wdc5EncryptedSection {
     pub state: Wdc5EncryptedSectionState,
 }
 
+/// WDC5 relationship block (`count`, `min`, `max`, then `(parent, key)` pairs).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Wdc5RelationshipBlock {
+    pub count: u32,
+    pub min_value: u32,
+    pub max_value: u32,
+    /// `(parent value, key)` pairs. Without header flag `0x2` the key is the
+    /// zero-based physical record ordinal in the section; with `0x2` it is the
+    /// record ID.
+    pub pairs: Vec<(u32, u32)>,
+}
+
+impl Wdc5RelationshipBlock {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 12 {
+            return Err(Error::InvalidHeader(
+                "WDC5 relationship block is truncated".to_string(),
+            ));
+        }
+        let count = read_u32(bytes, 0)?;
+        let min_value = read_u32(bytes, 4)?;
+        let max_value = read_u32(bytes, 8)?;
+        let expected = 12usize
+            .checked_add((count as usize).checked_mul(8).ok_or_else(|| {
+                Error::InvalidHeader("WDC5 relationship block overflow".to_string())
+            })?)
+            .ok_or_else(|| Error::InvalidHeader("WDC5 relationship block overflow".to_string()))?;
+        if expected != bytes.len() {
+            return Err(Error::InvalidHeader(format!(
+                "WDC5 relationship block size {} does not match count {count}",
+                bytes.len()
+            )));
+        }
+        let mut pairs = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            let parent = read_u32(bytes, 12 + index * 8)?;
+            let key = read_u32(bytes, 16 + index * 8)?;
+            pairs.push((parent, key));
+        }
+        Ok(Self {
+            count,
+            min_value,
+            max_value,
+            pairs,
+        })
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.pairs.len() * 8);
+        out.extend_from_slice(&(self.pairs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.min_value.to_le_bytes());
+        out.extend_from_slice(&self.max_value.to_le_bytes());
+        for (parent, key) in &self.pairs {
+            out.extend_from_slice(&parent.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+        }
+        out
+    }
+}
+
 /// WDC5 field entry (unused bits and byte offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wdc5FieldEntry {
@@ -427,6 +488,8 @@ pub struct Wdc5Table {
     pub(crate) skipped_section_payloads: Vec<Option<Vec<u8>>>,
     pub(crate) skipped_record_count: usize,
     pub(crate) record_blob_offsets: Vec<usize>,
+    pub(crate) relationships: Vec<Option<Wdc5RelationshipBlock>>,
+    pub(crate) relation_parents: Vec<Option<u32>>,
 }
 
 impl Wdc5Table {
@@ -627,11 +690,13 @@ impl Wdc5Table {
         let mut string_table = Vec::with_capacity(header.string_table_size as usize);
         let mut copy_table = Vec::new();
         let mut skipped_section_payloads = Vec::with_capacity(sections.len());
+        let mut relationships = Vec::with_capacity(sections.len());
         let mut skipped_record_count = 0usize;
         let mut record_blob_offsets = Vec::new();
         let mut original_record_index = 0usize;
         if header.has_offset_map() {
             for (section_index, section) in sections.iter().enumerate() {
+                relationships.push(None);
                 let catalog_start = section.offset_records_end as usize;
                 if catalog_start > bytes.len() {
                     return Err(Error::InvalidHeader(
@@ -758,18 +823,23 @@ impl Wdc5Table {
                     section.copy_table_count.checked_mul(8).ok_or_else(|| {
                         Error::InvalidHeader("WDC5 copy table overflow".to_string())
                     })? as usize;
+                let rel_size = section.parent_lookup_data_size as usize;
                 let section_end = id_end
                     .checked_add(copy_bytes)
-                    .ok_or_else(|| Error::InvalidHeader("WDC5 copy table overflow".to_string()))?;
+                    .and_then(|value| value.checked_add(rel_size))
+                    .ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 section tail overflow".to_string())
+                    })?;
                 if section_end > bytes.len() {
                     return Err(Error::InvalidHeader(
-                        "WDC5 section copy table exceeds file size".to_string(),
+                        "WDC5 section copy/relationship table exceeds file size".to_string(),
                     ));
                 }
                 let skipped =
                     section.tact_id != 0 && bytes[start..record_end].iter().all(|&byte| byte == 0);
                 if skipped {
                     skipped_section_payloads.push(Some(bytes[start..section_end].to_vec()));
+                    relationships.push(None);
                     skipped_record_count = skipped_record_count
                         .checked_add(section.record_count as usize)
                         .ok_or_else(|| {
@@ -812,6 +882,14 @@ impl Wdc5Table {
                     copy_table.push((new_id, source_id));
                     section_cursor += 8;
                 }
+                let relationship = if rel_size > 0 {
+                    Some(Wdc5RelationshipBlock::parse(
+                        &bytes[section_cursor..section_cursor + rel_size],
+                    )?)
+                } else {
+                    None
+                };
+                relationships.push(relationship);
             }
         }
         let total_record_count = records
@@ -889,6 +967,8 @@ impl Wdc5Table {
             skipped_section_payloads,
             skipped_record_count,
             record_blob_offsets,
+            relationships,
+            relation_parents: Vec::new(),
         };
         if table.header.has_inline_index_field() {
             let index_field = table.header.index_field as usize;
@@ -897,6 +977,49 @@ impl Wdc5Table {
                 table.inline_ids[record_index] = Some(id);
             }
         }
+        let mut relation_parents = vec![None; table.records.len()];
+        let mut record_cursor = 0usize;
+        for (section_index, section) in table.sections.iter().enumerate() {
+            if table
+                .skipped_section_payloads
+                .get(section_index)
+                .is_some_and(Option::is_some)
+            {
+                continue;
+            }
+            let start = record_cursor;
+            record_cursor = record_cursor
+                .checked_add(section.record_count as usize)
+                .ok_or_else(|| Error::InvalidHeader("WDC5 record index overflow".to_string()))?;
+            let Some(block) = table
+                .relationships
+                .get(section_index)
+                .and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            if (table.header.flags & 0x0002) == 0 {
+                for &(parent, key) in &block.pairs {
+                    let ordinal = key as usize;
+                    if ordinal < section.record_count as usize {
+                        relation_parents[start + ordinal] = Some(parent);
+                    }
+                }
+            } else {
+                let mut ids = HashMap::with_capacity(section.record_count as usize);
+                for record_index in start..start + section.record_count as usize {
+                    if let Ok(id) = table.record_id(record_index) {
+                        ids.insert(id, record_index);
+                    }
+                }
+                for &(parent, key) in &block.pairs {
+                    if let Some(&record_index) = ids.get(&key) {
+                        relation_parents[record_index] = Some(parent);
+                    }
+                }
+            }
+        }
+        table.relation_parents = relation_parents;
         Ok(table)
     }
 
@@ -1035,6 +1158,50 @@ impl Wdc5Table {
         Ok(f32::from_bits(bits))
     }
 
+    /// Read a fixed-width none-compressed field as raw bytes.
+    ///
+    /// Used for wide inline values such as 16-byte `TactKey` keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns parse or bounds errors.
+    pub fn read_field_bytes(&self, record: usize, field: usize) -> Result<Vec<u8>> {
+        let record_bytes = self.records.get(record).ok_or_else(|| {
+            Error::OutOfBounds(format!(
+                "WDC5 record {record} exceeds {} records",
+                self.records.len()
+            ))
+        })?;
+        let column = self.columns.get(field).ok_or_else(|| {
+            Error::OutOfBounds(format!(
+                "WDC5 field {field} exceeds {} columns",
+                self.columns.len()
+            ))
+        })?;
+        if column.compression != Wdc5ColumnCompression::None {
+            return Err(Error::InvalidRecord(format!(
+                "WDC5 field {field} is not a fixed-width none-compressed field"
+            )));
+        }
+        if column.bit_size == 0 {
+            return Err(Error::InvalidRecord(format!(
+                "WDC5 field {field} has zero bit size"
+            )));
+        }
+        let byte_len = usize::from(column.bit_size).div_ceil(8);
+        let offset = usize::from(column.bit_offset / 8);
+        let end = offset
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::OutOfBounds("WDC5 field byte range overflow".to_string()))?;
+        if end > record_bytes.len() {
+            return Err(Error::OutOfBounds(format!(
+                "WDC5 field {field} bytes {offset}..{end} exceed record size {}",
+                record_bytes.len()
+            )));
+        }
+        Ok(record_bytes[offset..end].to_vec())
+    }
+
     /// Read a C string referenced by a string field.
     ///
     /// WDC2+ string values are relative offsets from the field location to
@@ -1142,6 +1309,66 @@ impl Wdc5Table {
     /// Copy table entries `(new_row_id, source_row_id)` if present.
     pub fn copy_table(&self) -> &[(u32, u32)] {
         &self.copy_table
+    }
+
+    /// Relationship block for a section, if present.
+    pub fn relationship(&self, section_index: usize) -> Option<&Wdc5RelationshipBlock> {
+        self.relationships
+            .get(section_index)
+            .and_then(Option::as_ref)
+    }
+
+    /// Relationship parent value for a physical record, if the table has a
+    /// relationship column and a block entry for that record.
+    pub fn relation_parent(&self, record_index: usize) -> Option<u32> {
+        self.relation_parents.get(record_index).copied().flatten()
+    }
+
+    /// Resolve copy-table entries to their terminal physical record index.
+    ///
+    /// Returns `(new_id, physical_record_index)` in copy-table order.
+    /// Copy chains are followed up to depth 64. Cycles or missing sources are
+    /// rejected so callers never silently decode a missing row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRecord`] for unresolved sources or cycles.
+    pub fn copy_resolved_rows(&self) -> Result<Vec<(u32, usize)>> {
+        let mut physical = HashMap::with_capacity(self.records.len());
+        for record_index in 0..self.records.len() {
+            let id = self.record_id(record_index)?;
+            physical.entry(id).or_insert(record_index);
+        }
+        let mut copies = HashMap::with_capacity(self.copy_table.len());
+        for &(new_id, source_id) in &self.copy_table {
+            copies.insert(new_id, source_id);
+        }
+        let mut resolved = Vec::with_capacity(self.copy_table.len());
+        for &(new_id, _) in &self.copy_table {
+            let mut visited = Vec::new();
+            let mut current = new_id;
+            let mut depth = 0usize;
+            loop {
+                if let Some(&record_index) = physical.get(&current) {
+                    resolved.push((new_id, record_index));
+                    break;
+                }
+                if visited.contains(&current) || depth >= 64 {
+                    return Err(Error::InvalidRecord(format!(
+                        "WDC5 copy table cycle or depth limit at ID {new_id}"
+                    )));
+                }
+                visited.push(current);
+                let Some(&source) = copies.get(&current) else {
+                    return Err(Error::InvalidRecord(format!(
+                        "WDC5 copy table source {current} for ID {new_id} is missing"
+                    )));
+                };
+                current = source;
+                depth += 1;
+            }
+        }
+        Ok(resolved)
     }
 
     /// Serialize this table back to WDC5 bytes.
@@ -1346,6 +1573,7 @@ impl Wdc5Table {
                             .checked_mul(8)
                             .and_then(|copies| len.checked_add(copies as usize))
                     })
+                    .and_then(|len| len.checked_add(section.parent_lookup_data_size as usize))
                     .ok_or_else(|| {
                         Error::InvalidHeader("WDC5 skipped section size overflow".to_string())
                     })?;
@@ -1433,6 +1661,30 @@ impl Wdc5Table {
                     data.extend_from_slice(&source_id.to_le_bytes());
                 }
                 copy_cursor = copy_end;
+                let relationship_count = section.parent_lookup_data_size as usize;
+                let relationship_result = match self
+                    .relationships
+                    .get(section_index)
+                    .and_then(Option::as_ref)
+                {
+                    Some(block) => {
+                        let bytes = block.to_bytes();
+                        if bytes.len() != relationship_count {
+                            Err(Error::InvalidHeader(format!(
+                                "WDC5 relationship block is {} bytes, section expects {relationship_count}",
+                                bytes.len()
+                            )))
+                        } else {
+                            data.extend_from_slice(&bytes);
+                            Ok(())
+                        }
+                    }
+                    None if relationship_count == 0 => Ok(()),
+                    None => Err(Error::InvalidHeader(
+                        "WDC5 section expects a relationship block but none was parsed".to_string(),
+                    )),
+                };
+                relationship_result?;
             }
             file_cursor = file_cursor
                 .checked_add(data.len())
@@ -1698,29 +1950,22 @@ impl Wdc5Table {
         let absolute_bit = packed_base
             .checked_add(bit_offset as usize)
             .ok_or_else(|| Error::OutOfBounds("WDC5 packed bit offset overflow".to_string()))?;
-        let byte_start = absolute_bit / 8;
-        if byte_start + 8 > record.len() {
+        let end_bit = absolute_bit
+            .checked_add(bit_width as usize)
+            .ok_or_else(|| Error::OutOfBounds("WDC5 packed bit range overflow".to_string()))?;
+        if end_bit > record.len() * 8 {
             return Err(Error::OutOfBounds(format!(
-                "WDC5 packed field at bit {absolute_bit} exceeds record size {}",
+                "WDC5 packed field at bit {absolute_bit} width {bit_width} exceeds record size {}",
                 record.len()
             )));
         }
-        let mut window = 0u64;
-        for (index, byte) in record[byte_start..byte_start + 8].iter().enumerate() {
-            window |= u64::from(*byte) << (index * 8);
+        let mut value = 0u64;
+        for index in 0..bit_width as usize {
+            let bit_index = absolute_bit + index;
+            let bit = (record[bit_index / 8] >> (bit_index % 8)) & 1;
+            value |= u64::from(bit) << index;
         }
-        let shift = absolute_bit % 8;
-        if shift + bit_width as usize > 64 {
-            return Err(Error::InvalidRecord(
-                "WDC5 packed field crosses an 8-byte window".to_string(),
-            ));
-        }
-        let mask = if bit_width == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bit_width) - 1
-        };
-        Ok((window >> shift) & mask)
+        Ok(value)
     }
 }
 

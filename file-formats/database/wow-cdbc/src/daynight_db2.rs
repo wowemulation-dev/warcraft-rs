@@ -11,13 +11,18 @@ pub const LIGHT_DATA_LAYOUT_HASH: u32 = 0x360d_a016;
 pub const LIGHT_PARAMS_LAYOUT_HASH: u32 = 0xa7f3_1923;
 pub const WORLD_SHADOW_LAYOUT_HASH: u32 = 0xfaf1_fc05;
 pub const SSAO_SETTINGS_LAYOUT_HASH: u32 = 0x3671_73b6;
-pub const LIGHT_WORLD_SHADOW_LAYOUT_HASH: u32 = 0x5964_2561;
+/// Shipped 1.60.1/71619 `LightWorldShadow` layout hash (`WoWDBDefs` build 71619).
+pub const LIGHT_WORLD_SHADOW_LAYOUT_HASH: u32 = 0xa909_cb00;
+/// Pre-1.60 layout hash previously recorded from REA; the synthetic fixtures
+/// still use it and it shares the same stored columns.
+pub const LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH: u32 = 0x5964_2561;
 
 pub const LIGHT_DATA_FIELD_COUNT: usize = 63;
 pub const LIGHT_PARAMS_FIELD_COUNT: usize = 39;
 pub const WORLD_SHADOW_FIELD_COUNT: usize = 4;
-pub const SSAO_SETTINGS_FIELD_COUNT: usize = 9;
-pub const LIGHT_WORLD_SHADOW_FIELD_COUNT: usize = 3;
+pub const SSAO_SETTINGS_FIELD_COUNT: usize = 8;
+pub const LIGHT_WORLD_SHADOW_FIELD_COUNT: usize = 2;
+pub const LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT: usize = 3;
 
 /// 1.60.1 `LightData` DB2 record (`Layout 360DA016`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -202,85 +207,97 @@ pub fn parse_light_data_records(table: &Wdc5Table) -> Result<Vec<DayNightLightDa
     )?;
     let mut records = Vec::with_capacity(table.record_count());
     for row in 0..table.record_count() {
-        let u32_field = |field: usize| table.read_u32(row, field, 0);
-        let f32_field = |field: usize| table.read_f32(row, field, 0);
-        let mut record = DayNightLightDataRecord {
-            id: u32_field(0)?,
-            light_param_id: table.read_u16(row, 1, 0)?,
-            time: table.read_u16(row, 2, 0)?,
-            direct_color: u32_field(3)?,
-            ambient_color: u32_field(4)?,
-            sky_top_color: u32_field(5)?,
-            sky_middle_color: u32_field(6)?,
-            sky_band1_color: u32_field(7)?,
-            sky_band2_color: u32_field(8)?,
-            sky_smog_color: u32_field(9)?,
-            sky_fog_color: u32_field(10)?,
-            sun_color: u32_field(11)?,
-            cloud_sun_color: u32_field(12)?,
-            cloud_emissive_color: u32_field(13)?,
-            cloud_layer1_ambient_color: u32_field(14)?,
-            cloud_layer2_ambient_color: u32_field(15)?,
-            ocean_close_color: u32_field(16)?,
-            ocean_far_color: u32_field(17)?,
-            river_close_color: u32_field(18)?,
-            river_far_color: u32_field(19)?,
-            shadow_opacity: u32_field(20)?,
-            fog_end: f32_field(21)?,
-            fog_scaler: f32_field(22)?,
-            fog_density: f32_field(23)?,
-            fog_height: f32_field(24)?,
-            fog_height_scaler: f32_field(25)?,
-            fog_height_density: f32_field(26)?,
-            fog_z_scalar: f32_field(27)?,
-            main_fog_start_dist: f32_field(28)?,
-            main_fog_end_dist: f32_field(29)?,
-            sun_fog_angle: f32_field(30)?,
-            cloud_density: f32_field(31)?,
-            color_grading_file_data_id: u32_field(32)?,
-            darker_color_grading_file_data_id: u32_field(33)?,
-            horizon_ambient_color: u32_field(34)?,
-            ground_ambient_color: u32_field(35)?,
-            end_fog_color: u32_field(36)?,
-            end_fog_color_distance: f32_field(37)?,
-            fog_start_offset: f32_field(38)?,
-            sun_fog_color: u32_field(39)?,
-            sun_fog_strength: f32_field(40)?,
-            fog_height_color: u32_field(41)?,
-            end_fog_height_color: u32_field(42)?,
-            field_10_0_0_44649_042: u32_field(43)?,
-            field_12_0_0_63854_043: f32_field(44)?,
-            field_1_60_1_69876_045: u32_field(45)?,
-            field_1_60_1_69876_046: u32_field(46)?,
-            field_1_60_1_69876_047: u32_field(47)?,
-            field_1_60_1_69876_048: f32_field(48)?,
-            field_1_60_1_69876_049: f32_field(49)?,
-            field_1_60_1_69876_050: f32_field(50)?,
-            field_1_60_1_69876_051: f32_field(51)?,
-            field_1_60_1_69876_052: f32_field(52)?,
-            field_1_60_1_69876_053: f32_field(53)?,
-            field_1_60_1_69876_054: u32_field(54)?,
-            field_1_60_1_69876_055: u32_field(55)?,
-            field_1_60_1_69876_056: u32_field(56)?,
-            field_1_60_1_69876_057: u32_field(57)?,
-            field_1_60_1_69876_058: f32_field(58)?,
-            field_1_60_1_69876_059: f32_field(59)?,
-            ..DayNightLightDataRecord::default()
-        };
-        let coefficient = |field: usize| -> Result<[f32; 4]> {
-            Ok([
-                table.read_f32(row, field, 0)?,
-                table.read_f32(row, field, 1)?,
-                table.read_f32(row, field, 2)?,
-                table.read_f32(row, field, 3)?,
-            ])
-        };
-        record.fog_height_coefficients = coefficient(60)?;
-        record.main_fog_coefficients = coefficient(61)?;
-        record.height_density_fog_coeff = coefficient(62)?;
-        records.push(record);
+        let id = table.record_id(row)?;
+        records.push(decode_light_data_row(table, row, id)?);
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(decode_light_data_row(table, source_row, new_id)?);
     }
     Ok(records)
+}
+
+fn decode_light_data_row(
+    table: &Wdc5Table,
+    row: usize,
+    id: u32,
+) -> Result<DayNightLightDataRecord> {
+    let u32_field = |field: usize| table.read_u32(row, field, 0);
+    let f32_field = |field: usize| table.read_f32(row, field, 0);
+    let mut record = DayNightLightDataRecord {
+        id,
+        light_param_id: table.read_u16(row, 1, 0)?,
+        time: table.read_u16(row, 2, 0)?,
+        direct_color: u32_field(3)?,
+        ambient_color: u32_field(4)?,
+        sky_top_color: u32_field(5)?,
+        sky_middle_color: u32_field(6)?,
+        sky_band1_color: u32_field(7)?,
+        sky_band2_color: u32_field(8)?,
+        sky_smog_color: u32_field(9)?,
+        sky_fog_color: u32_field(10)?,
+        sun_color: u32_field(11)?,
+        cloud_sun_color: u32_field(12)?,
+        cloud_emissive_color: u32_field(13)?,
+        cloud_layer1_ambient_color: u32_field(14)?,
+        cloud_layer2_ambient_color: u32_field(15)?,
+        ocean_close_color: u32_field(16)?,
+        ocean_far_color: u32_field(17)?,
+        river_close_color: u32_field(18)?,
+        river_far_color: u32_field(19)?,
+        shadow_opacity: u32_field(20)?,
+        fog_end: f32_field(21)?,
+        fog_scaler: f32_field(22)?,
+        fog_density: f32_field(23)?,
+        fog_height: f32_field(24)?,
+        fog_height_scaler: f32_field(25)?,
+        fog_height_density: f32_field(26)?,
+        fog_z_scalar: f32_field(27)?,
+        main_fog_start_dist: f32_field(28)?,
+        main_fog_end_dist: f32_field(29)?,
+        sun_fog_angle: f32_field(30)?,
+        cloud_density: f32_field(31)?,
+        color_grading_file_data_id: u32_field(32)?,
+        darker_color_grading_file_data_id: u32_field(33)?,
+        horizon_ambient_color: u32_field(34)?,
+        ground_ambient_color: u32_field(35)?,
+        end_fog_color: u32_field(36)?,
+        end_fog_color_distance: f32_field(37)?,
+        fog_start_offset: f32_field(38)?,
+        sun_fog_color: u32_field(39)?,
+        sun_fog_strength: f32_field(40)?,
+        fog_height_color: u32_field(41)?,
+        end_fog_height_color: u32_field(42)?,
+        field_10_0_0_44649_042: u32_field(43)?,
+        field_12_0_0_63854_043: f32_field(44)?,
+        field_1_60_1_69876_045: u32_field(45)?,
+        field_1_60_1_69876_046: u32_field(46)?,
+        field_1_60_1_69876_047: u32_field(47)?,
+        field_1_60_1_69876_048: f32_field(48)?,
+        field_1_60_1_69876_049: f32_field(49)?,
+        field_1_60_1_69876_050: f32_field(50)?,
+        field_1_60_1_69876_051: f32_field(51)?,
+        field_1_60_1_69876_052: f32_field(52)?,
+        field_1_60_1_69876_053: f32_field(53)?,
+        field_1_60_1_69876_054: u32_field(54)?,
+        field_1_60_1_69876_055: u32_field(55)?,
+        field_1_60_1_69876_056: u32_field(56)?,
+        field_1_60_1_69876_057: u32_field(57)?,
+        field_1_60_1_69876_058: f32_field(58)?,
+        field_1_60_1_69876_059: f32_field(59)?,
+        ..DayNightLightDataRecord::default()
+    };
+    let coefficient = |field: usize| -> Result<[f32; 4]> {
+        Ok([
+            table.read_f32(row, field, 0)?,
+            table.read_f32(row, field, 1)?,
+            table.read_f32(row, field, 2)?,
+            table.read_f32(row, field, 3)?,
+        ])
+    };
+    record.fog_height_coefficients = coefficient(60)?;
+    record.main_fog_coefficients = coefficient(61)?;
+    record.height_density_fog_coeff = coefficient(62)?;
+    Ok(record)
 }
 
 /// Parse all `LightParams` records from a WDC5 table.
@@ -298,60 +315,72 @@ pub fn parse_light_params_records(table: &Wdc5Table) -> Result<Vec<DayNightLight
     )?;
     let mut records = Vec::with_capacity(table.record_count());
     for row in 0..table.record_count() {
-        let u32_field = |field: usize| table.read_u32(row, field, 0);
-        let f32_field = |field: usize| table.read_f32(row, field, 0);
-        records.push(DayNightLightParamsRecord {
-            id: table.record_id(row)?,
-            override_celestial_sphere: [
-                f32_field(0)?,
-                table.read_f32(row, 0, 1)?,
-                table.read_f32(row, 0, 2)?,
-            ],
-            override_sun_position: [
-                f32_field(1)?,
-                table.read_f32(row, 1, 1)?,
-                table.read_f32(row, 1, 2)?,
-            ],
-            highlight_sky: table.read_u8(row, 2, 0)?,
-            light_skybox_id: table.read_u16(row, 3, 0)?,
-            cloud_type_id: table.read_u8(row, 4, 0)?,
-            glow: f32_field(5)?,
-            water_shallow_alpha: f32_field(6)?,
-            water_deep_alpha: f32_field(7)?,
-            ocean_shallow_alpha: f32_field(8)?,
-            ocean_deep_alpha: f32_field(9)?,
-            flags: u32_field(10)?,
-            ssao_settings_id: u32_field(11)?,
-            sun_polar: f32_field(12)?,
-            sun_azimuth: f32_field(13)?,
-            sun_attenuation_start: f32_field(14)?,
-            sun_attenuation_end: f32_field(15)?,
-            field_12_0_0_63534_016: f32_field(16)?,
-            field_12_0_0_63534_017: f32_field(17)?,
-            field_12_0_0_63534_018: f32_field(18)?,
-            field_12_0_0_63534_019: f32_field(19)?,
-            field_12_0_0_63534_020: f32_field(20)?,
-            field_12_0_0_63534_021: f32_field(21)?,
-            field_12_0_0_63534_022: f32_field(22)?,
-            field_12_0_0_63534_023: f32_field(23)?,
-            field_12_0_0_63534_024: f32_field(24)?,
-            field_12_0_0_63534_025: f32_field(25)?,
-            field_12_0_0_63534_026: f32_field(26)?,
-            field_12_0_0_63534_027: u32_field(27)?,
-            field_12_0_0_63534_028: f32_field(28)?,
-            field_12_0_0_63534_029: f32_field(29)?,
-            field_12_0_1_65617_030: f32_field(30)?,
-            field_12_0_1_65617_031: f32_field(31)?,
-            field_1_60_1_69876_032: f32_field(32)?,
-            field_1_60_1_69876_033: f32_field(33)?,
-            field_1_60_1_69876_034: f32_field(34)?,
-            field_1_60_1_69876_035: u32_field(35)?,
-            field_1_60_1_69876_036: f32_field(36)?,
-            field_1_60_1_69876_037: f32_field(37)?,
-            field_1_60_1_69876_038: f32_field(38)?,
-        });
+        let id = table.record_id(row)?;
+        records.push(decode_light_params_row(table, row, id)?);
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(decode_light_params_row(table, source_row, new_id)?);
     }
     Ok(records)
+}
+
+fn decode_light_params_row(
+    table: &Wdc5Table,
+    row: usize,
+    id: u32,
+) -> Result<DayNightLightParamsRecord> {
+    let u32_field = |field: usize| table.read_u32(row, field, 0);
+    let f32_field = |field: usize| table.read_f32(row, field, 0);
+    Ok(DayNightLightParamsRecord {
+        id,
+        override_celestial_sphere: [
+            f32_field(0)?,
+            table.read_f32(row, 0, 1)?,
+            table.read_f32(row, 0, 2)?,
+        ],
+        override_sun_position: [
+            f32_field(1)?,
+            table.read_f32(row, 1, 1)?,
+            table.read_f32(row, 1, 2)?,
+        ],
+        highlight_sky: table.read_u8(row, 2, 0)?,
+        light_skybox_id: table.read_u16(row, 3, 0)?,
+        cloud_type_id: table.read_u8(row, 4, 0)?,
+        glow: f32_field(5)?,
+        water_shallow_alpha: f32_field(6)?,
+        water_deep_alpha: f32_field(7)?,
+        ocean_shallow_alpha: f32_field(8)?,
+        ocean_deep_alpha: f32_field(9)?,
+        flags: u32_field(10)?,
+        ssao_settings_id: u32_field(11)?,
+        sun_polar: f32_field(12)?,
+        sun_azimuth: f32_field(13)?,
+        sun_attenuation_start: f32_field(14)?,
+        sun_attenuation_end: f32_field(15)?,
+        field_12_0_0_63534_016: f32_field(16)?,
+        field_12_0_0_63534_017: f32_field(17)?,
+        field_12_0_0_63534_018: f32_field(18)?,
+        field_12_0_0_63534_019: f32_field(19)?,
+        field_12_0_0_63534_020: f32_field(20)?,
+        field_12_0_0_63534_021: f32_field(21)?,
+        field_12_0_0_63534_022: f32_field(22)?,
+        field_12_0_0_63534_023: f32_field(23)?,
+        field_12_0_0_63534_024: f32_field(24)?,
+        field_12_0_0_63534_025: f32_field(25)?,
+        field_12_0_0_63534_026: f32_field(26)?,
+        field_12_0_0_63534_027: u32_field(27)?,
+        field_12_0_0_63534_028: f32_field(28)?,
+        field_12_0_0_63534_029: f32_field(29)?,
+        field_12_0_1_65617_030: f32_field(30)?,
+        field_12_0_1_65617_031: f32_field(31)?,
+        field_1_60_1_69876_032: f32_field(32)?,
+        field_1_60_1_69876_033: f32_field(33)?,
+        field_1_60_1_69876_034: f32_field(34)?,
+        field_1_60_1_69876_035: u32_field(35)?,
+        field_1_60_1_69876_036: f32_field(36)?,
+        field_1_60_1_69876_037: f32_field(37)?,
+        field_1_60_1_69876_038: f32_field(38)?,
+    })
 }
 
 /// Parse all `WorldShadow` records from a WDC5 table.
@@ -369,15 +398,27 @@ pub fn parse_world_shadow_records(table: &Wdc5Table) -> Result<Vec<DayNightWorld
     )?;
     let mut records = Vec::with_capacity(table.record_count());
     for row in 0..table.record_count() {
-        records.push(DayNightWorldShadowRecord {
-            id: table.record_id(row)?,
-            field_10_0_2_46144_000: [table.read_f32(row, 0, 0)?, table.read_f32(row, 0, 1)?],
-            texture_id: table.read_u32(row, 1, 0)?,
-            field_10_0_2_46144_002: table.read_u32(row, 2, 0)?,
-            field_10_0_2_46144_003: table.read_f32(row, 3, 0)?,
-        });
+        let id = table.record_id(row)?;
+        records.push(decode_world_shadow_row(table, row, id)?);
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(decode_world_shadow_row(table, source_row, new_id)?);
     }
     Ok(records)
+}
+
+fn decode_world_shadow_row(
+    table: &Wdc5Table,
+    row: usize,
+    id: u32,
+) -> Result<DayNightWorldShadowRecord> {
+    Ok(DayNightWorldShadowRecord {
+        id,
+        field_10_0_2_46144_000: [table.read_f32(row, 0, 0)?, table.read_f32(row, 0, 1)?],
+        texture_id: table.read_u32(row, 1, 0)?,
+        field_10_0_2_46144_002: table.read_u32(row, 2, 0)?,
+        field_10_0_2_46144_003: table.read_f32(row, 3, 0)?,
+    })
 }
 
 /// Parse all `SSAOSettings` records from a WDC5 table.
@@ -387,54 +428,129 @@ pub fn parse_world_shadow_records(table: &Wdc5Table) -> Result<Vec<DayNightWorld
 /// Returns an error when the layout hash/field count differs from 1.60.1
 /// layout `367173B6` or a record field is out of bounds.
 pub fn parse_ssao_settings_records(table: &Wdc5Table) -> Result<Vec<DayNightSsaoSettingsRecord>> {
-    validate_table(
-        table,
-        "SSAOSettings",
-        SSAO_SETTINGS_LAYOUT_HASH,
-        SSAO_SETTINGS_FIELD_COUNT,
-    )?;
+    let header = table.header();
+    if header.layout_hash != SSAO_SETTINGS_LAYOUT_HASH {
+        return Err(Error::InvalidHeader(format!(
+            "SSAOSettings layout hash 0x{:08X} does not match 1.60.1 layout 0x{SSAO_SETTINGS_LAYOUT_HASH:08X}",
+            header.layout_hash
+        )));
+    }
+    let field_count = header.field_count as usize;
+    let (data_offset, accepted) = match field_count {
+        SSAO_SETTINGS_FIELD_COUNT => (0usize, true),
+        // Older synthetic fixtures carried an extra leading column.
+        9 => (1usize, true),
+        _ => (0usize, false),
+    };
+    if !accepted {
+        return Err(Error::InvalidHeader(format!(
+            "SSAOSettings has {field_count} DB2 fields, expected {SSAO_SETTINGS_FIELD_COUNT}"
+        )));
+    }
     let mut records = Vec::with_capacity(table.record_count());
     for row in 0..table.record_count() {
-        records.push(DayNightSsaoSettingsRecord {
-            id: table.record_id(row)?,
-            field_8_2_0_30080_001: table.read_f32(row, 1, 0)?,
-            field_8_2_0_30080_002: table.read_f32(row, 2, 0)?,
-            field_8_2_0_30080_003: table.read_f32(row, 3, 0)?,
-            radius: table.read_f32(row, 4, 0)?,
-            shadow_mult: table.read_f32(row, 5, 0)?,
-            shadow_power: table.read_f32(row, 6, 0)?,
-            shadow_clamp: table.read_f32(row, 7, 0)?,
-            field_12_0_0_63534_007: table.read_f32(row, 8, 0)?,
-        });
+        let id = table.record_id(row)?;
+        records.push(decode_ssao_settings_row(table, row, id, data_offset)?);
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(decode_ssao_settings_row(
+            table,
+            source_row,
+            new_id,
+            data_offset,
+        )?);
     }
     Ok(records)
 }
 
+fn decode_ssao_settings_row(
+    table: &Wdc5Table,
+    row: usize,
+    id: u32,
+    data_offset: usize,
+) -> Result<DayNightSsaoSettingsRecord> {
+    let field = |index: usize| table.read_f32(row, data_offset + index, 0);
+    Ok(DayNightSsaoSettingsRecord {
+        id,
+        field_8_2_0_30080_001: field(0)?,
+        field_8_2_0_30080_002: field(1)?,
+        field_8_2_0_30080_003: field(2)?,
+        radius: field(3)?,
+        shadow_mult: field(4)?,
+        shadow_power: field(5)?,
+        shadow_clamp: field(6)?,
+        field_12_0_0_63534_007: field(7)?,
+    })
+}
+
 /// Parse all `LightWorldShadow` records from a WDC5 table.
+///
+/// Shipped 1.60.1 uses layout `A909CB00` with two stored columns
+/// (`WorldShadowID`, `LightDataID`) and a non-inline relationship column
+/// (`LightParamID`). The earlier synthetic layout `59642561` stored
+/// `LightParamID` as a third field and remains accepted.
 ///
 /// # Errors
 ///
-/// Returns an error when the layout hash/field count differs from 1.60.1
-/// layout `59642561` or a record field is out of bounds.
+/// Returns an error when the layout hash/field count differs from the
+/// accepted layouts or a record field is out of bounds.
 pub fn parse_light_world_shadow_records(
     table: &Wdc5Table,
 ) -> Result<Vec<DayNightLightWorldShadowRecord>> {
-    validate_table(
-        table,
-        "LightWorldShadow",
-        LIGHT_WORLD_SHADOW_LAYOUT_HASH,
-        LIGHT_WORLD_SHADOW_FIELD_COUNT,
-    )?;
+    let header = table.header();
+    let layout_hash = header.layout_hash;
+    let field_count = header.field_count as usize;
+    let (relation_inline, accepted) = match (layout_hash, field_count) {
+        (LIGHT_WORLD_SHADOW_LAYOUT_HASH, LIGHT_WORLD_SHADOW_FIELD_COUNT) => (false, true),
+        (LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH, LIGHT_WORLD_SHADOW_FIELD_COUNT) => (false, true),
+        (LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH, LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT) => {
+            (true, true)
+        }
+        _ => (false, false),
+    };
+    if !accepted {
+        return Err(Error::InvalidHeader(format!(
+            "LightWorldShadow layout hash 0x{layout_hash:08X} / {field_count} fields does not match 1.60.1 layout 0x{LIGHT_WORLD_SHADOW_LAYOUT_HASH:08X} (or legacy 0x{LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH:08X})"
+        )));
+    }
     let mut records = Vec::with_capacity(table.record_count());
     for row in 0..table.record_count() {
-        records.push(DayNightLightWorldShadowRecord {
-            id: table.record_id(row)?,
-            world_shadow_id: table.read_u32(row, 0, 0)?,
-            light_data_id: table.read_u32(row, 1, 0)?,
-            light_param_id: table.read_u32(row, 2, 0)?,
-        });
+        let id = table.record_id(row)?;
+        records.push(decode_light_world_shadow_row(
+            table,
+            row,
+            id,
+            relation_inline,
+        )?);
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(decode_light_world_shadow_row(
+            table,
+            source_row,
+            new_id,
+            relation_inline,
+        )?);
     }
     Ok(records)
+}
+
+fn decode_light_world_shadow_row(
+    table: &Wdc5Table,
+    row: usize,
+    id: u32,
+    relation_inline: bool,
+) -> Result<DayNightLightWorldShadowRecord> {
+    let light_param_id = if relation_inline {
+        table.read_u32(row, 2, 0)?
+    } else {
+        table.relation_parent(row).unwrap_or(0)
+    };
+    Ok(DayNightLightWorldShadowRecord {
+        id,
+        world_shadow_id: table.read_u32(row, 0, 0)?,
+        light_data_id: table.read_u32(row, 1, 0)?,
+        light_param_id,
+    })
 }
 
 #[cfg(test)]
@@ -546,6 +662,8 @@ mod tests {
             skipped_section_payloads: Vec::new(),
             skipped_record_count: 0,
             record_blob_offsets: Vec::new(),
+            relationships: Vec::new(),
+            relation_parents: Vec::new(),
         }
     }
 
@@ -665,35 +783,41 @@ mod tests {
         assert!((parsed_shadow[0].field_10_0_2_46144_003 - 0.75).abs() < f32::EPSILON);
 
         let mut ssao = plain_table(SSAO_SETTINGS_LAYOUT_HASH, SSAO_SETTINGS_FIELD_COUNT, -1);
-        let ssao_size = 9 * 4;
+        let ssao_size = SSAO_SETTINGS_FIELD_COUNT * 4;
         ssao.header.record_size = ssao_size as u32;
         let mut record = vec![0u8; ssao_size];
         for field in 0..SSAO_SETTINGS_FIELD_COUNT {
-            record[field * 4..field * 4 + 4].copy_from_slice(&(field as u32 + 1).to_le_bytes());
+            record[field * 4..field * 4 + 4]
+                .copy_from_slice(&((field as u32 + 1) << 16).to_le_bytes());
         }
         ssao.records.push(record);
         ssao.inline_ids.push(None);
         ssao.non_inline_ids.push(3);
+        ssao.relation_parents.push(None);
         let parsed_ssao = parse_ssao_settings_records(&ssao).expect("parse SSAO");
         assert_eq!(parsed_ssao[0].id, 3);
-        assert_eq!(parsed_ssao[0].field_8_2_0_30080_001, f32::from_bits(2));
-        assert_eq!(parsed_ssao[0].shadow_clamp, f32::from_bits(8));
+        assert_eq!(
+            parsed_ssao[0].field_8_2_0_30080_001,
+            f32::from_bits(1 << 16)
+        );
+        assert_eq!(parsed_ssao[0].shadow_clamp, f32::from_bits(7 << 16));
 
         let mut lws = plain_table(
             LIGHT_WORLD_SHADOW_LAYOUT_HASH,
             LIGHT_WORLD_SHADOW_FIELD_COUNT,
             -1,
         );
-        let lws_size = 3 * 4;
+        let lws_size = LIGHT_WORLD_SHADOW_FIELD_COUNT * 4;
         lws.header.record_size = lws_size as u32;
         lws.records.push(
-            [501u32, 10, 42]
+            [501u32, 10]
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect(),
         );
         lws.inline_ids.push(None);
         lws.non_inline_ids.push(1);
+        lws.relation_parents.push(Some(42));
         let parsed_lws = parse_light_world_shadow_records(&lws).expect("parse LightWorldShadow");
         assert_eq!(parsed_lws[0].id, 1);
         assert_eq!(parsed_lws[0].world_shadow_id, 501);

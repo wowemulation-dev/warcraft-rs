@@ -109,10 +109,11 @@ pub use daynight_db2::{
     DayNightLightDataRecord, DayNightLightParamsRecord, DayNightLightWorldShadowRecord,
     DayNightSsaoSettingsRecord, DayNightWorldShadowRecord, LIGHT_DATA_FIELD_COUNT,
     LIGHT_DATA_LAYOUT_HASH, LIGHT_PARAMS_FIELD_COUNT, LIGHT_PARAMS_LAYOUT_HASH,
-    LIGHT_WORLD_SHADOW_FIELD_COUNT, LIGHT_WORLD_SHADOW_LAYOUT_HASH, SSAO_SETTINGS_FIELD_COUNT,
-    SSAO_SETTINGS_LAYOUT_HASH, WORLD_SHADOW_FIELD_COUNT, WORLD_SHADOW_LAYOUT_HASH,
-    parse_light_data_records, parse_light_params_records, parse_light_world_shadow_records,
-    parse_ssao_settings_records, parse_world_shadow_records,
+    LIGHT_WORLD_SHADOW_FIELD_COUNT, LIGHT_WORLD_SHADOW_LAYOUT_HASH,
+    LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT, LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH,
+    SSAO_SETTINGS_FIELD_COUNT, SSAO_SETTINGS_LAYOUT_HASH, WORLD_SHADOW_FIELD_COUNT,
+    WORLD_SHADOW_LAYOUT_HASH, parse_light_data_records, parse_light_params_records,
+    parse_light_world_shadow_records, parse_ssao_settings_records, parse_world_shadow_records,
 };
 pub use terrain_material::{TerrainMaterialRecord, TerrainMaterialTable};
 pub use schema::{FieldType, Schema, SchemaField};
@@ -140,7 +141,8 @@ pub use wdc5::{
     WDC5_COLUMN_META_SIZE, WDC5_FIELD_ENTRY_SIZE, WDC5_HEADER_SIZE, WDC5_MAGIC,
     WDC5_SECTION_HEADER_SIZE, WDC5_VERSION, Wdc5ColumnCompression, Wdc5ColumnMeta,
     Wdc5EncryptedSection, Wdc5EncryptedSectionState, Wdc5FieldEntry, Wdc5FieldSchema,
-    Wdc5FieldType, Wdc5Header, Wdc5ImmediateMeta, Wdc5PalletMeta, Wdc5SectionHeader, Wdc5Table,
+    Wdc5FieldType, Wdc5Header, Wdc5ImmediateMeta, Wdc5PalletMeta, Wdc5RelationshipBlock,
+    Wdc5SectionHeader, Wdc5Table,
 };
 pub use writer::{DbcWriter, Wdb2WriteOptions, Wdb5WriteOptions};
 
