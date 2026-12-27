@@ -69,6 +69,7 @@
 //! }
 //! ```
 
+mod daynight_db2;
 mod error;
 #[cfg(any(feature = "serde", feature = "csv_export"))]
 mod export;
@@ -83,6 +84,7 @@ mod stringblock;
 mod terrain_material;
 mod types;
 mod versions;
+mod wdc5;
 mod writer;
 
 #[cfg(feature = "mmap")]
@@ -103,6 +105,15 @@ pub use liquid_type::{
     LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, expand_texture_template,
 };
 pub use parser::{DbcParser, Record, RecordSet, Value};
+pub use daynight_db2::{
+    DayNightLightDataRecord, DayNightLightParamsRecord, DayNightLightWorldShadowRecord,
+    DayNightSsaoSettingsRecord, DayNightWorldShadowRecord, LIGHT_DATA_FIELD_COUNT,
+    LIGHT_DATA_LAYOUT_HASH, LIGHT_PARAMS_FIELD_COUNT, LIGHT_PARAMS_LAYOUT_HASH,
+    LIGHT_WORLD_SHADOW_FIELD_COUNT, LIGHT_WORLD_SHADOW_LAYOUT_HASH, SSAO_SETTINGS_FIELD_COUNT,
+    SSAO_SETTINGS_LAYOUT_HASH, WORLD_SHADOW_FIELD_COUNT, WORLD_SHADOW_LAYOUT_HASH,
+    parse_light_data_records, parse_light_params_records, parse_light_world_shadow_records,
+    parse_ssao_settings_records, parse_world_shadow_records,
+};
 pub use terrain_material::{TerrainMaterialRecord, TerrainMaterialTable};
 pub use schema::{FieldType, Schema, SchemaField};
 pub use schema_discovery::{Confidence, DiscoveredField, DiscoveredSchema, SchemaDiscoverer};
@@ -125,6 +136,11 @@ pub use mmap::MmapDbcFile;
 pub use parallel::parse_records_parallel;
 
 pub use versions::{DbcVersion, Wdb2Header, Wdb5Header};
+pub use wdc5::{
+    WDC5_COLUMN_META_SIZE, WDC5_FIELD_ENTRY_SIZE, WDC5_HEADER_SIZE, WDC5_MAGIC,
+    WDC5_SECTION_HEADER_SIZE, WDC5_VERSION, Wdc5ColumnCompression, Wdc5ColumnMeta, Wdc5FieldEntry,
+    Wdc5Header, Wdc5ImmediateMeta, Wdc5PalletMeta, Wdc5SectionHeader, Wdc5Table,
+};
 pub use writer::{DbcWriter, Wdb2WriteOptions, Wdb5WriteOptions};
 
 /// Result type used throughout the library
