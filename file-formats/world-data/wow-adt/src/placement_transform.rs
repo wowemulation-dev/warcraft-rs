@@ -161,6 +161,41 @@ impl PlacementTransform {
         ])
     }
 
+    /// Transform a world-space clip view-projection matrix into raw model
+    /// local coordinates.
+    ///
+    /// This is the placement matrix inverse applied to the projection, used
+    /// to evaluate portal and frustum visibility against raw model-space
+    /// bounds.
+    #[must_use]
+    pub fn local_view_projection(&self, view_projection: [f32; 16]) -> Option<[f32; 16]> {
+        let finite = view_projection
+            .iter()
+            .chain(self.position.iter())
+            .chain(self.rotation.iter())
+            .chain(std::iter::once(&self.scale))
+            .all(|value| value.is_finite());
+        if !finite || self.scale.abs() <= 1e-12 {
+            return None;
+        }
+        let (origin, x_axis, y_axis, z_axis) = self.world_basis();
+        let model_to_world = [
+            x_axis[0], x_axis[1], x_axis[2], 0.0, y_axis[0], y_axis[1], y_axis[2], 0.0, z_axis[0],
+            z_axis[1], z_axis[2], 0.0, origin[0], origin[1], origin[2], 1.0,
+        ];
+        let mut local = [0.0f32; 16];
+        for column in 0..4 {
+            for row in 0..4 {
+                let mut sum = 0.0f32;
+                for inner in 0..4 {
+                    sum += view_projection[inner * 4 + row] * model_to_world[column * 4 + inner];
+                }
+                local[column * 4 + row] = sum;
+            }
+        }
+        Some(local)
+    }
+
     /// Convert a raw model normal into the ADT world frame.
     #[must_use]
     pub fn transform_normal(&self, raw: [f32; 3]) -> [f32; 3] {
@@ -440,6 +475,55 @@ impl WmoPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multiply_view_projection(matrix: [f32; 16], point: [f32; 4]) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for row in 0..4 {
+            out[row] = (0..4)
+                .map(|inner| matrix[inner * 4 + row] * point[inner])
+                .sum();
+        }
+        out
+    }
+
+    #[test]
+    fn local_view_projection_matches_world_projection() {
+        let view_projection = [
+            0.7, 0.1, -0.2, 0.0, -0.15, 0.8, 0.05, 0.0, 0.22, -0.12, 0.9, 0.0, 0.4, -0.3, 12.5, 1.0,
+        ];
+        let transforms = [
+            PlacementTransform::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0),
+            PlacementTransform::new([100.0, -250.0, 42.0], [12.0, 38.5, -7.0], 1.25),
+            PlacementTransform::new([-8931.635, 539.29297, 101.957016], [0.0, -212.0, 0.0], 0.75),
+        ];
+        for transform in transforms {
+            let local_vp = transform
+                .local_view_projection(view_projection)
+                .expect("invertible transform");
+            for raw in [[0.0, 0.0, 0.0], [12.5, -3.25, 48.0], [-250.0, 350.0, 50.0]] {
+                let world = transform.transform_point(raw);
+                let world_clip =
+                    multiply_view_projection(view_projection, [world[0], world[1], world[2], 1.0]);
+                let local_clip = multiply_view_projection(local_vp, [raw[0], raw[1], raw[2], 1.0]);
+                for channel in 0..4 {
+                    assert!(
+                        (world_clip[channel] - local_clip[channel]).abs() < 1e-3,
+                        "raw {raw:?} world {world:?} local {local_clip:?} world {world_clip:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            PlacementTransform::new([0.0; 3], [0.0; 3], 1.0)
+                .local_view_projection([f32::NAN; 16])
+                .is_none()
+        );
+        assert!(
+            PlacementTransform::new([0.0; 3], [0.0; 3], 0.0)
+                .local_view_projection(view_projection)
+                .is_none()
+        );
+    }
 
     #[test]
     fn inverse_transform_point_roundtrips_rotated_scaled_placements() {
