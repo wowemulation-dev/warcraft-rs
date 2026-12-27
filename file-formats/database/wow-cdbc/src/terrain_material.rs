@@ -13,7 +13,9 @@
 //! }
 //! ```
 
-use crate::{DbcParser, Error, FieldType, Record, RecordSet, Result, Schema, SchemaField, Value};
+use crate::{
+    DbcParser, Error, FieldType, Record, RecordSet, Result, Schema, SchemaField, Value, Wdc5Table,
+};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
@@ -135,6 +137,73 @@ fn string_at(record: &Record, record_set: &RecordSet, index: usize) -> String {
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Shipped 1.60.1/71619 `TerrainMaterial` WDC5 layout hash
+/// (`E1D9583A`, WoWDBDefs build 71619).
+pub const TERRAIN_MATERIAL_DB2_LAYOUT_HASH: u32 = 0xe1d9_583a;
+/// Stored `TerrainMaterial` DB2 columns: `Shader`, `EnvMapDiffuseFileDataID`,
+/// and `EnvMapSpecularFileDataID`; `ID` is non-inline.
+pub const TERRAIN_MATERIAL_DB2_FIELD_COUNT: usize = 3;
+
+/// One shipped 1.60.1 `TerrainMaterial` DB2 record (`Layout E1D9583A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerrainMaterialDb2Record {
+    /// Non-inline `ID` referenced by terrain `MCMT` layer material IDs.
+    pub id: u32,
+    /// Terrain shader selector byte (shipped rows use `0..=3`).
+    pub shader: u8,
+    /// Environment-map diffuse BLP FileDataID (`0` when unset).
+    pub env_map_diffuse_file_data_id: u32,
+    /// Environment-map specular BLP FileDataID (`0` when unset).
+    pub env_map_specular_file_data_id: u32,
+}
+
+/// Parse all `TerrainMaterial` records from a shipped WDC5 table.
+///
+/// Copies are resolved to logical rows. The legacy WDBC `TerrainMaterial.dbc`
+/// reader stays exposed through [`TerrainMaterialTable`].
+///
+/// # Errors
+///
+/// Returns an error when the layout hash/field count differs from 1.60.1
+/// layout `E1D9583A` or a record field is out of bounds.
+pub fn parse_terrain_material_records(table: &Wdc5Table) -> Result<Vec<TerrainMaterialDb2Record>> {
+    let header = table.header();
+    if header.layout_hash != TERRAIN_MATERIAL_DB2_LAYOUT_HASH {
+        return Err(Error::InvalidHeader(format!(
+            "TerrainMaterial layout hash 0x{:08X} does not match 1.60.1 layout 0x{TERRAIN_MATERIAL_DB2_LAYOUT_HASH:08X}",
+            header.layout_hash
+        )));
+    }
+    if header.field_count as usize != TERRAIN_MATERIAL_DB2_FIELD_COUNT {
+        return Err(Error::InvalidHeader(format!(
+            "TerrainMaterial has {} DB2 fields, expected {TERRAIN_MATERIAL_DB2_FIELD_COUNT}",
+            header.field_count
+        )));
+    }
+    let mut records = Vec::with_capacity(table.record_count());
+    for row in 0..table.record_count() {
+        let id = table.record_id(row)?;
+        records.push(decode_terrain_material_db2_row(table, row, id)?);
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(decode_terrain_material_db2_row(table, source_row, new_id)?);
+    }
+    Ok(records)
+}
+
+fn decode_terrain_material_db2_row(
+    table: &Wdc5Table,
+    row: usize,
+    id: u32,
+) -> Result<TerrainMaterialDb2Record> {
+    Ok(TerrainMaterialDb2Record {
+        id,
+        shader: table.read_u8(row, 0, 0)?,
+        env_map_diffuse_file_data_id: table.read_u32(row, 1, 0)?,
+        env_map_specular_file_data_id: table.read_u32(row, 2, 0)?,
+    })
 }
 
 #[cfg(test)]

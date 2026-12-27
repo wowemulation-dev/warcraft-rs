@@ -23,6 +23,9 @@ pub const WORLD_SHADOW_FIELD_COUNT: usize = 4;
 pub const SSAO_SETTINGS_FIELD_COUNT: usize = 8;
 pub const LIGHT_WORLD_SHADOW_FIELD_COUNT: usize = 2;
 pub const LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT: usize = 3;
+/// Shipped 1.60.1/71619 `LightParamsLightShaft` layout hash (`FBB113FA`).
+pub const LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH: u32 = 0xfbb1_13fa;
+pub const LIGHT_PARAMS_LIGHT_SHAFT_FIELD_COUNT: usize = 2;
 
 /// 1.60.1 `LightData` DB2 record (`Layout 360DA016`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -166,6 +169,18 @@ pub struct DayNightSsaoSettingsRecord {
 pub struct DayNightLightWorldShadowRecord {
     pub id: u32,
     pub world_shadow_id: u32,
+    pub light_data_id: u32,
+    pub light_param_id: u32,
+}
+
+/// 1.60.1 `LightParamsLightShaft` DB2 record (`Layout FBB113FA`).
+///
+/// Stored columns are `LightShaftID` and `LightDataID`; `LightParamID` is a
+/// non-inline relation column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DayNightLightParamsLightShaftRecord {
+    pub id: u32,
+    pub light_shaft_id: u32,
     pub light_data_id: u32,
     pub light_param_id: u32,
 }
@@ -551,6 +566,49 @@ fn decode_light_world_shadow_row(
         light_data_id: table.read_u32(row, 1, 0)?,
         light_param_id,
     })
+}
+
+/// Parse all `LightParamsLightShaft` records from a WDC5 table.
+///
+/// # Errors
+///
+/// Returns an error when the layout hash/field count differs from 1.60.1
+/// layout `FBB113FA` or a record field is out of bounds.
+pub fn parse_light_params_light_shaft_records(
+    table: &Wdc5Table,
+) -> Result<Vec<DayNightLightParamsLightShaftRecord>> {
+    let header = table.header();
+    if header.layout_hash != LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH {
+        return Err(Error::InvalidHeader(format!(
+            "LightParamsLightShaft layout hash 0x{:08X} does not match 1.60.1 layout 0x{LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH:08X}",
+            header.layout_hash
+        )));
+    }
+    if header.field_count as usize != LIGHT_PARAMS_LIGHT_SHAFT_FIELD_COUNT {
+        return Err(Error::InvalidHeader(format!(
+            "LightParamsLightShaft has {} DB2 fields, expected {LIGHT_PARAMS_LIGHT_SHAFT_FIELD_COUNT}",
+            header.field_count
+        )));
+    }
+    let mut records = Vec::with_capacity(table.record_count());
+    for row in 0..table.record_count() {
+        let id = table.record_id(row)?;
+        records.push(DayNightLightParamsLightShaftRecord {
+            id,
+            light_shaft_id: table.read_u32(row, 0, 0)?,
+            light_data_id: table.read_u32(row, 1, 0)?,
+            light_param_id: table.relation_parent(row).unwrap_or(0),
+        });
+    }
+    for (new_id, source_row) in table.copy_resolved_rows()? {
+        records.push(DayNightLightParamsLightShaftRecord {
+            id: new_id,
+            light_shaft_id: table.read_u32(source_row, 0, 0)?,
+            light_data_id: table.read_u32(source_row, 1, 0)?,
+            light_param_id: table.relation_parent(source_row).unwrap_or(0),
+        });
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

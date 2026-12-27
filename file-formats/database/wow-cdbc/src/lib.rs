@@ -106,16 +106,21 @@ pub use liquid_type::{
 };
 pub use parser::{DbcParser, Record, RecordSet, Value};
 pub use daynight_db2::{
-    DayNightLightDataRecord, DayNightLightParamsRecord, DayNightLightWorldShadowRecord,
-    DayNightSsaoSettingsRecord, DayNightWorldShadowRecord, LIGHT_DATA_FIELD_COUNT,
-    LIGHT_DATA_LAYOUT_HASH, LIGHT_PARAMS_FIELD_COUNT, LIGHT_PARAMS_LAYOUT_HASH,
-    LIGHT_WORLD_SHADOW_FIELD_COUNT, LIGHT_WORLD_SHADOW_LAYOUT_HASH,
-    LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT, LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH,
-    SSAO_SETTINGS_FIELD_COUNT, SSAO_SETTINGS_LAYOUT_HASH, WORLD_SHADOW_FIELD_COUNT,
-    WORLD_SHADOW_LAYOUT_HASH, parse_light_data_records, parse_light_params_records,
+    DayNightLightDataRecord, DayNightLightParamsLightShaftRecord, DayNightLightParamsRecord,
+    DayNightLightWorldShadowRecord, DayNightSsaoSettingsRecord, DayNightWorldShadowRecord,
+    LIGHT_DATA_FIELD_COUNT, LIGHT_DATA_LAYOUT_HASH, LIGHT_PARAMS_FIELD_COUNT,
+    LIGHT_PARAMS_LAYOUT_HASH, LIGHT_PARAMS_LIGHT_SHAFT_FIELD_COUNT,
+    LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH, LIGHT_WORLD_SHADOW_FIELD_COUNT,
+    LIGHT_WORLD_SHADOW_LAYOUT_HASH, LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT,
+    LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH, SSAO_SETTINGS_FIELD_COUNT, SSAO_SETTINGS_LAYOUT_HASH,
+    WORLD_SHADOW_FIELD_COUNT, WORLD_SHADOW_LAYOUT_HASH, parse_light_data_records,
+    parse_light_params_light_shaft_records, parse_light_params_records,
     parse_light_world_shadow_records, parse_ssao_settings_records, parse_world_shadow_records,
 };
-pub use terrain_material::{TerrainMaterialRecord, TerrainMaterialTable};
+pub use terrain_material::{
+    TERRAIN_MATERIAL_DB2_FIELD_COUNT, TERRAIN_MATERIAL_DB2_LAYOUT_HASH, TerrainMaterialDb2Record,
+    TerrainMaterialRecord, TerrainMaterialTable, parse_terrain_material_records,
+};
 pub use schema::{FieldType, Schema, SchemaField};
 pub use schema_discovery::{Confidence, DiscoveredField, DiscoveredSchema, SchemaDiscoverer};
 pub use stringblock::{CachedStringBlock, StringBlock};
