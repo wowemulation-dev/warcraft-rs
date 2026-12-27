@@ -239,6 +239,28 @@ impl Wdc5SectionHeader {
     }
 }
 
+/// State of a TACT key-flagged WDC5 section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wdc5EncryptedSectionState {
+    /// Key-flagged section with readable record bytes; the storage layer
+    /// decrypted the containing BLTE chunks before WDC5 parsing.
+    Readable,
+    /// Key-flagged section whose record bytes are all zero; the storage layer
+    /// lacked the TACT key and shipped zero-filled records. Rows are skipped
+    /// and the raw section payload is preserved for serialization.
+    ZeroFilled,
+}
+
+/// Report for one TACT key-flagged WDC5 section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wdc5EncryptedSection {
+    pub section_index: usize,
+    pub tact_id: u64,
+    pub record_count: u32,
+    pub encrypted_ids: Vec<u32>,
+    pub state: Wdc5EncryptedSectionState,
+}
+
 /// WDC5 field entry (unused bits and byte offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wdc5FieldEntry {
@@ -401,6 +423,10 @@ pub struct Wdc5Table {
     pub(crate) sparse_record_offsets: Vec<Vec<usize>>,
     pub(crate) field_schema: Option<Vec<Wdc5FieldSchema>>,
     pub(crate) encrypted_section_ids: Vec<Option<Vec<u32>>>,
+    pub(crate) encrypted_sections: Vec<Wdc5EncryptedSection>,
+    pub(crate) skipped_section_payloads: Vec<Option<Vec<u8>>>,
+    pub(crate) skipped_record_count: usize,
+    pub(crate) record_blob_offsets: Vec<usize>,
 }
 
 impl Wdc5Table {
@@ -600,8 +626,12 @@ impl Wdc5Table {
         let mut non_inline_ids = Vec::new();
         let mut string_table = Vec::with_capacity(header.string_table_size as usize);
         let mut copy_table = Vec::new();
+        let mut skipped_section_payloads = Vec::with_capacity(sections.len());
+        let mut skipped_record_count = 0usize;
+        let mut record_blob_offsets = Vec::new();
+        let mut original_record_index = 0usize;
         if header.has_offset_map() {
-            for section in &sections {
+            for (section_index, section) in sections.iter().enumerate() {
                 let catalog_start = section.offset_records_end as usize;
                 if catalog_start > bytes.len() {
                     return Err(Error::InvalidHeader(
@@ -615,6 +645,44 @@ impl Wdc5Table {
                     ));
                 }
                 let count = section.offset_map_id_count as usize;
+                let copy_count = section.copy_table_count as usize;
+                let catalog_bytes = count
+                    .checked_mul(4)
+                    .and_then(|ids| {
+                        copy_count
+                            .checked_mul(8)
+                            .and_then(|copies| ids.checked_add(copies))
+                    })
+                    .and_then(|header_part| {
+                        count
+                            .checked_mul(6)
+                            .and_then(|entries| header_part.checked_add(entries))
+                    })
+                    .ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 offset-map catalog overflow".to_string())
+                    })?;
+                let catalog_end = catalog_start.checked_add(catalog_bytes).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 offset-map catalog overflow".to_string())
+                })?;
+                if catalog_end > bytes.len() {
+                    return Err(Error::InvalidHeader(format!(
+                        "WDC5 offset-map catalog for section {section_index} exceeds file size"
+                    )));
+                }
+                let skipped = section.tact_id != 0
+                    && bytes[record_region_start..catalog_start]
+                        .iter()
+                        .all(|&byte| byte == 0);
+                if skipped {
+                    skipped_section_payloads
+                        .push(Some(bytes[record_region_start..catalog_end].to_vec()));
+                    skipped_record_count =
+                        skipped_record_count.checked_add(count).ok_or_else(|| {
+                            Error::InvalidHeader("WDC5 skipped record count overflow".to_string())
+                        })?;
+                    continue;
+                }
+                skipped_section_payloads.push(None);
                 let mut catalog_cursor = catalog_start;
                 let mut catalog_ids = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -654,37 +722,90 @@ impl Wdc5Table {
                         Error::InvalidHeader("WDC5 section record overflow".to_string())
                     })?;
                 let start = section.file_offset as usize;
-                if start + record_bytes > bytes.len() {
+                let record_end = start.checked_add(record_bytes).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 section record overflow".to_string())
+                })?;
+                if record_end > bytes.len() {
                     return Err(Error::InvalidHeader(
                         "WDC5 section records exceed file size".to_string(),
                     ));
                 }
+                let string_size = section.string_table_size as usize;
+                let string_start = record_end;
+                let string_end = string_start.checked_add(string_size).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 section string table overflow".to_string())
+                })?;
+                if string_end > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section string table exceeds file size".to_string(),
+                    ));
+                }
+                let id_size = section.id_table_size as usize;
+                if !id_size.is_multiple_of(4) {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section ID table is invalid or truncated".to_string(),
+                    ));
+                }
+                let id_end = string_end.checked_add(id_size).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 section ID table overflow".to_string())
+                })?;
+                if id_end > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section ID table is invalid or truncated".to_string(),
+                    ));
+                }
+                let copy_bytes =
+                    section.copy_table_count.checked_mul(8).ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 copy table overflow".to_string())
+                    })? as usize;
+                let section_end = id_end
+                    .checked_add(copy_bytes)
+                    .ok_or_else(|| Error::InvalidHeader("WDC5 copy table overflow".to_string()))?;
+                if section_end > bytes.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section copy table exceeds file size".to_string(),
+                    ));
+                }
+                let skipped =
+                    section.tact_id != 0 && bytes[start..record_end].iter().all(|&byte| byte == 0);
+                if skipped {
+                    skipped_section_payloads.push(Some(bytes[start..section_end].to_vec()));
+                    skipped_record_count = skipped_record_count
+                        .checked_add(section.record_count as usize)
+                        .ok_or_else(|| {
+                            Error::InvalidHeader("WDC5 skipped record count overflow".to_string())
+                        })?;
+                    original_record_index = original_record_index
+                        .checked_add(section.record_count as usize)
+                        .ok_or_else(|| {
+                            Error::InvalidHeader("WDC5 record index overflow".to_string())
+                        })?;
+                    string_table.extend_from_slice(&bytes[string_start..string_end]);
+                    continue;
+                }
+                skipped_section_payloads.push(None);
                 for record in 0..section.record_count as usize {
                     let record_start = start + record * header.record_size as usize;
+                    let blob_offset = original_record_index
+                        .checked_mul(header.record_size as usize)
+                        .ok_or_else(|| {
+                            Error::InvalidHeader("WDC5 record blob offset overflow".to_string())
+                        })?;
+                    record_blob_offsets.push(blob_offset);
+                    original_record_index =
+                        original_record_index.checked_add(1).ok_or_else(|| {
+                            Error::InvalidHeader("WDC5 record index overflow".to_string())
+                        })?;
                     records.push(
                         bytes[record_start..record_start + header.record_size as usize].to_vec(),
                     );
                     inline_ids.push(None);
                 }
-                let string_start = start + record_bytes;
-                let string_size = section.string_table_size as usize;
-                if string_start + string_size > bytes.len() {
-                    return Err(Error::InvalidHeader(
-                        "WDC5 section string table exceeds file size".to_string(),
-                    ));
-                }
-                string_table.extend_from_slice(&bytes[string_start..string_start + string_size]);
-                let mut section_cursor = string_start + string_size;
-                let id_size = section.id_table_size as usize;
-                if !id_size.is_multiple_of(4) || section_cursor + id_size > bytes.len() {
-                    return Err(Error::InvalidHeader(
-                        "WDC5 section ID table is invalid or truncated".to_string(),
-                    ));
-                }
+                string_table.extend_from_slice(&bytes[string_start..string_end]);
                 for word in 0..id_size / 4 {
-                    non_inline_ids.push(read_u32(bytes, section_cursor + word * 4)?);
+                    non_inline_ids.push(read_u32(bytes, string_end + word * 4)?);
                 }
-                section_cursor += id_size;
+                let mut section_cursor = id_end;
                 for _ in 0..section.copy_table_count {
                     let new_id = read_u32(bytes, section_cursor)?;
                     let source_id = read_u32(bytes, section_cursor + 4)?;
@@ -693,11 +814,14 @@ impl Wdc5Table {
                 }
             }
         }
-        if records.len() != header.record_count as usize {
+        let total_record_count = records
+            .len()
+            .checked_add(skipped_record_count)
+            .ok_or_else(|| Error::InvalidHeader("WDC5 record count overflow".to_string()))?;
+        if total_record_count != header.record_count as usize {
             return Err(Error::InvalidHeader(format!(
-                "WDC5 record count mismatch: header {}, sections {}",
-                header.record_count,
-                records.len()
+                "WDC5 record count mismatch: header {}, sections {total_record_count} ({skipped_record_count} skipped)",
+                header.record_count
             )));
         }
         if string_table.len() != header.string_table_size as usize {
@@ -707,6 +831,32 @@ impl Wdc5Table {
                 string_table.len()
             )));
         }
+        let encrypted_sections = sections
+            .iter()
+            .enumerate()
+            .filter_map(|(section_index, section)| {
+                if section.tact_id == 0 {
+                    return None;
+                }
+                let state = if skipped_section_payloads
+                    .get(section_index)
+                    .is_some_and(Option::is_some)
+                {
+                    Wdc5EncryptedSectionState::ZeroFilled
+                } else {
+                    Wdc5EncryptedSectionState::Readable
+                };
+                Some(Wdc5EncryptedSection {
+                    section_index,
+                    tact_id: section.tact_id,
+                    record_count: section.record_count,
+                    encrypted_ids: encrypted_section_ids[section_index]
+                        .clone()
+                        .unwrap_or_default(),
+                    state,
+                })
+            })
+            .collect();
         let sparse_record_offsets = if header.has_offset_map() {
             let mut per_record = Vec::with_capacity(records.len());
             for record in &records {
@@ -735,6 +885,10 @@ impl Wdc5Table {
             sparse_record_offsets,
             field_schema: schema.map(ToOwned::to_owned),
             encrypted_section_ids,
+            encrypted_sections,
+            skipped_section_payloads,
+            skipped_record_count,
+            record_blob_offsets,
         };
         if table.header.has_inline_index_field() {
             let index_field = table.header.index_field as usize;
@@ -777,9 +931,24 @@ impl Wdc5Table {
         &self.columns
     }
 
-    /// Number of records.
+    /// Number of readable records (zero-filled encrypted rows are skipped).
     pub fn record_count(&self) -> usize {
         self.records.len()
+    }
+
+    /// TACT key-flagged sections with their decryption/write status.
+    pub fn encrypted_sections(&self) -> &[Wdc5EncryptedSection] {
+        &self.encrypted_sections
+    }
+
+    /// Encrypted record IDs in section order, preserved for serialization.
+    pub fn encrypted_section_ids(&self) -> &[Option<Vec<u32>>] {
+        &self.encrypted_section_ids
+    }
+
+    /// Number of rows skipped because their key-flagged section was zero-filled.
+    pub fn skipped_record_count(&self) -> usize {
+        self.skipped_record_count
     }
 
     /// Return one record's stable row ID.
@@ -936,13 +1105,16 @@ impl Wdc5Table {
             .get(field)
             .ok_or_else(|| Error::OutOfBounds(format!("WDC5 field {field} out of range")))?;
         let field_offset = usize::from(column.bit_offset / 8) + 4 * array_index;
-        let field_absolute = record
-            .checked_mul(self.header.record_size as usize)
-            .and_then(|base| base.checked_add(field_offset))
+        let record_blob = self
+            .record_blob_offsets
+            .get(record)
+            .copied()
+            .or_else(|| record.checked_mul(self.header.record_size as usize))
+            .ok_or_else(|| Error::OutOfBounds("WDC5 record blob offset overflow".to_string()))?;
+        let field_absolute = record_blob
+            .checked_add(field_offset)
             .ok_or_else(|| Error::OutOfBounds("WDC5 string field offset overflow".to_string()))?;
-        let records_size = self
-            .records
-            .len()
+        let records_size = (self.header.record_count as usize)
             .checked_mul(self.header.record_size as usize)
             .ok_or_else(|| Error::OutOfBounds("WDC5 record blob size overflow".to_string()))?;
         let target = field_absolute
@@ -1018,20 +1190,12 @@ impl Wdc5Table {
             }
         }
         let mut encrypted_bytes = Vec::new();
-        for section in &self.sections {
+        for (section_index, section) in self.sections.iter().enumerate() {
             if section.tact_id != 0 {
                 let ids = self
                     .encrypted_section_ids
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, ids)| {
-                        (self
-                            .sections
-                            .get(index)
-                            .is_some_and(|entry| entry.tact_id == section.tact_id))
-                        .then_some(ids.as_deref())
-                        .flatten()
-                    })
+                    .get(section_index)
+                    .and_then(Option::as_deref)
                     .unwrap_or(&[]);
                 encrypted_bytes.extend_from_slice(&(ids.len() as u32).to_le_bytes());
                 for id in ids {
@@ -1059,74 +1223,154 @@ impl Wdc5Table {
         let mut id_cursor = 0usize;
         let mut copy_cursor = 0usize;
         let mut file_cursor = metadata_len;
-        for section in &mut sections {
+        for (section_index, section) in sections.iter_mut().enumerate() {
             let mut data = Vec::new();
+            let skipped_payload = self
+                .skipped_section_payloads
+                .get(section_index)
+                .and_then(Option::as_deref);
             if self.header.has_offset_map() {
+                if let Some(payload) = skipped_payload {
+                    let old_record_region_len = section
+                        .offset_records_end
+                        .checked_sub(section.file_offset)
+                        .ok_or_else(|| {
+                            Error::InvalidHeader(
+                                "WDC5 skipped sparse section has inverted offsets".to_string(),
+                            )
+                        })? as usize;
+                    if old_record_region_len > payload.len() {
+                        return Err(Error::InvalidHeader(
+                            "WDC5 skipped sparse payload is shorter than its record region"
+                                .to_string(),
+                        ));
+                    }
+                    let new_offset = u32::try_from(file_cursor).map_err(|_| {
+                        Error::InvalidHeader("WDC5 section file offset overflows u32".to_string())
+                    })?;
+                    let new_catalog = file_cursor
+                        .checked_add(old_record_region_len)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| {
+                            Error::InvalidHeader(
+                                "WDC5 skipped sparse catalog offset overflows u32".to_string(),
+                            )
+                        })?;
+                    section.file_offset = new_offset;
+                    section.offset_records_end = new_catalog;
+                    data.extend_from_slice(payload);
+                } else {
+                    section.file_offset = u32::try_from(file_cursor).map_err(|_| {
+                        Error::InvalidHeader("WDC5 section file offset overflows u32".to_string())
+                    })?;
+                    let count = section.offset_map_id_count as usize;
+                    let record_end = record_cursor.checked_add(count).ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 sparse record count overflow".to_string())
+                    })?;
+                    if record_end > self.records.len() {
+                        return Err(Error::InvalidHeader(format!(
+                            "WDC5 sparse section needs {count} records at {record_cursor}, only {} available",
+                            self.records.len()
+                        )));
+                    }
+                    let records = &self.records[record_cursor..record_end];
+                    record_cursor = record_end;
+                    let mut catalog_entries = Vec::with_capacity(count);
+                    for record in records {
+                        let record_offset =
+                            file_cursor.checked_add(data.len()).ok_or_else(|| {
+                                Error::InvalidHeader("WDC5 record offset overflow".to_string())
+                            })?;
+                        let record_offset_u32 = u32::try_from(record_offset).map_err(|_| {
+                            Error::InvalidHeader("WDC5 record offset overflows u32".to_string())
+                        })?;
+                        let record_size = u16::try_from(record.len()).map_err(|_| {
+                            Error::InvalidHeader(
+                                "WDC5 sparse record size overflows u16".to_string(),
+                            )
+                        })?;
+                        data.extend_from_slice(record);
+                        catalog_entries.push((record_offset_u32, record_size));
+                    }
+                    let catalog_offset = file_cursor.checked_add(data.len()).ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 catalog offset overflow".to_string())
+                    })?;
+                    section.offset_records_end = u32::try_from(catalog_offset).map_err(|_| {
+                        Error::InvalidHeader("WDC5 catalog offset overflows u32".to_string())
+                    })?;
+                    let id_end = id_cursor.checked_add(count).ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 catalog ID count overflow".to_string())
+                    })?;
+                    if id_end > self.non_inline_ids.len() {
+                        return Err(Error::InvalidHeader(format!(
+                            "WDC5 sparse section needs {count} catalog IDs at {id_cursor}"
+                        )));
+                    }
+                    for id in &self.non_inline_ids[id_cursor..id_end] {
+                        data.extend_from_slice(&id.to_le_bytes());
+                    }
+                    id_cursor = id_end;
+                    let copy_count = section.copy_table_count as usize;
+                    let copy_end = copy_cursor.checked_add(copy_count).ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 copy table count overflow".to_string())
+                    })?;
+                    if copy_end > self.copy_table.len() {
+                        return Err(Error::InvalidHeader(
+                            "WDC5 copy table is shorter than section counts".to_string(),
+                        ));
+                    }
+                    for (new_id, source_id) in &self.copy_table[copy_cursor..copy_end] {
+                        data.extend_from_slice(&new_id.to_le_bytes());
+                        data.extend_from_slice(&source_id.to_le_bytes());
+                    }
+                    copy_cursor = copy_end;
+                    for (offset, size) in catalog_entries {
+                        data.extend_from_slice(&offset.to_le_bytes());
+                        data.extend_from_slice(&size.to_le_bytes());
+                    }
+                }
+            } else if let Some(payload) = skipped_payload {
+                let record_bytes = usize::try_from(section.record_count)
+                    .unwrap_or(usize::MAX)
+                    .checked_mul(self.header.record_size as usize)
+                    .ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 section record overflow".to_string())
+                    })?;
+                let string_size = section.string_table_size as usize;
+                let expected_len = record_bytes
+                    .checked_add(string_size)
+                    .and_then(|len| len.checked_add(section.id_table_size as usize))
+                    .and_then(|len| {
+                        section
+                            .copy_table_count
+                            .checked_mul(8)
+                            .and_then(|copies| len.checked_add(copies as usize))
+                    })
+                    .ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 skipped section size overflow".to_string())
+                    })?;
+                if payload.len() != expected_len {
+                    return Err(Error::InvalidHeader(format!(
+                        "WDC5 skipped section payload is {} bytes, expected {expected_len}",
+                        payload.len()
+                    )));
+                }
+                let tail_start = record_bytes + string_size;
+                let string_end = string_cursor.checked_add(string_size).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 string table size overflow".to_string())
+                })?;
+                if string_end > self.string_table.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 string table is shorter than section sizes".to_string(),
+                    ));
+                }
                 section.file_offset = u32::try_from(file_cursor).map_err(|_| {
                     Error::InvalidHeader("WDC5 section file offset overflows u32".to_string())
                 })?;
-                let count = section.offset_map_id_count as usize;
-                let record_end = record_cursor.checked_add(count).ok_or_else(|| {
-                    Error::InvalidHeader("WDC5 sparse record count overflow".to_string())
-                })?;
-                if record_end > self.records.len() {
-                    return Err(Error::InvalidHeader(format!(
-                        "WDC5 sparse section needs {count} records at {record_cursor}, only {} available",
-                        self.records.len()
-                    )));
-                }
-                let records = &self.records[record_cursor..record_end];
-                record_cursor = record_end;
-                let mut catalog_entries = Vec::with_capacity(count);
-                for record in records {
-                    let record_offset = file_cursor.checked_add(data.len()).ok_or_else(|| {
-                        Error::InvalidHeader("WDC5 record offset overflow".to_string())
-                    })?;
-                    let record_offset_u32 = u32::try_from(record_offset).map_err(|_| {
-                        Error::InvalidHeader("WDC5 record offset overflows u32".to_string())
-                    })?;
-                    let record_size = u16::try_from(record.len()).map_err(|_| {
-                        Error::InvalidHeader("WDC5 sparse record size overflows u16".to_string())
-                    })?;
-                    data.extend_from_slice(record);
-                    catalog_entries.push((record_offset_u32, record_size));
-                }
-                let catalog_offset = file_cursor.checked_add(data.len()).ok_or_else(|| {
-                    Error::InvalidHeader("WDC5 catalog offset overflow".to_string())
-                })?;
-                section.offset_records_end = u32::try_from(catalog_offset).map_err(|_| {
-                    Error::InvalidHeader("WDC5 catalog offset overflows u32".to_string())
-                })?;
-                let id_end = id_cursor.checked_add(count).ok_or_else(|| {
-                    Error::InvalidHeader("WDC5 catalog ID count overflow".to_string())
-                })?;
-                if id_end > self.non_inline_ids.len() {
-                    return Err(Error::InvalidHeader(format!(
-                        "WDC5 sparse section needs {count} catalog IDs at {id_cursor}"
-                    )));
-                }
-                for id in &self.non_inline_ids[id_cursor..id_end] {
-                    data.extend_from_slice(&id.to_le_bytes());
-                }
-                id_cursor = id_end;
-                let copy_count = section.copy_table_count as usize;
-                let copy_end = copy_cursor.checked_add(copy_count).ok_or_else(|| {
-                    Error::InvalidHeader("WDC5 copy table count overflow".to_string())
-                })?;
-                if copy_end > self.copy_table.len() {
-                    return Err(Error::InvalidHeader(
-                        "WDC5 copy table is shorter than section counts".to_string(),
-                    ));
-                }
-                for (new_id, source_id) in &self.copy_table[copy_cursor..copy_end] {
-                    data.extend_from_slice(&new_id.to_le_bytes());
-                    data.extend_from_slice(&source_id.to_le_bytes());
-                }
-                copy_cursor = copy_end;
-                for (offset, size) in catalog_entries {
-                    data.extend_from_slice(&offset.to_le_bytes());
-                    data.extend_from_slice(&size.to_le_bytes());
-                }
+                data.extend_from_slice(&payload[..record_bytes]);
+                data.extend_from_slice(&self.string_table[string_cursor..string_end]);
+                data.extend_from_slice(&payload[tail_start..]);
+                string_cursor = string_end;
             } else {
                 section.file_offset = u32::try_from(file_cursor).map_err(|_| {
                     Error::InvalidHeader("WDC5 section file offset overflows u32".to_string())
@@ -1202,7 +1446,7 @@ impl Wdc5Table {
             )));
         }
         let mut header = self.header.clone();
-        header.record_count = u32::try_from(self.records.len())
+        header.record_count = u32::try_from(self.records.len() + self.skipped_record_count)
             .map_err(|_| Error::InvalidHeader("WDC5 record count overflows u32".to_string()))?;
         header.field_count = u32::try_from(self.fields.len())
             .map_err(|_| Error::InvalidHeader("WDC5 field count overflows u32".to_string()))?;
@@ -2009,6 +2253,327 @@ mod tests {
         assert_eq!(reparsed, table);
         let wrong_schema = [Wdc5FieldSchema::scalar(Wdc5FieldType::UInt32)];
         assert!(Wdc5Table::parse_bytes_with_schema(&data, &wrong_schema).is_err());
+    }
+
+    fn encrypted_regular_fixture(section_tact_id: u64, readable: bool) -> Vec<u8> {
+        let field_count = 1u32;
+        let record_size = 4u32;
+        let record_count = 4u32;
+        let skipped_string_size = if section_tact_id != 0 { 4u32 } else { 0 };
+        let encrypted_status_size = if section_tact_id != 0 { 12usize } else { 0 };
+        let metadata_len = WDC5_HEADER_SIZE
+            + 2 * WDC5_SECTION_HEADER_SIZE
+            + WDC5_FIELD_ENTRY_SIZE
+            + WDC5_COLUMN_META_SIZE
+            + encrypted_status_size;
+        let section0_len = 2 * 4 + 2 * 4;
+        let section0_offset = metadata_len;
+        let section1_offset = section0_offset + section0_len;
+        let mut data = write_header(
+            record_count,
+            field_count,
+            record_size,
+            skipped_string_size,
+            0x360d_a016,
+            0x0004,
+            -1,
+            field_count,
+            0,
+            field_count,
+            0,
+            0,
+            2,
+        );
+        data.extend_from_slice(&0u64.to_le_bytes());
+        for value in [section0_offset as u32, 2, 0, 0, 8, 0, 0, 0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&section_tact_id.to_le_bytes());
+        for value in [
+            section1_offset as u32,
+            2,
+            skipped_string_size,
+            0,
+            8,
+            0,
+            0,
+            0,
+        ] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0i16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        write_column(&mut data, 0, 32, 0, 0, 0, 0, 0);
+        if section_tact_id != 0 {
+            data.extend_from_slice(&2u32.to_le_bytes());
+            data.extend_from_slice(&7u32.to_le_bytes());
+            data.extend_from_slice(&8u32.to_le_bytes());
+        }
+        assert_eq!(data.len(), section0_offset);
+        for value in [1000u32, 2000] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [10u32, 11] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in if readable { [3000u32, 4000] } else { [0u32, 0] } {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&vec![0u8; skipped_string_size as usize]);
+        for value in [20u32, 21] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    fn encrypted_sparse_fixture(readable: bool) -> Vec<u8> {
+        let field_count = 1u32;
+        let record_count = 4u32;
+        let metadata_len = WDC5_HEADER_SIZE
+            + 2 * WDC5_SECTION_HEADER_SIZE
+            + WDC5_FIELD_ENTRY_SIZE
+            + WDC5_COLUMN_META_SIZE
+            + 12;
+        let section0_offset = metadata_len;
+        let section0_catalog = section0_offset + 8;
+        let section1_offset = section0_catalog + 20;
+        let section1_catalog = section1_offset + 8;
+        let mut data = write_header(
+            record_count,
+            field_count,
+            4,
+            0,
+            0x360d_a016,
+            0x0001,
+            -1,
+            field_count,
+            0,
+            field_count,
+            0,
+            0,
+            2,
+        );
+        data.extend_from_slice(&0u64.to_le_bytes());
+        for value in [
+            section0_offset as u32,
+            2,
+            0,
+            section0_catalog as u32,
+            0,
+            0,
+            2,
+            0,
+        ] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        for value in [
+            section1_offset as u32,
+            2,
+            0,
+            section1_catalog as u32,
+            0,
+            0,
+            2,
+            0,
+        ] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0i16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        write_column(&mut data, 0, 32, 0, 0, 0, 0, 0);
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&7u32.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        assert_eq!(data.len(), section0_offset);
+        for value in [10u32, 11] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [10u32, 11] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for (offset, size) in [
+            (section0_offset as u32, 4u16),
+            (section0_offset as u32 + 4, 4),
+        ] {
+            data.extend_from_slice(&offset.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+        }
+        for value in if readable { [20u32, 21] } else { [0u32, 0] } {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [20u32, 21] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for (offset, size) in [
+            (section1_offset as u32, 4u16),
+            (section1_offset as u32 + 4, 4),
+        ] {
+            data.extend_from_slice(&offset.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn skips_zero_filled_encrypted_section_and_round_trips() {
+        let data = encrypted_regular_fixture(0x1122_3344_5566_7788, false);
+        let table = Wdc5Table::parse_bytes(&data).expect("parse encrypted WDC5");
+        assert_eq!(table.record_count(), 2);
+        assert_eq!(table.skipped_record_count(), 2);
+        assert_eq!(table.header().record_count, 4);
+        assert_eq!(table.record_id(0).expect("id0"), 10);
+        assert_eq!(table.record_id(1).expect("id1"), 11);
+        assert_eq!(table.read_u32(0, 0, 0).expect("field0"), 1000);
+        assert_eq!(table.read_u32(1, 0, 0).expect("field1"), 2000);
+        let sections = table.encrypted_sections();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].section_index, 1);
+        assert_eq!(sections[0].tact_id, 0x1122_3344_5566_7788);
+        assert_eq!(sections[0].record_count, 2);
+        assert_eq!(sections[0].encrypted_ids, vec![7, 8]);
+        assert_eq!(sections[0].state, Wdc5EncryptedSectionState::ZeroFilled);
+        let encoded = table.to_bytes().expect("write encrypted WDC5");
+        assert_eq!(encoded, data);
+        let reparsed = Wdc5Table::parse_bytes(&encoded).expect("reparse encrypted WDC5");
+        assert_eq!(reparsed, table);
+    }
+
+    #[test]
+    fn parses_readable_key_flagged_section_and_round_trips() {
+        let data = encrypted_regular_fixture(0x1122_3344_5566_7788, true);
+        let table = Wdc5Table::parse_bytes(&data).expect("parse readable encrypted WDC5");
+        assert_eq!(table.record_count(), 4);
+        assert_eq!(table.skipped_record_count(), 0);
+        assert_eq!(
+            (0..4)
+                .map(|index| table.record_id(index).expect("record id"))
+                .collect::<Vec<_>>(),
+            vec![10, 11, 20, 21]
+        );
+        assert_eq!(
+            (0..4)
+                .map(|index| table.read_u32(index, 0, 0).expect("field value"))
+                .collect::<Vec<_>>(),
+            vec![1000, 2000, 3000, 4000]
+        );
+        assert_eq!(
+            table.encrypted_sections()[0].state,
+            Wdc5EncryptedSectionState::Readable
+        );
+        let encoded = table.to_bytes().expect("write readable encrypted WDC5");
+        assert_eq!(encoded, data);
+        assert_eq!(
+            Wdc5Table::parse_bytes(&encoded).expect("reparse readable encrypted WDC5"),
+            table
+        );
+    }
+
+    #[test]
+    fn resolves_string_references_across_a_skipped_encrypted_section() {
+        let metadata_len = WDC5_HEADER_SIZE
+            + 2 * WDC5_SECTION_HEADER_SIZE
+            + WDC5_FIELD_ENTRY_SIZE
+            + WDC5_COLUMN_META_SIZE
+            + 12;
+        let section0_offset = metadata_len;
+        let section1_offset = section0_offset + 20;
+        let mut data = write_header(4, 1, 4, 8, 0x360d_a016, 0x0004, -1, 1, 0, 1, 0, 0, 2);
+        data.extend_from_slice(&0xfeed_face_dead_beefu64.to_le_bytes());
+        for value in [section0_offset as u32, 2, 4, 0, 8, 0, 0, 0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0u64.to_le_bytes());
+        for value in [section1_offset as u32, 2, 4, 0, 8, 0, 0, 0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&0i16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        write_column(&mut data, 0, 32, 0, 0, 0, 0, 0);
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&7u32.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        assert_eq!(data.len(), section0_offset);
+        data.extend_from_slice(&[0u8; 12]);
+        for value in [30u32, 31] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [13u32, 9] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(b"\0Hi\0");
+        for value in [20u32, 21] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let table = Wdc5Table::parse_bytes(&data).expect("parse string encrypted WDC5");
+        assert_eq!(table.record_count(), 2);
+        assert_eq!(table.skipped_record_count(), 2);
+        assert_eq!(table.record_id(0).expect("id0"), 20);
+        assert_eq!(table.record_id(1).expect("id1"), 21);
+        assert_eq!(
+            table.read_string(0, 0, 0).expect("record 0 string"),
+            Some("Hi".to_string())
+        );
+        assert_eq!(
+            table.read_string(1, 0, 0).expect("record 1 string"),
+            Some("Hi".to_string())
+        );
+        assert_eq!(table.to_bytes().expect("write string encrypted"), data);
+    }
+
+    #[test]
+    fn zero_filled_unflagged_section_is_not_skipped() {
+        let data = encrypted_regular_fixture(0, false);
+        let table = Wdc5Table::parse_bytes(&data).expect("parse zero unflagged WDC5");
+        assert_eq!(table.record_count(), 4);
+        assert_eq!(table.skipped_record_count(), 0);
+        assert!(table.encrypted_sections().is_empty());
+        assert_eq!(table.record_id(3).expect("last id"), 21);
+        assert_eq!(table.read_u32(2, 0, 0).expect("zero field"), 0);
+        assert_eq!(table.to_bytes().expect("write zero unflagged"), data);
+    }
+
+    #[test]
+    fn skips_zero_filled_sparse_encrypted_section_and_round_trips() {
+        let data = encrypted_sparse_fixture(false);
+        let table = Wdc5Table::parse_bytes(&data).expect("parse sparse encrypted WDC5");
+        assert_eq!(table.record_count(), 2);
+        assert_eq!(table.skipped_record_count(), 2);
+        assert_eq!(
+            (0..2)
+                .map(|index| table.record_id(index).expect("sparse id"))
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(
+            table.encrypted_sections()[0].state,
+            Wdc5EncryptedSectionState::ZeroFilled
+        );
+        let encoded = table.to_bytes().expect("write sparse encrypted WDC5");
+        assert_eq!(encoded, data);
+        assert_eq!(
+            Wdc5Table::parse_bytes(&encoded).expect("reparse sparse encrypted WDC5"),
+            table
+        );
+    }
+
+    #[test]
+    fn parses_readable_sparse_encrypted_section() {
+        let data = encrypted_sparse_fixture(true);
+        let table = Wdc5Table::parse_bytes(&data).expect("parse readable sparse encrypted WDC5");
+        assert_eq!(table.record_count(), 4);
+        assert_eq!(table.skipped_record_count(), 0);
+        assert_eq!(
+            (0..4)
+                .map(|index| table.record_id(index).expect("sparse id"))
+                .collect::<Vec<_>>(),
+            vec![10, 11, 20, 21]
+        );
+        assert_eq!(
+            table.encrypted_sections()[0].state,
+            Wdc5EncryptedSectionState::Readable
+        );
+        assert_eq!(table.to_bytes().expect("write readable sparse"), data);
     }
 
     #[test]

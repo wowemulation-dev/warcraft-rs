@@ -542,6 +542,10 @@ mod tests {
             sparse_record_offsets: Vec::new(),
             field_schema: None,
             encrypted_section_ids: Vec::new(),
+            encrypted_sections: Vec::new(),
+            skipped_section_payloads: Vec::new(),
+            skipped_record_count: 0,
+            record_blob_offsets: Vec::new(),
         }
     }
 
