@@ -328,8 +328,63 @@ impl Wdc5ColumnMeta {
     }
 }
 
+/// WDC5 schema field type for sparse inline-string and record-offset parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wdc5FieldType {
+    Int8,
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+    Float32,
+    Bool,
+    String,
+}
+
+impl Wdc5FieldType {
+    /// Fixed byte size of one element, or `0` for variable-length strings.
+    #[must_use]
+    pub const fn element_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::UInt8 => 1,
+            Self::Int16 | Self::UInt16 => 2,
+            Self::Int32 | Self::UInt32 | Self::Float32 | Self::Bool => 4,
+            Self::Int64 | Self::UInt64 => 8,
+            Self::String => 0,
+        }
+    }
+}
+
+/// WDC5 schema field descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wdc5FieldSchema {
+    pub field_type: Wdc5FieldType,
+    pub array_size: u32,
+}
+
+impl Wdc5FieldSchema {
+    #[must_use]
+    pub const fn scalar(field_type: Wdc5FieldType) -> Self {
+        Self {
+            field_type,
+            array_size: 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn array(field_type: Wdc5FieldType, array_size: u32) -> Self {
+        Self {
+            field_type,
+            array_size,
+        }
+    }
+}
+
 /// Parsed WDC5 DB2 table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Wdc5Table {
     pub(crate) header: Wdc5Header,
     pub(crate) sections: Vec<Wdc5SectionHeader>,
@@ -343,7 +398,9 @@ pub struct Wdc5Table {
     pub(crate) non_inline_ids: Vec<u32>,
     pub(crate) string_table: Vec<u8>,
     pub(crate) copy_table: Vec<(u32, u32)>,
-    pub(crate) sparse_field_offsets: Vec<usize>,
+    pub(crate) sparse_record_offsets: Vec<Vec<usize>>,
+    pub(crate) field_schema: Option<Vec<Wdc5FieldSchema>>,
+    pub(crate) encrypted_section_ids: Vec<Option<Vec<u32>>>,
 }
 
 impl Wdc5Table {
@@ -354,7 +411,33 @@ impl Wdc5Table {
     /// Returns [`Error::InvalidHeader`] or [`Error::OutOfBounds`] for
     /// malformed headers, metadata, sections, or sparse records.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::parse_bytes_internal(bytes, None)
+    }
+
+    /// Parse a WDC5 table using a top-level field schema.
+    ///
+    /// The schema is required for sparse offset-map records containing
+    /// inline NUL-terminated string fields; numeric-only tables accept the
+    /// schema for validation and offset calculation as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns schema, header, bounds, or string-termination errors.
+    pub fn parse_bytes_with_schema(bytes: &[u8], schema: &[Wdc5FieldSchema]) -> Result<Self> {
+        Self::parse_bytes_internal(bytes, Some(schema))
+    }
+
+    fn parse_bytes_internal(bytes: &[u8], schema: Option<&[Wdc5FieldSchema]>) -> Result<Self> {
         let header = Wdc5Header::parse(bytes)?;
+        if let Some(schema) = schema
+            && schema.len() != header.field_count as usize
+        {
+            return Err(Error::SchemaValidation(format!(
+                "WDC5 schema has {} fields, header declares {}",
+                schema.len(),
+                header.field_count
+            )));
+        }
         let mut cursor = WDC5_HEADER_SIZE;
         let section_bytes = usize::try_from(header.section_count)
             .unwrap_or(usize::MAX)
@@ -488,26 +571,10 @@ impl Wdc5Table {
             )));
         }
 
-        let mut sparse_field_offsets = Vec::new();
-        if header.has_offset_map() {
-            let mut offset = 0usize;
-            for (index, column) in columns.iter().enumerate() {
-                sparse_field_offsets.push(offset);
-                let total_bits = column.bit_size as usize;
-                let bytes = if total_bits > 0 {
-                    total_bits.div_ceil(8)
-                } else {
-                    let unused = fields.get(index).map_or(0, |field| field.unused_bits);
-                    usize::try_from(4 - i32::from(unused) / 8)
-                        .unwrap_or(0)
-                        .max(1)
-                };
-                offset = offset.saturating_add(bytes);
-            }
-        }
-
+        let mut encrypted_section_ids = Vec::with_capacity(sections.len());
         for (section_index, section) in sections.iter().enumerate() {
             if section.tact_id == 0 {
+                encrypted_section_ids.push(None);
                 continue;
             }
             let count = read_u32(bytes, cursor)? as usize;
@@ -521,6 +588,11 @@ impl Wdc5Table {
                     "WDC5 encrypted section list for section {section_index} exceeds file size"
                 )));
             }
+            let start = cursor - count * 4;
+            let ids = (0..count)
+                .map(|index| read_u32(bytes, start + index * 4))
+                .collect::<Result<Vec<_>>>()?;
+            encrypted_section_ids.push(Some(ids));
         }
 
         let mut records = Vec::with_capacity(header.record_count as usize);
@@ -635,6 +707,17 @@ impl Wdc5Table {
                 string_table.len()
             )));
         }
+        let sparse_record_offsets = if header.has_offset_map() {
+            let mut per_record = Vec::with_capacity(records.len());
+            for record in &records {
+                per_record.push(sparse_offsets_for_record(
+                    record, schema, &columns, &fields,
+                )?);
+            }
+            per_record
+        } else {
+            Vec::new()
+        };
 
         let mut table = Self {
             header,
@@ -649,7 +732,9 @@ impl Wdc5Table {
             non_inline_ids,
             string_table,
             copy_table,
-            sparse_field_offsets,
+            sparse_record_offsets,
+            field_schema: schema.map(ToOwned::to_owned),
+            encrypted_section_ids,
         };
         if table.header.has_inline_index_field() {
             let index_field = table.header.index_field as usize;
@@ -796,8 +881,50 @@ impl Wdc5Table {
         array_index: usize,
     ) -> Result<Option<String>> {
         if self.header.has_offset_map() {
-            return Err(Error::InvalidRecord(
-                "WDC5 sparse inline string fields require a schema-aware reader".to_string(),
+            let schema = self.field_schema.as_ref().ok_or_else(|| {
+                Error::InvalidRecord(
+                    "WDC5 sparse inline string fields require a schema-aware reader".to_string(),
+                )
+            })?;
+            let spec = schema.get(field).ok_or_else(|| {
+                Error::OutOfBounds(format!("WDC5 schema field {field} out of range"))
+            })?;
+            if spec.field_type != Wdc5FieldType::String {
+                return Err(Error::InvalidRecord(format!(
+                    "WDC5 field {field} is not a string in the supplied schema"
+                )));
+            }
+            let record_bytes = self
+                .records
+                .get(record)
+                .ok_or_else(|| Error::OutOfBounds(format!("WDC5 record {record} out of range")))?;
+            let offsets = self.sparse_record_offsets.get(record).ok_or_else(|| {
+                Error::OutOfBounds(format!("WDC5 sparse offsets missing for record {record}"))
+            })?;
+            let mut offset = offsets.get(field).copied().ok_or_else(|| {
+                Error::OutOfBounds(format!("WDC5 sparse field {field} out of range"))
+            })?;
+            for _ in 0..array_index {
+                let remaining = record_bytes.get(offset..).ok_or_else(|| {
+                    Error::OutOfBounds("WDC5 sparse string offset out of range".to_string())
+                })?;
+                let Some(end) = remaining.iter().position(|byte| *byte == 0) else {
+                    return Err(Error::InvalidStringBlock(format!(
+                        "WDC5 sparse string field {field} is not NUL-terminated"
+                    )));
+                };
+                offset += end + 1;
+            }
+            let remaining = record_bytes.get(offset..).ok_or_else(|| {
+                Error::OutOfBounds("WDC5 sparse string offset out of range".to_string())
+            })?;
+            let Some(end) = remaining.iter().position(|byte| *byte == 0) else {
+                return Err(Error::InvalidStringBlock(format!(
+                    "WDC5 sparse string field {field} is not NUL-terminated"
+                )));
+            };
+            return Ok(Some(
+                String::from_utf8_lossy(&remaining[..end]).into_owned(),
             ));
         }
         let raw = self.read_u32(record, field, array_index)?;
@@ -845,6 +972,345 @@ impl Wdc5Table {
         &self.copy_table
     }
 
+    /// Serialize this table back to WDC5 bytes.
+    ///
+    /// Regular sections preserve fixed records, per-section string tables,
+    /// ID tables, and copy tables. Sparse sections write variable records,
+    /// catalog IDs, copy entries, and `(offset, size)` catalog entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when section/record counts are inconsistent or a
+    /// parsed table cannot be represented (for example a non-empty sparse
+    /// string table).
+    #[allow(clippy::too_many_lines)]
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut pallet_bytes = Vec::new();
+        let mut pallet_array_bytes = Vec::new();
+        let mut common_bytes = Vec::new();
+        for (index, column) in self.columns.iter().enumerate() {
+            if column.compression == Wdc5ColumnCompression::Pallet {
+                for value in self.pallet_values.get(index).into_iter().flatten() {
+                    pallet_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        for (index, column) in self.columns.iter().enumerate() {
+            if column.compression == Wdc5ColumnCompression::PalletArray {
+                for value in self.pallet_array_values.get(index).into_iter().flatten() {
+                    pallet_array_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        for (index, column) in self.columns.iter().enumerate() {
+            if column.compression != Wdc5ColumnCompression::CommonData {
+                continue;
+            }
+            let mut entries: Vec<(u32, u32)> = self
+                .common_values
+                .get(index)
+                .map(|values| values.iter().map(|(id, value)| (*id, *value)).collect())
+                .unwrap_or_default();
+            entries.sort_unstable_by_key(|(id, _)| *id);
+            for (record_id, value) in entries {
+                common_bytes.extend_from_slice(&record_id.to_le_bytes());
+                common_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let mut encrypted_bytes = Vec::new();
+        for section in &self.sections {
+            if section.tact_id != 0 {
+                let ids = self
+                    .encrypted_section_ids
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, ids)| {
+                        (self
+                            .sections
+                            .get(index)
+                            .is_some_and(|entry| entry.tact_id == section.tact_id))
+                        .then_some(ids.as_deref())
+                        .flatten()
+                    })
+                    .unwrap_or(&[]);
+                encrypted_bytes.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+                for id in ids {
+                    encrypted_bytes.extend_from_slice(&id.to_le_bytes());
+                }
+            }
+        }
+        let pallet_total = pallet_bytes.len() + pallet_array_bytes.len();
+        if self.header.has_offset_map() && !self.string_table.is_empty() {
+            return Err(Error::InvalidHeader(
+                "WDC5 sparse writer does not support non-empty string tables".to_string(),
+            ));
+        }
+        let metadata_len = WDC5_HEADER_SIZE
+            + self.sections.len() * WDC5_SECTION_HEADER_SIZE
+            + self.fields.len() * WDC5_FIELD_ENTRY_SIZE
+            + self.columns.len() * WDC5_COLUMN_META_SIZE
+            + pallet_total
+            + common_bytes.len()
+            + encrypted_bytes.len();
+        let mut sections = self.sections.clone();
+        let mut section_datas: Vec<Vec<u8>> = Vec::with_capacity(sections.len());
+        let mut record_cursor = 0usize;
+        let mut string_cursor = 0usize;
+        let mut id_cursor = 0usize;
+        let mut copy_cursor = 0usize;
+        let mut file_cursor = metadata_len;
+        for section in &mut sections {
+            let mut data = Vec::new();
+            if self.header.has_offset_map() {
+                section.file_offset = u32::try_from(file_cursor).map_err(|_| {
+                    Error::InvalidHeader("WDC5 section file offset overflows u32".to_string())
+                })?;
+                let count = section.offset_map_id_count as usize;
+                let record_end = record_cursor.checked_add(count).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 sparse record count overflow".to_string())
+                })?;
+                if record_end > self.records.len() {
+                    return Err(Error::InvalidHeader(format!(
+                        "WDC5 sparse section needs {count} records at {record_cursor}, only {} available",
+                        self.records.len()
+                    )));
+                }
+                let records = &self.records[record_cursor..record_end];
+                record_cursor = record_end;
+                let mut catalog_entries = Vec::with_capacity(count);
+                for record in records {
+                    let record_offset = file_cursor.checked_add(data.len()).ok_or_else(|| {
+                        Error::InvalidHeader("WDC5 record offset overflow".to_string())
+                    })?;
+                    let record_offset_u32 = u32::try_from(record_offset).map_err(|_| {
+                        Error::InvalidHeader("WDC5 record offset overflows u32".to_string())
+                    })?;
+                    let record_size = u16::try_from(record.len()).map_err(|_| {
+                        Error::InvalidHeader("WDC5 sparse record size overflows u16".to_string())
+                    })?;
+                    data.extend_from_slice(record);
+                    catalog_entries.push((record_offset_u32, record_size));
+                }
+                let catalog_offset = file_cursor.checked_add(data.len()).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 catalog offset overflow".to_string())
+                })?;
+                section.offset_records_end = u32::try_from(catalog_offset).map_err(|_| {
+                    Error::InvalidHeader("WDC5 catalog offset overflows u32".to_string())
+                })?;
+                let id_end = id_cursor.checked_add(count).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 catalog ID count overflow".to_string())
+                })?;
+                if id_end > self.non_inline_ids.len() {
+                    return Err(Error::InvalidHeader(format!(
+                        "WDC5 sparse section needs {count} catalog IDs at {id_cursor}"
+                    )));
+                }
+                for id in &self.non_inline_ids[id_cursor..id_end] {
+                    data.extend_from_slice(&id.to_le_bytes());
+                }
+                id_cursor = id_end;
+                let copy_count = section.copy_table_count as usize;
+                let copy_end = copy_cursor.checked_add(copy_count).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 copy table count overflow".to_string())
+                })?;
+                if copy_end > self.copy_table.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 copy table is shorter than section counts".to_string(),
+                    ));
+                }
+                for (new_id, source_id) in &self.copy_table[copy_cursor..copy_end] {
+                    data.extend_from_slice(&new_id.to_le_bytes());
+                    data.extend_from_slice(&source_id.to_le_bytes());
+                }
+                copy_cursor = copy_end;
+                for (offset, size) in catalog_entries {
+                    data.extend_from_slice(&offset.to_le_bytes());
+                    data.extend_from_slice(&size.to_le_bytes());
+                }
+            } else {
+                section.file_offset = u32::try_from(file_cursor).map_err(|_| {
+                    Error::InvalidHeader("WDC5 section file offset overflows u32".to_string())
+                })?;
+                let count = section.record_count as usize;
+                let record_end = record_cursor.checked_add(count).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 record count overflow".to_string())
+                })?;
+                if record_end > self.records.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 section record count exceeds parsed records".to_string(),
+                    ));
+                }
+                for record in &self.records[record_cursor..record_end] {
+                    if record.len() != self.header.record_size as usize {
+                        return Err(Error::InvalidHeader(format!(
+                            "WDC5 regular record length {} differs from header record size {}",
+                            record.len(),
+                            self.header.record_size
+                        )));
+                    }
+                    data.extend_from_slice(record);
+                }
+                record_cursor = record_end;
+                let string_size = section.string_table_size as usize;
+                let string_end = string_cursor.checked_add(string_size).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 string table size overflow".to_string())
+                })?;
+                if string_end > self.string_table.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 string table is shorter than section sizes".to_string(),
+                    ));
+                }
+                data.extend_from_slice(&self.string_table[string_cursor..string_end]);
+                string_cursor = string_end;
+                let id_count = section.id_table_size as usize / 4;
+                let id_end = id_cursor.checked_add(id_count).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 section ID count overflow".to_string())
+                })?;
+                if id_end > self.non_inline_ids.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 non-inline ID table is shorter than section sizes".to_string(),
+                    ));
+                }
+                for id in &self.non_inline_ids[id_cursor..id_end] {
+                    data.extend_from_slice(&id.to_le_bytes());
+                }
+                id_cursor = id_end;
+                let copy_count = section.copy_table_count as usize;
+                let copy_end = copy_cursor.checked_add(copy_count).ok_or_else(|| {
+                    Error::InvalidHeader("WDC5 copy table count overflow".to_string())
+                })?;
+                if copy_end > self.copy_table.len() {
+                    return Err(Error::InvalidHeader(
+                        "WDC5 copy table is shorter than section counts".to_string(),
+                    ));
+                }
+                for (new_id, source_id) in &self.copy_table[copy_cursor..copy_end] {
+                    data.extend_from_slice(&new_id.to_le_bytes());
+                    data.extend_from_slice(&source_id.to_le_bytes());
+                }
+                copy_cursor = copy_end;
+            }
+            file_cursor = file_cursor
+                .checked_add(data.len())
+                .ok_or_else(|| Error::InvalidHeader("WDC5 file size overflow".to_string()))?;
+            section_datas.push(data);
+        }
+        if record_cursor != self.records.len() {
+            return Err(Error::InvalidHeader(format!(
+                "WDC5 writer consumed {record_cursor} of {} records",
+                self.records.len()
+            )));
+        }
+        let mut header = self.header.clone();
+        header.record_count = u32::try_from(self.records.len())
+            .map_err(|_| Error::InvalidHeader("WDC5 record count overflows u32".to_string()))?;
+        header.field_count = u32::try_from(self.fields.len())
+            .map_err(|_| Error::InvalidHeader("WDC5 field count overflows u32".to_string()))?;
+        header.total_field_count = u32::try_from(self.columns.len())
+            .map_err(|_| Error::InvalidHeader("WDC5 column count overflows u32".to_string()))?;
+        header.string_table_size = u32::try_from(self.string_table.len()).map_err(|_| {
+            Error::InvalidHeader("WDC5 string table size overflows u32".to_string())
+        })?;
+        header.column_meta_size = u32::try_from(self.columns.len() * WDC5_COLUMN_META_SIZE)
+            .map_err(|_| Error::InvalidHeader("WDC5 column metadata overflows u32".to_string()))?;
+        header.common_data_size = u32::try_from(common_bytes.len())
+            .map_err(|_| Error::InvalidHeader("WDC5 common data overflows u32".to_string()))?;
+        header.pallet_data_size = u32::try_from(pallet_total)
+            .map_err(|_| Error::InvalidHeader("WDC5 pallet data overflows u32".to_string()))?;
+        header.section_count = u32::try_from(sections.len())
+            .map_err(|_| Error::InvalidHeader("WDC5 section count overflows u32".to_string()))?;
+
+        let mut out = Vec::with_capacity(file_cursor);
+        out.extend_from_slice(&header.magic);
+        out.extend_from_slice(&header.version.to_le_bytes());
+        out.extend_from_slice(&header.schema);
+        for value in [
+            header.record_count,
+            header.field_count,
+            header.record_size,
+            header.string_table_size,
+            header.table_hash,
+            header.layout_hash,
+            header.min_id,
+            header.max_id,
+            header.locale,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&header.flags.to_le_bytes());
+        out.extend_from_slice(&header.index_field.to_le_bytes());
+        for value in [
+            header.total_field_count,
+            header.packed_data_offset,
+            header.parent_lookup_count,
+            header.column_meta_size,
+            header.common_data_size,
+            header.pallet_data_size,
+            header.section_count,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for section in &sections {
+            out.extend_from_slice(&section.tact_id.to_le_bytes());
+            for value in [
+                section.file_offset,
+                section.record_count,
+                section.string_table_size,
+                section.offset_records_end,
+                section.id_table_size,
+                section.parent_lookup_data_size,
+                section.offset_map_id_count,
+                section.copy_table_count,
+            ] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for field in &self.fields {
+            out.extend_from_slice(&field.unused_bits.to_le_bytes());
+            out.extend_from_slice(&field.offset.to_le_bytes());
+        }
+        for column in &self.columns {
+            out.extend_from_slice(&column.bit_offset.to_le_bytes());
+            out.extend_from_slice(&column.bit_size.to_le_bytes());
+            out.extend_from_slice(&column.additional_data_size.to_le_bytes());
+            let compression = match column.compression {
+                Wdc5ColumnCompression::None => 0u32,
+                Wdc5ColumnCompression::Immediate => 1,
+                Wdc5ColumnCompression::CommonData => 2,
+                Wdc5ColumnCompression::Pallet => 3,
+                Wdc5ColumnCompression::PalletArray => 4,
+                Wdc5ColumnCompression::SignedImmediate => 5,
+            };
+            out.extend_from_slice(&compression.to_le_bytes());
+            let (tail0, tail1, tail2) = match column.compression {
+                Wdc5ColumnCompression::Immediate | Wdc5ColumnCompression::SignedImmediate => {
+                    column.immediate.map_or((0, 0, 0), |meta| {
+                        (meta.bit_offset, meta.bit_width, meta.flags)
+                    })
+                }
+                Wdc5ColumnCompression::CommonData => (column.common_default, 0, 0),
+                Wdc5ColumnCompression::Pallet => column
+                    .pallet
+                    .map_or((0, 0, 0), |meta| (meta.bit_offset, meta.bit_width, 0)),
+                Wdc5ColumnCompression::PalletArray => column.pallet.map_or((0, 0, 0), |meta| {
+                    (meta.bit_offset, meta.bit_width, meta.array_size)
+                }),
+                Wdc5ColumnCompression::None => (0, 0, 0),
+            };
+            out.extend_from_slice(&tail0.to_le_bytes());
+            out.extend_from_slice(&tail1.to_le_bytes());
+            out.extend_from_slice(&tail2.to_le_bytes());
+        }
+        out.extend_from_slice(&pallet_bytes);
+        out.extend_from_slice(&pallet_array_bytes);
+        out.extend_from_slice(&common_bytes);
+        out.extend_from_slice(&encrypted_bytes);
+        for data in &section_datas {
+            out.extend_from_slice(data);
+        }
+        Ok(out)
+    }
+
     fn read_raw(
         &self,
         record_index: usize,
@@ -865,9 +1331,20 @@ impl Wdc5Table {
             ))
         })?;
         if self.header.has_offset_map() {
+            if let Some(schema) = &self.field_schema {
+                let spec = schema.get(field).ok_or_else(|| {
+                    Error::OutOfBounds(format!("WDC5 schema field {field} out of range"))
+                })?;
+                if spec.field_type == Wdc5FieldType::String {
+                    return Err(Error::InvalidRecord(format!(
+                        "WDC5 sparse field {field} is a string; use read_string"
+                    )));
+                }
+            }
             let base = self
-                .sparse_field_offsets
-                .get(field)
+                .sparse_record_offsets
+                .get(record_index)
+                .and_then(|offsets| offsets.get(field))
                 .copied()
                 .ok_or_else(|| {
                     Error::OutOfBounds(format!("WDC5 sparse field {field} out of range"))
@@ -1001,6 +1478,63 @@ impl Wdc5Table {
         };
         Ok((window >> shift) & mask)
     }
+}
+
+fn sparse_offsets_for_record(
+    record: &[u8],
+    schema: Option<&[Wdc5FieldSchema]>,
+    columns: &[Wdc5ColumnMeta],
+    fields: &[Wdc5FieldEntry],
+) -> Result<Vec<usize>> {
+    let mut offsets = Vec::new();
+    let mut offset = 0usize;
+    if let Some(schema) = schema {
+        for (index, spec) in schema.iter().enumerate() {
+            offsets.push(offset);
+            if spec.field_type == Wdc5FieldType::String {
+                for _ in 0..spec.array_size.max(1) {
+                    let remaining = record.get(offset..).ok_or_else(|| {
+                        Error::OutOfBounds(format!(
+                            "WDC5 sparse string field {index} offset {offset} exceeds record"
+                        ))
+                    })?;
+                    let Some(end) = remaining.iter().position(|byte| *byte == 0) else {
+                        return Err(Error::InvalidStringBlock(format!(
+                            "WDC5 sparse string field {index} is not NUL-terminated"
+                        )));
+                    };
+                    offset += end + 1;
+                }
+            } else {
+                let bytes = spec
+                    .field_type
+                    .element_size()
+                    .saturating_mul(spec.array_size.max(1) as usize);
+                if offset.saturating_add(bytes) > record.len() {
+                    return Err(Error::OutOfBounds(format!(
+                        "WDC5 sparse field {index} ({bytes} bytes at {offset}) exceeds record size {}",
+                        record.len()
+                    )));
+                }
+                offset += bytes;
+            }
+        }
+        return Ok(offsets);
+    }
+    for (index, column) in columns.iter().enumerate() {
+        offsets.push(offset);
+        let total_bits = column.bit_size as usize;
+        let bytes = if total_bits > 0 {
+            total_bits.div_ceil(8)
+        } else {
+            let unused = fields.get(index).map_or(0, |field| field.unused_bits);
+            usize::try_from(4 - i32::from(unused) / 8)
+                .unwrap_or(0)
+                .max(1)
+        };
+        offset = offset.saturating_add(bytes);
+    }
+    Ok(offsets)
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16> {
@@ -1368,5 +1902,189 @@ mod tests {
         assert_eq!(table.read_u32(1, 1, 0).expect("field 1"), 201);
         assert_eq!(table.read_u32(1, 2, 0).expect("field 2"), 3001);
         assert!(table.read_string(0, 0, 0).is_err());
+    }
+
+    fn sparse_string_fixture() -> Vec<u8> {
+        let field_count = 3u32;
+        let record_count = 2u32;
+        let header_size = WDC5_HEADER_SIZE;
+        let section_header_size = WDC5_SECTION_HEADER_SIZE;
+        let field_bytes = field_count as usize * WDC5_FIELD_ENTRY_SIZE;
+        let column_bytes = field_count as usize * WDC5_COLUMN_META_SIZE;
+        let metadata_end = header_size + section_header_size + field_bytes + column_bytes;
+        let r0: Vec<u8> = [
+            10u32.to_le_bytes().as_slice(),
+            b"alpha\0",
+            42u32.to_le_bytes().as_slice(),
+        ]
+        .concat();
+        let r1: Vec<u8> = [
+            11u32.to_le_bytes().as_slice(),
+            b"beta\0",
+            99u32.to_le_bytes().as_slice(),
+        ]
+        .concat();
+        let catalog_offset = metadata_end + r0.len() + r1.len();
+        let mut data = write_header(
+            record_count,
+            field_count,
+            (r0.len().max(r1.len())) as u32,
+            0,
+            0x360d_a016,
+            1,
+            0,
+            field_count,
+            0,
+            field_count,
+            0,
+            0,
+            1,
+        );
+        let mut section = Vec::new();
+        section.extend_from_slice(&0u64.to_le_bytes());
+        for value in [
+            metadata_end as u32,
+            record_count,
+            0,
+            catalog_offset as u32,
+            0,
+            0,
+            record_count,
+            0,
+        ] {
+            section.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&section);
+        for index in 0..field_count as u16 {
+            data.extend_from_slice(&0i16.to_le_bytes());
+            data.extend_from_slice(&(index * 4).to_le_bytes());
+        }
+        for _ in 0..field_count {
+            write_column(&mut data, 0, 32, 0, 0, 0, 0, 0);
+        }
+        assert_eq!(data.len(), metadata_end);
+        data.extend_from_slice(&r0);
+        data.extend_from_slice(&r1);
+        data.extend_from_slice(&10u32.to_le_bytes());
+        data.extend_from_slice(&11u32.to_le_bytes());
+        for (offset, size) in [
+            (metadata_end as u32, r0.len() as u16),
+            ((metadata_end + r0.len()) as u32, r1.len() as u16),
+        ] {
+            data.extend_from_slice(&offset.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn parses_sparse_schema_aware_inline_strings() {
+        let data = sparse_string_fixture();
+        let schema = [
+            Wdc5FieldSchema::scalar(Wdc5FieldType::UInt32),
+            Wdc5FieldSchema::scalar(Wdc5FieldType::String),
+            Wdc5FieldSchema::scalar(Wdc5FieldType::UInt32),
+        ];
+        let table = Wdc5Table::parse_bytes_with_schema(&data, &schema).expect("parse schema");
+        assert_eq!(table.record_count(), 2);
+        assert_eq!(table.record_id(0).expect("id 0"), 10);
+        assert_eq!(table.record_id(1).expect("id 1"), 11);
+        assert_eq!(
+            table.read_string(0, 1, 0).expect("r0 string"),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            table.read_string(1, 1, 0).expect("r1 string"),
+            Some("beta".to_string())
+        );
+        assert_eq!(table.read_u32(0, 2, 0).expect("r0 u32"), 42);
+        assert_eq!(table.read_u32(1, 2, 0).expect("r1 u32"), 99);
+        assert!(table.read_u32(0, 1, 0).is_err());
+        let no_schema = Wdc5Table::parse_bytes(&data).expect("parse numeric offsets");
+        assert!(no_schema.read_string(0, 1, 0).is_err());
+        let rewritten = table.to_bytes().expect("write sparse strings");
+        assert_eq!(rewritten, data);
+        let reparsed =
+            Wdc5Table::parse_bytes_with_schema(&rewritten, &schema).expect("reparse schema");
+        assert_eq!(reparsed, table);
+        let wrong_schema = [Wdc5FieldSchema::scalar(Wdc5FieldType::UInt32)];
+        assert!(Wdc5Table::parse_bytes_with_schema(&data, &wrong_schema).is_err());
+    }
+
+    #[test]
+    fn round_trips_wdc5_regular_and_sparse_tables() {
+        let regular = Wdc5Table::parse_bytes(&wdc5_fixture()).expect("regular parse");
+        let regular_bytes = regular.to_bytes().expect("regular write");
+        let regular_reparsed = Wdc5Table::parse_bytes(&regular_bytes).expect("regular reparse");
+        assert_eq!(regular_reparsed, regular);
+
+        let sparse = Wdc5Table::parse_bytes(&{
+            let mut data = wdc5_fixture();
+            // Reuse the dedicated sparse fixture builder below by calling its
+            // inline construction via a separate sparse table test path.
+            let _ = &mut data;
+            let field_count = 3u32;
+            let record_count = 2u32;
+            let header_size = WDC5_HEADER_SIZE;
+            let section_header_size = WDC5_SECTION_HEADER_SIZE;
+            let metadata_end = header_size
+                + section_header_size
+                + field_count as usize * WDC5_FIELD_ENTRY_SIZE
+                + field_count as usize * WDC5_COLUMN_META_SIZE;
+            let record_start = metadata_end;
+            let mut sparse = write_header(
+                record_count,
+                field_count,
+                12,
+                0,
+                0xfaf1_fc05,
+                1,
+                -1,
+                field_count,
+                0,
+                field_count,
+                0,
+                0,
+                1,
+            );
+            let catalog_offset = metadata_end + 24;
+            sparse.extend_from_slice(&0u64.to_le_bytes());
+            for value in [
+                record_start as u32,
+                record_count,
+                0,
+                catalog_offset as u32,
+                0,
+                0,
+                record_count,
+                0,
+            ] {
+                sparse.extend_from_slice(&value.to_le_bytes());
+            }
+            for index in 0..field_count as u16 {
+                sparse.extend_from_slice(&0i16.to_le_bytes());
+                sparse.extend_from_slice(&(index * 4).to_le_bytes());
+            }
+            for index in 0..field_count {
+                write_column(&mut sparse, (index * 32) as u16, 32, 0, 0, 0, 0, 0);
+            }
+            sparse.extend_from_slice(&10u32.to_le_bytes());
+            sparse.extend_from_slice(&200u32.to_le_bytes());
+            sparse.extend_from_slice(&3000u32.to_le_bytes());
+            sparse.extend_from_slice(&11u32.to_le_bytes());
+            sparse.extend_from_slice(&201u32.to_le_bytes());
+            sparse.extend_from_slice(&3001u32.to_le_bytes());
+            sparse.extend_from_slice(&10u32.to_le_bytes());
+            sparse.extend_from_slice(&11u32.to_le_bytes());
+            for (offset, size) in [(record_start as u32, 12u16), (record_start as u32 + 12, 12)] {
+                sparse.extend_from_slice(&offset.to_le_bytes());
+                sparse.extend_from_slice(&size.to_le_bytes());
+            }
+            sparse
+        })
+        .expect("sparse parse");
+        let sparse_bytes = sparse.to_bytes().expect("sparse write");
+        let sparse_reparsed = Wdc5Table::parse_bytes(&sparse_bytes).expect("sparse reparse");
+        assert_eq!(sparse_reparsed, sparse);
     }
 }

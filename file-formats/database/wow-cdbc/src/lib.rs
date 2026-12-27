@@ -139,7 +139,8 @@ pub use versions::{DbcVersion, Wdb2Header, Wdb5Header};
 pub use wdc5::{
     WDC5_COLUMN_META_SIZE, WDC5_FIELD_ENTRY_SIZE, WDC5_HEADER_SIZE, WDC5_MAGIC,
     WDC5_SECTION_HEADER_SIZE, WDC5_VERSION, Wdc5ColumnCompression, Wdc5ColumnMeta, Wdc5FieldEntry,
-    Wdc5Header, Wdc5ImmediateMeta, Wdc5PalletMeta, Wdc5SectionHeader, Wdc5Table,
+    Wdc5FieldSchema, Wdc5FieldType, Wdc5Header, Wdc5ImmediateMeta, Wdc5PalletMeta,
+    Wdc5SectionHeader, Wdc5Table,
 };
 pub use writer::{DbcWriter, Wdb2WriteOptions, Wdb5WriteOptions};
 

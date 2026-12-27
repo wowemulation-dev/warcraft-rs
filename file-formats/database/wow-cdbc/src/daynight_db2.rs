@@ -539,7 +539,9 @@ mod tests {
             non_inline_ids: Vec::new(),
             string_table: Vec::new(),
             copy_table: Vec::new(),
-            sparse_field_offsets: Vec::new(),
+            sparse_record_offsets: Vec::new(),
+            field_schema: None,
+            encrypted_section_ids: Vec::new(),
         }
     }
 
