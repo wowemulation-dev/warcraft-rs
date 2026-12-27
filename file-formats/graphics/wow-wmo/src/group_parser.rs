@@ -125,6 +125,63 @@ pub struct MogpHeader {
     next_split_child_group_index: i16,
 }
 
+/// Lightweight WMO group header metadata from `MOGP`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoGroupHeaderInfo {
+    pub group_name: u32,
+    pub descriptive_group_name: u32,
+    pub flags: u32,
+    pub bounding_box: Vec<f32>,
+    pub portal_start: u16,
+    pub portal_count: u16,
+    pub trans_batch_count: u16,
+    pub int_batch_count: u16,
+    pub ext_batch_count: u16,
+    pub batch_type_d: u16,
+    pub fog_ids: Vec<u8>,
+    pub group_liquid: u32,
+    pub area_table_id: u32,
+    pub flags2: u32,
+    pub parent_split_group: i16,
+    pub next_split_child: i16,
+}
+
+/// Read only the `MOGP` group header without parsing group geometry chunks.
+///
+/// # Errors
+///
+/// Returns an error when the chunk stream is invalid or `MOGP` is missing.
+pub fn parse_wmo_group_header<R: Read + Seek>(reader: &mut R) -> Result<WmoGroupHeaderInfo> {
+    for _ in 0..64 {
+        let header = ChunkHeader::read(reader)
+            .map_err(|err| WmoError::InvalidFormat(format!("group chunk header: {err}")))?;
+        if header.id.as_str() == "MOGP" {
+            let header = MogpHeader::read(reader)
+                .map_err(|err| WmoError::InvalidFormat(format!("MOGP header: {err}")))?;
+            return Ok(WmoGroupHeaderInfo {
+                group_name: header.group_name,
+                descriptive_group_name: header.descriptive_group_name,
+                flags: header.flags,
+                bounding_box: header.bounding_box,
+                portal_start: header.portal_start,
+                portal_count: header.portal_count,
+                trans_batch_count: header.trans_batch_count,
+                int_batch_count: header.int_batch_count,
+                ext_batch_count: header.ext_batch_count,
+                batch_type_d: header.padding_or_batch_type_d,
+                fog_ids: header.fog_ids,
+                group_liquid: header.group_liquid,
+                area_table_id: header.unique_id,
+                flags2: header.flags2,
+                parent_split_group: header.parent_or_first_child_split_group_index,
+                next_split_child: header.next_split_child_group_index,
+            });
+        }
+        reader.seek(SeekFrom::Current(i64::from(header.size)))?;
+    }
+    Err(WmoError::MissingRequiredChunk("MOGP".to_string()))
+}
+
 /// Parse a WMO group file using discovered chunks
 pub fn parse_group_file<R: Read + Seek>(
     reader: &mut R,
