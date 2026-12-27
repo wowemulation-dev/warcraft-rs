@@ -141,11 +141,11 @@ impl MclqChunk {
         let mut triangles = Vec::new();
         for gy in 0..Self::GRID_HEIGHT - 1 {
             for gx in 0..Self::GRID_WIDTH - 1 {
-                // The low nibble holds the MCLQ liquid type; bit 3 is the
-                // don't-render flag (matches Noggit's `mclq_tile` bitfield).
+                // 1.60.1 FUN_143a4de50 treats a tile as rendered when the
+                // low nibble is not 0xf; bit 3 is part of the tile data.
                 if self
                     .get_tile_flag(gx, gy)
-                    .is_some_and(|flag| (flag & 0x08) != 0)
+                    .is_some_and(|flag| !MclqChunk::tile_is_rendered(flag))
                 {
                     continue;
                 }
@@ -377,9 +377,9 @@ mod tests {
 
     #[test]
     fn builds_mclq_surface() {
-        let mut tile_flags = [0x08u8; 64];
+        let mut tile_flags = [0x0fu8; 64];
         tile_flags[0] = 1;
-        tile_flags[1] = 0x08; // don't-render flag set
+        tile_flags[1] = 0x0f; // low nibble 0xf: not rendered
         let chunk = MclqChunk {
             min_height: 1.0,
             max_height: 3.0,
@@ -414,6 +414,36 @@ mod tests {
         assert_eq!(surface.tile_flags[0], 1);
         assert_eq!(surface.min_height_level, Some(1.0));
         assert_eq!(surface.max_height_level, Some(3.0));
+    }
+
+    #[test]
+    fn mclq_tile_visibility_matches_1_60_1_low_nibble_rule() {
+        let mut tile_flags = [0x0fu8; 64];
+        tile_flags[0] = 0x08;
+        tile_flags[1] = 0x0c;
+        tile_flags[2] = 0x04;
+        tile_flags[3] = 0x1f;
+        let chunk = MclqChunk {
+            min_height: 1.0,
+            max_height: 1.0,
+            vertices: vec![
+                LiquidVertex {
+                    union_data: [0, 0, 0, 0],
+                    height: 1.0,
+                };
+                81
+            ],
+            tile_flags,
+            liquid_type: LiquidType::Water,
+            extra: Vec::new(),
+            declared_size: None,
+            source_payload_len: None,
+        };
+        let surface = chunk.liquid_surface([10.0, 20.0, 0.0]).unwrap();
+        assert_eq!(surface.triangles.len(), 6);
+        assert_eq!(surface.positions[0], [10.0, 20.0, 1.0]);
+        assert_eq!(surface.positions[1][1], 20.0 - LIQUID_GRID_STEP);
+        assert_eq!(surface.positions[9][0], 10.0 - LIQUID_GRID_STEP);
     }
 
     #[test]

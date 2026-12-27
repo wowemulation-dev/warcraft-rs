@@ -6,7 +6,7 @@
 //! ## Structure
 //!
 //! ```text
-//! MCLQ (minimum 720 bytes)
+//! MCLQ (minimum 720 bytes; full 1.60.1 record 804 bytes = 0xc9 dwords)
 //! ├─ Header (8 bytes)
 //! │  ├─ min_height: f32
 //! │  └─ max_height: f32
@@ -14,8 +14,13 @@
 //! │  └─ 9×9 vertex grid
 //! │     ├─ Water/Ocean/Slime: 4 bytes (depth, flow, flags) + 4 bytes (height)
 //! │     └─ Magma: 4 bytes (s, t UVs) + 4 bytes (height)
-//! └─ Tile Flags (64 bytes = 8×8 grid)
+//! ├─ Tile Flags (64 bytes = 8×8 grid)
+//! └─ Flow vectors (4-byte count + up to 2 × 40-byte `SWFlowv`)
 //! ```
+//!
+//! 1.60.1 `FUN_143a4d9e0` advances `0xc9` dwords per MCLQ record, pointing
+//! vertices at `+8` and tile flags at `+0x290`. `FUN_143a4de50` treats a
+//! tile as rendered when its low nibble is not `0xf`.
 //!
 //! ## Liquid Type Detection
 //!
@@ -256,6 +261,19 @@ impl MclqChunk {
     /// Minimum valid chunk size: 8 (header) + 648 (vertices) + 64 (tiles) = 720 bytes
     pub const MIN_SIZE: usize = 8 + (Self::VERTEX_COUNT * 8) + Self::TILE_COUNT;
 
+    /// Full 1.60.1 MCLQ record size: minimum payload plus flow count and two
+    /// 40-byte flow vectors (804 bytes / `0xc9` dwords).
+    pub const RECORD_SIZE: usize = Self::MIN_SIZE + 4 + 2 * 40;
+
+    /// Whether a 1.60.1 MCLQ tile flag byte renders liquid for its cell.
+    ///
+    /// The client tests the low nibble against `0xf`; bit 3 is part of the
+    /// saved tile type data and must not be treated as a don't-render flag.
+    #[must_use]
+    pub const fn tile_is_rendered(flag: u8) -> bool {
+        (flag & 0x0f) != 0x0f
+    }
+
     /// Vertex grid width
     pub const GRID_WIDTH: usize = 9;
 
@@ -302,6 +320,15 @@ impl MclqChunk {
         }
         let index = y * 8 + x;
         self.tile_flags.get(index).copied()
+    }
+
+    /// Count MCLQ tiles rendered under the 1.60.1 low-nibble rule.
+    #[must_use]
+    pub fn rendered_tile_count(&self) -> usize {
+        self.tile_flags
+            .iter()
+            .filter(|&&flag| Self::tile_is_rendered(flag))
+            .count()
     }
 
     /// Parse the trailing MCLQ flow vectors from [`Self::extra`].
@@ -542,6 +569,59 @@ mod tests {
         assert_eq!(MclqChunk::MIN_SIZE, 720);
         assert_eq!(MclqChunk::GRID_WIDTH, 9);
         assert_eq!(MclqChunk::GRID_HEIGHT, 9);
+    }
+
+    #[test]
+    fn mclq_tile_visibility_uses_low_nibble() {
+        assert!(MclqChunk::tile_is_rendered(0x04));
+        assert!(MclqChunk::tile_is_rendered(0x08));
+        assert!(MclqChunk::tile_is_rendered(0x0c));
+        assert!(MclqChunk::tile_is_rendered(0x44));
+        assert!(!MclqChunk::tile_is_rendered(0x0f));
+        assert!(!MclqChunk::tile_is_rendered(0xff));
+    }
+
+    #[test]
+    fn parses_full_1_60_1_mclq_record() {
+        assert_eq!(MclqChunk::RECORD_SIZE, 804);
+        assert_eq!(MclqChunk::RECORD_SIZE, 0xc9 * 4);
+        let mut bytes = Vec::with_capacity(MclqChunk::RECORD_SIZE);
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.extend_from_slice(&3.0f32.to_le_bytes());
+        for index in 0..MclqChunk::VERTEX_COUNT {
+            let depth = u8::try_from(index % 256).expect("byte");
+            bytes.extend_from_slice(&[depth, 128, 64, 0]);
+            bytes.extend_from_slice(&(2.5f32 + index as f32).to_le_bytes());
+        }
+        let mut flags = [0x0fu8; MclqChunk::TILE_COUNT];
+        flags[0] = 0x04;
+        flags[1] = 0x0c;
+        flags[63] = 0x44;
+        bytes.extend_from_slice(&flags);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for value in 0..20u32 {
+            bytes.extend_from_slice(&(value as f32).to_le_bytes());
+        }
+        assert_eq!(bytes.len(), MclqChunk::RECORD_SIZE);
+        let chunk =
+            MclqChunk::read_le_args(&mut std::io::Cursor::new(bytes), 0x04).expect("parse MCLQ");
+        assert_eq!(chunk.min_height, 1.0);
+        assert_eq!(chunk.max_height, 3.0);
+        assert_eq!(chunk.vertices.len(), MclqChunk::VERTEX_COUNT);
+        assert_eq!(chunk.vertices[0].height, 2.5);
+        assert_eq!(chunk.vertices[80].height, 82.5);
+        assert_eq!(chunk.vertices[1].depth_byte(), 1);
+        assert_eq!(chunk.tile_flags[0], 0x04);
+        assert_eq!(chunk.tile_flags[1], 0x0c);
+        assert_eq!(chunk.tile_flags[63], 0x44);
+        assert_eq!(chunk.rendered_tile_count(), 3);
+        assert_eq!(chunk.extra.len(), 4 + 40 * 2);
+        let flows = chunk.flow_vectors();
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].position, [0.0, 1.0, 2.0]);
+        assert_eq!(flows[0].frequency, 9.0);
+        assert_eq!(flows[1].position, [10.0, 11.0, 12.0]);
+        assert_eq!(flows[1].frequency, 19.0);
     }
 
     #[test]
