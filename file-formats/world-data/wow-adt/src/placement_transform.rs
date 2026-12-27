@@ -125,6 +125,42 @@ impl PlacementTransform {
         [ZEROPOINT - file[2], ZEROPOINT - file[0], file[1]]
     }
 
+    /// Convert an ADT world point back into raw model local coordinates.
+    ///
+    /// Returns `None` when the transform or input contains non-finite values
+    /// or the placement scale is effectively zero.
+    #[must_use]
+    pub fn inverse_transform_point(&self, world: [f32; 3]) -> Option<[f32; 3]> {
+        let finite = world
+            .iter()
+            .chain(self.position.iter())
+            .chain(self.rotation.iter())
+            .chain(std::iter::once(&self.scale))
+            .all(|value| value.is_finite());
+        if !finite || self.scale.abs() <= 1e-12 {
+            return None;
+        }
+        let file = [ZEROPOINT - world[1], world[2], ZEROPOINT - world[0]];
+        let relative = [
+            file[0] - self.position[0],
+            file[1] - self.position[1],
+            file[2] - self.position[2],
+        ];
+        let columns = rotation_columns(self.rotation);
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let rotated = [
+            dot(columns[0], relative),
+            dot(columns[1], relative),
+            dot(columns[2], relative),
+        ];
+        let inverse_scale = 1.0 / self.scale;
+        Some([
+            rotated[0] * inverse_scale,
+            -rotated[2] * inverse_scale,
+            rotated[1] * inverse_scale,
+        ])
+    }
+
     /// Convert a raw model normal into the ADT world frame.
     #[must_use]
     pub fn transform_normal(&self, raw: [f32; 3]) -> [f32; 3] {
@@ -398,5 +434,43 @@ impl WmoPlacement {
             self.get_scale()
         };
         PlacementTransform::new(self.position, self.rotation, scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_transform_point_roundtrips_rotated_scaled_placements() {
+        let transforms = [
+            PlacementTransform::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0),
+            PlacementTransform::new([100.0, -250.0, 42.0], [12.0, 38.5, -7.0], 1.25),
+            PlacementTransform::new([-8931.635, 539.29297, 101.957016], [0.0, -212.0, 0.0], 0.75),
+        ];
+        for transform in transforms {
+            for raw in [[0.0, 0.0, 0.0], [12.5, -3.25, 48.0], [-250.0, 350.0, 50.0]] {
+                let world = transform.transform_point(raw);
+                let recovered = transform
+                    .inverse_transform_point(world)
+                    .expect("invertible transform");
+                for axis in 0..3 {
+                    assert!(
+                        (recovered[axis] - raw[axis]).abs() < 1e-3,
+                        "raw {raw:?} world {world:?} recovered {recovered:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            PlacementTransform::new([0.0; 3], [0.0; 3], 0.0)
+                .inverse_transform_point([0.0; 3])
+                .is_none()
+        );
+        assert!(
+            PlacementTransform::new([f32::NAN, 0.0, 0.0], [0.0; 3], 1.0)
+                .inverse_transform_point([0.0; 3])
+                .is_none()
+        );
     }
 }
