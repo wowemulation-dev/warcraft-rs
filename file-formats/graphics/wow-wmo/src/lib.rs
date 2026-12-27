@@ -151,8 +151,8 @@ pub use semantic_diff::{
 pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
 pub use doodads::{
-    DoodadSetMembershipChange, WmoDoodadPlacement, reassign_doodad_set_membership,
-    resolve_doodad_placement,
+    DoodadSetMembershipChange, DoodadSetNormalization, WmoDoodadPlacement,
+    normalize_doodad_set_membership, reassign_doodad_set_membership, resolve_doodad_placement,
 };
 pub use group_parser::{WmoCollisionMesh, WmoGroupParser};
 pub use liquid::{

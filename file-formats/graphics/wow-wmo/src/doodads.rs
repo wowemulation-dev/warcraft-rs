@@ -182,6 +182,102 @@ pub fn reassign_doodad_set_membership(
     }))
 }
 
+/// Result of normalizing `MODS` ranges into a contiguous `MODD` partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoodadSetNormalization {
+    /// Original `MODD` index for each doodad in normalized set order.
+    pub order: Vec<usize>,
+    /// Original `(start_index, count)` pairs for each set.
+    pub original_ranges: Vec<(u32, u32)>,
+    /// Normalized `(start_index, count)` pairs for each set.
+    pub normalized_ranges: Vec<(u32, u32)>,
+}
+
+/// Normalize overlapping or gapped `MODS` ranges into a contiguous partition.
+///
+/// Each `MODD` entry is assigned to the first set whose original range contains
+/// it. Entries outside every set range are assigned to the nearest set range
+/// (ties choose the lower set index). `MODD` is then reordered into set order
+/// and each set receives a contiguous start/count range.
+pub fn normalize_doodad_set_membership(
+    doodad_defs: &mut [ModdEntry],
+    doodad_sets: &mut [ModsEntry],
+) -> DoodadSetNormalization {
+    let doodad_count = doodad_defs.len();
+    let set_count = doodad_sets.len();
+    let original_ranges: Vec<(u32, u32)> = doodad_sets
+        .iter()
+        .map(|set| (set.start_index, set.count))
+        .collect();
+    if set_count == 0 {
+        return DoodadSetNormalization {
+            order: (0..doodad_count).collect(),
+            original_ranges: original_ranges.clone(),
+            normalized_ranges: original_ranges,
+        };
+    }
+    let mut owners = vec![usize::MAX; doodad_count];
+    for (index, owner) in owners.iter_mut().enumerate() {
+        if let Some(set_index) = doodad_sets.iter().position(|set| {
+            let start = set.start_index as usize;
+            let end = start.saturating_add(set.count as usize).min(doodad_count);
+            index >= start && index < end
+        }) {
+            *owner = set_index;
+        }
+    }
+    for (index, owner) in owners.iter_mut().enumerate() {
+        if *owner != usize::MAX {
+            continue;
+        }
+        let mut best_set = 0usize;
+        let mut best_distance = usize::MAX;
+        for (set_index, set) in doodad_sets.iter().enumerate() {
+            let start = (set.start_index as usize).min(doodad_count);
+            let end = (set.start_index as usize)
+                .saturating_add(set.count as usize)
+                .min(doodad_count);
+            let distance = if index < start {
+                start - index
+            } else if index >= end {
+                index + 1 - end
+            } else {
+                0
+            };
+            if distance < best_distance {
+                best_distance = distance;
+                best_set = set_index;
+            }
+        }
+        *owner = best_set;
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); set_count];
+    for (index, &owner) in owners.iter().enumerate() {
+        groups[owner].push(index);
+    }
+    let order: Vec<usize> = groups.iter().flatten().copied().collect();
+    let reordered: Vec<ModdEntry> = order
+        .iter()
+        .map(|&old_index| doodad_defs[old_index].clone())
+        .collect();
+    for (destination, source) in doodad_defs.iter_mut().zip(reordered) {
+        *destination = source;
+    }
+    let mut cursor = 0u32;
+    let mut normalized_ranges = Vec::with_capacity(set_count);
+    for (set, group) in doodad_sets.iter_mut().zip(&groups) {
+        set.start_index = cursor;
+        set.count = u32::try_from(group.len()).unwrap_or(u32::MAX);
+        normalized_ranges.push((set.start_index, set.count));
+        cursor = cursor.saturating_add(set.count);
+    }
+    DoodadSetNormalization {
+        order,
+        original_ranges,
+        normalized_ranges,
+    }
+}
+
 impl WmoRoot {
     /// Resolve a `MODD` name byte offset against `MODN`.
     #[must_use]
@@ -351,5 +447,90 @@ mod tests {
                 .to_string()
                 .contains("out of bounds for 2 sets")
         );
+    }
+
+    #[test]
+    fn normalizes_overlapping_and_gapped_doodad_sets() {
+        let mut defs: Vec<ModdEntry> = (0..6)
+            .map(|index| ModdEntry {
+                name_index_and_flags: index as u32,
+                position: [index as f32, 0.0, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                color: [255, 255, 255, 255],
+            })
+            .collect();
+        let make_sets = |ranges: &[(u32, u32)]| -> Vec<ModsEntry> {
+            ranges
+                .iter()
+                .enumerate()
+                .map(|(index, &(start_index, count))| {
+                    let mut name = [0u8; 20];
+                    let label = format!("set{index}");
+                    name[..label.len()].copy_from_slice(label.as_bytes());
+                    ModsEntry {
+                        name,
+                        start_index,
+                        count,
+                        padding: 0,
+                    }
+                })
+                .collect()
+        };
+        // Overlap + gap: set0 0..4, set1 3..5 overlaps 3, gap 5 is nearest set1.
+        let mut sets = make_sets(&[(0, 4), (3, 2)]);
+        let result = normalize_doodad_set_membership(&mut defs, &mut sets);
+        assert_eq!(result.original_ranges, vec![(0, 4), (3, 2)]);
+        assert_eq!(result.normalized_ranges, vec![(0, 4), (4, 2)]);
+        assert_eq!(result.order, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(sets[0].start_index, 0);
+        assert_eq!(sets[0].count, 4);
+        assert_eq!(sets[1].start_index, 4);
+        assert_eq!(sets[1].count, 2);
+
+        // Gap only: set0 0..80, set1 90..122 over 122 doodads; gap 80..90
+        // splits by nearest range (80..85 -> set0, 85..90 -> set1).
+        let mut defs: Vec<ModdEntry> = (0..122)
+            .map(|index| ModdEntry {
+                name_index_and_flags: index as u32,
+                position: [index as f32, 0.0, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                color: [255, 255, 255, 255],
+            })
+            .collect();
+        let mut sets = make_sets(&[(0, 80), (90, 32)]);
+        let result = normalize_doodad_set_membership(&mut defs, &mut sets);
+        assert_eq!(result.normalized_ranges, vec![(0, 85), (85, 37)]);
+        assert_eq!(
+            defs.iter()
+                .map(|def| def.name_index_and_flags)
+                .collect::<Vec<_>>(),
+            (0..122).collect::<Vec<_>>()
+        );
+        // Reassignment now succeeds on the normalized partition.
+        let change = reassign_doodad_set_membership(&mut defs, &mut sets, 0, 1)
+            .expect("reassign after normalization")
+            .expect("membership changed");
+        assert_eq!(change.from_set, 0);
+        assert_eq!(change.to_set, 1);
+        assert_eq!(sets[0].count, 84);
+        assert_eq!(sets[1].start_index, 84);
+        assert_eq!(sets[1].count, 38);
+
+        // Already contiguous partitions are left unchanged.
+        let mut clean = make_sets(&[(0, 3), (3, 3)]);
+        let mut clean_defs: Vec<ModdEntry> = (0..6)
+            .map(|index| ModdEntry {
+                name_index_and_flags: index as u32,
+                position: [index as f32, 0.0, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                color: [255, 255, 255, 255],
+            })
+            .collect();
+        let result = normalize_doodad_set_membership(&mut clean_defs, &mut clean);
+        assert_eq!(result.order, (0..6).collect::<Vec<_>>());
+        assert_eq!(result.normalized_ranges, vec![(0, 3), (3, 3)]);
     }
 }
