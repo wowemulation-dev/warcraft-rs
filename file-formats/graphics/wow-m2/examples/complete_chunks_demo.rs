@@ -40,6 +40,7 @@ fn main() -> Result<()> {
             sequence_times_count: 0,
             sequence_times_offset: 0,
         }],
+        resolved_tracks: Vec::new(),
         trailing_data: Vec::new(),
     };
     let mut payload = Vec::new();

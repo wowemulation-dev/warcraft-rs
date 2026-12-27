@@ -7761,6 +7761,17 @@ impl M2Model {
         self.parent_event_data.as_ref()
     }
 
+    /// Resolve all `PEDC` parent event timestamp tracks for sampling.
+    #[must_use]
+    pub fn resolved_parent_events(
+        &self,
+    ) -> Vec<crate::chunks::rendering_enhancements::ResolvedParentEventTrack> {
+        self.parent_event_data
+            .as_ref()
+            .map(|data| data.resolved_tracks.clone())
+            .unwrap_or_default()
+    }
+
     /// Get collision mesh data (PCOL chunk)
     pub fn get_collision_mesh_data(&self) -> Option<&CollisionMeshData> {
         self.collision_mesh_data.as_ref()

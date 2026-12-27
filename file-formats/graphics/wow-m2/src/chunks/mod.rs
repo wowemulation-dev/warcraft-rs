@@ -50,8 +50,8 @@ pub use rendering_enhancements::{
     ExtendedParticle, ExtendedParticleData, GeometryParticleIds, LightingDetails,
     M2PartTrackFixed16, ModelAlphaData, ParentAnimationBlacklist, ParentAnimationData,
     ParentEventData, ParentEventTrack, ParentSequenceBounds, ParticleGeosetData,
-    PhysicsFileDataChunk, RecursiveParticleIds, SequenceBounds, TextureAnimationChunk,
-    TextureWeight, WaterfallEffect,
+    PhysicsFileDataChunk, RecursiveParticleIds, ResolvedParentEventTrack, SequenceBounds,
+    TextureAnimationChunk, TextureWeight, WaterfallEffect,
 };
 pub use ribbon_emitter::M2RibbonEmitter;
 pub use texture::{M2Texture, M2TextureFlags, M2TextureType};

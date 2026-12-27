@@ -170,6 +170,7 @@ pub use animation::{
     SkinnedVertex, Vec3 as AnimVec3,
 };
 pub use chunks::event::{M2Event, M2EventType, ResolvedM2EventTrack};
+pub use chunks::rendering_enhancements::{ParentEventData, ParentEventTrack, ResolvedParentEventTrack};
 pub use chunks::particle_emitter::{M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags};
 pub use chunks::vertex::ValidationMode;
 pub use collision::{M2CollisionMesh, decode_collision_mesh};

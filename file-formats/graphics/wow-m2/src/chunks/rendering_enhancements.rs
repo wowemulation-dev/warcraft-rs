@@ -510,11 +510,42 @@ pub struct ParentEventTrack {
     pub sequence_times_offset: u32,
 }
 
+/// One resolved timestamp-only parent event track from `PEDC`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResolvedParentEventTrack {
+    /// Index into the parent event track array.
+    pub index: usize,
+    /// Track interpolation type field.
+    pub interpolation_type: u16,
+    /// Loop/global-sequence index; -1 means per-sequence playback.
+    pub global_sequence: i16,
+    /// Trigger timestamps in milliseconds per sequence index.
+    pub sequence_times: Vec<Vec<u32>>,
+}
+
+impl ResolvedParentEventTrack {
+    /// Trigger timestamps for one sequence.
+    ///
+    /// A track with a loop index (`!= -1`) uses timeline slot 0 for every
+    /// sequence, matching the runtime event callback slot selection.
+    #[must_use]
+    pub fn timestamps_for_sequence(&self, sequence_index: usize) -> &[u32] {
+        let slot = if self.global_sequence != -1 {
+            0
+        } else {
+            sequence_index
+        };
+        self.sequence_times.get(slot).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// `PEDC` chunk: parent event timestamp tracks.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParentEventData {
     /// Event track descriptors
     pub event_tracks: Vec<ParentEventTrack>,
+    /// Resolved per-sequence timestamp arrays decoded from the chunk payload
+    pub resolved_tracks: Vec<ResolvedParentEventTrack>,
     /// Bytes following the descriptor array, preserved verbatim
     pub trailing_data: Vec<u8>,
 }
@@ -534,9 +565,41 @@ impl ParentEventData {
                 sequence_times_offset: u32::from_le_bytes(record[8..12].try_into().unwrap()),
             });
         }
+        let mut resolved_tracks = Vec::with_capacity(event_tracks.len());
+        for (index, track) in event_tracks.iter().enumerate() {
+            let descriptor_bytes = array_bytes(
+                &payload,
+                track.sequence_times_count,
+                track.sequence_times_offset,
+                8,
+                "PEDC sequence times",
+            )?;
+            let mut sequence_times = Vec::with_capacity(descriptor_bytes.len() / 8);
+            for descriptor in descriptor_bytes.as_chunks::<8>().0 {
+                let times_count = u32::from_le_bytes(descriptor[0..4].try_into().unwrap());
+                let times_offset = u32::from_le_bytes(descriptor[4..8].try_into().unwrap());
+                let times_bytes =
+                    array_bytes(&payload, times_count, times_offset, 4, "PEDC timestamps")?;
+                sequence_times.push(
+                    times_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|times| u32::from_le_bytes(*times))
+                        .collect(),
+                );
+            }
+            resolved_tracks.push(ResolvedParentEventTrack {
+                index,
+                interpolation_type: track.interpolation_type,
+                global_sequence: track.global_sequence as i16,
+                sequence_times,
+            });
+        }
         let end = offset as usize + records.len();
         Ok(Self {
             event_tracks,
+            resolved_tracks,
             trailing_data: payload.get(end..).unwrap_or_default().to_vec(),
         })
     }
@@ -1246,21 +1309,46 @@ mod tests {
             padc
         );
 
+        let mut pedc_payload = Vec::new();
+        pedc_payload.extend_from_slice(&1u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&16u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&[0u8; 8]);
+        pedc_payload.extend_from_slice(&1u16.to_le_bytes());
+        pedc_payload.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        pedc_payload.extend_from_slice(&2u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&28u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&2u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&44u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&1u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&52u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&100u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&250u32.to_le_bytes());
+        pedc_payload.extend_from_slice(&400u32.to_le_bytes());
         let pedc = ParentEventData {
             event_tracks: vec![ParentEventTrack {
                 interpolation_type: 1,
                 global_sequence: 0xFFFF,
-                sequence_times_count: 3,
-                sequence_times_offset: 48,
+                sequence_times_count: 2,
+                sequence_times_offset: 28,
             }],
-            trailing_data: vec![0; 24],
+            resolved_tracks: vec![ResolvedParentEventTrack {
+                index: 0,
+                interpolation_type: 1,
+                global_sequence: -1,
+                sequence_times: vec![vec![100, 250], vec![400]],
+            }],
+            trailing_data: pedc_payload[28..].to_vec(),
         };
         let mut data = Vec::new();
         pedc.write(&mut data).unwrap();
+        assert_eq!(data, pedc_payload);
+        let parsed = ParentEventData::parse(&mut reader(&data, *b"PEDC")).unwrap();
+        assert_eq!(parsed, pedc);
         assert_eq!(
-            ParentEventData::parse(&mut reader(&data, *b"PEDC")).unwrap(),
-            pedc
+            parsed.resolved_tracks[0].timestamps_for_sequence(0),
+            &[100, 250]
         );
+        assert_eq!(parsed.resolved_tracks[0].timestamps_for_sequence(1), &[400]);
     }
 
     #[test]
