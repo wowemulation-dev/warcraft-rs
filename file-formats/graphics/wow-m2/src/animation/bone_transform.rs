@@ -218,9 +218,9 @@ impl Mat4 {
     pub fn transform_normal(&self, n: Vec3) -> Vec3 {
         let m = &self.data;
         Vec3 {
-            x: m[0] * n.x + m[4] * n.y + m[8] * n.z,
-            y: m[1] * n.x + m[5] * n.y + m[9] * n.z,
-            z: m[2] * n.x + m[6] * n.y + m[10] * n.z,
+            x: m[8].mul_add(n.z, m[4].mul_add(n.y, m[0] * n.x)),
+            y: m[9].mul_add(n.z, m[5].mul_add(n.y, m[1] * n.x)),
+            z: m[10].mul_add(n.z, m[6].mul_add(n.y, m[2] * n.x)),
         }
     }
 

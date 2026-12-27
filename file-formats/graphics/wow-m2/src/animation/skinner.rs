@@ -291,8 +291,9 @@ impl AnimationSkinner {
             weights = [1.0, 0.0, 0.0, 0.0];
             weight_sum = 1.0;
         }
+        let weight_scale = 1.0 / weight_sum;
         for weight in &mut weights {
-            *weight /= weight_sum;
+            *weight *= weight_scale;
         }
 
         let bind_position = Vec3::new(
@@ -320,9 +321,9 @@ impl AnimationSkinner {
             position.x += transformed.x * weight;
             position.y += transformed.y * weight;
             position.z += transformed.z * weight;
-            normal.x += transformed_normal.x * weight;
-            normal.y += transformed_normal.y * weight;
-            normal.z += transformed_normal.z * weight;
+            normal.x = transformed_normal.x.mul_add(weight, normal.x);
+            normal.y = transformed_normal.y.mul_add(weight, normal.y);
+            normal.z = transformed_normal.z.mul_add(weight, normal.z);
             applied_weight += weight;
         }
 
@@ -333,16 +334,21 @@ impl AnimationSkinner {
             };
         }
 
-        position.x /= applied_weight;
-        position.y /= applied_weight;
-        position.z /= applied_weight;
+        let applied_scale = 1.0 / applied_weight;
+        position.x *= applied_scale;
+        position.y *= applied_scale;
+        position.z *= applied_scale;
+        normal.x *= applied_scale;
+        normal.y *= applied_scale;
+        normal.z *= applied_scale;
         let normal_length =
             (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+        let normal_scale = 1.0 / normal_length;
         let normal = if normal_length > 1e-6 {
             C3Vector {
-                x: normal.x / normal_length,
-                y: normal.y / normal_length,
-                z: normal.z / normal_length,
+                x: normal.x * normal_scale,
+                y: normal.y * normal_scale,
+                z: normal.z * normal_scale,
             }
         } else {
             original_normal
@@ -395,8 +401,9 @@ impl AnimationSkinner {
             weights = [1.0, 0.0, 0.0, 0.0];
             weight_sum = 1.0;
         }
+        let weight_scale = 1.0 / weight_sum;
         for weight in &mut weights {
-            *weight /= weight_sum;
+            *weight *= weight_scale;
         }
 
         let bind_position = Vec3::new(
@@ -453,9 +460,9 @@ impl AnimationSkinner {
                 base_position.x += transformed.x * weight;
                 base_position.y += transformed.y * weight;
                 base_position.z += transformed.z * weight;
-                base_normal.x += transformed_normal.x * weight;
-                base_normal.y += transformed_normal.y * weight;
-                base_normal.z += transformed_normal.z * weight;
+                base_normal.x = transformed_normal.x.mul_add(weight, base_normal.x);
+                base_normal.y = transformed_normal.y.mul_add(weight, base_normal.y);
+                base_normal.z = transformed_normal.z.mul_add(weight, base_normal.z);
             }
         }
 
@@ -467,25 +474,27 @@ impl AnimationSkinner {
             };
         }
 
-        base_position.x /= applied_weight;
-        base_position.y /= applied_weight;
-        base_position.z /= applied_weight;
-        base_normal.x /= applied_weight;
-        base_normal.y /= applied_weight;
-        base_normal.z /= applied_weight;
+        let applied_scale = 1.0 / applied_weight;
+        base_position.x *= applied_scale;
+        base_position.y *= applied_scale;
+        base_position.z *= applied_scale;
+        base_normal.x *= applied_scale;
+        base_normal.y *= applied_scale;
+        base_normal.z *= applied_scale;
         for influence in &mut billboards {
-            influence.weight /= applied_weight;
+            influence.weight *= applied_scale;
         }
 
         let normal_length = (base_normal.x * base_normal.x
             + base_normal.y * base_normal.y
             + base_normal.z * base_normal.z)
             .sqrt();
+        let normal_scale = 1.0 / normal_length;
         let base_normal = if billboards.is_empty() && normal_length > 1e-6 {
             C3Vector {
-                x: base_normal.x / normal_length,
-                y: base_normal.y / normal_length,
-                z: base_normal.z / normal_length,
+                x: base_normal.x * normal_scale,
+                y: base_normal.y * normal_scale,
+                z: base_normal.z * normal_scale,
             }
         } else {
             C3Vector {
