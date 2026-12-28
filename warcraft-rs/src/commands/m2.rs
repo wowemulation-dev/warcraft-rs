@@ -43,9 +43,17 @@ pub enum M2Commands {
         /// Output M2 file
         output: PathBuf,
 
-        /// Target version (e.g., "3.3.5a", "WotLK", "MoP")
+        /// Target version (e.g., "3.3.5a", "WotLK", "MoP", "Forever")
         #[arg(long)]
         version: String,
+
+        /// Skin FileDataIDs for the SFID chunk (repeatable or comma-separated)
+        #[arg(long = "skin-fdid", value_delimiter = ',')]
+        skin_fdid: Vec<u32>,
+
+        /// Texture FileDataIDs for the TXID chunk (repeatable or comma-separated)
+        #[arg(long = "texture-fdid", value_delimiter = ',')]
+        texture_fdid: Vec<u32>,
     },
 
     /// Compare semantic content of two M2 models and their skin profiles
@@ -143,7 +151,9 @@ pub fn execute(cmd: M2Commands) -> Result<()> {
             input,
             output,
             version,
-        } => handle_convert(input, output, version),
+            skin_fdid,
+            texture_fdid,
+        } => handle_convert(input, output, version, skin_fdid, texture_fdid),
         M2Commands::Compare { source, target } => handle_compare(source, target),
         M2Commands::Validate { file, warnings } => handle_validate(file, warnings),
         M2Commands::Tree {
@@ -423,7 +433,13 @@ fn source_skin_path(stem_path: &std::path::Path, index: usize) -> PathBuf {
     resolve_existing_path(&expected).unwrap_or(expected)
 }
 
-fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Result<()> {
+fn handle_convert(
+    input: PathBuf,
+    output: PathBuf,
+    version_str: String,
+    skin_fdid: Vec<u32>,
+    texture_fdid: Vec<u32>,
+) -> Result<()> {
     println!("Loading M2 model: {}", input.display());
 
     let m2_format = M2Model::load(&input)
@@ -436,6 +452,13 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
         .header
         .version()
         .with_context(|| "Unknown source M2 version")?;
+    if (!skin_fdid.is_empty() || !texture_fdid.is_empty())
+        && !target_version.requires_chunked_format()
+    {
+        anyhow::bail!(
+            "--skin-fdid/--texture-fdid require a chunked target version such as Forever"
+        );
+    }
 
     println!("Converting to {target_version:?}");
 
@@ -511,6 +534,49 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
         }
         if written > 0 {
             println!("Wrote {written} external skin file(s)");
+        }
+    }
+
+    if target_version == M2Version::Forever {
+        let expected_skins = converted.header.num_skin_profiles.unwrap_or(0) as usize;
+        let has_existing_skins = converted
+            .skin_file_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty());
+        let has_existing_textures = converted
+            .texture_file_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty());
+        let skin_ids = if !skin_fdid.is_empty() {
+            Some(skin_fdid.clone())
+        } else if has_existing_skins || expected_skins == 0 {
+            None
+        } else {
+            anyhow::bail!(
+                "Converting to Forever requires --skin-fdid entries for {expected_skins} skin profile(s)"
+            );
+        };
+        let texture_ids = if !texture_fdid.is_empty() {
+            Some(texture_fdid.clone())
+        } else if has_existing_textures || converted.textures.is_empty() {
+            None
+        } else {
+            anyhow::bail!(
+                "Converting to Forever requires --texture-fdid entries for {} texture(s)",
+                converted.textures.len()
+            );
+        };
+        if skin_ids.is_some() || texture_ids.is_some() {
+            converted
+                .configure_chunked_file_data_ids(skin_ids, texture_ids)
+                .with_context(|| "Failed to configure Forever SFID/TXID chunks")?;
+            println!(
+                "Configured Forever container FileDataIDs: SFID={:?} TXID={:?}",
+                converted.get_skin_file_ids().unwrap_or(&[]),
+                converted.get_texture_file_ids().unwrap_or(&[])
+            );
+        } else if !converted.raw_data.chunked {
+            converted.raw_data.chunked = true;
         }
     }
 

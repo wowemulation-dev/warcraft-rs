@@ -4560,6 +4560,10 @@ impl M2Model {
             && raw.texture_combiner_combos == reparsed_raw.texture_combiner_combos
             && raw.chunked == reparsed_raw.chunked
             && raw.container_chunks == reparsed_raw.container_chunks
+            && self.skin_file_ids.as_ref().map(|ids| &ids.ids)
+                == reparsed.skin_file_ids.as_ref().map(|ids| &ids.ids)
+            && self.texture_file_ids.as_ref().map(|ids| &ids.ids)
+                == reparsed.texture_file_ids.as_ref().map(|ids| &ids.ids)
     }
 
     /// Validate, serialize, reparse, and revalidate an M2 model before writing.
@@ -6545,6 +6549,13 @@ impl M2Model {
         new_model.convert_embedded_skin_submeshes(source_num, target_num)?;
         new_model.convert_raw_animation_data(&self.animations, source_num, target_num)?;
 
+        // Pre-WotLK-only raw fields are not serialized by WotLK+ headers.
+        // Clear them so checked writes compare equal after reparse.
+        if target_version > M2Version::TBC {
+            new_model.raw_data.playable_animation_lookup.clear();
+            new_model.raw_data.texture_flipbooks = None;
+        }
+
         // Chunked format fields are preserved for compatibility
         // They will be None for legacy format conversions
         new_model.physics_file_id = self.physics_file_id.clone();
@@ -7547,6 +7558,86 @@ impl M2Model {
         self.texture_file_ids.as_ref().map(|ids| ids.ids.as_slice())
     }
 
+    /// Configure `SFID`/`TXID` FileDataID chunks for an MD21 container.
+    ///
+    /// Supplying `skin_file_ids` sets the `SFID` chunk and requires one
+    /// non-zero FileDataID per skin profile. Supplying `texture_file_ids`
+    /// sets the `TXID` chunk and requires one non-zero FileDataID per
+    /// model texture. Pass `None` to keep an existing reference table.
+    ///
+    /// The model is marked as chunked and its raw container chunk list is
+    /// updated so `write_checked` emits the exact `SFID`/`TXID` payloads.
+    pub fn configure_chunked_file_data_ids(
+        &mut self,
+        skin_file_ids: Option<Vec<u32>>,
+        texture_file_ids: Option<Vec<u32>>,
+    ) -> Result<()> {
+        if skin_file_ids.is_none() && texture_file_ids.is_none() {
+            return Err(M2Error::ValidationError(
+                "chunked file references require skin or texture FileDataIDs".to_string(),
+            ));
+        }
+        if let Some(ids) = &skin_file_ids {
+            if ids.is_empty() || ids.contains(&0) {
+                return Err(M2Error::ValidationError(
+                    "skin FileDataIDs must be non-empty and non-zero".to_string(),
+                ));
+            }
+            if let Some(count) = self.header.num_skin_profiles
+                && ids.len() != count as usize
+            {
+                return Err(M2Error::ValidationError(format!(
+                    "SFID count {} does not match skin profile count {count}",
+                    ids.len()
+                )));
+            }
+        }
+        if let Some(ids) = &texture_file_ids {
+            if ids.is_empty() || ids.contains(&0) {
+                return Err(M2Error::ValidationError(
+                    "texture FileDataIDs must be non-empty and non-zero".to_string(),
+                ));
+            }
+            if ids.len() != self.textures.len() {
+                return Err(M2Error::ValidationError(format!(
+                    "TXID count {} does not match texture count {}",
+                    ids.len(),
+                    self.textures.len()
+                )));
+            }
+        }
+        if let Some(ids) = skin_file_ids {
+            let payload: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            if let Some((_, existing)) = self
+                .raw_data
+                .container_chunks
+                .iter_mut()
+                .find(|(magic, _)| magic == b"SFID")
+            {
+                *existing = payload;
+            } else {
+                self.raw_data.container_chunks.push((*b"SFID", payload));
+            }
+            self.skin_file_ids = Some(SkinFileIds { ids });
+        }
+        if let Some(ids) = texture_file_ids {
+            let payload: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            if let Some((_, existing)) = self
+                .raw_data
+                .container_chunks
+                .iter_mut()
+                .find(|(magic, _)| magic == b"TXID")
+            {
+                *existing = payload;
+            } else {
+                self.raw_data.container_chunks.push((*b"TXID", payload));
+            }
+            self.texture_file_ids = Some(TextureFileIds { ids });
+        }
+        self.raw_data.chunked = true;
+        Ok(())
+    }
+
     /// Get the physics file ID
     pub fn get_physics_file_id(&self) -> Option<u32> {
         self.physics_file_id.as_ref().map(|id| id.id)
@@ -8182,6 +8273,83 @@ mod tests {
                 (*b"SFID", 123u32.to_le_bytes().to_vec()),
                 (*b"TXID", 456u32.to_le_bytes().to_vec())
             ]
+        );
+    }
+
+    #[test]
+    fn conversion_to_wotlk_clears_pre_wotlk_raw_fields() {
+        let mut model = M2Model {
+            header: M2Header::new(M2Version::Vanilla),
+            ..Default::default()
+        };
+        model.raw_data.playable_animation_lookup = vec![1, 2, 3];
+        model.raw_data.texture_flipbooks = Some(vec![4, 5, 6, 7]);
+        let converted = model.convert(M2Version::WotLK).expect("convert to WotLK");
+        assert!(converted.raw_data.playable_animation_lookup.is_empty());
+        assert!(converted.raw_data.texture_flipbooks.is_none());
+    }
+
+    #[test]
+    fn configure_chunked_file_data_ids_syncs_sfid_txid_chunks() {
+        use crate::chunks::texture::{M2TextureFlags, M2TextureType};
+        let mut model = M2Model {
+            header: M2Header::new(M2Version::Forever),
+            ..Default::default()
+        };
+        model.header.num_skin_profiles = Some(2);
+        model.textures.push(M2Texture {
+            texture_type: M2TextureType::Hardcoded,
+            flags: M2TextureFlags::empty(),
+            filename: crate::common::M2ArrayString::default(),
+        });
+        model
+            .configure_chunked_file_data_ids(Some(vec![495_117, 495_118]), Some(vec![190_722]))
+            .expect("configure chunked FileDataIDs");
+        assert!(model.raw_data.chunked);
+        assert_eq!(model.get_skin_file_ids(), Some(&[495_117, 495_118][..]));
+        assert_eq!(model.get_texture_file_ids(), Some(&[190_722][..]));
+        assert_eq!(
+            model.raw_data.container_chunks,
+            vec![
+                (
+                    *b"SFID",
+                    [495_117u32, 495_118]
+                        .iter()
+                        .flat_map(|id| id.to_le_bytes())
+                        .collect::<Vec<u8>>()
+                ),
+                (*b"TXID", 190_722u32.to_le_bytes().to_vec()),
+            ]
+        );
+        assert!(
+            model
+                .configure_chunked_file_data_ids(Some(vec![495_117]), None)
+                .is_err()
+        );
+        assert!(
+            model
+                .configure_chunked_file_data_ids(Some(vec![0, 0]), None)
+                .is_err()
+        );
+        assert!(
+            model
+                .configure_chunked_file_data_ids(None, Some(vec![1, 2]))
+                .is_err()
+        );
+        let mut bytes = Cursor::new(Vec::new());
+        model.write_chunked(&mut bytes).expect("write chunked");
+        let reparsed = parse_m2(&mut Cursor::new(bytes.into_inner())).expect("reparse chunked");
+        assert_eq!(
+            reparsed.model().raw_data.container_chunks,
+            model.raw_data.container_chunks
+        );
+        assert_eq!(
+            reparsed.model().get_skin_file_ids(),
+            model.get_skin_file_ids()
+        );
+        assert_eq!(
+            reparsed.model().get_texture_file_ids(),
+            model.get_texture_file_ids()
         );
     }
 
