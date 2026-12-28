@@ -57,6 +57,10 @@ pub enum AdtCommands {
         /// Height-texture FileDataIDs for the Forever MHID chunk (repeatable or comma-separated; zero allowed)
         #[arg(long = "height-fdid", value_delimiter = ',')]
         height_fdid: Vec<u32>,
+
+        /// Emit the native 1.60.1 tex0 layout (MAMP/MDID/MHID only; no MTEX/MTXF)
+        #[arg(long)]
+        native_tex0: bool,
     },
 
     /// Compare semantic content of two root ADT files (split sets merged)
@@ -171,7 +175,8 @@ pub fn execute(command: AdtCommands) -> Result<()> {
             to,
             texture_fdid,
             height_fdid,
-        } => execute_convert(&input, &output, &to, texture_fdid, height_fdid),
+            native_tex0,
+        } => execute_convert(&input, &output, &to, texture_fdid, height_fdid, native_tex0),
         AdtCommands::Compare {
             source,
             target,
@@ -780,6 +785,7 @@ fn execute_convert(
     to_version: &str,
     texture_fdid: Vec<u32>,
     height_fdid: Vec<u32>,
+    native_tex0: bool,
 ) -> Result<()> {
     // Parse target version from expansion name
     let target_version = AdtVersion::from_expansion_name(to_version).with_context(|| {
@@ -795,6 +801,9 @@ fn execute_convert(
     }
     if !height_fdid.is_empty() && texture_fdid.is_empty() {
         anyhow::bail!("--height-fdid requires --texture-fdid entries");
+    }
+    if native_tex0 && (target_version != AdtVersion::Forever || texture_fdid.is_empty()) {
+        anyhow::bail!("--native-tex0 requires the Forever target and --texture-fdid entries");
     }
 
     println!("ADT Conversion");
@@ -883,8 +892,13 @@ fn execute_convert(
         built
             .set_texture_file_data_ids(texture_fdid, height_ids)
             .with_context(|| "Failed to configure Forever texture FileDataIDs")?;
+        if native_tex0 {
+            built
+                .set_native_forever_texture_layout(true)
+                .with_context(|| "Failed to enable native Forever tex0 layout")?;
+        }
         println!(
-            "Texture FileDataIDs: MDID={:?} MHID={:?}",
+            "Texture FileDataIDs: MDID={:?} MHID={:?} native_tex0={native_tex0}",
             built.texture_file_data_ids(),
             built.height_file_data_ids()
         );

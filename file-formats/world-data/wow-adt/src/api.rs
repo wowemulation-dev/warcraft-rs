@@ -703,6 +703,16 @@ impl Tex0Adt {
                 self.textures.len()
             ));
         }
+        if !self.texture_file_data_ids.is_empty()
+            && !self.height_file_data_ids.is_empty()
+            && self.height_file_data_ids.len() != self.texture_file_data_ids.len()
+        {
+            errors.push(format!(
+                "MHID count {} does not match MDID count {}",
+                self.height_file_data_ids.len(),
+                self.texture_file_data_ids.len()
+            ));
+        }
         for (i, chunk) in self.mcnk_textures.iter().enumerate() {
             if let Some(layers) = &chunk.layers {
                 if layers.layers.len() > crate::MclyChunk::MAX_LAYERS_MIDNIGHT {
