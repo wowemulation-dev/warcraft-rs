@@ -130,7 +130,7 @@ pub(crate) fn is_unknown_wdl_chunk(magic: [u8; 4]) -> bool {
 }
 
 /// A chunk in a WDL file
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     /// The four-character identifier for this chunk
     pub magic: [u8; 4],
@@ -182,7 +182,7 @@ impl Chunk {
 }
 
 /// Model placement information (MODF chunk data)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelPlacement {
     /// Unique ID for this instance
     pub id: u32,
@@ -405,7 +405,7 @@ impl M2WmoPlacement {
 }
 
 /// WMO Model visibility info (MLDX chunk data in Legion+)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct M2VisibilityInfo {
     /// Bounding box for visibility check
     pub bounds: BoundingBox,
@@ -444,7 +444,7 @@ impl M2VisibilityInfo {
 /// - 16x16 inner grid (256 values) - vertices at chunk centers
 ///
 /// This matches the vertex layout of full ADT heightmaps but at lower resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeightMapTile {
     /// Outer heightmap values (17x17 grid)
     /// These represent the height values at the corners of each chunk
@@ -517,7 +517,7 @@ impl HeightMapTile {
 /// Each bit in the bitmask represents whether a chunk has a hole:
 /// - 1 = hole present
 /// - 0 = no hole (solid terrain)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HolesData {
     /// Bitmasks for holes (16 uint16 values, one per row)
     /// Each uint16 represents 16 chunks in a row (bits 0-15 = chunks 0-15)
@@ -611,7 +611,7 @@ impl HolesData {
 }
 
 /// Main WDL file representation
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WdlFile {
     /// Version information
     pub version: WdlVersion,
