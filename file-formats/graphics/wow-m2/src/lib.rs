@@ -168,6 +168,7 @@ pub use animation::{
     AnimationState, BillboardInfluence, BillboardMode, BoneFlags, BoneTransformComputer,
     ComputedBone, Fixedi16, Lerp, Mat4 as AnimMat4, Quat, ResolvedBone, ResolvedTrack,
     SkinnedBillboardVertex, SkinnedVertex, Vec3 as AnimVec3, resolve_bone_mask_weights,
+    weighted_additive_rotation, weighted_additive_scale, weighted_additive_translation,
 };
 pub use chunks::event::{M2Event, M2EventType, ResolvedM2EventTrack};
 pub use chunks::rendering_enhancements::{ParentEventData, ParentEventTrack, ResolvedParentEventTrack};

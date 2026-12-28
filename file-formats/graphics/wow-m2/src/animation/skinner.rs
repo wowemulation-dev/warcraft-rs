@@ -67,6 +67,48 @@ impl SkinnedBillboardVertex {
     }
 }
 
+/// Client-weighted additive translation delta: `value * weight`.
+///
+/// Matches the translation track weighting at `0x14196d9a6` in the pinned
+/// `1.60.1/71619` bone update (`0x14196cb80`): the three translation components
+/// are multiplied by the effective bone weight before being added to the rest
+/// pivot/accumulator.
+#[must_use]
+pub fn weighted_additive_translation(value: Vec3, weight: f32) -> Vec3 {
+    let weight = weight.clamp(0.0, 1.0);
+    Vec3 {
+        x: value.x * weight,
+        y: value.y * weight,
+        z: value.z * weight,
+    }
+}
+
+/// Client-weighted additive rotation delta: `slerp(identity, value, weight)`.
+///
+/// Matches `0x14196d65b`: when the effective weight is below `1.0`, the
+/// sampled quaternion is slerped from the constant identity quaternion
+/// `(0, 0, 0, 1)` at `0x1443e4d90` via helper `0x143a3e310`.
+#[must_use]
+pub fn weighted_additive_rotation(value: Quat, weight: f32) -> Quat {
+    let weight = weight.clamp(0.0, 1.0);
+    Quat::IDENTITY.slerp(&value, weight)
+}
+
+/// Client-weighted additive scale delta: `1 + (value - 1) * weight`.
+///
+/// Matches `0x14196d7cf`: each scale component is interpolated around the
+/// identity scale `1.0` using the effective weight, then the resulting length
+/// is clamped away from zero (`0x14196d848`).
+#[must_use]
+pub fn weighted_additive_scale(value: Vec3, weight: f32) -> Vec3 {
+    let weight = weight.clamp(0.0, 1.0);
+    Vec3 {
+        x: 1.0 + (value.x - 1.0) * weight,
+        y: 1.0 + (value.y - 1.0) * weight,
+        z: 1.0 + (value.z - 1.0) * weight,
+    }
+}
+
 /// One animation layer used with [`AnimationSkinner::from_animation_layers`].
 #[derive(Debug, Clone, Copy)]
 pub struct AnimationLayer<'a> {
@@ -350,18 +392,17 @@ impl AnimationSkinner {
                 let layer_rotation = layer.manager.get_bone_rotation(index);
                 let layer_scale = layer.manager.get_bone_scale(index);
                 if layer.additive {
-                    translations[index].x += layer_translation.x * weight;
-                    translations[index].y += layer_translation.y * weight;
-                    translations[index].z += layer_translation.z * weight;
-                    let delta = if weight >= 1.0 {
-                        layer_rotation
-                    } else {
-                        Quat::IDENTITY.slerp(&layer_rotation, weight)
-                    };
+                    let translation_delta =
+                        weighted_additive_translation(layer_translation, weight);
+                    translations[index].x += translation_delta.x;
+                    translations[index].y += translation_delta.y;
+                    translations[index].z += translation_delta.z;
+                    let delta = weighted_additive_rotation(layer_rotation, weight);
                     rotations[index] = quat_mul(rotations[index], delta);
-                    scales[index].x *= 1.0 + (layer_scale.x - 1.0) * weight;
-                    scales[index].y *= 1.0 + (layer_scale.y - 1.0) * weight;
-                    scales[index].z *= 1.0 + (layer_scale.z - 1.0) * weight;
+                    let scale_delta = weighted_additive_scale(layer_scale, weight);
+                    scales[index].x *= scale_delta.x;
+                    scales[index].y *= scale_delta.y;
+                    scales[index].z *= scale_delta.z;
                 } else if weight >= 1.0 {
                     translations[index] = layer_translation;
                     rotations[index] = layer_rotation;
@@ -1235,5 +1276,57 @@ mod tests {
         let point = additive.skin_vertex(&test_vertex([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
         assert!((point.position.x - (4.0 + 1.5 * 0.5_f32.sqrt())).abs() < 1e-4);
         assert!((point.position.y - 1.5 * 0.5_f32.sqrt()).abs() < 1e-4);
+    }
+    #[test]
+    fn weighted_additive_track_formulas_match_client_track_weighting() {
+        let translation = Vec3 {
+            x: 4.0,
+            y: -2.0,
+            z: 6.0,
+        };
+        assert_eq!(
+            super::weighted_additive_translation(translation, 0.0),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            super::weighted_additive_translation(translation, 1.0),
+            translation
+        );
+        let half_translation = super::weighted_additive_translation(translation, 0.5);
+        assert!((half_translation.x - 2.0).abs() < 1e-6);
+        assert!((half_translation.y + 1.0).abs() < 1e-6);
+        assert!((half_translation.z - 3.0).abs() < 1e-6);
+
+        let scale = Vec3 {
+            x: 3.0,
+            y: 0.5,
+            z: 1.5,
+        };
+        let neutral_scale = super::weighted_additive_scale(scale, 0.0);
+        assert_eq!(
+            (neutral_scale.x, neutral_scale.y, neutral_scale.z),
+            (1.0, 1.0, 1.0)
+        );
+        assert_eq!(super::weighted_additive_scale(scale, 1.0), scale);
+        let half_scale = super::weighted_additive_scale(scale, 0.5);
+        assert!((half_scale.x - 2.0).abs() < 1e-6);
+        assert!((half_scale.y - 0.75).abs() < 1e-6);
+        assert!((half_scale.z - 1.25).abs() < 1e-6);
+
+        let half_angle = std::f32::consts::FRAC_PI_4;
+        let rotation = Quat {
+            x: 0.0,
+            y: 0.0,
+            z: half_angle.sin(),
+            w: half_angle.cos(),
+        };
+        let neutral = super::weighted_additive_rotation(rotation, 0.0);
+        assert!((neutral.w - 1.0).abs() < 1e-6 && neutral.z.abs() < 1e-6);
+        let full = super::weighted_additive_rotation(rotation, 1.0);
+        assert!((full.z - rotation.z).abs() < 1e-6 && (full.w - rotation.w).abs() < 1e-6);
+        let half = super::weighted_additive_rotation(rotation, 0.5);
+        let quarter_angle = half_angle * 0.5;
+        assert!((half.z - quarter_angle.sin()).abs() < 1e-5);
+        assert!((half.w - quarter_angle.cos()).abs() < 1e-5);
     }
 }
