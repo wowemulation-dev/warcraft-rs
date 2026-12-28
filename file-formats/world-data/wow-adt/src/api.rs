@@ -678,6 +678,31 @@ impl Tex0Adt {
                 self.mcnk_textures.len()
             ));
         }
+        let texture_slots = if !self.textures.is_empty() {
+            self.textures.len()
+        } else {
+            self.texture_file_data_ids.len()
+        };
+        if !self.texture_file_data_ids.is_empty()
+            && !self.textures.is_empty()
+            && self.texture_file_data_ids.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MDID count {} does not match texture count {}",
+                self.texture_file_data_ids.len(),
+                self.textures.len()
+            ));
+        }
+        if !self.height_file_data_ids.is_empty()
+            && !self.textures.is_empty()
+            && self.height_file_data_ids.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MHID count {} does not match texture count {}",
+                self.height_file_data_ids.len(),
+                self.textures.len()
+            ));
+        }
         for (i, chunk) in self.mcnk_textures.iter().enumerate() {
             if let Some(layers) = &chunk.layers {
                 if layers.layers.len() > crate::MclyChunk::MAX_LAYERS_MIDNIGHT {
@@ -687,13 +712,12 @@ impl Tex0Adt {
                         crate::MclyChunk::MAX_LAYERS_MIDNIGHT
                     ));
                 }
-                if !self.textures.is_empty() {
+                if texture_slots > 0 {
                     for (j, layer) in layers.layers.iter().enumerate() {
-                        if layer.texture_id as usize >= self.textures.len() {
+                        if layer.texture_id as usize >= texture_slots {
                             errors.push(format!(
-                                "Texture MCNK {i}, layer {j} references invalid texture ID {} (count {})",
-                                layer.texture_id,
-                                self.textures.len()
+                                "Texture MCNK {i}, layer {j} references invalid texture ID {} (count {texture_slots})",
+                                layer.texture_id
                             ));
                         }
                     }

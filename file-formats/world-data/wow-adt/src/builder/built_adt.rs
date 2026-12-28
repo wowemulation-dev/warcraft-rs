@@ -57,6 +57,12 @@ pub struct BuiltAdt {
     /// Texture filenames (MTEX chunk)
     textures: Vec<String>,
 
+    /// Modern texture FileDataIDs (MDID chunk in `_tex0.adt`)
+    texture_file_data_ids: Vec<u32>,
+
+    /// Height-texture FileDataIDs (MHID chunk in `_tex0.adt`)
+    height_file_data_ids: Vec<u32>,
+
     /// M2 model filenames (MMDX chunk)
     models: Vec<String>,
 
@@ -152,6 +158,8 @@ impl BuiltAdt {
         Self {
             version,
             textures,
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             models,
             wmos,
             doodad_placements,
@@ -331,6 +339,8 @@ impl BuiltAdt {
         Self {
             version,
             textures: root.textures,
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             models: root.models,
             wmos: root.wmos,
             doodad_placements: root.doodad_placements,
@@ -385,6 +395,64 @@ impl BuiltAdt {
     #[must_use]
     pub fn textures(&self) -> &[String] {
         &self.textures
+    }
+
+    /// Configure forever texture FileDataID tables for the `_tex0.adt` output.
+    ///
+    /// `texture_file_data_ids` maps one non-zero FileDataID per MTEX texture
+    /// slot and is serialized as the `MDID` chunk. `height_file_data_ids` maps
+    /// one FileDataID per texture slot (zero means absent) and is serialized
+    /// as `MHID` when non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported target versions, zero texture
+    /// FileDataIDs, or table lengths that do not match the texture list.
+    pub fn set_texture_file_data_ids(
+        &mut self,
+        texture_file_data_ids: Vec<u32>,
+        height_file_data_ids: Vec<u32>,
+    ) -> Result<()> {
+        if self.version < AdtVersion::Cataclysm {
+            return Err(crate::error::AdtError::ValidationFailed(format!(
+                "texture FileDataIDs require a split target version, got {:?}",
+                self.version
+            )));
+        }
+        if texture_file_data_ids.is_empty() || texture_file_data_ids.len() != self.textures.len() {
+            return Err(crate::error::AdtError::ValidationFailed(format!(
+                "MDID count {} does not match texture count {}",
+                texture_file_data_ids.len(),
+                self.textures.len()
+            )));
+        }
+        if texture_file_data_ids.contains(&0) {
+            return Err(crate::error::AdtError::ValidationFailed(
+                "MDID entries must be non-zero texture FileDataIDs".to_string(),
+            ));
+        }
+        if !height_file_data_ids.is_empty() && height_file_data_ids.len() != self.textures.len() {
+            return Err(crate::error::AdtError::ValidationFailed(format!(
+                "MHID count {} does not match texture count {}",
+                height_file_data_ids.len(),
+                self.textures.len()
+            )));
+        }
+        self.texture_file_data_ids = texture_file_data_ids;
+        self.height_file_data_ids = height_file_data_ids;
+        Ok(())
+    }
+
+    /// Get configured texture FileDataIDs (`MDID`).
+    #[must_use]
+    pub fn texture_file_data_ids(&self) -> &[u32] {
+        &self.texture_file_data_ids
+    }
+
+    /// Get configured height-texture FileDataIDs (`MHID`).
+    #[must_use]
+    pub fn height_file_data_ids(&self) -> &[u32] {
+        &self.height_file_data_ids
     }
 
     /// Get models.
@@ -609,8 +677,8 @@ impl BuiltAdt {
             None
         };
         Tex0Adt {
-            texture_file_data_ids: Vec::new(),
-            height_file_data_ids: Vec::new(),
+            texture_file_data_ids: self.texture_file_data_ids.clone(),
+            height_file_data_ids: self.height_file_data_ids.clone(),
             version: self.version,
             textures: self.textures.clone(),
             texture_amplifier: self.texture_amplifier,
@@ -756,6 +824,32 @@ mod tests {
         assert_eq!(flags.flags, vec![0]);
         let files = adt.to_split_files().expect("split files");
         assert!(files.texture.windows(4).any(|window| window == b"FXTM"));
+    }
+
+    #[test]
+    fn test_forever_split_texture_file_data_ids_emit_mdid_mhid() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Forever;
+        adt.split_root = true;
+        adt.textures = vec!["a.blp".to_string(), "b.blp".to_string()];
+        adt.set_texture_file_data_ids(vec![101, 202], vec![0, 303])
+            .expect("configure FileDataIDs");
+        assert_eq!(adt.texture_file_data_ids(), &[101, 202]);
+        assert_eq!(adt.height_file_data_ids(), &[0, 303]);
+        let tex0 = adt.tex0_data();
+        assert_eq!(tex0.texture_file_data_ids, vec![101, 202]);
+        assert_eq!(tex0.height_file_data_ids, vec![0, 303]);
+        let files = adt.to_split_files().expect("split files");
+        assert!(files.texture.windows(4).any(|window| window == b"DIDM"));
+        assert!(files.texture.windows(4).any(|window| window == b"DIHM"));
+        let mut bad = create_minimal_built_adt();
+        bad.version = AdtVersion::Forever;
+        bad.textures = vec!["a.blp".to_string()];
+        assert!(
+            bad.set_texture_file_data_ids(vec![101, 202], vec![])
+                .is_err()
+        );
+        assert!(bad.set_texture_file_data_ids(vec![0], vec![]).is_err());
     }
 
     #[test]

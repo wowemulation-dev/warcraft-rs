@@ -49,6 +49,14 @@ pub enum AdtCommands {
         /// Target WoW version (classic, tbc, wotlk, cataclysm, mop, forever)
         #[arg(short, long)]
         to: String,
+
+        /// Texture FileDataIDs for the Forever MDID chunk (repeatable or comma-separated)
+        #[arg(long = "texture-fdid", value_delimiter = ',')]
+        texture_fdid: Vec<u32>,
+
+        /// Height-texture FileDataIDs for the Forever MHID chunk (repeatable or comma-separated; zero allowed)
+        #[arg(long = "height-fdid", value_delimiter = ',')]
+        height_fdid: Vec<u32>,
     },
 
     /// Compare semantic content of two root ADT files (split sets merged)
@@ -157,7 +165,13 @@ pub fn execute(command: AdtCommands) -> Result<()> {
             level,
             warnings,
         } => execute_validate(&file, &level, warnings),
-        AdtCommands::Convert { input, output, to } => execute_convert(&input, &output, &to),
+        AdtCommands::Convert {
+            input,
+            output,
+            to,
+            texture_fdid,
+            height_fdid,
+        } => execute_convert(&input, &output, &to, texture_fdid, height_fdid),
         AdtCommands::Compare {
             source,
             target,
@@ -760,7 +774,13 @@ fn execute_compare(
     Ok(())
 }
 
-fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
+fn execute_convert(
+    input: &str,
+    output: &str,
+    to_version: &str,
+    texture_fdid: Vec<u32>,
+    height_fdid: Vec<u32>,
+) -> Result<()> {
     // Parse target version from expansion name
     let target_version = AdtVersion::from_expansion_name(to_version).with_context(|| {
         format!(
@@ -768,6 +788,14 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
             to_version
         )
     })?;
+    if (!texture_fdid.is_empty() || !height_fdid.is_empty())
+        && target_version != AdtVersion::Forever
+    {
+        anyhow::bail!("--texture-fdid/--height-fdid require the Forever target version");
+    }
+    if !height_fdid.is_empty() && texture_fdid.is_empty() {
+        anyhow::bail!("--height-fdid requires --texture-fdid entries");
+    }
 
     println!("ADT Conversion");
     println!("==============");
@@ -845,7 +873,22 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
     println!();
 
     // Convert RootAdt to BuiltAdt with target version
-    let built = BuiltAdt::from_root_adt(root, Some(target_version));
+    let mut built = BuiltAdt::from_root_adt(root, Some(target_version));
+    if !texture_fdid.is_empty() {
+        let height_ids = if height_fdid.is_empty() {
+            vec![0; built.textures().len()]
+        } else {
+            height_fdid
+        };
+        built
+            .set_texture_file_data_ids(texture_fdid, height_ids)
+            .with_context(|| "Failed to configure Forever texture FileDataIDs")?;
+        println!(
+            "Texture FileDataIDs: MDID={:?} MHID={:?}",
+            built.texture_file_data_ids(),
+            built.height_file_data_ids()
+        );
+    }
 
     if target_version >= AdtVersion::Cataclysm {
         let files = built
