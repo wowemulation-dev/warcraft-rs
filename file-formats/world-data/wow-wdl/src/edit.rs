@@ -316,6 +316,87 @@ impl WdlFile {
         ))
     }
 
+    fn require_wmo_chunks(&self, what: &str) -> Result<()> {
+        if !self.version.has_wmo_chunks() {
+            return Err(WdlError::ValidationError(format!(
+                "{what} require a pre-Legion WDL"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append a pre-Legion WMO filename and MODF placement.
+    ///
+    /// Reuses an existing `MWMO` filename when the name matches and assigns
+    /// the placement's `wmo_id` to the resolved name-table index.
+    pub fn add_wmo_placement(
+        &mut self,
+        name: String,
+        mut placement: ModelPlacement,
+    ) -> Result<usize> {
+        self.require_wmo_chunks("MWMO/MWID/MODF WMO placements")?;
+        if name.is_empty() || name.contains('\0') {
+            return Err(WdlError::ValidationError(
+                "WMO path must not be empty or contain a null byte".to_string(),
+            ));
+        }
+        validate_legacy_wmo_placement(&placement)?;
+        let mut names = self.wmo_filenames.clone();
+        let name_index = if let Some(index) = names.iter().position(|existing| existing == &name) {
+            index
+        } else {
+            names.push(name);
+            names.len() - 1
+        };
+        placement.wmo_id = u32::try_from(name_index)
+            .map_err(|_| WdlError::ValidationError("WMO name index exceeds u32".to_string()))?;
+        let mut placements = self.wmo_placements.clone();
+        placements.push(placement);
+        self.set_wmo_data(names, placements)?;
+        Ok(self.wmo_placements.len() - 1)
+    }
+
+    /// Replace one pre-Legion MODF placement, returning the old placement.
+    pub fn set_wmo_placement(
+        &mut self,
+        index: usize,
+        placement: ModelPlacement,
+    ) -> Result<ModelPlacement> {
+        self.require_wmo_chunks("MWMO/MWID/MODF WMO placements")?;
+        validate_legacy_wmo_placement(&placement)?;
+        let count = self.wmo_placements.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "WMO placement index {index} is out of bounds for {count} placements"
+            )));
+        }
+        if (placement.wmo_id as usize) >= self.wmo_filenames.len() {
+            return Err(WdlError::ValidationError(format!(
+                "WMO placement references missing name index {}",
+                placement.wmo_id
+            )));
+        }
+        let mut placements = self.wmo_placements.clone();
+        let old = std::mem::replace(&mut placements[index], placement);
+        self.set_wmo_data(self.wmo_filenames.clone(), placements)?;
+        Ok(old)
+    }
+
+    /// Remove one pre-Legion MODF placement, returning the removed placement.
+    pub fn remove_wmo_placement(&mut self, index: usize) -> Result<ModelPlacement> {
+        self.require_wmo_chunks("MWMO/MWID/MODF WMO placements")?;
+        let count = self.wmo_placements.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "WMO placement index {index} is out of bounds for {count} placements"
+            )));
+        }
+        let mut placements = self.wmo_placements.clone();
+        let removed = placements.remove(index);
+        self.set_wmo_data(self.wmo_filenames.clone(), placements)?;
+        Ok(removed)
+    }
+
     /// Detect whether the file represents a WMO placement transform helper input.
     #[must_use]
     pub fn placement_bounds_for_position(position: [f32; 3]) -> BoundingBox {
@@ -339,6 +420,31 @@ fn validate_finite_vec3(value: &Vec3d, field: &str) -> Result<()> {
         return Err(WdlError::ValidationError(format!(
             "WDL {field} must contain finite coordinates"
         )));
+    }
+    Ok(())
+}
+
+fn validate_legacy_wmo_placement(placement: &ModelPlacement) -> Result<()> {
+    validate_finite_vec3(&placement.position, "legacy WMO placement position")?;
+    validate_finite_vec3(&placement.rotation, "legacy WMO placement rotation")?;
+    validate_finite_vec3(&placement.bounds.min, "legacy WMO placement bounds min")?;
+    validate_finite_vec3(&placement.bounds.max, "legacy WMO placement bounds max")?;
+    for axis in 0..3 {
+        let min = [
+            placement.bounds.min.x,
+            placement.bounds.min.y,
+            placement.bounds.min.z,
+        ][axis];
+        let max = [
+            placement.bounds.max.x,
+            placement.bounds.max.y,
+            placement.bounds.max.z,
+        ][axis];
+        if min > max {
+            return Err(WdlError::ValidationError(
+                "legacy WMO placement bounds min must not exceed max".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -548,5 +654,82 @@ mod tests {
         let mut reversed = visibility.clone();
         reversed.bounds.min.x = 5.0;
         assert!(forever.add_m2_placement(placement, reversed).is_err());
+    }
+
+    #[test]
+    fn legacy_wmo_placements_roundtrip_and_validate() {
+        let mut file = WdlFile::with_version(WdlVersion::Vanilla);
+        let placement = ModelPlacement {
+            id: 0,
+            wmo_id: 0,
+            position: Vec3d::new(1.0, 2.0, 3.0),
+            rotation: Vec3d::new(0.0, 45.0, 0.0),
+            bounds: WdlFile::placement_bounds_for_position([1.0, 2.0, 3.0]),
+            flags: 2,
+            doodad_set: 1,
+            name_set: 3,
+            padding: 0,
+        };
+        assert_eq!(
+            file.add_wmo_placement("World\\wmo\\test.wmo".to_string(), placement.clone())
+                .unwrap(),
+            0
+        );
+        let mut second = placement.clone();
+        second.id = 1;
+        second.position = Vec3d::new(10.0, 20.0, 30.0);
+        assert_eq!(
+            file.add_wmo_placement("World\\wmo\\test.wmo".to_string(), second)
+                .unwrap(),
+            1
+        );
+        let mut other = placement.clone();
+        other.id = 2;
+        other.bounds = WdlFile::placement_bounds_for_position([5.0, 6.0, 7.0]);
+        other.position = Vec3d::new(5.0, 6.0, 7.0);
+        assert_eq!(
+            file.add_wmo_placement("World\\wmo\\other.wmo".to_string(), other)
+                .unwrap(),
+            2
+        );
+        assert_eq!(file.wmo_filenames.len(), 2);
+        assert_eq!(file.wmo_placements[0].wmo_id, 0);
+        assert_eq!(file.wmo_placements[1].wmo_id, 0);
+        assert_eq!(file.wmo_placements[2].wmo_id, 1);
+        let bytes = WdlParser::with_version(WdlVersion::Vanilla)
+            .to_bytes_checked(&file)
+            .unwrap();
+        let mut parsed = WdlParser::with_version(WdlVersion::Vanilla)
+            .parse(&mut Cursor::new(&bytes))
+            .unwrap();
+        assert_eq!(parsed.wmo_placements.len(), 3);
+        assert_eq!(parsed.wmo_filenames.len(), 2);
+        assert_eq!(parsed.wmo_placements[2].wmo_id, 1);
+
+        let mut replacement = parsed.wmo_placements[0].clone();
+        replacement.position = Vec3d::new(11.0, 12.0, 13.0);
+        replacement.rotation = Vec3d::new(0.0, 90.0, 0.0);
+        replacement.bounds = WdlFile::placement_bounds_for_position([11.0, 12.0, 13.0]);
+        let old = parsed.set_wmo_placement(0, replacement.clone()).unwrap();
+        assert_eq!(old.id, 0);
+        assert_eq!(parsed.wmo_placements[0].position, replacement.position);
+        assert_eq!(parsed.remove_wmo_placement(2).unwrap().id, 2);
+        assert_eq!(parsed.wmo_placements.len(), 2);
+        assert!(parsed.remove_wmo_placement(9).is_err());
+
+        let mut forever = WdlFile::with_version(WdlVersion::Forever);
+        assert!(
+            forever
+                .add_wmo_placement("World\\wmo\\test.wmo".to_string(), placement.clone())
+                .is_err()
+        );
+        let mut bad = placement;
+        bad.bounds.min.x = 99.0;
+        let mut vanilla = WdlFile::with_version(WdlVersion::Vanilla);
+        assert!(
+            vanilla
+                .add_wmo_placement("World\\wmo\\bad.wmo".to_string(), bad)
+                .is_err()
+        );
     }
 }
