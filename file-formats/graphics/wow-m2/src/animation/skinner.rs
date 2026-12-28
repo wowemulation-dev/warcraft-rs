@@ -112,42 +112,87 @@ impl AnimationSkinner {
         to: &AnimationManager,
         weight: f32,
     ) -> Self {
-        let bones = from.bones();
-        if bones.len() != to.bones().len() {
-            return Self::from_animation(from);
-        }
         let weight = weight.clamp(0.0, 1.0);
-        let lerp = |a: f32, b: f32| a + (b - a) * weight;
-        let translations: Vec<Vec3> = (0..bones.len())
-            .map(|index| {
-                let from_value = from.get_bone_translation(index);
-                let to_value = to.get_bone_translation(index);
-                Vec3::new(
-                    lerp(from_value.x, to_value.x),
-                    lerp(from_value.y, to_value.y),
-                    lerp(from_value.z, to_value.z),
-                )
+        Self::from_weighted_animations(&[(from, 1.0 - weight), (to, weight)])
+            .unwrap_or_else(|| Self::from_animation(from))
+    }
+
+    /// Build a model-space skinning pose by blending any number of animation
+    /// managers per bone before computing hierarchy transforms.
+    ///
+    /// Weights are clamped to finite non-negative values and normalized. Bone
+    /// translations/scales use weighted sums; rotations use sequential
+    /// normalized quaternion slerp (exact parity with two-manager
+    /// [`Self::from_animation_blend`]). Returns `None` for an empty slice and
+    /// falls back to the first manager when all weights are zero or a manager
+    /// has a different bone count.
+    #[must_use]
+    pub fn from_weighted_animations(weighted: &[(&AnimationManager, f32)]) -> Option<Self> {
+        let first = weighted.first()?.0;
+        let bones = first.bones();
+        if weighted
+            .iter()
+            .any(|(manager, _)| manager.bones().len() != bones.len())
+        {
+            return Some(Self::from_animation(first));
+        }
+        let samples: Vec<(&AnimationManager, f32)> = weighted
+            .iter()
+            .filter_map(|(manager, weight)| {
+                if weight.is_finite() && *weight > 0.0 {
+                    Some((*manager, *weight))
+                } else {
+                    None
+                }
             })
             .collect();
-        let rotations: Vec<Quat> = (0..bones.len())
-            .map(|index| {
-                let from_value = from.get_bone_rotation(index);
-                let to_value = to.get_bone_rotation(index);
-                from_value.slerp(&to_value, weight)
-            })
-            .collect();
-        let scales: Vec<Vec3> = (0..bones.len())
-            .map(|index| {
-                let from_value = from.get_bone_scale(index);
-                let to_value = to.get_bone_scale(index);
-                Vec3::new(
-                    lerp(from_value.x, to_value.x),
-                    lerp(from_value.y, to_value.y),
-                    lerp(from_value.z, to_value.z),
-                )
-            })
-            .collect();
-        Self::from_bone_values(bones, &translations, &rotations, &scales)
+        if samples.is_empty() {
+            return Some(Self::from_animation(first));
+        }
+        if samples.len() == 1 {
+            return Some(Self::from_animation(samples[0].0));
+        }
+        let total_weight: f32 = samples.iter().map(|(_, weight)| *weight).sum();
+        if total_weight <= f32::EPSILON {
+            return Some(Self::from_animation(first));
+        }
+        let mut translations = vec![Vec3::ZERO; bones.len()];
+        let mut scales = vec![Vec3::ZERO; bones.len()];
+        let mut rotations = vec![Quat::IDENTITY; bones.len()];
+        for (bone_index, rotation) in rotations.iter_mut().enumerate() {
+            let mut accumulated_weight = 0.0_f32;
+            for (sample_index, (manager, weight)) in samples.iter().enumerate() {
+                let normalized = *weight / total_weight;
+                let translation = manager.get_bone_translation(bone_index);
+                translations[bone_index].x += translation.x * normalized;
+                translations[bone_index].y += translation.y * normalized;
+                translations[bone_index].z += translation.z * normalized;
+                let scale = manager.get_bone_scale(bone_index);
+                scales[bone_index].x += scale.x * normalized;
+                scales[bone_index].y += scale.y * normalized;
+                scales[bone_index].z += scale.z * normalized;
+                let sample_rotation = manager.get_bone_rotation(bone_index);
+                if sample_index == 0 {
+                    *rotation = sample_rotation;
+                    accumulated_weight = *weight;
+                } else {
+                    let denominator = accumulated_weight + *weight;
+                    let factor = if denominator > f32::EPSILON {
+                        *weight / denominator
+                    } else {
+                        0.0
+                    };
+                    *rotation = rotation.slerp(&sample_rotation, factor);
+                    accumulated_weight = denominator;
+                }
+            }
+        }
+        Some(Self::from_bone_values(
+            bones,
+            &translations,
+            &rotations,
+            &scales,
+        ))
     }
 
     fn from_bone_values(
@@ -766,5 +811,65 @@ mod tests {
         assert!((mid_skinned.position.x - 5.0).abs() < 1e-4);
         assert!((start.skin_vertex(&vertex).position.x).abs() < 1e-4);
         assert!((end.skin_vertex(&vertex).position.x - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn weighted_animation_blend_matches_two_and_three_way() {
+        let bone_for = |offset: f32| ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![0, 1000]],
+                values: vec![vec![
+                    Vec3::new(offset, 0.0, 0.0),
+                    Vec3::new(offset, 0.0, 0.0),
+                ]],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::ZERO,
+        };
+        let mut from =
+            AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone_for(0.0)]);
+        let mut to =
+            AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone_for(10.0)]);
+        let mut third =
+            AnimationManager::new(Vec::new(), vec![sequence(0, 1000)], vec![bone_for(30.0)]);
+        from.update(50.0);
+        to.update(50.0);
+        third.update(50.0);
+        let two_way = AnimationSkinner::from_animation_blend(&from, &to, 0.3);
+        let weighted_two = AnimationSkinner::from_weighted_animations(&[(&from, 0.7), (&to, 0.3)])
+            .expect("weighted two");
+        assert_eq!(
+            two_way.skin_vertex(&test_vertex([1.0, 2.0, 10.0], [1.0, 0.0, 0.0])),
+            weighted_two.skin_vertex(&test_vertex([1.0, 2.0, 10.0], [1.0, 0.0, 0.0]))
+        );
+        for (left, right) in two_way
+            .bone_transforms()
+            .iter()
+            .zip(weighted_two.bone_transforms())
+        {
+            assert_eq!(left.as_array(), right.as_array());
+        }
+        let three_way = AnimationSkinner::from_weighted_animations(&[
+            (&from, 0.25),
+            (&to, 0.25),
+            (&third, 0.5),
+        ])
+        .expect("weighted three");
+        let skinned = three_way.skin_vertex(&test_vertex([1.0, 2.0, 10.0], [1.0, 0.0, 0.0]));
+        assert!((skinned.position.x - 18.5).abs() < 1e-4);
+        assert!((skinned.position.y - 2.0).abs() < 1e-4);
+        assert!((skinned.normal.x - 1.0).abs() < 1e-4);
+        let fallback = AnimationSkinner::from_weighted_animations(&[(&from, 0.0), (&to, 0.0)])
+            .expect("zero weights fallback");
+        let fallback_skinned =
+            fallback.skin_vertex(&test_vertex([1.0, 2.0, 10.0], [1.0, 0.0, 0.0]));
+        assert!((fallback_skinned.position.x - 1.0).abs() < 1e-4);
+        assert!(AnimationSkinner::from_weighted_animations(&[]).is_none());
     }
 }
