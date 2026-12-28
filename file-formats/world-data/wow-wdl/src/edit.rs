@@ -2,8 +2,8 @@
 
 use crate::error::{Result, WdlError};
 use crate::types::{
-    BoundingBox, Chunk, HeightMapTile, HolesData, MODF_MAGIC, MWID_MAGIC, MWMO_MAGIC,
-    ModelPlacement, WdlFile,
+    BoundingBox, Chunk, HeightMapTile, HolesData, M2Placement, M2VisibilityInfo, M2WmoPlacement,
+    MODF_MAGIC, MWID_MAGIC, MWMO_MAGIC, ModelPlacement, Vec3d, WdlFile,
 };
 use crate::version::WdlVersion;
 
@@ -172,6 +172,150 @@ impl WdlFile {
         Ok(())
     }
 
+    fn require_ml_placements(&self, what: &str) -> Result<()> {
+        if !self.version.has_ml_chunks() {
+            return Err(WdlError::ValidationError(format!(
+                "{what} require a Legion+ WDL"
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_matching_visibility(
+        &self,
+        placement_count: usize,
+        visibility_count: usize,
+        what: &str,
+    ) -> Result<()> {
+        if placement_count != visibility_count {
+            return Err(WdlError::ValidationError(format!(
+                "{what} visibility count ({visibility_count}) does not match placement count ({placement_count})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append an M2 placement and its matching MLDX visibility record.
+    pub fn add_m2_placement(
+        &mut self,
+        placement: M2Placement,
+        visibility: M2VisibilityInfo,
+    ) -> Result<usize> {
+        self.require_ml_placements("MLDD/MLDX M2 placements")?;
+        self.require_matching_visibility(self.m2_placements.len(), self.m2_visibility.len(), "M2")?;
+        validate_m2_placement(&placement)?;
+        validate_m2_visibility(&visibility)?;
+        self.m2_placements.push(placement);
+        self.m2_visibility.push(visibility);
+        Ok(self.m2_placements.len() - 1)
+    }
+
+    /// Replace an M2 placement and its visibility record, returning the old pair.
+    pub fn set_m2_placement(
+        &mut self,
+        index: usize,
+        placement: M2Placement,
+        visibility: M2VisibilityInfo,
+    ) -> Result<(M2Placement, M2VisibilityInfo)> {
+        self.require_ml_placements("MLDD/MLDX M2 placements")?;
+        self.require_matching_visibility(self.m2_placements.len(), self.m2_visibility.len(), "M2")?;
+        let count = self.m2_placements.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "M2 placement index {index} is out of bounds for {count} placements"
+            )));
+        }
+        validate_m2_placement(&placement)?;
+        validate_m2_visibility(&visibility)?;
+        let old_placement = std::mem::replace(&mut self.m2_placements[index], placement);
+        let old_visibility = std::mem::replace(&mut self.m2_visibility[index], visibility);
+        Ok((old_placement, old_visibility))
+    }
+
+    /// Remove an M2 placement and its visibility record, returning the removed pair.
+    pub fn remove_m2_placement(&mut self, index: usize) -> Result<(M2Placement, M2VisibilityInfo)> {
+        self.require_ml_placements("MLDD/MLDX M2 placements")?;
+        self.require_matching_visibility(self.m2_placements.len(), self.m2_visibility.len(), "M2")?;
+        let count = self.m2_placements.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "M2 placement index {index} is out of bounds for {count} placements"
+            )));
+        }
+        Ok((
+            self.m2_placements.remove(index),
+            self.m2_visibility.remove(index),
+        ))
+    }
+
+    /// Append a Legion+ WMO placement and its matching MLMX visibility record.
+    pub fn add_wmo_legion_placement(
+        &mut self,
+        placement: M2WmoPlacement,
+        visibility: M2VisibilityInfo,
+    ) -> Result<usize> {
+        self.require_ml_placements("MLMD/MLMX WMO placements")?;
+        self.require_matching_visibility(
+            self.wmo_legion_placements.len(),
+            self.wmo_legion_visibility.len(),
+            "WMO",
+        )?;
+        validate_wmo_legion_placement(&placement)?;
+        validate_m2_visibility(&visibility)?;
+        self.wmo_legion_placements.push(placement);
+        self.wmo_legion_visibility.push(visibility);
+        Ok(self.wmo_legion_placements.len() - 1)
+    }
+
+    /// Replace a Legion+ WMO placement and visibility record, returning the old pair.
+    pub fn set_wmo_legion_placement(
+        &mut self,
+        index: usize,
+        placement: M2WmoPlacement,
+        visibility: M2VisibilityInfo,
+    ) -> Result<(M2WmoPlacement, M2VisibilityInfo)> {
+        self.require_ml_placements("MLMD/MLMX WMO placements")?;
+        self.require_matching_visibility(
+            self.wmo_legion_placements.len(),
+            self.wmo_legion_visibility.len(),
+            "WMO",
+        )?;
+        let count = self.wmo_legion_placements.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "WMO placement index {index} is out of bounds for {count} placements"
+            )));
+        }
+        validate_wmo_legion_placement(&placement)?;
+        validate_m2_visibility(&visibility)?;
+        let old_placement = std::mem::replace(&mut self.wmo_legion_placements[index], placement);
+        let old_visibility = std::mem::replace(&mut self.wmo_legion_visibility[index], visibility);
+        Ok((old_placement, old_visibility))
+    }
+
+    /// Remove a Legion+ WMO placement and visibility record, returning the removed pair.
+    pub fn remove_wmo_legion_placement(
+        &mut self,
+        index: usize,
+    ) -> Result<(M2WmoPlacement, M2VisibilityInfo)> {
+        self.require_ml_placements("MLMD/MLMX WMO placements")?;
+        self.require_matching_visibility(
+            self.wmo_legion_placements.len(),
+            self.wmo_legion_visibility.len(),
+            "WMO",
+        )?;
+        let count = self.wmo_legion_placements.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "WMO placement index {index} is out of bounds for {count} placements"
+            )));
+        }
+        Ok((
+            self.wmo_legion_placements.remove(index),
+            self.wmo_legion_visibility.remove(index),
+        ))
+    }
+
     /// Detect whether the file represents a WMO placement transform helper input.
     #[must_use]
     pub fn placement_bounds_for_position(position: [f32; 3]) -> BoundingBox {
@@ -188,6 +332,53 @@ impl WdlFile {
             self.chunks.push(Chunk::new(magic, data));
         }
     }
+}
+
+fn validate_finite_vec3(value: &Vec3d, field: &str) -> Result<()> {
+    if !value.x.is_finite() || !value.y.is_finite() || !value.z.is_finite() {
+        return Err(WdlError::ValidationError(format!(
+            "WDL {field} must contain finite coordinates"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_m2_placement(placement: &M2Placement) -> Result<()> {
+    validate_finite_vec3(&placement.position, "M2 placement position")?;
+    validate_finite_vec3(&placement.rotation, "M2 placement rotation")
+}
+
+fn validate_wmo_legion_placement(placement: &M2WmoPlacement) -> Result<()> {
+    validate_finite_vec3(&placement.position, "WMO placement position")?;
+    validate_finite_vec3(&placement.rotation, "WMO placement rotation")
+}
+
+fn validate_m2_visibility(visibility: &M2VisibilityInfo) -> Result<()> {
+    validate_finite_vec3(&visibility.bounds.min, "placement visibility bounds min")?;
+    validate_finite_vec3(&visibility.bounds.max, "placement visibility bounds max")?;
+    if !visibility.radius.is_finite() || visibility.radius < 0.0 {
+        return Err(WdlError::ValidationError(
+            "placement visibility radius must be finite and non-negative".to_string(),
+        ));
+    }
+    for axis in 0..3 {
+        let min = [
+            visibility.bounds.min.x,
+            visibility.bounds.min.y,
+            visibility.bounds.min.z,
+        ][axis];
+        let max = [
+            visibility.bounds.max.x,
+            visibility.bounds.max.y,
+            visibility.bounds.max.z,
+        ][axis];
+        if min > max {
+            return Err(WdlError::ValidationError(
+                "placement visibility bounds min must not exceed max".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -249,5 +440,113 @@ mod tests {
         assert_eq!(parsed.wmo_filenames, vec!["World\\wmo\\test.wmo"]);
         assert!(file.remove_tile(4, 5).unwrap());
         assert!(file.heightmap_tiles.is_empty());
+    }
+
+    #[test]
+    fn add_remove_legion_placements_roundtrip() {
+        let mut file = WdlFile::with_version(WdlVersion::Forever);
+        let visibility = M2VisibilityInfo {
+            bounds: BoundingBox::new(Vec3d::new(-2.0, -3.0, -4.0), Vec3d::new(5.0, 6.0, 7.0)),
+            radius: 12.5,
+        };
+        let m2 = M2Placement {
+            m2_id: 1234,
+            id: 0,
+            position: Vec3d::new(1.0, 2.0, 3.0),
+            rotation: Vec3d::new(0.0, 45.0, 0.0),
+            scale: 1024,
+            flags: 2,
+        };
+        let wmo = M2WmoPlacement {
+            wmo_id: 5678,
+            id: 0,
+            position: Vec3d::new(-1.0, -2.0, -3.0),
+            rotation: Vec3d::new(10.0, 20.0, 30.0),
+            flags: 1,
+            doodad_set: 3,
+            name_set: 4,
+            scale: 512,
+        };
+        assert_eq!(
+            file.add_m2_placement(m2.clone(), visibility.clone())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            file.add_wmo_legion_placement(wmo.clone(), visibility.clone())
+                .unwrap(),
+            0
+        );
+        let bytes = WdlParser::with_version(WdlVersion::Forever)
+            .to_bytes_checked(&file)
+            .unwrap();
+        let mut parsed = WdlParser::with_version(WdlVersion::Forever)
+            .parse(&mut Cursor::new(&bytes))
+            .unwrap();
+        assert_eq!(parsed.m2_placements, vec![m2.clone()]);
+        assert_eq!(parsed.m2_visibility.len(), 1);
+        assert!((parsed.m2_visibility[0].radius - 12.5).abs() < 1e-6);
+        assert_eq!(parsed.wmo_legion_placements, vec![wmo.clone()]);
+        assert_eq!(parsed.wmo_legion_visibility.len(), 1);
+
+        let replacement = M2Placement {
+            m2_id: 9999,
+            id: 7,
+            position: Vec3d::new(10.0, 20.0, 30.0),
+            rotation: Vec3d::new(0.0, 90.0, 0.0),
+            scale: 2048,
+            flags: 0,
+        };
+        let (old_placement, old_visibility) = parsed
+            .set_m2_placement(0, replacement.clone(), visibility.clone())
+            .unwrap();
+        assert_eq!(old_placement, m2);
+        assert!((old_visibility.radius - 12.5).abs() < 1e-6);
+        assert_eq!(parsed.m2_placements[0], replacement);
+
+        let (removed_wmo, removed_vis) = parsed.remove_wmo_legion_placement(0).unwrap();
+        assert_eq!(removed_wmo, wmo);
+        assert!((removed_vis.radius - 12.5).abs() < 1e-6);
+        let bytes = WdlParser::with_version(WdlVersion::Forever)
+            .to_bytes_checked(&parsed)
+            .unwrap();
+        let reparsed = WdlParser::with_version(WdlVersion::Forever)
+            .parse(&mut Cursor::new(&bytes))
+            .unwrap();
+        assert_eq!(reparsed.m2_placements.len(), 1);
+        assert!(reparsed.wmo_legion_placements.is_empty());
+        assert!(reparsed.wmo_legion_visibility.is_empty());
+
+        assert!(parsed.remove_m2_placement(0).is_ok());
+        assert!(parsed.remove_m2_placement(0).is_err());
+    }
+
+    #[test]
+    fn legion_placements_reject_pre_legion_and_invalid_values() {
+        let visibility = M2VisibilityInfo {
+            bounds: BoundingBox::new(Vec3d::new(0.0, 0.0, 0.0), Vec3d::new(1.0, 1.0, 1.0)),
+            radius: 1.0,
+        };
+        let placement = M2Placement {
+            m2_id: 1,
+            id: 0,
+            position: Vec3d::new(0.0, 0.0, 0.0),
+            rotation: Vec3d::new(0.0, 0.0, 0.0),
+            scale: 1024,
+            flags: 0,
+        };
+        let mut vanilla = WdlFile::with_version(WdlVersion::Vanilla);
+        assert!(
+            vanilla
+                .add_m2_placement(placement.clone(), visibility.clone())
+                .is_err()
+        );
+        let mut forever = WdlFile::with_version(WdlVersion::Forever);
+        let mut bad = placement.clone();
+        bad.position.x = f32::NAN;
+        assert!(forever.add_m2_placement(bad, visibility.clone()).is_err());
+        let mut reversed = visibility.clone();
+        reversed.bounds.min.x = 5.0;
+        assert!(forever.add_m2_placement(placement, reversed).is_err());
     }
 }
