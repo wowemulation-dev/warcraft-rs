@@ -190,6 +190,13 @@ impl WmoRoot {
                 .any(|material| material.texture_1 != 0)
     }
 
+    /// Whether this root stores doodad references as `MODI` FileDataIDs
+    /// instead of `MODN` string offsets.
+    #[must_use]
+    pub fn uses_doodad_file_data_ids(&self) -> bool {
+        self.doodad_names.is_empty() && !self.doodad_ids.is_empty()
+    }
+
     /// Resolve a `MODD` name index against the modern `MODI` FileDataID table.
     #[must_use]
     pub fn resolve_doodad_file_id(&self, name_index: u32) -> Option<u32> {

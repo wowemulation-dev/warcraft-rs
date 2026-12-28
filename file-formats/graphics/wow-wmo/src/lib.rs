@@ -152,8 +152,9 @@ pub use editor::WmoEditor;
 pub use error::{Result, WmoError};
 pub use doodads::{
     DoodadSetMembershipChange, DoodadSetNormalization, WmoDoodadPlacement,
-    insert_doodad_definition, normalize_doodad_set_membership, reassign_doodad_set_membership,
-    remove_doodad_definition, resolve_doodad_placement,
+    insert_doodad_definition, insert_doodad_definition_with_file_id,
+    normalize_doodad_set_membership, reassign_doodad_set_membership, remove_doodad_definition,
+    resolve_doodad_placement,
 };
 pub use group_parser::{
     WmoCollisionMesh, WmoGroupBspMetadata, WmoGroupHeaderInfo, WmoGroupParser,

@@ -383,6 +383,12 @@ pub fn insert_doodad_definition(
     flags: u8,
 ) -> Result<usize> {
     validate_doodad_placement(position, orientation, scale)?;
+    if root.uses_doodad_file_data_ids() {
+        return Err(WmoError::ValidationError(
+            "WMO root uses MODI file data IDs; use insert_doodad_definition_with_file_id"
+                .to_string(),
+        ));
+    }
     let definition_count = root.doodad_defs.len();
     for (index, set) in root.doodad_sets.iter().enumerate() {
         let end = (set.start_index as usize)
@@ -455,6 +461,137 @@ pub fn insert_doodad_definition(
     Ok(insertion_index)
 }
 
+fn validate_insertion_target(
+    root: &WmoRoot,
+    set_index: Option<usize>,
+) -> Result<(Option<usize>, usize)> {
+    let definition_count = root.doodad_defs.len();
+    for (index, set) in root.doodad_sets.iter().enumerate() {
+        let end = (set.start_index as usize)
+            .checked_add(set.count as usize)
+            .filter(|end| *end <= definition_count)
+            .ok_or_else(|| {
+                WmoError::ValidationError(format!(
+                    "WMO doodad set {index} range {}..{} exceeds {definition_count} doodads",
+                    set.start_index,
+                    set.start_index as usize + set.count as usize
+                ))
+            })?;
+        let _ = end;
+    }
+    let target_set = if root.doodad_sets.is_empty() {
+        if set_index.is_some() {
+            return Err(WmoError::ValidationError(
+                "WMO root has no doodad sets to insert into".to_string(),
+            ));
+        }
+        None
+    } else {
+        let index = set_index.ok_or_else(|| {
+            WmoError::ValidationError(
+                "WMO doodad insertion requires a target doodad set".to_string(),
+            )
+        })?;
+        if index >= root.doodad_sets.len() {
+            return Err(WmoError::ValidationError(format!(
+                "WMO doodad set index {index} out of bounds for {} sets",
+                root.doodad_sets.len()
+            )));
+        }
+        Some(index)
+    };
+    let insertion_index = match target_set {
+        Some(index) => {
+            let set = &root.doodad_sets[index];
+            set.start_index as usize + set.count as usize
+        }
+        None => definition_count,
+    };
+    Ok((target_set, insertion_index))
+}
+
+fn apply_insertion_sets(root: &mut WmoRoot, target_set: Option<usize>, insertion_index: usize) {
+    if let Some(target) = target_set {
+        for (index, set) in root.doodad_sets.iter_mut().enumerate() {
+            if index != target && set.start_index as usize >= insertion_index {
+                set.start_index = set.start_index.saturating_add(1);
+            }
+        }
+        root.doodad_sets[target].count = root.doodad_sets[target].count.saturating_add(1);
+    }
+}
+
+/// Insert a `MODD` doodad definition using the modern `MODI` FileDataID table.
+///
+/// The root must be ID-backed (`MODN` name table empty and `MODI` in use).
+/// Existing matching FileDataIDs are reused; otherwise a new `MODI` slot is
+/// appended. `n_doodad_names` tracks the nonzero `MODI` count so validation
+/// and writer round-trips match the sparse client table. Remaining MODD/MODS
+/// insertion semantics match [`insert_doodad_definition`].
+///
+/// Returns the new `MODD` index.
+///
+/// # Errors
+///
+/// Returns [`WmoError::ValidationError`] for invalid placement values, a
+/// zero FileDataID, a root that uses `MODN` names, missing/out-of-bounds sets,
+/// or a name-index value beyond 24 bits.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_doodad_definition_with_file_id(
+    root: &mut WmoRoot,
+    set_index: Option<usize>,
+    file_data_id: u32,
+    position: [f32; 3],
+    orientation: [f32; 4],
+    scale: f32,
+    color: [u8; 4],
+    flags: u8,
+) -> Result<usize> {
+    validate_doodad_placement(position, orientation, scale)?;
+    if file_data_id == 0 {
+        return Err(WmoError::ValidationError(
+            "WMO doodad FileDataID must be non-zero".to_string(),
+        ));
+    }
+    if !root.doodad_names.is_empty() || !root.doodad_name_offsets.is_empty() {
+        return Err(WmoError::ValidationError(
+            "WMO root uses MODN names; use insert_doodad_definition".to_string(),
+        ));
+    }
+    let (target_set, insertion_index) = validate_insertion_target(root, set_index)?;
+    let slot = if let Some(index) = root
+        .doodad_ids
+        .iter()
+        .position(|&existing| existing == file_data_id)
+    {
+        index
+    } else {
+        let index = root.doodad_ids.len();
+        if index > 0x00ff_ffff {
+            return Err(WmoError::ValidationError(
+                "WMO MODI doodad index exceeds the 24-bit MODD name index".to_string(),
+            ));
+        }
+        root.doodad_ids.push(file_data_id);
+        index
+    };
+    apply_insertion_sets(root, target_set, insertion_index);
+    root.doodad_defs.insert(
+        insertion_index,
+        ModdEntry {
+            name_index_and_flags: u32::try_from(slot).unwrap_or(0) | (u32::from(flags) << 24),
+            position,
+            orientation,
+            scale,
+            color,
+        },
+    );
+    root.n_doodad_defs = u32::try_from(root.doodad_defs.len()).unwrap_or(u32::MAX);
+    root.n_doodad_names =
+        u32::try_from(root.doodad_ids.iter().filter(|&&id| id != 0).count()).unwrap_or(u32::MAX);
+    Ok(insertion_index)
+}
+
 /// Remove the `MODD` entry at `doodad_index` and shrink/shift `MODS` ranges.
 ///
 /// The containing set loses one doodad and later sets shift backward by one.
@@ -481,7 +618,11 @@ pub fn remove_doodad_definition(root: &mut WmoRoot, doodad_index: usize) -> Resu
         }
     }
     root.n_doodad_defs = u32::try_from(root.doodad_defs.len()).unwrap_or(u32::MAX);
-    root.n_doodad_names = u32::try_from(root.doodad_names.len()).unwrap_or(u32::MAX);
+    root.n_doodad_names = if root.uses_doodad_file_data_ids() {
+        u32::try_from(root.doodad_ids.iter().filter(|&&id| id != 0).count()).unwrap_or(u32::MAX)
+    } else {
+        u32::try_from(root.doodad_names.len()).unwrap_or(u32::MAX)
+    };
     Ok(removed)
 }
 
@@ -740,6 +881,202 @@ mod tests {
         assert_eq!(result.order, (0..6).collect::<Vec<_>>());
         assert_eq!(result.normalized_ranges, vec![(0, 3), (3, 3)]);
     }
+    #[test]
+    fn inserts_and_removes_doodads_with_modi_file_data_ids() {
+        let mut root = WmoRoot {
+            version: 17,
+            n_materials: 0,
+            n_groups: 0,
+            n_portals: 0,
+            n_lights: 0,
+            n_doodad_names: 2,
+            n_doodad_defs: 2,
+            n_doodad_sets: 2,
+            ambient_color: [128, 128, 128, 255],
+            wmo_id: 0,
+            bounding_box_min: [0.0; 3],
+            bounding_box_max: [0.0; 3],
+            flags: 0,
+            num_lod: 0,
+            textures: Vec::new(),
+            texture_offset_index_map: std::collections::HashMap::new(),
+            texture_offsets: Vec::new(),
+            materials: Vec::new(),
+            group_names: Vec::new(),
+            group_name_offsets: Vec::new(),
+            group_info: Vec::new(),
+            skybox: None,
+            portal_vertices: Vec::new(),
+            portals: Vec::new(),
+            portal_refs: Vec::new(),
+            visible_vertices: Vec::new(),
+            visible_blocks: Vec::new(),
+            lights: Vec::new(),
+            doodad_sets: vec![
+                ModsEntry {
+                    name: [0; 20],
+                    start_index: 0,
+                    count: 1,
+                    padding: 0,
+                },
+                ModsEntry {
+                    name: [0; 20],
+                    start_index: 1,
+                    count: 1,
+                    padding: 0,
+                },
+            ],
+            doodad_names: Vec::new(),
+            doodad_name_offsets: Vec::new(),
+            doodad_defs: vec![
+                ModdEntry {
+                    name_index_and_flags: 0,
+                    position: [0.0; 3],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                    color: [255; 4],
+                },
+                ModdEntry {
+                    name_index_and_flags: 2,
+                    position: [1.0, 0.0, 0.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                    color: [255; 4],
+                },
+            ],
+            fogs: Vec::new(),
+            convex_volume_planes: Vec::new(),
+            uv_transforms: Vec::new(),
+            portal_extras: Vec::new(),
+            light_extensions: Vec::new(),
+            doodad_ids: vec![100, 0, 200],
+            new_materials: Vec::new(),
+            group_file_ids: Vec::new(),
+            raw_string_chunks: Box::new(crate::root_parser::RawStringChunks::default()),
+            raw_extra_chunks: Vec::new(),
+            present_chunks: Vec::new(),
+        };
+        assert!(root.uses_doodad_file_data_ids());
+        assert_eq!(root.resolve_doodad_file_id(2), Some(200));
+        assert_eq!(root.resolve_doodad_file_id(1), None);
+
+        // A new FileDataID appends a MODI slot and stores its index.
+        let index = insert_doodad_definition_with_file_id(
+            &mut root,
+            Some(0),
+            300,
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+            2.0,
+            [1, 2, 3, 4],
+            0x03,
+        )
+        .expect("insert fdid doodad");
+        assert_eq!(index, 1);
+        assert_eq!(root.doodad_ids, vec![100, 0, 200, 300]);
+        assert_eq!(root.n_doodad_names, 3);
+        assert_eq!(root.n_doodad_defs, 3);
+        assert_eq!(
+            (root.doodad_sets[0].start_index, root.doodad_sets[0].count),
+            (0, 2)
+        );
+        assert_eq!(
+            (root.doodad_sets[1].start_index, root.doodad_sets[1].count),
+            (2, 1)
+        );
+        assert_eq!(root.doodad_defs[1].name_index(), 3);
+        assert_eq!(root.doodad_defs[1].name_index_and_flags >> 24, 0x03);
+        assert_eq!(root.resolve_doodad_file_id(3), Some(300));
+
+        // Reusing an existing FileDataID keeps MODI unchanged.
+        let reused = insert_doodad_definition_with_file_id(
+            &mut root,
+            Some(1),
+            200,
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            [255; 4],
+            0,
+        )
+        .expect("insert reused fdid");
+        assert_eq!(reused, 3);
+        assert_eq!(root.doodad_ids, vec![100, 0, 200, 300]);
+        assert_eq!(root.doodad_defs[3].name_index(), 2);
+        assert_eq!(root.n_doodad_names, 3);
+        assert_eq!(
+            (root.doodad_sets[1].start_index, root.doodad_sets[1].count),
+            (2, 2)
+        );
+
+        let removed = remove_doodad_definition(&mut root, 1).expect("remove fdid doodad");
+        assert_eq!(removed.name_index(), 3);
+        assert_eq!(root.n_doodad_names, 3);
+        assert_eq!(root.n_doodad_defs, 3);
+        assert_eq!(root.doodad_ids, vec![100, 0, 200, 300]);
+        assert_eq!(
+            (root.doodad_sets[0].start_index, root.doodad_sets[0].count),
+            (0, 1)
+        );
+        assert_eq!(
+            (root.doodad_sets[1].start_index, root.doodad_sets[1].count),
+            (1, 2)
+        );
+
+        // Cross-mode and value validation reject without mutation.
+        let ids_before = root.doodad_ids.clone();
+        let defs_before = root.doodad_defs.len();
+        assert!(
+            insert_doodad_definition(
+                &mut root,
+                Some(0),
+                "a.m2",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                [255; 4],
+                0,
+            )
+            .expect_err("name insert on MODI root")
+            .to_string()
+            .contains("MODI file data IDs")
+        );
+        assert!(
+            insert_doodad_definition_with_file_id(
+                &mut root,
+                Some(0),
+                0,
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                [255; 4],
+                0,
+            )
+            .is_err()
+        );
+        assert_eq!(root.doodad_ids, ids_before);
+        assert_eq!(root.doodad_defs.len(), defs_before);
+
+        let mut named = root.clone();
+        named.doodad_names = vec!["a.m2".to_string()];
+        named.doodad_name_offsets = vec![0];
+        assert!(
+            insert_doodad_definition_with_file_id(
+                &mut named,
+                Some(0),
+                400,
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                [255; 4],
+                0,
+            )
+            .expect_err("fdid insert on MODN root")
+            .to_string()
+            .contains("MODN names")
+        );
+    }
+
     #[test]
     fn inserts_and_removes_doodads_with_set_ranges_and_names() {
         let make_root = || {
