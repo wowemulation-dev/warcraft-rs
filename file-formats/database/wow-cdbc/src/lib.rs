@@ -85,6 +85,7 @@ mod terrain_material;
 mod types;
 mod versions;
 mod wdc5;
+mod weather_db2;
 mod writer;
 
 #[cfg(feature = "mmap")]
@@ -117,6 +118,11 @@ pub use daynight_db2::{
     WORLD_SHADOW_LAYOUT_HASH, parse_light_data_records, parse_light_params_light_shaft_records,
     parse_light_params_records, parse_light_shaft_records, parse_light_world_shadow_records,
     parse_ssao_settings_records, parse_world_shadow_records,
+};
+pub use weather_db2::{
+    WEATHER_FIELD_COUNT, WEATHER_LAYOUT_HASH, WEATHER_X_PARTICULATE_FIELD_COUNT,
+    WEATHER_X_PARTICULATE_LAYOUT_HASH, WeatherDb2Record, WeatherXParticulateDb2Record,
+    parse_weather_records, parse_weather_x_particulate_records,
 };
 pub use terrain_material::{
     TERRAIN_MATERIAL_DB2_FIELD_COUNT, TERRAIN_MATERIAL_DB2_LAYOUT_HASH, TerrainMaterialDb2Record,
