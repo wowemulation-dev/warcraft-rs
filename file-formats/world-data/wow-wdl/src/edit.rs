@@ -232,6 +232,27 @@ impl WdlFile {
         Ok((old_placement, old_visibility))
     }
 
+    /// Replace one M2 visibility record, returning the old visibility.
+    pub fn set_m2_visibility(
+        &mut self,
+        index: usize,
+        visibility: M2VisibilityInfo,
+    ) -> Result<M2VisibilityInfo> {
+        self.require_ml_placements("MLDD/MLDX M2 placements")?;
+        self.require_matching_visibility(self.m2_placements.len(), self.m2_visibility.len(), "M2")?;
+        let count = self.m2_visibility.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "M2 visibility index {index} is out of bounds for {count} records"
+            )));
+        }
+        validate_m2_visibility(&visibility)?;
+        Ok(std::mem::replace(
+            &mut self.m2_visibility[index],
+            visibility,
+        ))
+    }
+
     /// Remove an M2 placement and its visibility record, returning the removed pair.
     pub fn remove_m2_placement(&mut self, index: usize) -> Result<(M2Placement, M2VisibilityInfo)> {
         self.require_ml_placements("MLDD/MLDX M2 placements")?;
@@ -291,6 +312,31 @@ impl WdlFile {
         let old_placement = std::mem::replace(&mut self.wmo_legion_placements[index], placement);
         let old_visibility = std::mem::replace(&mut self.wmo_legion_visibility[index], visibility);
         Ok((old_placement, old_visibility))
+    }
+
+    /// Replace one Legion+ WMO visibility record, returning the old visibility.
+    pub fn set_wmo_legion_visibility(
+        &mut self,
+        index: usize,
+        visibility: M2VisibilityInfo,
+    ) -> Result<M2VisibilityInfo> {
+        self.require_ml_placements("MLMD/MLMX WMO placements")?;
+        self.require_matching_visibility(
+            self.wmo_legion_placements.len(),
+            self.wmo_legion_visibility.len(),
+            "WMO",
+        )?;
+        let count = self.wmo_legion_visibility.len();
+        if index >= count {
+            return Err(WdlError::ValidationError(format!(
+                "WMO visibility index {index} is out of bounds for {count} records"
+            )));
+        }
+        validate_m2_visibility(&visibility)?;
+        Ok(std::mem::replace(
+            &mut self.wmo_legion_visibility[index],
+            visibility,
+        ))
     }
 
     /// Remove a Legion+ WMO placement and visibility record, returning the removed pair.
@@ -610,9 +656,25 @@ mod tests {
         assert!((old_visibility.radius - 12.5).abs() < 1e-6);
         assert_eq!(parsed.m2_placements[0], replacement);
 
+        let new_visibility = M2VisibilityInfo {
+            bounds: BoundingBox::new(
+                Vec3d::new(-20.0, -30.0, -40.0),
+                Vec3d::new(50.0, 60.0, 70.0),
+            ),
+            radius: 250.0,
+        };
+        let old_m2_vis = parsed.set_m2_visibility(0, new_visibility.clone()).unwrap();
+        assert!((old_m2_vis.radius - 12.5).abs() < 1e-6);
+        let old_wmo_vis = parsed
+            .set_wmo_legion_visibility(0, new_visibility.clone())
+            .unwrap();
+        assert!((old_wmo_vis.radius - 12.5).abs() < 1e-6);
+        assert_eq!(parsed.m2_placements[0], replacement);
+        assert_eq!(parsed.wmo_legion_placements[0], wmo);
+
         let (removed_wmo, removed_vis) = parsed.remove_wmo_legion_placement(0).unwrap();
         assert_eq!(removed_wmo, wmo);
-        assert!((removed_vis.radius - 12.5).abs() < 1e-6);
+        assert!((removed_vis.radius - 250.0).abs() < 1e-6);
         let bytes = WdlParser::with_version(WdlVersion::Forever)
             .to_bytes_checked(&parsed)
             .unwrap();
