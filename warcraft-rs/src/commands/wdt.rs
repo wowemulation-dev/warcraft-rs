@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use wow_wdt::{
     WdtReader, WdtWriter,
-    chunks::{Chunk, MphdFlags},
-    conversion::{convert_wdt, get_conversion_summary},
+    chunks::{Chunk, MaidChunk, Mai2Chunk, MphdFlags, maid::MaidSection},
+    conversion::{convert_wdt, convert_wdt_with_forever_tables, get_conversion_summary},
     version::WowVersion,
 };
 
@@ -60,6 +60,10 @@ pub enum WdtCommands {
         /// Target WoW version (e.g., "1.12.1", "3.3.5a", "WotLK", "TBC", "MoP")
         #[arg(short = 't', long)]
         to_version: String,
+
+        /// JSON table of native Forever MAID/MAI2 FileDataIDs
+        #[arg(long)]
+        forever_tables: Option<PathBuf>,
 
         /// Preview changes without writing
         #[arg(short, long)]
@@ -141,8 +145,16 @@ pub fn execute(command: WdtCommands) -> Result<()> {
             output,
             from_version,
             to_version,
+            forever_tables,
             preview,
-        } => execute_convert(input, output, from_version, to_version, preview),
+        } => execute_convert(
+            input,
+            output,
+            from_version,
+            to_version,
+            forever_tables.as_deref(),
+            preview,
+        ),
         WdtCommands::Compare {
             source,
             target,
@@ -348,11 +360,90 @@ fn execute_validate(path: PathBuf, version_str: String, show_warnings: bool) -> 
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForeverTablesFile {
+    maid: Vec<ForeverMaidTile>,
+    #[serde(default)]
+    mai2: Vec<ForeverMai2Tile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForeverMaidTile {
+    x: usize,
+    y: usize,
+    #[serde(default)]
+    root: u32,
+    #[serde(default)]
+    obj0: u32,
+    #[serde(default)]
+    obj1: u32,
+    #[serde(default)]
+    tex0: u32,
+    #[serde(default)]
+    lod: u32,
+    #[serde(default)]
+    map_texture: u32,
+    #[serde(default)]
+    map_normal_texture: u32,
+    #[serde(default)]
+    minimap_texture: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForeverMai2Tile {
+    x: usize,
+    y: usize,
+    #[serde(default)]
+    liquid_flow_texture: u32,
+}
+
+fn load_forever_tables(path: &std::path::Path) -> Result<(MaidChunk, Mai2Chunk)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read Forever tables {}", path.display()))?;
+    let parsed: ForeverTablesFile = serde_json::from_str(&text)
+        .with_context(|| format!("parse Forever tables {}", path.display()))?;
+    let mut maid = MaidChunk::new();
+    let mut seen_maid = std::collections::HashSet::new();
+    for tile in parsed.maid {
+        if !seen_maid.insert((tile.x, tile.y)) {
+            anyhow::bail!("duplicate MAID tile entry at ({}, {})", tile.x, tile.y);
+        }
+        for (section, value) in [
+            (MaidSection::RootAdt, tile.root),
+            (MaidSection::Obj0Adt, tile.obj0),
+            (MaidSection::Obj1Adt, tile.obj1),
+            (MaidSection::Tex0Adt, tile.tex0),
+            (MaidSection::LodAdt, tile.lod),
+            (MaidSection::MapTexture, tile.map_texture),
+            (MaidSection::MapTextureN, tile.map_normal_texture),
+            (MaidSection::MinimapTexture, tile.minimap_texture),
+        ] {
+            maid.set(section, tile.x, tile.y, value).with_context(|| {
+                format!("set MAID {} at ({}, {})", section.name(), tile.x, tile.y)
+            })?;
+        }
+    }
+    let mut mai2 = Mai2Chunk::new();
+    let mut seen_mai2 = std::collections::HashSet::new();
+    for tile in parsed.mai2 {
+        if !seen_mai2.insert((tile.x, tile.y)) {
+            anyhow::bail!("duplicate MAI2 tile entry at ({}, {})", tile.x, tile.y);
+        }
+        mai2.set_liquid_flow_texture(tile.x, tile.y, tile.liquid_flow_texture)
+            .with_context(|| format!("set MAI2 liquid flow at ({}, {})", tile.x, tile.y))?;
+    }
+    Ok((maid, mai2))
+}
+
 fn execute_convert(
     input: PathBuf,
     output: PathBuf,
     from_str: String,
     to_str: String,
+    forever_tables: Option<&std::path::Path>,
     preview: bool,
 ) -> Result<()> {
     use console::style;
@@ -360,6 +451,9 @@ fn execute_convert(
     let from_version =
         WowVersion::from_expansion_name(&from_str).context("Invalid source version")?;
     let to_version = WowVersion::from_expansion_name(&to_str).context("Invalid target version")?;
+    if forever_tables.is_some() && to_version != WowVersion::Forever {
+        anyhow::bail!("--forever-tables requires the Forever target version");
+    }
 
     println!("{}", style("WDT Version Conversion").bold().cyan());
     println!("{}", style("=====================").cyan());
@@ -396,11 +490,36 @@ fn execute_convert(
     }
 
     println!();
-    convert_wdt(&mut wdt, from_version, to_version).context("Conversion failed")?;
+    if let Some(table_path) = forever_tables {
+        let (maid, mai2) = load_forever_tables(table_path)?;
+        convert_wdt_with_forever_tables(&mut wdt, from_version, to_version, maid, Some(mai2))
+            .context("Conversion failed")?;
+        let maid_tiles = wdt.maid.as_ref().map_or(0, MaidChunk::count_existing_tiles);
+        let liquid_flow_tiles = wdt.mai2.as_ref().map_or(0, |chunk| {
+            (0..wow_wdt::chunks::WDT_MAP_SIZE)
+                .flat_map(|y| {
+                    (0..wow_wdt::chunks::WDT_MAP_SIZE)
+                        .map(move |x| chunk.liquid_flow_texture(x, y).unwrap_or(0))
+                })
+                .filter(|&value| value != 0)
+                .count()
+        });
+        println!(
+            "Native Forever tables: MAID tiles={maid_tiles} MAI2 liquid-flow tiles={liquid_flow_tiles}"
+        );
+    } else {
+        convert_wdt(&mut wdt, from_version, to_version).context("Conversion failed")?;
+    }
 
     let output_file = File::create(&output).context("Failed to create output file")?;
     let mut writer = WdtWriter::new(BufWriter::new(output_file));
-    writer.write(&wdt).context("Failed to write output file")?;
+    if forever_tables.is_some() {
+        writer
+            .write_checked(&wdt)
+            .context("Failed to write checked native Forever WDT")?;
+    } else {
+        writer.write(&wdt).context("Failed to write output file")?;
+    }
 
     println!("{} Conversion complete!", style("✓").green());
 
@@ -447,10 +566,12 @@ fn execute_compare(
     println!("maid_removed_empty: {}", diff.maid_removed_empty);
     println!("maid_removed_nonempty: {}", diff.maid_removed_nonempty);
     println!("maid_added_empty: {}", diff.maid_added_empty);
+    println!("maid_added_nonempty: {}", diff.maid_added_nonempty);
     println!("mai2_equal: {}", diff.mai2_equal);
     println!("mai2_removed_empty: {}", diff.mai2_removed_empty);
     println!("mai2_removed_nonempty: {}", diff.mai2_removed_nonempty);
     println!("mai2_added_empty: {}", diff.mai2_added_empty);
+    println!("mai2_added_nonempty: {}", diff.mai2_added_nonempty);
     Ok(())
 }
 

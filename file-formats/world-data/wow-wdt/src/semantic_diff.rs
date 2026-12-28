@@ -24,10 +24,12 @@ pub struct WdtSemanticDiff {
     pub maid_removed_empty: bool,
     pub maid_removed_nonempty: bool,
     pub maid_added_empty: bool,
+    pub maid_added_nonempty: bool,
     pub mai2_equal: bool,
     pub mai2_removed_empty: bool,
     pub mai2_removed_nonempty: bool,
     pub mai2_added_empty: bool,
+    pub mai2_added_nonempty: bool,
 }
 
 impl WdtSemanticDiff {
@@ -135,12 +137,16 @@ pub fn compare_wdt(source: &WdtFile, target: &WdtFile) -> WdtSemanticDiff {
     let maid_removed_nonempty =
         source_maid.is_some_and(|chunk| !chunk.is_empty()) && target_maid.is_none();
     let maid_added_empty = source_maid.is_none() && target_maid.is_some_and(MaidChunk::is_empty);
+    let maid_added_nonempty =
+        source_maid.is_none() && target_maid.is_some_and(|chunk| !chunk.is_empty());
     let source_mai2 = source.mai2.as_ref();
     let target_mai2 = target.mai2.as_ref();
     let mai2_removed_empty = source_mai2.is_some_and(Mai2Chunk::is_empty) && target_mai2.is_none();
     let mai2_removed_nonempty =
         source_mai2.is_some_and(|chunk| !chunk.is_empty()) && target_mai2.is_none();
     let mai2_added_empty = source_mai2.is_none() && target_mai2.is_some_and(Mai2Chunk::is_empty);
+    let mai2_added_nonempty =
+        source_mai2.is_none() && target_mai2.is_some_and(|chunk| !chunk.is_empty());
     let source_flags = source.mphd.flags.bits();
     let target_flags = target.mphd.flags.bits();
     WdtSemanticDiff {
@@ -160,9 +166,11 @@ pub fn compare_wdt(source: &WdtFile, target: &WdtFile) -> WdtSemanticDiff {
         maid_removed_empty,
         maid_removed_nonempty,
         maid_added_empty,
+        maid_added_nonempty,
         mai2_equal: mai2_equal(source_mai2, target_mai2),
         mai2_removed_empty,
         mai2_removed_nonempty,
         mai2_added_empty,
+        mai2_added_nonempty,
     }
 }

@@ -768,6 +768,80 @@ fn test_forever_conversion_adds_and_removes_mai2() {
 }
 
 #[test]
+fn test_forever_native_tables_roundtrip_and_validation() {
+    let mut wdt = WdtFile::new(WowVersion::Classic);
+    wdt.main.get_mut(32, 48).unwrap().set_has_adt(true);
+    wdt.main.get_mut(32, 48).unwrap().area_id = 9;
+    let mut maid = MaidChunk::new();
+    maid.set(MaidSection::RootAdt, 32, 48, 778027).unwrap();
+    maid.set(MaidSection::Obj0Adt, 32, 48, 778028).unwrap();
+    maid.set(MaidSection::Tex0Adt, 32, 48, 778030).unwrap();
+    let mut mai2 = Mai2Chunk::new();
+    mai2.set_liquid_flow_texture(32, 48, 7_771_414).unwrap();
+    wow_wdt::conversion::convert_wdt_with_forever_tables(
+        &mut wdt,
+        WowVersion::Classic,
+        WowVersion::Forever,
+        maid.clone(),
+        Some(mai2.clone()),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    WdtWriter::new(&mut bytes).write_checked(&wdt).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(&bytes), WowVersion::Classic);
+    let parsed = reader.read().unwrap();
+    assert_eq!(parsed.version(), WowVersion::Forever);
+    assert_eq!(parsed.maid.as_ref(), Some(&maid));
+    assert_eq!(parsed.mai2.as_ref(), Some(&mai2));
+    parsed.validate_forever_file_data_ids().unwrap();
+
+    let mut absent_value = maid.clone();
+    absent_value.set(MaidSection::RootAdt, 0, 0, 1).unwrap();
+    let mut bad = WdtFile::new(WowVersion::Classic);
+    bad.main.get_mut(32, 48).unwrap().set_has_adt(true);
+    assert!(
+        wow_wdt::conversion::convert_wdt_with_forever_tables(
+            &mut bad,
+            WowVersion::Classic,
+            WowVersion::Forever,
+            absent_value,
+            None,
+        )
+        .is_err()
+    );
+    let mut missing_root = WdtFile::new(WowVersion::Classic);
+    missing_root.main.get_mut(32, 48).unwrap().set_has_adt(true);
+    assert!(
+        wow_wdt::conversion::convert_wdt_with_forever_tables(
+            &mut missing_root,
+            WowVersion::Classic,
+            WowVersion::Forever,
+            MaidChunk::new(),
+            None,
+        )
+        .is_err()
+    );
+    let mut absent_root = MaidChunk::new();
+    absent_root.set(MaidSection::RootAdt, 0, 0, 7).unwrap();
+    let mut missing_absent = WdtFile::new(WowVersion::Classic);
+    missing_absent
+        .main
+        .get_mut(32, 48)
+        .unwrap()
+        .set_has_adt(true);
+    assert!(
+        wow_wdt::conversion::convert_wdt_with_forever_tables(
+            &mut missing_absent,
+            WowVersion::Classic,
+            WowVersion::Forever,
+            absent_root,
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn test_forever_conversion_semantic_diff_preserves_content() {
     let mut source = WdtFile::new(WowVersion::Classic);
     source.main.get_mut(32, 48).unwrap().set_has_adt(true);

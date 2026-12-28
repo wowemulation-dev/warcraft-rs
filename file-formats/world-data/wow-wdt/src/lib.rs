@@ -46,6 +46,7 @@ pub use semantic_diff::{WdtSemanticDiff, compare_wdt};
 
 use crate::chunks::{
     Chunk, MaidChunk, Mai2Chunk, MainChunk, ModfChunk, MphdChunk, MverChunk, MwmoChunk,
+    maid::MaidSection, mphd::FileDataIds,
 };
 use crate::error::{Error, Result};
 use crate::version::{VersionConfig, WowVersion};
@@ -493,6 +494,63 @@ impl WdtFile {
         self.version_config.version
     }
 
+    /// Install caller-supplied native Forever `MAID`/`MAI2` tables.
+    ///
+    /// Requires the Forever profile and an 8-section `MAID` table. The root
+    /// ADT slot must match `MAIN` presence: present tiles require a non-zero
+    /// root FileDataID and absent tiles require zero. Other `MAID` sections
+    /// and `MAI2` liquid-flow words remain caller-owned and may be zero when
+    /// those companion streams are not present; editors also preserve them
+    /// when disabling a tile non-destructively.
+    pub fn configure_forever_file_data_ids(
+        &mut self,
+        maid: MaidChunk,
+        mai2: Option<Mai2Chunk>,
+    ) -> Result<()> {
+        if self.version() != WowVersion::Forever {
+            return Err(Error::ConversionError {
+                from: self.version().to_string(),
+                to: WowVersion::Forever.to_string(),
+                reason: "native MAID/MAI2 tables require the Forever profile".to_string(),
+            });
+        }
+        let mai2 = mai2.unwrap_or_default();
+        validate_forever_table_entries(&self.main, &maid, &mai2)?;
+        let ids = FileDataIds {
+            lgt: self.mphd.lgt_file_data_id.unwrap_or(self.mphd.something),
+            occ: self.mphd.occ_file_data_id.unwrap_or(self.mphd.unused[0]),
+            fogs: self.mphd.fogs_file_data_id.unwrap_or(self.mphd.unused[1]),
+            mpv: self.mphd.mpv_file_data_id.unwrap_or(self.mphd.unused[2]),
+            tex: self.mphd.tex_file_data_id.unwrap_or(self.mphd.unused[3]),
+            wdl: self.mphd.wdl_file_data_id.unwrap_or(self.mphd.unused[4]),
+            pd4: self.mphd.pd4_file_data_id.unwrap_or(self.mphd.unused[5]),
+        };
+        self.mphd.set_file_data_ids(ids);
+        self.maid = Some(maid);
+        self.mai2 = Some(mai2);
+        Ok(())
+    }
+
+    /// Validate the native Forever `MAID`/`MAI2` tile tables against `MAIN`.
+    pub fn validate_forever_file_data_ids(&self) -> Result<()> {
+        if self.version() != WowVersion::Forever {
+            return Err(Error::ConversionError {
+                from: self.version().to_string(),
+                to: WowVersion::Forever.to_string(),
+                reason: "native MAID/MAI2 tables require the Forever profile".to_string(),
+            });
+        }
+        let maid = self
+            .maid
+            .as_ref()
+            .ok_or_else(|| Error::invalid_data("MAID", "native Forever layout requires MAID"))?;
+        let mai2 = self
+            .mai2
+            .as_ref()
+            .ok_or_else(|| Error::invalid_data("MAI2", "native Forever layout requires MAI2"))?;
+        validate_forever_table_entries(&self.main, maid, mai2)
+    }
+
     /// Structural checks that must pass before writing an edited WDT.
     pub fn validate_structure(&self) -> Result<()> {
         if self.mver.version != chunks::WDT_VERSION {
@@ -514,6 +572,9 @@ impl WdtFile {
                     self.main.entries.len()
                 ),
             ));
+        }
+        if self.version() == WowVersion::Forever && self.maid.is_some() && self.mai2.is_some() {
+            self.validate_forever_file_data_ids()?;
         }
         if let Some(mwmo) = &self.mwmo {
             for name in &mwmo.filenames {
@@ -667,6 +728,60 @@ impl WdtFile {
 
         warnings
     }
+}
+
+fn validate_forever_table_entries(
+    main: &MainChunk,
+    maid: &MaidChunk,
+    mai2: &Mai2Chunk,
+) -> Result<()> {
+    let expected_sections = MaidSection::all().len();
+    if maid.section_count() != expected_sections {
+        return Err(Error::invalid_data(
+            "MAID",
+            format!(
+                "native Forever MAID requires {expected_sections} sections, found {}",
+                maid.section_count()
+            ),
+        ));
+    }
+    for y in 0..chunks::WDT_MAP_SIZE {
+        for x in 0..chunks::WDT_MAP_SIZE {
+            let present = main.get(x, y).is_some_and(|entry| entry.has_adt());
+            let entry = mai2.get(x, y).ok_or_else(|| {
+                Error::invalid_data("MAI2", format!("missing MAI2 tile entry at ({x}, {y})"))
+            })?;
+            if present {
+                let root = maid
+                    .get(MaidSection::RootAdt, x, y)
+                    .ok_or_else(|| Error::invalid_data("MAID", "missing section table"))?;
+                if root == 0 {
+                    return Err(Error::invalid_data(
+                        "MAID",
+                        format!(
+                            "present MAIN tile ({x}, {y}) requires a non-zero root ADT FileDataID"
+                        ),
+                    ));
+                }
+            } else {
+                let root = maid
+                    .get(MaidSection::RootAdt, x, y)
+                    .ok_or_else(|| Error::invalid_data("MAID", "missing section table"))?;
+                if root != 0 {
+                    return Err(Error::invalid_data(
+                        "MAID",
+                        format!(
+                            "absent MAIN tile ({x}, {y}) has non-zero root ADT FileDataID {root}"
+                        ),
+                    ));
+                }
+                // Companion MAID sections and MAI2 liquid-flow words may stay
+                // populated when an editor disables a tile non-destructively.
+                let _ = entry;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Information about a specific tile
