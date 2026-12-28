@@ -3663,6 +3663,7 @@ impl M2Model {
         let mut edge_fade_data = None;
         let mut model_alpha_data = None;
         let mut lighting_details = None;
+        let mut lighting_details_payload = None;
         let mut recursive_particle_ids = None;
         let mut geometry_particle_ids = None;
         let mut texture_animation_chunk = None;
@@ -3942,19 +3943,12 @@ impl M2Model {
                     // Position is already correct after reading chunk_data
                 }
                 b"DETL" => {
-                    // Parse DETL (Lighting Details) chunk
-                    let current_pos = reader.stream_position()?;
-                    let _end_pos = current_pos + header.size as u64;
-
-                    // Create a limited reader for this chunk
-                    let mut chunk_data = vec![0u8; header.size as usize];
-                    reader.read_exact(&mut chunk_data)?;
-                    let chunk_cursor = std::io::Cursor::new(chunk_data);
-                    let mut chunk_reader = ChunkReader::new(chunk_cursor, header.clone())?;
-
-                    lighting_details = Some(LightingDetails::parse(&mut chunk_reader)?);
-
-                    // Position is already correct after reading chunk_data
+                    // Defer parsing until MD21 is available: DETL payloads are
+                    // 16-byte aligned, so the header light count is needed to
+                    // distinguish record bytes from trailing padding.
+                    let mut payload = vec![0u8; header.size as usize];
+                    reader.read_exact(&mut payload)?;
+                    lighting_details_payload = Some(payload);
                 }
                 b"RPID" => {
                     // Parse RPID (Recursive Particle IDs) chunk
@@ -4134,6 +4128,20 @@ impl M2Model {
 
         // Get the base model from MD21 chunk
         let mut model = md21_chunk.ok_or(M2Error::MissingMD21Chunk)?;
+
+        if let Some(payload) = lighting_details_payload {
+            let size = u32::try_from(payload.len())
+                .map_err(|_| M2Error::ParseError("DETL chunk size overflow".to_string()))?;
+            let chunk_header = ChunkHeader {
+                magic: *b"DETL",
+                size,
+            };
+            let mut chunk_reader = ChunkReader::new(Cursor::new(payload), chunk_header)?;
+            lighting_details = Some(LightingDetails::parse_with_count(
+                &mut chunk_reader,
+                model.lights.len(),
+            )?);
+        }
 
         // Add the file reference data
         model.skin_file_ids = skin_file_ids;
