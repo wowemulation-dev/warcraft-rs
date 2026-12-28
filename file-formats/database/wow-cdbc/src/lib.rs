@@ -75,6 +75,7 @@ mod error;
 mod export;
 mod field_parser;
 mod header;
+mod lightning_db2;
 mod liquid_type;
 mod parser;
 mod schema;
@@ -123,6 +124,9 @@ pub use weather_db2::{
     WEATHER_FIELD_COUNT, WEATHER_LAYOUT_HASH, WEATHER_X_PARTICULATE_FIELD_COUNT,
     WEATHER_X_PARTICULATE_LAYOUT_HASH, WeatherDb2Record, WeatherXParticulateDb2Record,
     parse_weather_records, parse_weather_x_particulate_records,
+};
+pub use lightning_db2::{
+    LIGHTNING_FIELD_COUNT, LIGHTNING_LAYOUT_HASH, LightningDb2Record, parse_lightning_records,
 };
 pub use terrain_material::{
     TERRAIN_MATERIAL_DB2_FIELD_COUNT, TERRAIN_MATERIAL_DB2_LAYOUT_HASH, TerrainMaterialDb2Record,
