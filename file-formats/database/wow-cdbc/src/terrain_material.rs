@@ -159,6 +159,31 @@ pub struct TerrainMaterialDb2Record {
     pub env_map_specular_file_data_id: u32,
 }
 
+impl TerrainMaterialDb2Record {
+    /// 1.60.1 terrain shader variant (`CMapChunk::m_shaderType = shader + 2`).
+    ///
+    /// REA anchor: `0x141b679a0` reads field 0 with `0x1404f2640` and maps
+    /// `Shader` `0..=3` to material state bytes `2..=5` at `0x141b67a0c`.
+    #[must_use]
+    pub const fn shader_variant(&self) -> Option<u8> {
+        match self.shader {
+            0..=3 => Some(self.shader + 2),
+            _ => None,
+        }
+    }
+
+    /// Whether the 1.60.1 material lookup uses an opaque black fallback
+    /// texture when `EnvMapDiffuseFileDataID` is zero.
+    ///
+    /// REA anchor: the byte table at `0x1441c1bb8` is `[0, 0, 0, 1, 1, 1, ...]`;
+    /// variant indices `2..=5` therefore allow the `0xff000000` opaque black
+    /// texture created through `0x141a46c50` only for `Shader` `1..=3`.
+    #[must_use]
+    pub const fn uses_opaque_black_fallback(&self) -> bool {
+        matches!(self.shader, 1..=3)
+    }
+}
+
 /// Parse all `TerrainMaterial` records from a shipped WDC5 table.
 ///
 /// Copies are resolved to logical rows. The legacy WDBC `TerrainMaterial.dbc`
@@ -262,6 +287,26 @@ mod tests {
         assert_eq!(badlands.name, "BadLands");
         assert_eq!(badlands.env_map_path, "red.blp");
         assert!(table.get(99).is_none());
+    }
+
+    #[test]
+    fn db2_record_shader_variant_and_black_fallback_policy() {
+        let record = |shader| TerrainMaterialDb2Record {
+            id: 1,
+            shader,
+            env_map_diffuse_file_data_id: 0,
+            env_map_specular_file_data_id: 0,
+        };
+        assert_eq!(record(0).shader_variant(), Some(2));
+        assert_eq!(record(1).shader_variant(), Some(3));
+        assert_eq!(record(2).shader_variant(), Some(4));
+        assert_eq!(record(3).shader_variant(), Some(5));
+        assert_eq!(record(4).shader_variant(), None);
+        assert!(!record(0).uses_opaque_black_fallback());
+        assert!(record(1).uses_opaque_black_fallback());
+        assert!(record(2).uses_opaque_black_fallback());
+        assert!(record(3).uses_opaque_black_fallback());
+        assert!(!record(4).uses_opaque_black_fallback());
     }
 
     #[test]

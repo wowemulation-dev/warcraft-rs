@@ -78,6 +78,20 @@ fn shipped_terrain_material_wdc5_resolves_copies_and_env_maps() {
         }
     );
     assert!(records.iter().all(|row| row.shader <= 3));
+    assert_eq!(row(61).shader_variant(), Some(2));
+    assert_eq!(row(64).shader_variant(), Some(3));
+    assert_eq!(row(33).shader_variant(), Some(4));
+    assert_eq!(row(108).shader_variant(), Some(5));
+    assert!(row(33).uses_opaque_black_fallback());
+    assert!(!row(61).uses_opaque_black_fallback());
+    assert!(!row(120).uses_opaque_black_fallback());
+    assert!(row(64).uses_opaque_black_fallback());
+    assert!(row(117).uses_opaque_black_fallback());
+    assert!(row(234).uses_opaque_black_fallback());
+    assert!(row(36).uses_opaque_black_fallback());
+    assert_eq!(row(117).env_map_diffuse_file_data_id, 0);
+    assert_eq!(row(120).env_map_diffuse_file_data_id, 0);
+    assert_eq!(row(36).env_map_diffuse_file_data_id, 355_555);
 }
 
 #[test]
