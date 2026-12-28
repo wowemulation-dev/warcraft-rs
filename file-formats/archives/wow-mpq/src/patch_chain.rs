@@ -288,26 +288,36 @@ impl PatchChain {
 
         // Process archives in priority order (highest first)
         for (idx, entry) in self.archives.iter_mut().enumerate() {
-            match entry.archive.list() {
-                Ok(files) => {
-                    for file in files {
-                        // Only add if we haven't seen this file yet
-                        if !seen.contains_key(&file.name) {
-                            seen.insert(file.name.clone(), idx);
-                            result.push(file);
-                        }
-                    }
-                }
+            let mut files = match entry.archive.list() {
+                Ok(files) => files,
                 Err(_) => {
                     // Try list_all if no listfile
-                    if let Ok(files) = entry.archive.list_all() {
-                        for file in files {
-                            if !seen.contains_key(&file.name) {
-                                seen.insert(file.name.clone(), idx);
-                                result.push(file);
-                            }
-                        }
-                    }
+                    entry.archive.list_all().unwrap_or_default()
+                }
+            };
+
+            // Special files are often absent from the (listfile) itself.
+            for name in ["(listfile)", "(attributes)", "(signature)"] {
+                if files.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                if let Ok(Some(info)) = entry.archive.find_file(name) {
+                    files.push(FileEntry {
+                        name: name.to_string(),
+                        size: info.file_size,
+                        compressed_size: info.compressed_size,
+                        flags: info.flags,
+                        hashes: None,
+                        table_indices: None,
+                    });
+                }
+            }
+
+            for file in files {
+                // Only add if we haven't seen this file yet
+                if !seen.contains_key(&file.name) {
+                    seen.insert(file.name.clone(), idx);
+                    result.push(file);
                 }
             }
         }
@@ -357,6 +367,15 @@ impl PatchChain {
             for file in files {
                 let normalized_key = crate::path::normalize_mpq_path(&file.name).to_uppercase();
                 self.file_map.entry(normalized_key).or_insert(idx);
+            }
+
+            // Special files are often absent from the (listfile) itself, but
+            // still need to be reachable through the chain.
+            for name in ["(listfile)", "(attributes)", "(signature)"] {
+                if entry.archive.find_file(name).ok().flatten().is_some() {
+                    let normalized_key = name.to_uppercase();
+                    self.file_map.entry(normalized_key).or_insert(idx);
+                }
             }
         }
 

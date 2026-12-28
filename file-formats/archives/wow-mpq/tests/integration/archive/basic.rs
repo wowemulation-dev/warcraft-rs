@@ -97,3 +97,52 @@ fn test_v4_extended_table_list_indices_and_rebuild() {
     let mut rebuilt_archive = wow_mpq::Archive::open(&rebuilt).unwrap();
     assert_eq!(rebuilt_archive.read_file("hello.txt").unwrap(), payload);
 }
+
+#[test]
+fn test_lazy_open_loads_listfile_on_first_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive_path = temp.path().join("lazy.mpq");
+    wow_mpq::ArchiveBuilder::new()
+        .add_file_data(b"payload".to_vec(), "hello.txt")
+        .build(&archive_path)
+        .unwrap();
+
+    let mut archive = wow_mpq::OpenOptions::new()
+        .load_tables(false)
+        .open(&archive_path)
+        .unwrap();
+
+    assert!(archive.find_file("(listfile)").unwrap().is_some());
+    assert!(archive.read_file("(listfile)").is_ok());
+
+    let entries = archive.list().unwrap();
+    assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    assert!(archive.read_file("hello.txt").is_ok());
+}
+
+#[test]
+fn test_rebuild_empty_listfile_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let listfile = temp.path().join("empty-listfile.txt");
+    std::fs::write(&listfile, b"").unwrap();
+    let source = temp.path().join("empty-listfile.mpq");
+    wow_mpq::ArchiveBuilder::new()
+        .listfile_option(wow_mpq::ListfileOption::External(listfile))
+        .build(&source)
+        .unwrap();
+
+    let rebuilt = temp.path().join("rebuilt.mpq");
+    let summary = wow_mpq::rebuild_archive(
+        &source,
+        &rebuilt,
+        wow_mpq::RebuildOptions {
+            verify: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(summary.verified);
+    let archive = wow_mpq::Archive::open(&rebuilt).unwrap();
+    assert!(archive.find_file("(listfile)").unwrap().is_some());
+}

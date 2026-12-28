@@ -132,7 +132,7 @@ pub fn rebuild_archive<P: AsRef<Path>>(
         return Ok(RebuildSummary {
             source_files: metadata.file_count,
             extracted_files: extracted_count,
-            skipped_files: metadata.file_count - extracted_count,
+            skipped_files: metadata.file_count.saturating_sub(extracted_count),
             target_format: determine_target_format(&metadata, &options),
             verified: false,
         });
@@ -163,7 +163,7 @@ pub fn rebuild_archive<P: AsRef<Path>>(
     Ok(RebuildSummary {
         source_files: metadata.file_count,
         extracted_files: extracted_count,
-        skipped_files: metadata.file_count - extracted_count,
+        skipped_files: metadata.file_count.saturating_sub(extracted_count),
         target_format,
         verified,
     })
