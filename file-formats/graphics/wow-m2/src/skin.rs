@@ -401,6 +401,7 @@ impl SkinHeader {
             M2Version::Vanilla | M2Version::TBC | M2Version::WotLK => 0,
             M2Version::Cataclysm => 1,
             M2Version::MoP => 2,
+            M2Version::Forever => 1,
             M2Version::WoD => 3,
             M2Version::Legion => 4,
             M2Version::BfA
@@ -1380,7 +1381,9 @@ impl SkinFile {
             // batch array header; WotLK must not carry one.
             (SkinFile::Old(skin), false) => {
                 let mut converted = skin.clone();
-                if target_version >= M2Version::Cataclysm && target_version <= M2Version::MoP {
+                if target_version >= M2Version::Cataclysm
+                    && (target_version <= M2Version::MoP || target_version == M2Version::Forever)
+                {
                     if converted.header.shadow_batches.is_none() {
                         converted.header.shadow_batches = Some(M2Array::new(0, 0));
                     }

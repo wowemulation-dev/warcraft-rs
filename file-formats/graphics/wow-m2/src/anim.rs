@@ -93,6 +93,7 @@ impl AnimFormatDetector {
             | M2Version::WotLK
             | M2Version::Cataclysm
             | M2Version::MoP
+            | M2Version::Forever
             | M2Version::WoD => AnimFormat::Legacy,
             // Legion and later use modern format
             _ => AnimFormat::Modern,

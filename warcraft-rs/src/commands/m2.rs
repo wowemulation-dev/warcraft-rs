@@ -515,9 +515,17 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
     }
 
     println!("Saving converted model to: {}", output.display());
-    converted
-        .save(&output)
-        .with_context(|| format!("Failed to save converted model to {}", output.display()))?;
+    if converted.raw_data.chunked {
+        let mut output_file = std::fs::File::create(&output)
+            .with_context(|| format!("Failed to create {}", output.display()))?;
+        converted
+            .write_checked(&mut output_file)
+            .with_context(|| format!("Failed to save converted model to {}", output.display()))?;
+    } else {
+        converted
+            .save(&output)
+            .with_context(|| format!("Failed to save converted model to {}", output.display()))?;
+    }
 
     println!("Conversion complete!");
     Ok(())

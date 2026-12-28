@@ -18,6 +18,9 @@ pub enum M2Version {
     /// Mists of Pandaria (5.x)
     MoP,
 
+    /// WoW Forever (1.60.x) - header version 272 with MD21/SFID/TXID container
+    Forever,
+
     /// Warlords of Draenor (6.x)
     WoD,
 
@@ -53,8 +56,17 @@ impl M2Version {
                 parts[0]
             ))
         })?;
+        let minor = parts
+            .get(1)
+            .map(|part| {
+                part.trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                    .parse::<u32>()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
 
         Ok(match major {
+            1 if minor >= 13 => M2Version::Forever,
             1 => M2Version::Vanilla,
             2 => M2Version::TBC,
             3 => M2Version::WotLK,
@@ -90,6 +102,7 @@ impl M2Version {
             "sl" | "shadowlands" => Ok(M2Version::Shadowlands),
             "df" | "dragonflight" => Ok(M2Version::Dragonflight),
             "tww" | "warwithin" | "the_war_within" | "thewarwithin" => Ok(M2Version::TheWarWithin),
+            "forever" | "wowf" | "1.60" | "1.60.1" => Ok(M2Version::Forever),
             _ => {
                 // If it's not a short name, try parsing as a numeric version
                 Self::from_string(s)
@@ -145,6 +158,7 @@ impl M2Version {
             Self::WotLK => 264,     // Wrath of the Lich King 3.3.5a
             Self::Cataclysm => 272, // Cataclysm 4.3.4
             Self::MoP => 272,       // MoP 5.4.8 (same as Cataclysm)
+            Self::Forever => 272,   // WoW Forever 1.60.x uses MD20 v272 in MD21
 
             // Post-MoP versions with chunked format support
             Self::WoD => 275,          // Theoretical WoD chunked version
@@ -164,6 +178,7 @@ impl M2Version {
             Self::WotLK => "Wrath of the Lich King",
             Self::Cataclysm => "Cataclysm",
             Self::MoP => "Mists of Pandaria",
+            Self::Forever => "WoW Forever",
             Self::WoD => "Warlords of Draenor",
             Self::Legion => "Legion",
             Self::BfA => "Battle for Azeroth",
@@ -181,6 +196,7 @@ impl M2Version {
             Self::WotLK => "3.3.5a",
             Self::Cataclysm => "4.3.4",
             Self::MoP => "5.4.8",
+            Self::Forever => "1.60.1",
             Self::WoD => "6.2.4",
             Self::Legion => "7.3.5",
             Self::BfA => "8.3.7",
@@ -205,7 +221,7 @@ impl M2Version {
     pub fn supports_chunked_format(&self) -> bool {
         match self {
             Self::Vanilla | Self::TBC => false,
-            Self::WotLK | Self::Cataclysm | Self::MoP => true, // Capability exists but unused
+            Self::WotLK | Self::Cataclysm | Self::MoP | Self::Forever => true, // Capability exists but unused
             Self::WoD
             | Self::Legion
             | Self::BfA
@@ -223,7 +239,8 @@ impl M2Version {
             Self::Vanilla | Self::TBC | Self::WotLK | Self::Cataclysm | Self::MoP | Self::WoD => {
                 false
             }
-            Self::Legion
+            Self::Forever
+            | Self::Legion
             | Self::BfA
             | Self::Shadowlands
             | Self::Dragonflight
@@ -239,7 +256,8 @@ impl M2Version {
             Self::Vanilla | Self::TBC | Self::WotLK | Self::Cataclysm | Self::MoP | Self::WoD => {
                 true
             }
-            Self::Legion
+            Self::Forever
+            | Self::Legion
             | Self::BfA
             | Self::Shadowlands
             | Self::Dragonflight
@@ -254,7 +272,12 @@ impl M2Version {
     /// shadow-batch array added in Cataclysm).
     pub fn uses_new_skin_format(&self) -> bool {
         match self {
-            Self::Vanilla | Self::TBC | Self::WotLK | Self::Cataclysm | Self::MoP => false,
+            Self::Vanilla
+            | Self::TBC
+            | Self::WotLK
+            | Self::Cataclysm
+            | Self::MoP
+            | Self::Forever => false,
             Self::WoD
             | Self::Legion
             | Self::BfA
@@ -273,6 +296,7 @@ impl M2Version {
             Self::WotLK => Some(264),
             Self::Cataclysm => Some(272),
             Self::MoP => Some(272),
+            Self::Forever => Some(272),
             _ => None, // Post-MoP versions not empirically verified but have theoretical versions
         }
     }
@@ -282,7 +306,12 @@ impl M2Version {
     pub fn requires_chunked_format(&self) -> bool {
         matches!(
             self,
-            Self::Legion | Self::BfA | Self::Shadowlands | Self::Dragonflight | Self::TheWarWithin
+            Self::Forever
+                | Self::Legion
+                | Self::BfA
+                | Self::Shadowlands
+                | Self::Dragonflight
+                | Self::TheWarWithin
         )
     }
 
@@ -332,6 +361,10 @@ mod tests {
             M2Version::Cataclysm
         );
         assert_eq!(M2Version::from_string("5.4.8").unwrap(), M2Version::MoP);
+        assert_eq!(
+            M2Version::from_string("1.60.1").unwrap(),
+            M2Version::Forever
+        );
     }
 
     #[test]
@@ -510,6 +543,14 @@ mod tests {
             M2Version::from_header_version(M2Version::Cataclysm.to_header_version()),
             Some(M2Version::Cataclysm)
         );
+        assert_eq!(M2Version::Forever.to_header_version(), 272);
+        assert_eq!(M2Version::Forever.to_version_string(), "1.60.1");
+        assert_eq!(
+            M2Version::from_expansion_name("forever").unwrap(),
+            M2Version::Forever
+        );
+        assert!(M2Version::Forever.requires_chunked_format());
+        assert!(!M2Version::Forever.uses_new_skin_format());
 
         // Test Legion+ roundtrip
         assert_eq!(
