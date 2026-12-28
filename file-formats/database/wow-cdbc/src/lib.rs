@@ -76,6 +76,7 @@ mod export;
 mod field_parser;
 mod header;
 mod lightning_db2;
+mod liquid_db2;
 mod liquid_type;
 mod parser;
 mod schema;
@@ -103,6 +104,12 @@ pub mod dbd;
 pub use error::Error;
 pub use header::DbcHeader;
 pub use lazy::{LazyDbcParser, LazyRecordIterator};
+pub use liquid_db2::{
+    LIQUID_MATERIAL_FIELD_COUNT, LIQUID_MATERIAL_LAYOUT_HASH, LIQUID_OBJECT_FIELD_COUNT,
+    LIQUID_OBJECT_LAYOUT_HASH, LIQUID_TYPE_FIELD_COUNT, LIQUID_TYPE_LAYOUT_HASH,
+    LiquidMaterialDb2Record, LiquidObjectDb2Record, LiquidTypeDb2Record,
+    parse_liquid_material_records, parse_liquid_object_records, parse_liquid_type_records,
+};
 pub use liquid_type::{
     LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, expand_texture_template,
 };
