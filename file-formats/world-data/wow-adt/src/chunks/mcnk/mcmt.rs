@@ -88,6 +88,19 @@ impl McmtChunk {
         u32::from_le_bytes(self.material_ids)
     }
 
+    /// Build an `MCMT` chunk from one little-endian 32-bit material record ID.
+    #[must_use]
+    pub const fn from_record_id(record_id: u32) -> Self {
+        Self {
+            material_ids: record_id.to_le_bytes(),
+        }
+    }
+
+    /// Replace the stored 32-bit material record ID.
+    pub fn set_record_id(&mut self, record_id: u32) {
+        self.material_ids = record_id.to_le_bytes();
+    }
+
     /// Get material ID for a specific layer.
     ///
     /// # Arguments
@@ -191,6 +204,17 @@ mod tests {
         assert!(!mcmt.has_material(2)); // 255 is invalid
         assert!(mcmt.has_material(3)); // 20 is valid
         assert!(!mcmt.has_material(4)); // out of bounds
+    }
+
+    #[test]
+    fn test_mcmt_record_id_roundtrip() {
+        let chunk = McmtChunk::from_record_id(0x0102_0304);
+        assert_eq!(chunk.material_ids, [0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(chunk.record_id(), 0x0102_0304);
+        let mut mutable = chunk;
+        mutable.set_record_id(256);
+        assert_eq!(mutable.material_ids, [0, 1, 0, 0]);
+        assert_eq!(mutable.record_id(), 256);
     }
 
     #[test]
