@@ -572,6 +572,82 @@ fn test_new_wmo_only_wdt_roundtrip() {
 }
 
 #[test]
+fn test_multi_global_wmo_and_unknown_chunk_authoring() {
+    let mut wdt = WdtFile::new_wmo_only(WowVersion::Forever, "World\\wmo\\one.wmo").unwrap();
+    let mut second = ModfEntry::for_version(WowVersion::Forever);
+    second.position = [50.0, -25.0, 10.0];
+    second.scale = 2048;
+    let index = wdt
+        .add_global_wmo_placement("World\\wmo\\two.wmo", second)
+        .unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(
+        wdt.mwmo.as_ref().unwrap().filenames,
+        vec![
+            "World\\wmo\\one.wmo".to_string(),
+            "World\\wmo\\two.wmo".to_string()
+        ]
+    );
+    assert_eq!(wdt.modf.as_ref().unwrap().entries.len(), 2);
+    assert!(wdt.add_global_wmo_placement("", second).is_err());
+
+    let mut third = ModfEntry::for_version(WowVersion::Forever);
+    third.position = [100.0, 0.0, 0.0];
+    let index = wdt
+        .add_global_wmo_placement("World\\wmo\\three.wmo", third)
+        .unwrap();
+    assert_eq!(index, 2);
+    wdt.set_global_wmo_filename(1, "World\\wmo\\renamed.wmo")
+        .unwrap();
+    assert!(wdt.set_global_wmo_filename(3, "X").is_err());
+    wdt.set_global_wmo_placement_wmo_name(2, "World\\wmo\\one.wmo")
+        .unwrap();
+    assert_eq!(wdt.modf.as_ref().unwrap().entries[2].id, 0);
+    assert_eq!(wdt.mwmo.as_ref().unwrap().filenames.len(), 3);
+    assert!(wdt.set_global_wmo_placement_wmo_name(9, "X").is_err());
+
+    let removed = wdt.remove_global_wmo_placement(1).unwrap();
+    assert_eq!(removed.id, 1);
+    assert_eq!(
+        wdt.mwmo.as_ref().unwrap().filenames,
+        vec!["World\\wmo\\one.wmo".to_string()]
+    );
+    assert!(
+        wdt.modf
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| entry.id == 0)
+    );
+    assert!(wdt.remove_global_wmo_placement(9).is_err());
+    wdt.remove_global_wmo_placement(1).unwrap();
+    wdt.remove_global_wmo_placement(0).unwrap();
+    assert!(!wdt.is_wmo_only());
+    assert!(wdt.modf.is_none());
+    assert!(wdt.mwmo.is_none());
+
+    let mut terrain = WdtFile::new_terrain(WowVersion::Forever);
+    terrain.set_unknown_chunk("TEST", vec![1, 2, 3, 4]).unwrap();
+    terrain.set_unknown_chunk("TEST", vec![9, 8]).unwrap();
+    terrain.set_unknown_chunk("ABCD", Vec::new()).unwrap();
+    assert_eq!(terrain.unknown_chunks.len(), 2);
+    assert_eq!(terrain.unknown_chunks[0].fourcc(), "TEST");
+    assert_eq!(terrain.unknown_chunks[0].data, vec![9, 8]);
+    assert!(terrain.set_unknown_chunk("MWMO", vec![1]).is_err());
+    assert!(terrain.set_unknown_chunk("TOOLONG", vec![1]).is_err());
+    assert!(!terrain.remove_unknown_chunk("NOPE").unwrap());
+    assert!(terrain.remove_unknown_chunk("TEST").unwrap());
+
+    let mut output = Vec::new();
+    WdtWriter::new(&mut output).write_checked(&terrain).unwrap();
+    let mut reader = WdtReader::new(Cursor::new(output), WowVersion::Forever);
+    let reparsed = reader.read().unwrap();
+    assert_eq!(reparsed.unknown_chunks, terrain.unknown_chunks);
+    assert_eq!(reparsed.unknown_chunks[0].fourcc(), "ABCD");
+}
+
+#[test]
 fn test_tile_editing_and_validation() {
     let mut wdt = WdtFile::new_terrain(WowVersion::WotLK);
     wdt.set_tile_state(32, 33, true, 1, 1519).unwrap();

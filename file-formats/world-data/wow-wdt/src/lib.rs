@@ -60,6 +60,23 @@ pub struct UnknownChunk {
     pub data: Vec<u8>,
 }
 
+impl UnknownChunk {
+    /// Build an unknown chunk from a logical four-character chunk name.
+    pub fn from_fourcc(fourcc: &str, data: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            magic: parse_unknown_fourcc(fourcc)?,
+            data,
+        })
+    }
+
+    /// Return the logical four-character chunk name in file order.
+    #[must_use]
+    pub fn fourcc(&self) -> String {
+        String::from_utf8_lossy(&[self.magic[3], self.magic[2], self.magic[1], self.magic[0]])
+            .into_owned()
+    }
+}
+
 /// A complete WDT file representation
 #[derive(Debug, Clone, PartialEq)]
 pub struct WdtFile {
@@ -197,6 +214,188 @@ impl WdtFile {
         } else {
             None
         };
+    }
+
+    /// Add a global WMO placement, appending or reusing its `MWMO` name.
+    ///
+    /// Returns the placement index in `MODF`.
+    pub fn add_global_wmo_placement(
+        &mut self,
+        wmo_name: impl Into<String>,
+        mut placement: chunks::ModfEntry,
+    ) -> Result<usize> {
+        let name = validate_wmo_name(wmo_name.into())?;
+        let mut filenames = self
+            .mwmo
+            .as_ref()
+            .map_or_else(Vec::new, |chunk| chunk.filenames.clone());
+        let name_index = if let Some(index) = filenames.iter().position(|item| item == &name) {
+            index
+        } else {
+            filenames.push(name);
+            filenames.len() - 1
+        };
+        placement.id = u32::try_from(name_index)
+            .map_err(|_| Error::validation("global WMO name index exceeds u32"))?;
+        self.mphd
+            .flags
+            .insert(chunks::MphdFlags::WDT_USES_GLOBAL_MAP_OBJ);
+        self.mwmo = Some(MwmoChunk { filenames });
+        let entries = &mut self.modf.get_or_insert_with(ModfChunk::new).entries;
+        entries.push(placement);
+        Ok(entries.len() - 1)
+    }
+
+    /// Remove a global WMO placement and compact unused `MWMO` names.
+    ///
+    /// Removing the last placement returns the map to terrain layout.
+    pub fn remove_global_wmo_placement(&mut self, index: usize) -> Result<chunks::ModfEntry> {
+        if !self.is_wmo_only() {
+            return Err(Error::validation(
+                "global WMO removal requires the WDT_USES_GLOBAL_MAP_OBJ flag",
+            ));
+        }
+        let removed = {
+            let entries = &mut self
+                .modf
+                .as_mut()
+                .ok_or_else(|| Error::validation("WMO-only map is missing its MODF chunk"))?
+                .entries;
+            if index >= entries.len() {
+                return Err(Error::validation(format!(
+                    "global WMO placement index {index} is out of bounds for {} placements",
+                    entries.len()
+                )));
+            }
+            entries.remove(index)
+        };
+        if self
+            .modf
+            .as_ref()
+            .is_some_and(|chunk| chunk.entries.is_empty())
+        {
+            self.remove_global_wmo();
+            return Ok(removed);
+        }
+        let filenames = self
+            .mwmo
+            .as_ref()
+            .ok_or_else(|| Error::validation("WMO-only map is missing its MWMO chunk"))?
+            .filenames
+            .clone();
+        let entries = &mut self.modf.as_mut().expect("MODF present").entries;
+        let mut used: Vec<u32> = entries.iter().map(|entry| entry.id).collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut remapped = Vec::with_capacity(used.len());
+        let mut mapping = std::collections::BTreeMap::new();
+        for old_id in used {
+            let name = filenames.get(old_id as usize).ok_or_else(|| {
+                Error::validation(format!(
+                    "global WMO placement references missing name index {old_id}"
+                ))
+            })?;
+            let new_id = u32::try_from(remapped.len())
+                .map_err(|_| Error::validation("global WMO name index exceeds u32"))?;
+            mapping.insert(old_id, new_id);
+            remapped.push(name.clone());
+        }
+        for entry in entries {
+            if let Some(&new_id) = mapping.get(&entry.id) {
+                entry.id = new_id;
+            }
+        }
+        self.mwmo = Some(MwmoChunk {
+            filenames: remapped,
+        });
+        Ok(removed)
+    }
+
+    /// Replace one `MWMO` filename by index.
+    pub fn set_global_wmo_filename(
+        &mut self,
+        wmo_id: usize,
+        name: impl Into<String>,
+    ) -> Result<()> {
+        let name = validate_wmo_name(name.into())?;
+        let mwmo = self
+            .mwmo
+            .as_mut()
+            .ok_or_else(|| Error::validation("WDT has no MWMO filename table"))?;
+        let count = mwmo.filenames.len();
+        let slot = mwmo.filenames.get_mut(wmo_id).ok_or_else(|| {
+            Error::validation(format!(
+                "MWMO filename index {wmo_id} is out of bounds for {count} names"
+            ))
+        })?;
+        *slot = name;
+        Ok(())
+    }
+
+    /// Point one `MODF` placement at a named `MWMO` entry, appending it when new.
+    pub fn set_global_wmo_placement_wmo_name(
+        &mut self,
+        index: usize,
+        name: impl Into<String>,
+    ) -> Result<()> {
+        let name = validate_wmo_name(name.into())?;
+        if !self.is_wmo_only() {
+            return Err(Error::validation(
+                "global WMO placement edit requires the WDT_USES_GLOBAL_MAP_OBJ flag",
+            ));
+        }
+        let mut filenames = self
+            .mwmo
+            .as_ref()
+            .ok_or_else(|| Error::validation("WMO-only map is missing its MWMO chunk"))?
+            .filenames
+            .clone();
+        let name_index = if let Some(existing) = filenames.iter().position(|item| item == &name) {
+            existing
+        } else {
+            filenames.push(name);
+            filenames.len() - 1
+        };
+        let entries = &mut self
+            .modf
+            .as_mut()
+            .ok_or_else(|| Error::validation("WMO-only map is missing its MODF chunk"))?
+            .entries;
+        let count = entries.len();
+        let entry = entries.get_mut(index).ok_or_else(|| {
+            Error::validation(format!(
+                "global WMO placement index {index} is out of bounds for {count} placements"
+            ))
+        })?;
+        entry.id = u32::try_from(name_index)
+            .map_err(|_| Error::validation("global WMO name index exceeds u32"))?;
+        self.mwmo = Some(MwmoChunk { filenames });
+        Ok(())
+    }
+
+    /// Add or replace an unrecognized chunk by logical four-character name.
+    pub fn set_unknown_chunk(&mut self, fourcc: &str, data: Vec<u8>) -> Result<()> {
+        let chunk = UnknownChunk::from_fourcc(fourcc, data)?;
+        if let Some(existing) = self
+            .unknown_chunks
+            .iter_mut()
+            .find(|existing| existing.magic == chunk.magic)
+        {
+            existing.data = chunk.data;
+        } else {
+            self.unknown_chunks.push(chunk);
+        }
+        Ok(())
+    }
+
+    /// Remove an unrecognized chunk by logical four-character name.
+    ///
+    /// Returns `true` when a chunk was removed.
+    pub fn remove_unknown_chunk(&mut self, fourcc: &str) -> Result<bool> {
+        let magic = parse_unknown_fourcc(fourcc)?;
+        let before = self.unknown_chunks.len();
+        self.unknown_chunks.retain(|chunk| chunk.magic != magic);
+        Ok(self.unknown_chunks.len() != before)
     }
 
     /// Mark a tile as present or absent in the `MAIN` table.
@@ -459,16 +658,9 @@ impl WdtFile {
         }
 
         for chunk in &self.unknown_chunks {
-            let reversed = [
-                chunk.magic[3],
-                chunk.magic[2],
-                chunk.magic[1],
-                chunk.magic[0],
-            ];
-            let magic = String::from_utf8_lossy(&reversed);
             warnings.push(format!(
                 "Unknown chunk '{}' ({} bytes) preserved verbatim",
-                magic,
+                chunk.fourcc(),
                 chunk.data.len()
             ));
         }
@@ -747,7 +939,7 @@ impl<W: Write> WdtWriter<W> {
 }
 
 fn validate_wmo_name(name: String) -> Result<String> {
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return Err(Error::validation("global WMO name must not be empty"));
     }
     if name.contains('\0') {
@@ -756,6 +948,25 @@ fn validate_wmo_name(name: String) -> Result<String> {
         ));
     }
     Ok(name)
+}
+
+fn parse_unknown_fourcc(fourcc: &str) -> Result<[u8; 4]> {
+    let bytes = fourcc.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_graphic) {
+        return Err(Error::validation(
+            "unknown chunk name must be exactly four printable ASCII characters",
+        ));
+    }
+    let magic = [bytes[3], bytes[2], bytes[1], bytes[0]];
+    if matches!(
+        &magic,
+        b"REVM" | b"DHPM" | b"NIAM" | b"DIAM" | b"2IAM" | b"OMWM" | b"FDOM"
+    ) {
+        return Err(Error::validation(
+            "unknown chunk name conflicts with a known WDT chunk",
+        ));
+    }
+    Ok(magic)
 }
 
 /// Convert ADT tile coordinates to world coordinates
