@@ -46,7 +46,7 @@ pub enum AdtCommands {
         /// Output ADT file
         output: String,
 
-        /// Target WoW version (classic, tbc, wotlk, cataclysm, mop)
+        /// Target WoW version (classic, tbc, wotlk, cataclysm, mop, forever)
         #[arg(short, long)]
         to: String,
     },
@@ -58,6 +58,14 @@ pub enum AdtCommands {
 
         /// Target ADT file
         target: String,
+
+        /// Optional source profile version hint (classic, tbc, wotlk, cataclysm, mop, forever)
+        #[arg(long)]
+        source_version: Option<String>,
+
+        /// Optional target profile version hint (classic, tbc, wotlk, cataclysm, mop, forever)
+        #[arg(long)]
+        target_version: Option<String>,
     },
 
     /// Extract data from ADT files
@@ -150,7 +158,17 @@ pub fn execute(command: AdtCommands) -> Result<()> {
             warnings,
         } => execute_validate(&file, &level, warnings),
         AdtCommands::Convert { input, output, to } => execute_convert(&input, &output, &to),
-        AdtCommands::Compare { source, target } => execute_compare(&source, &target),
+        AdtCommands::Compare {
+            source,
+            target,
+            source_version,
+            target_version,
+        } => execute_compare(
+            &source,
+            &target,
+            source_version.as_deref(),
+            target_version.as_deref(),
+        ),
         #[cfg(feature = "extract")]
         AdtCommands::Extract {
             file,
@@ -643,12 +661,30 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
     Ok(())
 }
 
-fn execute_compare(source_path: &str, target_path: &str) -> Result<()> {
-    let source = AdtSet::load_from_path(source_path)
+fn execute_compare(
+    source_path: &str,
+    target_path: &str,
+    source_version: Option<&str>,
+    target_version: Option<&str>,
+) -> Result<()> {
+    let parse_hint = |label: &str, value: Option<&str>| -> Result<Option<AdtVersion>> {
+        value
+            .map(|name| {
+                AdtVersion::from_expansion_name(name).with_context(|| {
+                    format!(
+                        "Invalid {label} version hint '{name}'. Valid options: classic, tbc, wotlk, cataclysm, mop, forever"
+                    )
+                })
+            })
+            .transpose()
+    };
+    let source_version = parse_hint("source", source_version)?;
+    let target_version = parse_hint("target", target_version)?;
+    let source = AdtSet::load_from_path_with_version(source_path, source_version)
         .with_context(|| format!("Failed to load source ADT: {source_path}"))?
         .merge_primary()
         .with_context(|| format!("Failed to merge source ADT set: {source_path}"))?;
-    let target = AdtSet::load_from_path(target_path)
+    let target = AdtSet::load_from_path_with_version(target_path, target_version)
         .with_context(|| format!("Failed to load target ADT: {target_path}"))?
         .merge_primary()
         .with_context(|| format!("Failed to merge target ADT set: {target_path}"))?;
@@ -728,7 +764,7 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
     // Parse target version from expansion name
     let target_version = AdtVersion::from_expansion_name(to_version).with_context(|| {
         format!(
-            "Invalid target version '{}'. Valid options: classic, tbc, wotlk, cataclysm, mop",
+            "Invalid target version '{}'. Valid options: classic, tbc, wotlk, cataclysm, mop, forever",
             to_version
         )
     })?;
@@ -1760,6 +1796,7 @@ fn format_version(version: &AdtVersion) -> &'static str {
         AdtVersion::WotLK => "Wrath of the Lich King (3.x)",
         AdtVersion::Cataclysm => "Cataclysm (4.x)",
         AdtVersion::MoP => "Mists of Pandaria (5.x)",
+        AdtVersion::Forever => "WoW Forever (1.60.x)",
     }
 }
 

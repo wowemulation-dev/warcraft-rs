@@ -106,7 +106,7 @@ fn basic_validation(
 
     // Version-specific validation
     match adt.version() {
-        AdtVersion::TBC | AdtVersion::WotLK | AdtVersion::Cataclysm => {
+        AdtVersion::TBC | AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::Forever => {
             // Validate that MHDR has appropriate offsets for the version
             if let Some(ref mhdr) = adt.mhdr {
                 if adt.version() >= AdtVersion::TBC && mhdr.mfbo_offset.is_none() {
@@ -344,7 +344,7 @@ fn strict_validation(adt: &Adt, report: &mut ValidationReport) -> Result<()> {
 
     // Version-specific strict validation
     match adt.version() {
-        AdtVersion::WotLK | AdtVersion::Cataclysm => {
+        AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::Forever => {
             // Validate MH2O consistency
             if let Some(ref mh2o) = adt.mh2o {
                 if mh2o.chunks.len() != 256 {

@@ -181,5 +181,6 @@ fn get_format_description(version: AdtVersion) -> &'static str {
         AdtVersion::WotLK => "Wrath of the Lich King (3.x)",
         AdtVersion::Cataclysm => "Cataclysm (4.x)",
         AdtVersion::MoP => "Mists of Pandaria (5.x)",
+        AdtVersion::Forever => "WoW Forever (1.60.x)",
     }
 }

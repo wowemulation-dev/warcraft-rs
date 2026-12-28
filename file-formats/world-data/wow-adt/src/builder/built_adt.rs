@@ -759,6 +759,24 @@ mod tests {
     }
 
     #[test]
+    fn test_forever_split_conversion_emits_expected_chunks() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Forever;
+        adt.split_root = true;
+        adt.emit_mtxf = true;
+        adt.preserve_mcnk_layout = false;
+        assert!(adt.is_split_root());
+        let files = adt.to_split_files().expect("forever split files");
+        assert!(files.root.starts_with(b"REVM"));
+        assert!(files.root.windows(4).any(|window| window == b"RDHM"));
+        assert!(files.root.windows(4).any(|window| window == b"KNCM"));
+        assert!(files.texture.windows(4).any(|window| window == b"XETM"));
+        assert!(files.texture.windows(4).any(|window| window == b"FXTM"));
+        assert!(files.object.windows(4).any(|window| window == b"XDMM"));
+        assert!(files.object.windows(4).any(|window| window == b"FDDM"));
+    }
+
+    #[test]
     fn test_to_bytes_now_works() {
         let adt = create_minimal_built_adt();
         let result = adt.to_bytes();

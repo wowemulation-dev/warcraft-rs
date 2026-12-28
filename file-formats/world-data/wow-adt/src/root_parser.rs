@@ -238,7 +238,11 @@ pub fn parse_root_adt<R: Read + Seek>(
     // MFBO - Flight boundaries (TBC+)
     let flight_bounds = if matches!(
         version,
-        AdtVersion::TBC | AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP
+        AdtVersion::TBC
+            | AdtVersion::WotLK
+            | AdtVersion::Cataclysm
+            | AdtVersion::MoP
+            | AdtVersion::Forever
     ) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MFBO) {
             if let Some(chunk_info) = chunks.first() {
@@ -260,7 +264,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     // MH2O - Advanced water (WotLK+)
     let water_data = if matches!(
         version,
-        AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP
+        AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever
     ) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MH2O) {
             if let Some(chunk_info) = chunks.first() {
@@ -278,7 +282,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     // MTXF - Texture flags (WotLK 3.x+)
     let texture_flags = if matches!(
         version,
-        AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP
+        AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever
     ) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXF) {
             if let Some(chunk_info) = chunks.first() {
@@ -298,7 +302,10 @@ pub fn parse_root_adt<R: Read + Seek>(
     };
 
     // MAMP - Texture amplifier (Cataclysm+)
-    let texture_amplifier = if matches!(version, AdtVersion::Cataclysm | AdtVersion::MoP) {
+    let texture_amplifier = if matches!(
+        version,
+        AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever
+    ) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MAMP) {
             if let Some(chunk_info) = chunks.first() {
                 Some(parse_bounded_chunk::<MampChunk, _>(
@@ -317,7 +324,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     };
 
     // MTXP - Texture parameters (MoP+)
-    let texture_params = if matches!(version, AdtVersion::MoP) {
+    let texture_params = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXP) {
             if let Some(chunk_info) = chunks.first() {
                 Some(parse_bounded_chunk::<MtxpChunk, _>(
@@ -336,7 +343,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     };
 
     // MBMH - Blend mesh headers (MoP 5.x+)
-    let blend_mesh_headers = if matches!(version, AdtVersion::MoP) {
+    let blend_mesh_headers = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBMH) {
             if let Some(chunk_info) = chunks.first() {
                 Some(parse_bounded_chunk::<MbmhChunk, _>(
@@ -355,7 +362,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     };
 
     // MBBB - Blend mesh bounding boxes (MoP 5.x+)
-    let blend_mesh_bounds = if matches!(version, AdtVersion::MoP) {
+    let blend_mesh_bounds = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBBB) {
             if let Some(chunk_info) = chunks.first() {
                 Some(parse_bounded_chunk::<MbbbChunk, _>(
@@ -374,7 +381,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     };
 
     // MBNV - Blend mesh vertices (MoP 5.x+)
-    let blend_mesh_vertices = if matches!(version, AdtVersion::MoP) {
+    let blend_mesh_vertices = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBNV) {
             if let Some(chunk_info) = chunks.first() {
                 Some(parse_bounded_chunk::<MbnvChunk, _>(
@@ -393,7 +400,7 @@ pub fn parse_root_adt<R: Read + Seek>(
     };
 
     // MBMI - Blend mesh indices (MoP 5.x+)
-    let blend_mesh_indices = if matches!(version, AdtVersion::MoP) {
+    let blend_mesh_indices = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MBMI) {
             if let Some(chunk_info) = chunks.first() {
                 Some(parse_bounded_chunk::<MbmiChunk, _>(

@@ -1430,13 +1430,26 @@ pub fn parse_adt<R: Read + Seek>(reader: &mut R) -> Result<ParsedAdt> {
 /// # }
 /// ```
 pub fn parse_adt_with_metadata<R: Read + Seek>(reader: &mut R) -> Result<(ParsedAdt, AdtMetadata)> {
+    parse_adt_with_version_hint(reader, None)
+}
+
+/// Parse an ADT file with an optional explicit format version.
+///
+/// Split v18 ADT files share `MVER = 18` and not every component carries a
+/// unique marker (a converted legacy tile preserves `MTEX` without
+/// `MDID`/`MHID`). Callers that know the target profile can pass a version
+/// hint so the parsed structures keep that version through edits and saves.
+pub fn parse_adt_with_version_hint<R: Read + Seek>(
+    reader: &mut R,
+    version_hint: Option<AdtVersion>,
+) -> Result<(ParsedAdt, AdtMetadata)> {
     // Discovery phase
     let discovery_start = Instant::now();
     let discovery = discover_chunks(reader)?;
     let discovery_duration = discovery_start.elapsed();
 
     // Detect version and file type
-    let version = AdtVersion::from_discovery(&discovery);
+    let version = version_hint.unwrap_or_else(|| AdtVersion::from_discovery(&discovery));
     let file_type = AdtFileType::from_discovery(&discovery);
 
     log::debug!(

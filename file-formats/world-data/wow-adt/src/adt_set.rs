@@ -38,7 +38,7 @@ use crate::api::{LodAdt, Obj0Adt, RootAdt, Tex0Adt};
 use crate::error::{AdtError, Result};
 use crate::merger::merge_split_files;
 use crate::split_set::SplitFileSet;
-use crate::{BuiltAdt, ParsedAdt, parse_adt};
+use crate::{BuiltAdt, ParsedAdt, parse_adt, parse_adt_with_version_hint};
 
 /// Complete set of parsed ADT split files.
 ///
@@ -272,6 +272,19 @@ impl AdtSet {
     /// # }
     /// ```
     pub fn load_from_path(root_path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_from_path_with_version(root_path, None)
+    }
+
+    /// Load a complete ADT set using an explicit format version hint.
+    ///
+    /// Split v18 ADT files from different profiles share the same chunk layout
+    /// and not every Forever component carries `MDID`/`MHID`. Passing a hint
+    /// keeps converted or profile-pinned sets identified as the intended
+    /// target through edit and save cycles.
+    pub fn load_from_path_with_version(
+        root_path: impl AsRef<Path>,
+        version_hint: Option<crate::version::AdtVersion>,
+    ) -> Result<Self> {
         let root_path = root_path.as_ref();
 
         // Discover split file paths
@@ -280,7 +293,7 @@ impl AdtSet {
         // Load root (required)
         let root_data = fs::read(&file_set.root)?;
         let mut cursor = Cursor::new(root_data);
-        let root = match parse_adt(&mut cursor)? {
+        let root = match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
             ParsedAdt::Root(r) => *r,
             _ => {
                 return Err(crate::error::AdtError::ChunkParseError {
@@ -295,7 +308,7 @@ impl AdtSet {
         let texture = if let Some(tex_path) = file_set.tex0.as_ref().filter(|p| p.exists()) {
             let tex_data = fs::read(tex_path)?;
             let mut cursor = Cursor::new(tex_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Tex0(t) | ParsedAdt::Tex1(t) => Some(t),
                 _ => None,
             }
@@ -306,7 +319,7 @@ impl AdtSet {
         let texture_lod1 = if let Some(tex_path) = file_set.tex1.as_ref().filter(|p| p.exists()) {
             let tex_data = fs::read(tex_path)?;
             let mut cursor = Cursor::new(tex_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Tex0(t) | ParsedAdt::Tex1(t) => Some(t),
                 _ => None,
             }
@@ -318,7 +331,7 @@ impl AdtSet {
         let object = if let Some(obj_path) = file_set.obj0.as_ref().filter(|p| p.exists()) {
             let obj_data = fs::read(obj_path)?;
             let mut cursor = Cursor::new(obj_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => Some(o),
                 _ => None,
             }
@@ -330,7 +343,7 @@ impl AdtSet {
             if let Some(obj_path) = file_set.obj1.as_ref().filter(|p| p.exists()) {
                 let obj_data = fs::read(obj_path)?;
                 let mut cursor = Cursor::new(obj_data);
-                match parse_adt(&mut cursor)? {
+                match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                     ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => (Some(o), None),
                     ParsedAdt::Lod(l) => (None, Some(l)),
                     _ => (None, None),
@@ -343,7 +356,7 @@ impl AdtSet {
         let lod = if let Some(lod_path) = file_set.lod.as_ref().filter(|p| p.exists()) {
             let lod_data = fs::read(lod_path)?;
             let mut cursor = Cursor::new(lod_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Lod(l) => Some(l),
                 _ => None,
             }
@@ -977,6 +990,39 @@ mod tests {
         assert!(reparsed.object_lod.is_some());
         assert!(reparsed.object_lod1.is_none());
         assert!(reparsed.clone().merge().is_err());
+    }
+
+    #[test]
+    fn test_load_from_path_with_forever_version_hint() {
+        let mut root = create_test_root();
+        root.textures = vec!["terrain/grass.blp".to_string()];
+        root.models = vec!["world/tree.m2".to_string()];
+        let built = BuiltAdt::from_root_adt(root, Some(AdtVersion::Forever));
+        let files = built.to_split_files().expect("split files");
+        let dir = std::env::temp_dir().join(format!("wow_adt_forever_hint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("scene.adt"), &files.root).unwrap();
+        fs::write(dir.join("scene_tex0.adt"), &files.texture).unwrap();
+        fs::write(dir.join("scene_obj0.adt"), &files.object).unwrap();
+
+        let loaded =
+            AdtSet::load_from_path_with_version(dir.join("scene.adt"), Some(AdtVersion::Forever))
+                .expect("load Forever set with hint");
+        assert_eq!(loaded.version(), AdtVersion::Forever);
+        assert_eq!(loaded.root.version, AdtVersion::Forever);
+        assert_eq!(
+            loaded.texture.as_ref().map(|tex| tex.version),
+            Some(AdtVersion::Forever)
+        );
+        assert_eq!(
+            loaded.object.as_ref().map(|obj| obj.version),
+            Some(AdtVersion::Forever)
+        );
+        let merged = loaded.merge_primary().expect("merge hinted set");
+        assert_eq!(merged.version, AdtVersion::Forever);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

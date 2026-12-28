@@ -234,7 +234,10 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
     // rebuilds where the source did not contain an MTXF chunk.
     if matches!(
         adt.version(),
-        crate::AdtVersion::WotLK | crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+        crate::AdtVersion::WotLK
+            | crate::AdtVersion::Cataclysm
+            | crate::AdtVersion::MoP
+            | crate::AdtVersion::Forever
     ) && adt.emit_mtxf()
     {
         let mtxf = adt.texture_flags().cloned().unwrap_or_else(|| {
@@ -532,7 +535,7 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
     let mcnr = McnrChunk::default(); // All normals pointing up
     let mcnr_padding: &[u8] = if matches!(
         version,
-        crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+        crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP | crate::AdtVersion::Forever
     ) {
         &mcnr.padding
     } else {
@@ -562,7 +565,10 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
     // Write MCCV sub-chunk (vertex colors, WotLK+)
     let mccv_offset = if matches!(
         version,
-        crate::AdtVersion::WotLK | crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+        crate::AdtVersion::WotLK
+            | crate::AdtVersion::Cataclysm
+            | crate::AdtVersion::MoP
+            | crate::AdtVersion::Forever
     ) {
         let offset = (writer.stream_position()? - mcnk_start) as u32;
         let mccv = MccvChunk::default(); // Neutral colors (127, 127, 127, 127)

@@ -208,7 +208,8 @@ mod split_serializer;
 pub use adt_set::AdtSet;
 pub use api::{
     AdtMetadata, LodAdt, McnkChunkObject, McnkChunkTexture, Obj0Adt, ObjectAdt, ParsedAdt, RootAdt,
-    Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata, resolve_name,
+    Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata, parse_adt_with_version_hint,
+    resolve_name,
 };
 pub use blend_mesh::{
     BlendMeshBatch, BlendMeshInstance, BlendMeshVertex, CataclysmBlendMeshInstance,

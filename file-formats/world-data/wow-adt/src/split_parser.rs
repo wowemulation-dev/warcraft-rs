@@ -174,7 +174,7 @@ pub fn parse_tex_adt<R: Read + Seek>(
     };
 
     // Parse MTXP chunk (texture parameters, MoP+)
-    let texture_params = if matches!(version, AdtVersion::MoP) {
+    let texture_params = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXP) {
             if let Some(chunk_info) = chunks.first() {
                 reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
