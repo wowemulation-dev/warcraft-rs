@@ -5,8 +5,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use wow_cdbc::{
-    LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH, TERRAIN_MATERIAL_DB2_LAYOUT_HASH, Wdc5Table,
-    parse_light_data_records, parse_light_params_light_shaft_records,
+    LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH, LIGHT_SHAFT_LAYOUT_HASH,
+    TERRAIN_MATERIAL_DB2_LAYOUT_HASH, Wdc5Table, parse_light_data_records,
+    parse_light_params_light_shaft_records, parse_light_shaft_records,
     parse_terrain_material_records,
 };
 
@@ -19,7 +20,11 @@ fn fixture(name: &str) -> Vec<u8> {
 
 #[test]
 fn shipped_terrain_material_and_light_shaft_tables_round_trip_byte_exact() {
-    for name in ["TerrainMaterial.db2", "LightParamsLightShaft.db2"] {
+    for name in [
+        "TerrainMaterial.db2",
+        "LightParamsLightShaft.db2",
+        "LightShaft.db2",
+    ] {
         let original = fixture(name);
         let table = Wdc5Table::parse_bytes(&original).expect("parse shipped table");
         let rewritten = table.to_bytes().expect("write shipped table");
@@ -123,4 +128,48 @@ fn shipped_light_params_light_shaft_resolves_relationship_parents() {
         light_data_ids.contains(&row.light_data_id)
             || light_data_ids_from_table.contains(&row.light_data_id)
     }));
+}
+
+#[test]
+fn shipped_light_shaft_table_resolves_copies_and_shaft_values() {
+    let table = Wdc5Table::parse_bytes(&fixture("LightShaft.db2")).expect("parse LightShaft");
+    let header = table.header();
+    assert_eq!(header.layout_hash, LIGHT_SHAFT_LAYOUT_HASH);
+    assert_eq!(header.layout_hash, 0xc22f_4fd9);
+    assert_eq!(header.field_count, 3);
+    assert_eq!(header.record_count, 2);
+    assert_eq!(table.copy_table().len(), 6);
+    let records = parse_light_shaft_records(&table).expect("typed LightShaft");
+    assert_eq!(records.len(), 8);
+    let row = |id: u32| {
+        records
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("missing LightShaft row {id}"))
+    };
+    assert_eq!(row(889).color, 0);
+    assert_eq!(row(889).field_11_0_0_54210_001, 32.0);
+    assert_eq!(row(889).field_11_0_0_54210_002, 0.75);
+    assert_eq!(row(1818).color, 0);
+    assert_eq!(row(1818).field_11_0_0_54210_001, 36.0);
+    assert_eq!(row(1818).field_11_0_0_54210_002, 0.75);
+    for copy in [959, 960, 1082, 1187, 1546, 1616] {
+        assert_eq!(
+            *row(copy),
+            wow_cdbc::DayNightLightShaftRecord {
+                id: copy,
+                ..*row(889)
+            }
+        );
+    }
+    let relation_table = Wdc5Table::parse_bytes(&fixture("LightParamsLightShaft.db2"))
+        .expect("parse LightParamsLightShaft");
+    let relation = parse_light_params_light_shaft_records(&relation_table)
+        .expect("typed LightParamsLightShaft");
+    let shaft_ids: HashSet<u32> = records.iter().map(|row| row.id).collect();
+    assert!(
+        relation
+            .iter()
+            .all(|row| shaft_ids.contains(&row.light_shaft_id))
+    );
 }
