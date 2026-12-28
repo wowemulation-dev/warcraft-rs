@@ -164,10 +164,10 @@ pub mod version;
 // Re-export common types
 pub use anim::{AnimFile, AnimFormat, AnimMetadata, AnimSection, MemoryUsage};
 pub use animation::{
-    AnimSequence, AnimationManager, AnimationManagerBuilder, AnimationSkinner, AnimationState,
-    BillboardInfluence, BillboardMode, BoneFlags, BoneTransformComputer, ComputedBone, Fixedi16,
-    Lerp, Mat4 as AnimMat4, Quat, ResolvedBone, ResolvedTrack, SkinnedBillboardVertex,
-    SkinnedVertex, Vec3 as AnimVec3,
+    AnimSequence, AnimationLayer, AnimationManager, AnimationManagerBuilder, AnimationSkinner,
+    AnimationState, BillboardInfluence, BillboardMode, BoneFlags, BoneTransformComputer,
+    ComputedBone, Fixedi16, Lerp, Mat4 as AnimMat4, Quat, ResolvedBone, ResolvedTrack,
+    SkinnedBillboardVertex, SkinnedVertex, Vec3 as AnimVec3, resolve_bone_mask_weights,
 };
 pub use chunks::event::{M2Event, M2EventType, ResolvedM2EventTrack};
 pub use chunks::rendering_enhancements::{ParentEventData, ParentEventTrack, ResolvedParentEventTrack};

@@ -67,6 +67,112 @@ impl SkinnedBillboardVertex {
     }
 }
 
+/// One animation layer used with [`AnimationSkinner::from_animation_layers`].
+#[derive(Debug, Clone, Copy)]
+pub struct AnimationLayer<'a> {
+    /// Animation manager sampled for this layer.
+    pub manager: &'a AnimationManager,
+    /// Layer weight (`0..=1` effective after clamping).
+    pub weight: f32,
+    /// Additive track deltas instead of interpolation toward the layer pose.
+    pub additive: bool,
+    /// Optional local per-bone mask weights before parent inheritance.
+    pub mask_weights: Option<&'a [f32]>,
+    /// Optional per-bone override flags that reset parent mask inheritance.
+    pub mask_overrides: Option<&'a [bool]>,
+}
+
+/// Resolve per-bone layer mask weights through the bone hierarchy.
+///
+/// Mirrors the client effective-weight formula in the bone update loop:
+/// `effective = parent_effective * local_weight`, except root bones and
+/// override bones (node flag `0x2000` / bone flag `0x800000`) that start from
+/// the local weight. Values are clamped to `0..=1`; missing entries default
+/// to `1.0`.
+#[must_use]
+pub fn resolve_bone_mask_weights(
+    bones: &[ResolvedBone],
+    base_weights: &[f32],
+    overrides: Option<&[bool]>,
+) -> Vec<f32> {
+    fn local_weight(index: usize, base_weights: &[f32]) -> f32 {
+        base_weights
+            .get(index)
+            .copied()
+            .filter(|weight| weight.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    }
+    fn is_override(index: usize, bones: &[ResolvedBone], overrides: Option<&[bool]>) -> bool {
+        overrides
+            .and_then(|flags| flags.get(index))
+            .copied()
+            .unwrap_or(false)
+            || (bones[index].flags & 0x80_0000) != 0
+    }
+    fn resolve(
+        index: usize,
+        bones: &[ResolvedBone],
+        base_weights: &[f32],
+        overrides: Option<&[bool]>,
+        memo: &mut [Option<f32>],
+        visiting: &mut [bool],
+    ) -> f32 {
+        if let Some(value) = memo[index] {
+            return value;
+        }
+        let local = local_weight(index, base_weights);
+        let parent = bones[index].parent_bone;
+        let value = if is_override(index, bones, overrides)
+            || parent < 0
+            || parent as usize >= bones.len()
+            || parent as usize == index
+            || visiting[parent as usize]
+        {
+            local
+        } else {
+            visiting[index] = true;
+            let parent_value = resolve(
+                parent as usize,
+                bones,
+                base_weights,
+                overrides,
+                memo,
+                visiting,
+            );
+            visiting[index] = false;
+            parent_value * local
+        };
+        let value = value.clamp(0.0, 1.0);
+        memo[index] = Some(value);
+        value
+    }
+
+    let mut memo = vec![None; bones.len()];
+    let mut visiting = vec![false; bones.len()];
+    (0..bones.len())
+        .map(|index| {
+            resolve(
+                index,
+                bones,
+                base_weights,
+                overrides,
+                &mut memo,
+                &mut visiting,
+            )
+        })
+        .collect()
+}
+
+fn quat_mul(left: Quat, right: Quat) -> Quat {
+    Quat {
+        x: left.w * right.x + left.x * right.w + left.y * right.z - left.z * right.y,
+        y: left.w * right.y - left.x * right.z + left.y * right.w + left.z * right.x,
+        z: left.w * right.z + left.x * right.y - left.y * right.x + left.z * right.w,
+        w: left.w * right.w - left.x * right.x - left.y * right.y - left.z * right.z,
+    }
+}
+
 /// Skeletal skinning pose sampled from an [`AnimationManager`].
 #[derive(Debug, Clone)]
 pub struct AnimationSkinner {
@@ -184,6 +290,90 @@ impl AnimationSkinner {
                     };
                     *rotation = rotation.slerp(&sample_rotation, factor);
                     accumulated_weight = denominator;
+                }
+            }
+        }
+        Some(Self::from_bone_values(
+            bones,
+            &translations,
+            &rotations,
+            &scales,
+        ))
+    }
+
+    /// Compose a base pose with layered animation managers using client-style
+    /// bone masks and additive track deltas.
+    ///
+    /// The first layer is the base pose. Later layers are applied in order:
+    /// blend layers interpolate per bone toward the layer pose, while additive
+    /// layers add translation, compose rotation, and multiply scale around the
+    /// rest pose. Each layer's optional mask uses local base weights resolved
+    /// through the bone hierarchy (`effective = parent_effective * local`,
+    /// reset on override bones), matching `0x14196cb80` at `0x14196ccd1`.
+    #[must_use]
+    pub fn from_animation_layers(layers: &[AnimationLayer<'_>]) -> Option<Self> {
+        let first = layers.first()?.manager;
+        let bones = first.bones();
+        if layers
+            .iter()
+            .any(|layer| layer.manager.bones().len() != bones.len())
+        {
+            return Some(Self::from_animation(first));
+        }
+        if bones.is_empty() {
+            return Some(Self::from_animation(first));
+        }
+        let mut translations: Vec<Vec3> = (0..bones.len())
+            .map(|index| first.get_bone_translation(index))
+            .collect();
+        let mut rotations: Vec<Quat> = (0..bones.len())
+            .map(|index| first.get_bone_rotation(index))
+            .collect();
+        let mut scales: Vec<Vec3> = (0..bones.len())
+            .map(|index| first.get_bone_scale(index))
+            .collect();
+        for layer in layers.iter().skip(1) {
+            if !layer.weight.is_finite() || layer.weight <= 0.0 {
+                continue;
+            }
+            let effective_mask = layer.mask_weights.map_or_else(
+                || vec![1.0_f32; bones.len()],
+                |weights| resolve_bone_mask_weights(bones, weights, layer.mask_overrides),
+            );
+            for index in 0..bones.len() {
+                let mask_weight = effective_mask.get(index).copied().unwrap_or(1.0);
+                let weight = (layer.weight * mask_weight).clamp(0.0, 1.0);
+                if weight <= f32::EPSILON {
+                    continue;
+                }
+                let layer_translation = layer.manager.get_bone_translation(index);
+                let layer_rotation = layer.manager.get_bone_rotation(index);
+                let layer_scale = layer.manager.get_bone_scale(index);
+                if layer.additive {
+                    translations[index].x += layer_translation.x * weight;
+                    translations[index].y += layer_translation.y * weight;
+                    translations[index].z += layer_translation.z * weight;
+                    let delta = if weight >= 1.0 {
+                        layer_rotation
+                    } else {
+                        Quat::IDENTITY.slerp(&layer_rotation, weight)
+                    };
+                    rotations[index] = quat_mul(rotations[index], delta);
+                    scales[index].x *= 1.0 + (layer_scale.x - 1.0) * weight;
+                    scales[index].y *= 1.0 + (layer_scale.y - 1.0) * weight;
+                    scales[index].z *= 1.0 + (layer_scale.z - 1.0) * weight;
+                } else if weight >= 1.0 {
+                    translations[index] = layer_translation;
+                    rotations[index] = layer_rotation;
+                    scales[index] = layer_scale;
+                } else {
+                    translations[index].x += (layer_translation.x - translations[index].x) * weight;
+                    translations[index].y += (layer_translation.y - translations[index].y) * weight;
+                    translations[index].z += (layer_translation.z - translations[index].z) * weight;
+                    scales[index].x += (layer_scale.x - scales[index].x) * weight;
+                    scales[index].y += (layer_scale.y - scales[index].y) * weight;
+                    scales[index].z += (layer_scale.z - scales[index].z) * weight;
+                    rotations[index] = rotations[index].slerp(&layer_rotation, weight);
                 }
             }
         }
@@ -871,5 +1061,179 @@ mod tests {
             fallback.skin_vertex(&test_vertex([1.0, 2.0, 10.0], [1.0, 0.0, 0.0]));
         assert!((fallback_skinned.position.x - 1.0).abs() < 1e-4);
         assert!(AnimationSkinner::from_weighted_animations(&[]).is_none());
+    }
+
+    #[test]
+    fn resolves_layer_mask_weights_through_parent_chain_and_overrides() {
+        let bone = |id: i32, parent: i16, flags: u32| ResolvedBone {
+            bone_id: id,
+            flags,
+            parent_bone: parent,
+            translation: ResolvedTrack::empty(),
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::ZERO,
+        };
+        let bones = vec![
+            bone(0, -1, 0),
+            bone(1, 0, 0),
+            bone(2, 1, 0),
+            bone(3, 1, 0x80_0000),
+        ];
+        let effective = super::resolve_bone_mask_weights(&bones, &[0.5, 0.5, 0.5, 0.5], None);
+        assert_eq!(effective, vec![0.5, 0.25, 0.125, 0.5]);
+        let overridden = super::resolve_bone_mask_weights(
+            &bones,
+            &[0.5, 0.5, 0.5, 0.5],
+            Some(&[false, true, false, false]),
+        );
+        assert_eq!(overridden, vec![0.5, 0.5, 0.25, 0.5]);
+        let zero_parent = super::resolve_bone_mask_weights(&bones, &[0.0, 1.0, 1.0, 1.0], None);
+        assert_eq!(zero_parent, vec![0.0, 0.0, 0.0, 1.0]);
+        let reordered = vec![bone(0, 1, 0), bone(1, -1, 0)];
+        let resolved = super::resolve_bone_mask_weights(&reordered, &[0.5, 0.5], None);
+        assert_eq!(resolved, vec![0.25, 0.5]);
+    }
+
+    #[test]
+    fn layered_blend_masks_bones_and_additive_tracks_compose_deltas() {
+        let track = |value: Vec3| ResolvedTrack {
+            interpolation_type: 1,
+            global_sequence: -1,
+            timestamps: vec![vec![0, 1000]],
+            values: vec![vec![value, value]],
+        };
+        let rotation_track = |value: Quat| ResolvedTrack {
+            interpolation_type: 1,
+            global_sequence: -1,
+            timestamps: vec![vec![0, 1000]],
+            values: vec![vec![value, value]],
+        };
+        let make_bones = |translation: Vec3, rotation: Quat, scale: Vec3| {
+            vec![
+                ResolvedBone {
+                    bone_id: 0,
+                    flags: 0,
+                    parent_bone: -1,
+                    translation: track(translation),
+                    rotation: rotation_track(rotation),
+                    scale: track(scale),
+                    pivot: Vec3::ZERO,
+                },
+                ResolvedBone {
+                    bone_id: 1,
+                    flags: 0,
+                    parent_bone: 0,
+                    translation: track(translation),
+                    rotation: rotation_track(rotation),
+                    scale: track(scale),
+                    pivot: Vec3::ZERO,
+                },
+            ]
+        };
+        let mut base = AnimationManager::new(
+            Vec::new(),
+            vec![sequence(0, 1000)],
+            make_bones(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+        );
+        let mut layer = AnimationManager::new(
+            Vec::new(),
+            vec![sequence(0, 1000)],
+            make_bones(Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        );
+        base.update(0.0);
+        layer.update(0.0);
+        let mask = [0.5_f32, 1.0];
+        let blended = AnimationSkinner::from_animation_layers(&[
+            AnimationLayer {
+                manager: &base,
+                weight: 1.0,
+                additive: false,
+                mask_weights: None,
+                mask_overrides: None,
+            },
+            AnimationLayer {
+                manager: &layer,
+                weight: 1.0,
+                additive: false,
+                mask_weights: Some(&mask),
+                mask_overrides: None,
+            },
+        ])
+        .expect("layered blend");
+        let mut root_vertex = test_vertex([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        root_vertex.bone_indices = [0, 0, 0, 0];
+        root_vertex.bone_weights = [255, 0, 0, 0];
+        assert!((blended.skin_vertex(&root_vertex).position.x - 5.0).abs() < 1e-4);
+        let mut child_vertex = test_vertex([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        child_vertex.bone_indices = [1, 0, 0, 0];
+        child_vertex.bone_weights = [255, 0, 0, 0];
+        assert!((blended.skin_vertex(&child_vertex).position.x - 10.0).abs() < 1e-4);
+        let zero_mask = [0.0_f32, 1.0];
+        let masked = AnimationSkinner::from_animation_layers(&[
+            AnimationLayer {
+                manager: &base,
+                weight: 1.0,
+                additive: false,
+                mask_weights: None,
+                mask_overrides: None,
+            },
+            AnimationLayer {
+                manager: &layer,
+                weight: 1.0,
+                additive: false,
+                mask_weights: Some(&zero_mask),
+                mask_overrides: None,
+            },
+        ])
+        .expect("zero masked");
+        assert!(masked.skin_vertex(&child_vertex).position.x.abs() < 1e-4);
+
+        let additive_base = AnimationManager::new(
+            Vec::new(),
+            vec![sequence(0, 1000)],
+            make_bones(Vec3::new(2.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        );
+        let additive_layer = AnimationManager::new(
+            Vec::new(),
+            vec![sequence(0, 1000)],
+            make_bones(
+                Vec3::new(4.0, 0.0, 0.0),
+                Quat {
+                    x: 0.0,
+                    y: 0.0,
+                    z: (std::f32::consts::FRAC_PI_4).sin(),
+                    w: (std::f32::consts::FRAC_PI_4).cos(),
+                },
+                Vec3::new(2.0, 2.0, 2.0),
+            ),
+        );
+        let mut additive_base = additive_base;
+        let mut additive_layer = additive_layer;
+        additive_base.update(0.0);
+        additive_layer.update(0.0);
+        let additive = AnimationSkinner::from_animation_layers(&[
+            AnimationLayer {
+                manager: &additive_base,
+                weight: 1.0,
+                additive: false,
+                mask_weights: None,
+                mask_overrides: None,
+            },
+            AnimationLayer {
+                manager: &additive_layer,
+                weight: 0.5,
+                additive: true,
+                mask_weights: None,
+                mask_overrides: None,
+            },
+        ])
+        .expect("additive layer");
+        let origin = additive.skin_vertex(&test_vertex([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert!((origin.position.x - 4.0).abs() < 1e-4);
+        assert!(origin.position.y.abs() < 1e-4);
+        let point = additive.skin_vertex(&test_vertex([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert!((point.position.x - (4.0 + 1.5 * 0.5_f32.sqrt())).abs() < 1e-4);
+        assert!((point.position.y - 1.5 * 0.5_f32.sqrt()).abs() < 1e-4);
     }
 }

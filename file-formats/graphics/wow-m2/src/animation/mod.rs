@@ -49,7 +49,8 @@ pub use manager::{
     ResolvedLight, ResolvedRibbon, ResolvedTextureAnimation, ResolvedTransparencyAnimation,
 };
 pub use skinner::{
-    AnimationSkinner, BillboardInfluence, BillboardMode, SkinnedBillboardVertex, SkinnedVertex,
+    AnimationLayer, AnimationSkinner, BillboardInfluence, BillboardMode, SkinnedBillboardVertex,
+    SkinnedVertex, resolve_bone_mask_weights,
 };
 pub use state::{AnimationState, LcgRng};
 pub use types::{Fixedi16, Lerp, Quat, ResolvedTrack, Vec3};
