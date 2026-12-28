@@ -432,5 +432,13 @@ mod tests {
         assert_eq!(reparsed.fog_filters, root.fog_filters);
         assert!(reparsed.present_chunks.iter().any(|id| id == "MFOB"));
         assert!(reparsed.present_chunks.iter().any(|id| id == "MFED"));
+        let diff = crate::compare_wmo_roots(&root, &reparsed);
+        assert!(diff.content_fields_preserved());
+        assert!(diff.fog_volumes_equal && diff.fog_filters_equal);
+        let mut changed = reparsed.clone();
+        changed.fog_volumes[0].range = 9.5;
+        let changed_diff = crate::compare_wmo_roots(&root, &changed);
+        assert!(!changed_diff.fog_volumes_equal);
+        assert!(!changed_diff.content_fields_preserved());
     }
 }

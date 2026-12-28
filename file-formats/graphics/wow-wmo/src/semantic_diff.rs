@@ -25,6 +25,16 @@ pub struct WmoRootSemanticDiff {
     pub doodad_names_equal: bool,
     pub textures_equal: bool,
     pub fogs_equal: bool,
+    pub fog_volumes_equal: bool,
+    pub fog_filters_equal: bool,
+    pub uv_transforms_equal: bool,
+    pub portal_extras_equal: bool,
+    pub light_extensions_equal: bool,
+    pub doodad_ids_equal: bool,
+    pub new_materials_equal: bool,
+    pub group_file_ids_equal: bool,
+    pub raw_extra_chunks_equal: bool,
+    pub present_chunks_equal: bool,
     pub bounding_box_equal: bool,
     pub skybox_equal: bool,
     pub convex_volume_equal: bool,
@@ -45,6 +55,16 @@ impl WmoRootSemanticDiff {
             && self.doodad_names_equal
             && self.textures_equal
             && self.fogs_equal
+            && self.fog_volumes_equal
+            && self.fog_filters_equal
+            && self.uv_transforms_equal
+            && self.portal_extras_equal
+            && self.light_extensions_equal
+            && self.doodad_ids_equal
+            && self.new_materials_equal
+            && self.group_file_ids_equal
+            && self.raw_extra_chunks_equal
+            && self.present_chunks_equal
             && self.bounding_box_equal
             && self.skybox_equal
             && self.convex_volume_equal
@@ -123,6 +143,16 @@ pub fn compare_wmo_roots(source: &WmoRoot, target: &WmoRoot) -> WmoRootSemanticD
         doodad_names_equal: source.doodad_names == target.doodad_names,
         textures_equal: source.textures == target.textures,
         fogs_equal: same_debug(&source.fogs, &target.fogs),
+        fog_volumes_equal: same_debug(&source.fog_volumes, &target.fog_volumes),
+        fog_filters_equal: same_debug(&source.fog_filters, &target.fog_filters),
+        uv_transforms_equal: same_debug(&source.uv_transforms, &target.uv_transforms),
+        portal_extras_equal: same_debug(&source.portal_extras, &target.portal_extras),
+        light_extensions_equal: same_debug(&source.light_extensions, &target.light_extensions),
+        doodad_ids_equal: source.doodad_ids == target.doodad_ids,
+        new_materials_equal: same_debug(&source.new_materials, &target.new_materials),
+        group_file_ids_equal: source.group_file_ids == target.group_file_ids,
+        raw_extra_chunks_equal: source.raw_extra_chunks == target.raw_extra_chunks,
+        present_chunks_equal: source.present_chunks == target.present_chunks,
         bounding_box_equal: source.bounding_box_min == target.bounding_box_min
             && source.bounding_box_max == target.bounding_box_max,
         skybox_equal: source.skybox == target.skybox,

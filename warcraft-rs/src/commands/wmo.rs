@@ -215,6 +215,16 @@ fn compare(source_path: &str, target_path: &str) -> Result<()> {
             println!("doodad_names_equal: {}", diff.doodad_names_equal);
             println!("textures_equal: {}", diff.textures_equal);
             println!("fogs_equal: {}", diff.fogs_equal);
+            println!("fog_volumes_equal: {}", diff.fog_volumes_equal);
+            println!("fog_filters_equal: {}", diff.fog_filters_equal);
+            println!("uv_transforms_equal: {}", diff.uv_transforms_equal);
+            println!("portal_extras_equal: {}", diff.portal_extras_equal);
+            println!("light_extensions_equal: {}", diff.light_extensions_equal);
+            println!("doodad_ids_equal: {}", diff.doodad_ids_equal);
+            println!("new_materials_equal: {}", diff.new_materials_equal);
+            println!("group_file_ids_equal: {}", diff.group_file_ids_equal);
+            println!("raw_extra_chunks_equal: {}", diff.raw_extra_chunks_equal);
+            println!("present_chunks_equal: {}", diff.present_chunks_equal);
             println!("bounding_box_equal: {}", diff.bounding_box_equal);
             println!("skybox_equal: {}", diff.skybox_equal);
             println!("convex_volume_equal: {}", diff.convex_volume_equal);
