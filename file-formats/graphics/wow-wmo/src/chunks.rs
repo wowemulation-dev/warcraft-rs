@@ -38,6 +38,31 @@ impl MomtEntry {
         self.flags & 0x04 != 0
     }
 
+    /// Whether this material suppresses scene fog (`0x02`).
+    pub fn is_unfogged(&self) -> bool {
+        self.flags & 0x02 != 0
+    }
+
+    /// Whether this material uses exterior lighting (`0x08`).
+    pub fn is_exterior_light(&self) -> bool {
+        self.flags & 0x08 != 0
+    }
+
+    /// Whether this material uses window lighting (`0x10`).
+    pub fn is_window_light(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
+
+    /// Whether this material clamps U coordinates (`0x20`).
+    pub fn uses_clamp_s(&self) -> bool {
+        self.flags & 0x20 != 0
+    }
+
+    /// Whether this material clamps V coordinates (`0x40`).
+    pub fn uses_clamp_t(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+
     pub fn get_texture1_index(&self, texture_offset_index_map: &HashMap<u32, u32>) -> u32 {
         texture_offset_index_map
             .get(&self.texture_1)
@@ -572,5 +597,42 @@ impl Modn {
         }
 
         Ok(Self { names })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MomtEntry;
+
+    #[test]
+    fn momt_flag_helpers_decode_lighting_fog_and_clamp_bits() {
+        let mut entry = MomtEntry {
+            flags: 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40,
+            shader: 0,
+            blend_mode: 0,
+            texture_1: 0,
+            emissive_color: [0; 4],
+            frame_emissive_color: [0; 4],
+            texture_2: 0,
+            diff_color: [0; 4],
+            ground_type: 0,
+            texture_3: 0,
+            color_2: 0,
+            flags_2: 0,
+            runtime_data: vec![0; 16],
+        };
+        assert!(entry.is_unlit());
+        assert!(entry.is_unfogged());
+        assert!(entry.is_two_sided());
+        assert!(entry.is_exterior_light());
+        assert!(entry.is_window_light());
+        assert!(entry.uses_clamp_s());
+        assert!(entry.uses_clamp_t());
+        entry.flags = 0;
+        assert!(!entry.is_unfogged());
+        assert!(!entry.is_exterior_light());
+        assert!(!entry.is_window_light());
+        assert!(!entry.uses_clamp_s());
+        assert!(!entry.uses_clamp_t());
     }
 }

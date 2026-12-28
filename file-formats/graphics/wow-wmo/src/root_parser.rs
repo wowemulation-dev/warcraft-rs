@@ -121,6 +121,38 @@ pub struct ResolvedWmoMaterial {
     pub layers: Vec<ResolvedWmoMaterialLayer>,
 }
 
+impl ResolvedWmoMaterial {
+    /// Whether this material suppresses scene fog (`MOMT` flag `0x02`).
+    #[must_use]
+    pub const fn is_unfogged(&self) -> bool {
+        self.flags & 0x02 != 0
+    }
+
+    /// Whether this material uses exterior lighting (`MOMT` flag `0x08`).
+    #[must_use]
+    pub const fn is_exterior_light(&self) -> bool {
+        self.flags & 0x08 != 0
+    }
+
+    /// Whether this material uses window lighting (`MOMT` flag `0x10`).
+    #[must_use]
+    pub const fn is_window_light(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
+
+    /// Whether this material clamps U coordinates (`MOMT` flag `0x20`).
+    #[must_use]
+    pub const fn uses_clamp_s(&self) -> bool {
+        self.flags & 0x20 != 0
+    }
+
+    /// Whether this material clamps V coordinates (`MOMT` flag `0x40`).
+    #[must_use]
+    pub const fn uses_clamp_t(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+}
+
 impl WmoRoot {
     /// WMO ambient color as normalized RGBA.
     ///
@@ -775,5 +807,38 @@ mod tests {
         assert!((color[1] - 77.0 / 255.0).abs() < 1e-6);
         assert_eq!(color[2], 0.0);
         assert_eq!(color[3], 1.0);
+    }
+}
+
+#[cfg(test)]
+mod resolved_material_flag_tests {
+    use super::ResolvedWmoMaterial;
+
+    #[test]
+    fn resolved_material_flag_helpers_match_momt_bits() {
+        let mut material = ResolvedWmoMaterial {
+            texture_name: None,
+            texture_file_data_ids: [0; 3],
+            texture2_name: None,
+            texture3_name: None,
+            blend_mode: crate::wmo_types::WmoBlendMode::Opaque,
+            unlit: false,
+            two_sided: false,
+            flags: 0x02 | 0x08 | 0x10 | 0x20 | 0x40,
+            shader: 0,
+            diffuse_color: [1.0; 4],
+            emissive_color: [0.0; 4],
+            sidn_color: [0.0; 4],
+            uv_offsets: [[0.0; 2]; 2],
+            layers: Vec::new(),
+        };
+        assert!(material.is_unfogged());
+        assert!(material.is_exterior_light());
+        assert!(material.is_window_light());
+        assert!(material.uses_clamp_s());
+        assert!(material.uses_clamp_t());
+        material.flags = 0;
+        assert!(!material.is_unfogged());
+        assert!(!material.uses_clamp_t());
     }
 }

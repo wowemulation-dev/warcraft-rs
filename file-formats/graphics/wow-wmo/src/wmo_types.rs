@@ -313,6 +313,31 @@ impl WmoMaterial {
         self.flags.contains(WmoMaterialFlags::TWO_SIDED)
     }
 
+    /// Whether this material suppresses scene fog (`0x02`).
+    pub fn is_unfogged(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::UNFOGGED)
+    }
+
+    /// Whether this material uses exterior lighting (`0x08`).
+    pub fn is_exterior_light(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::EXTERIOR_LIGHT)
+    }
+
+    /// Whether this material uses window lighting (`0x10`).
+    pub fn is_window_light(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::WINDOW_LIGHT)
+    }
+
+    /// Whether this material clamps U coordinates (`0x20`).
+    pub fn uses_clamp_s(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::CLAMP_S)
+    }
+
+    /// Whether this material clamps V coordinates (`0x40`).
+    pub fn uses_clamp_t(&self) -> bool {
+        self.flags.contains(WmoMaterialFlags::CLAMP_T)
+    }
+
     pub fn get_texture1_index(&self, texture_offset_index_map: &HashMap<u32, u32>) -> u32 {
         texture_offset_index_map
             .get(&self.texture1)
@@ -543,4 +568,39 @@ pub struct WmoConvexVolumePlanes {
     /// List of convex volume planes
     /// Each plane defines a clipping boundary for the WMO collision system
     pub planes: Vec<WmoConvexVolumePlane>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WmoMaterial, WmoMaterialFlags};
+
+    #[test]
+    fn wmo_material_flag_helpers_match_momt_bits() {
+        let material = WmoMaterial {
+            flags: WmoMaterialFlags::UNFOGGED
+                | WmoMaterialFlags::EXTERIOR_LIGHT
+                | WmoMaterialFlags::WINDOW_LIGHT
+                | WmoMaterialFlags::CLAMP_S
+                | WmoMaterialFlags::CLAMP_T,
+            shader: 0,
+            blend_mode: 0,
+            texture1: 0,
+            emissive_color: Default::default(),
+            sidn_color: Default::default(),
+            framebuffer_blend: Default::default(),
+            texture2: 0,
+            diffuse_color: Default::default(),
+            ground_type: 0,
+            texture3: 0,
+            color2: 0,
+            flags2: 0,
+            runtime_data: [0; 16],
+        };
+        assert!(material.is_unfogged());
+        assert!(material.is_exterior_light());
+        assert!(material.is_window_light());
+        assert!(material.uses_clamp_s());
+        assert!(material.uses_clamp_t());
+        assert!(!material.is_unlit());
+    }
 }
