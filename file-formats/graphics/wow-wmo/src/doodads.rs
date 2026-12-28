@@ -278,6 +278,213 @@ pub fn normalize_doodad_set_membership(
     }
 }
 
+fn validate_doodad_placement(position: [f32; 3], orientation: [f32; 4], scale: f32) -> Result<()> {
+    if !position.iter().all(|value| value.is_finite()) {
+        return Err(WmoError::ValidationError(
+            "WMO doodad position must be finite".to_string(),
+        ));
+    }
+    if !orientation.iter().all(|value| value.is_finite()) {
+        return Err(WmoError::ValidationError(
+            "WMO doodad orientation must be finite".to_string(),
+        ));
+    }
+    let norm_squared = orientation.iter().map(|value| value * value).sum::<f32>();
+    if norm_squared <= 1e-12 {
+        return Err(WmoError::ValidationError(
+            "WMO doodad orientation quaternion must be non-zero".to_string(),
+        ));
+    }
+    if !scale.is_finite() || scale <= 0.0 || scale > 1_000.0 {
+        return Err(WmoError::ValidationError(format!(
+            "WMO doodad scale {scale} must be positive, finite, and <= 1000"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_doodad_name_offsets(root: &mut WmoRoot) -> Result<()> {
+    if root.doodad_names.len() == root.doodad_name_offsets.len() {
+        return Ok(());
+    }
+    let mut offsets = Vec::with_capacity(root.doodad_names.len());
+    let mut cursor = 0u32;
+    for name in &root.doodad_names {
+        offsets.push(cursor);
+        let size = u32::try_from(name.len() + 1).map_err(|_| {
+            WmoError::ValidationError("WMO doodad name length overflows u32".to_string())
+        })?;
+        cursor = cursor.checked_add(size).ok_or_else(|| {
+            WmoError::ValidationError("WMO doodad name offsets overflow u32".to_string())
+        })?;
+    }
+    root.doodad_name_offsets = offsets;
+    Ok(())
+}
+
+fn resolve_or_append_doodad_name(root: &mut WmoRoot, name: &str) -> Result<u32> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(WmoError::ValidationError(
+            "WMO doodad name must be non-empty and contain no NUL".to_string(),
+        ));
+    }
+    ensure_doodad_name_offsets(root)?;
+    if let Some(index) = root
+        .doodad_names
+        .iter()
+        .position(|existing| existing == name)
+    {
+        return Ok(root.doodad_name_offsets[index]);
+    }
+    let mut cursor = 0u32;
+    for (existing, offset) in root.doodad_names.iter().zip(&root.doodad_name_offsets) {
+        let size = u32::try_from(existing.len() + 1).map_err(|_| {
+            WmoError::ValidationError("WMO doodad name length overflows u32".to_string())
+        })?;
+        let end = offset.checked_add(size).ok_or_else(|| {
+            WmoError::ValidationError("WMO doodad name offsets overflow u32".to_string())
+        })?;
+        cursor = cursor.max(end);
+    }
+    if cursor > 0x00ff_ffff {
+        return Err(WmoError::ValidationError(format!(
+            "WMO MODN name offset {cursor} exceeds the 24-bit MODD name index"
+        )));
+    }
+    root.doodad_names.push(name.to_string());
+    root.doodad_name_offsets.push(cursor);
+    root.n_doodad_names = u32::try_from(root.doodad_names.len()).unwrap_or(u32::MAX);
+    Ok(cursor)
+}
+
+/// Insert a `MODD` doodad definition into a `MODS` set.
+///
+/// The new definition is placed at the end of the target set's range so all
+/// `MODS` ranges remain contiguous; later sets shift forward by one. The name
+/// is appended to `MODN` unless an identical name already exists. `flags`
+/// occupies the high eight bits of `name_index_and_flags`.
+///
+/// Returns the new `MODD` index.
+///
+/// # Errors
+///
+/// Returns [`WmoError::ValidationError`] for invalid placement values, a
+/// missing/out-of-bounds doodad set, invalid existing set ranges, or a MODN
+/// offset beyond 24 bits.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_doodad_definition(
+    root: &mut WmoRoot,
+    set_index: Option<usize>,
+    name: &str,
+    position: [f32; 3],
+    orientation: [f32; 4],
+    scale: f32,
+    color: [u8; 4],
+    flags: u8,
+) -> Result<usize> {
+    validate_doodad_placement(position, orientation, scale)?;
+    let definition_count = root.doodad_defs.len();
+    for (index, set) in root.doodad_sets.iter().enumerate() {
+        let end = (set.start_index as usize)
+            .checked_add(set.count as usize)
+            .filter(|end| *end <= definition_count)
+            .ok_or_else(|| {
+                WmoError::ValidationError(format!(
+                    "WMO doodad set {index} range {}..{} exceeds {definition_count} doodads",
+                    set.start_index,
+                    set.start_index as usize + set.count as usize
+                ))
+            })?;
+        let _ = end;
+    }
+    let target_set = if root.doodad_sets.is_empty() {
+        if set_index.is_some() {
+            return Err(WmoError::ValidationError(
+                "WMO root has no doodad sets to insert into".to_string(),
+            ));
+        }
+        None
+    } else {
+        let index = set_index.ok_or_else(|| {
+            WmoError::ValidationError(
+                "WMO doodad insertion requires a target doodad set".to_string(),
+            )
+        })?;
+        if index >= root.doodad_sets.len() {
+            return Err(WmoError::ValidationError(format!(
+                "WMO doodad set index {index} out of bounds for {} sets",
+                root.doodad_sets.len()
+            )));
+        }
+        Some(index)
+    };
+    let insertion_index = match target_set {
+        Some(index) => {
+            let set = &root.doodad_sets[index];
+            set.start_index as usize + set.count as usize
+        }
+        None => definition_count,
+    };
+    // Validate the MODN append before mutating MODD/MODS.
+    let before_names_len = root.doodad_names.len();
+    let before_offsets_len = root.doodad_name_offsets.len();
+    let before_n_names = root.n_doodad_names;
+    let name_offset = resolve_or_append_doodad_name(root, name).inspect_err(|_| {
+        root.doodad_names.truncate(before_names_len);
+        root.doodad_name_offsets.truncate(before_offsets_len);
+        root.n_doodad_names = before_n_names;
+    })?;
+    if let Some(target) = target_set {
+        for (index, set) in root.doodad_sets.iter_mut().enumerate() {
+            if index != target && set.start_index as usize >= insertion_index {
+                set.start_index = set.start_index.saturating_add(1);
+            }
+        }
+        root.doodad_sets[target].count = root.doodad_sets[target].count.saturating_add(1);
+    }
+    let entry = ModdEntry {
+        name_index_and_flags: name_offset | (u32::from(flags) << 24),
+        position,
+        orientation,
+        scale,
+        color,
+    };
+    root.doodad_defs.insert(insertion_index, entry);
+    root.n_doodad_defs = u32::try_from(root.doodad_defs.len()).unwrap_or(u32::MAX);
+    root.n_doodad_names = u32::try_from(root.doodad_names.len()).unwrap_or(u32::MAX);
+    Ok(insertion_index)
+}
+
+/// Remove the `MODD` entry at `doodad_index` and shrink/shift `MODS` ranges.
+///
+/// The containing set loses one doodad and later sets shift backward by one.
+/// Unused `MODN` names are preserved so the edit stays lossless on undo.
+///
+/// # Errors
+///
+/// Returns [`WmoError::ValidationError`] when the index is out of bounds.
+pub fn remove_doodad_definition(root: &mut WmoRoot, doodad_index: usize) -> Result<ModdEntry> {
+    if doodad_index >= root.doodad_defs.len() {
+        return Err(WmoError::ValidationError(format!(
+            "WMO doodad index {doodad_index} out of bounds for {} doodads",
+            root.doodad_defs.len()
+        )));
+    }
+    let removed = root.doodad_defs.remove(doodad_index);
+    for set in &mut root.doodad_sets {
+        let start = set.start_index as usize;
+        let end = start.saturating_add(set.count as usize);
+        if start <= doodad_index && doodad_index < end {
+            set.count = set.count.saturating_sub(1);
+        } else if start > doodad_index {
+            set.start_index = set.start_index.saturating_sub(1);
+        }
+    }
+    root.n_doodad_defs = u32::try_from(root.doodad_defs.len()).unwrap_or(u32::MAX);
+    root.n_doodad_names = u32::try_from(root.doodad_names.len()).unwrap_or(u32::MAX);
+    Ok(removed)
+}
+
 impl WmoRoot {
     /// Resolve a `MODD` name byte offset against `MODN`.
     #[must_use]
@@ -532,5 +739,202 @@ mod tests {
         let result = normalize_doodad_set_membership(&mut clean_defs, &mut clean);
         assert_eq!(result.order, (0..6).collect::<Vec<_>>());
         assert_eq!(result.normalized_ranges, vec![(0, 3), (3, 3)]);
+    }
+    #[test]
+    fn inserts_and_removes_doodads_with_set_ranges_and_names() {
+        let make_root = || {
+            let entry = |name_index: u32| ModdEntry {
+                name_index_and_flags: name_index,
+                position: [0.0; 3],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+                color: [255, 255, 255, 255],
+            };
+            let mut root = WmoRoot {
+                version: 17,
+                n_materials: 0,
+                n_groups: 0,
+                n_portals: 0,
+                n_lights: 0,
+                n_doodad_names: 2,
+                n_doodad_defs: 2,
+                n_doodad_sets: 2,
+                ambient_color: [128, 128, 128, 255],
+                wmo_id: 0,
+                bounding_box_min: [0.0; 3],
+                bounding_box_max: [0.0; 3],
+                flags: 0,
+                num_lod: 0,
+                textures: Vec::new(),
+                texture_offset_index_map: std::collections::HashMap::new(),
+                texture_offsets: Vec::new(),
+                materials: Vec::new(),
+                group_names: Vec::new(),
+                group_name_offsets: Vec::new(),
+                group_info: Vec::new(),
+                skybox: None,
+                portal_vertices: Vec::new(),
+                portals: Vec::new(),
+                portal_refs: Vec::new(),
+                visible_vertices: Vec::new(),
+                visible_blocks: Vec::new(),
+                lights: Vec::new(),
+                doodad_sets: vec![
+                    ModsEntry {
+                        name: [0; 20],
+                        start_index: 0,
+                        count: 1,
+                        padding: 0,
+                    },
+                    ModsEntry {
+                        name: [0; 20],
+                        start_index: 1,
+                        count: 1,
+                        padding: 0,
+                    },
+                ],
+                doodad_names: vec!["a.mdx".to_string(), "b.mdx".to_string()],
+                doodad_name_offsets: vec![0, 6],
+                doodad_defs: vec![entry(0), entry(6)],
+                fogs: Vec::new(),
+                convex_volume_planes: Vec::new(),
+                uv_transforms: Vec::new(),
+                portal_extras: Vec::new(),
+                light_extensions: Vec::new(),
+                doodad_ids: Vec::new(),
+                new_materials: Vec::new(),
+                group_file_ids: Vec::new(),
+                raw_string_chunks: Box::new(crate::root_parser::RawStringChunks::default()),
+                raw_extra_chunks: Vec::new(),
+                present_chunks: Vec::new(),
+            };
+            root.n_doodad_names = u32::try_from(root.doodad_names.len()).unwrap_or(0);
+            root
+        };
+        let mut root = make_root();
+        let index = insert_doodad_definition(
+            &mut root,
+            Some(0),
+            "c.mdx",
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+            2.0,
+            [1, 2, 3, 4],
+            0x03,
+        )
+        .expect("insert doodad");
+        assert_eq!(index, 1);
+        assert_eq!(
+            root.doodad_names,
+            vec![
+                "a.mdx".to_string(),
+                "b.mdx".to_string(),
+                "c.mdx".to_string()
+            ]
+        );
+        assert_eq!(root.doodad_name_offsets, vec![0, 6, 12]);
+        assert_eq!(root.n_doodad_names, 3);
+        assert_eq!(root.n_doodad_defs, 3);
+        assert_eq!(
+            (root.doodad_sets[0].start_index, root.doodad_sets[0].count),
+            (0, 2)
+        );
+        assert_eq!(
+            (root.doodad_sets[1].start_index, root.doodad_sets[1].count),
+            (2, 1)
+        );
+        assert_eq!(root.doodad_defs[1].name_index(), 12);
+        assert_eq!(root.doodad_defs[1].name_index_and_flags >> 24, 0x03);
+        assert_eq!(
+            resolve_doodad_placement(&root, &root.doodad_defs[1])
+                .expect("resolved inserted doodad")
+                .name,
+            "c.mdx"
+        );
+
+        // Reusing an existing name keeps MODN unchanged.
+        let reused = insert_doodad_definition(
+            &mut root,
+            Some(1),
+            "b.mdx",
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            [255; 4],
+            0,
+        )
+        .expect("insert with reused name");
+        assert_eq!(reused, 3);
+        assert_eq!(root.doodad_names.len(), 3);
+        assert_eq!(root.doodad_defs[3].name_index(), 6);
+        assert_eq!(
+            (root.doodad_sets[1].start_index, root.doodad_sets[1].count),
+            (2, 2)
+        );
+
+        let removed = remove_doodad_definition(&mut root, 1).expect("remove doodad");
+        assert_eq!(removed.name_index(), 12);
+        assert_eq!(root.n_doodad_defs, 3);
+        assert_eq!(
+            (root.doodad_sets[0].start_index, root.doodad_sets[0].count),
+            (0, 1)
+        );
+        assert_eq!(
+            (root.doodad_sets[1].start_index, root.doodad_sets[1].count),
+            (1, 2)
+        );
+        assert_eq!(
+            root.doodad_defs
+                .iter()
+                .map(ModdEntry::name_index)
+                .collect::<Vec<_>>(),
+            vec![0, 6, 6]
+        );
+
+        // Validation failures leave the root unchanged.
+        let snapshot_names = root.doodad_names.clone();
+        let snapshot_defs = root.doodad_defs.len();
+        assert!(
+            insert_doodad_definition(
+                &mut root,
+                Some(0),
+                "bad\0name",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                [255; 4],
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            insert_doodad_definition(
+                &mut root,
+                Some(9),
+                "c.mdx",
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                [255; 4],
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            insert_doodad_definition(
+                &mut root,
+                Some(0),
+                "c.mdx",
+                [f32::NAN, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                [255; 4],
+                0,
+            )
+            .is_err()
+        );
+        assert!(remove_doodad_definition(&mut root, 9).is_err());
+        assert_eq!(root.doodad_names, snapshot_names);
+        assert_eq!(root.doodad_defs.len(), snapshot_defs);
     }
 }
