@@ -408,6 +408,38 @@ fn write_root_canonical<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Resu
         write_chunk(writer, b"MFOG", &data)?;
     }
 
+    if !root.fog_volumes.is_empty() || has_present(&root.present_chunks, "MFOB") {
+        let mut data = Vec::with_capacity(root.fog_volumes.len() * 140);
+        for volume in &root.fog_volumes {
+            for plane in &volume.planes {
+                for value in plane {
+                    push_f32(&mut data, *value);
+                }
+            }
+            push_f32(&mut data, volume.range);
+            push_f32(&mut data, volume.fog_end);
+            push_f32(&mut data, volume.fog_start_scalar);
+            data.extend_from_slice(&volume.fog_color);
+            push_f32(&mut data, volume.uw_fog_end);
+            push_f32(&mut data, volume.uw_fog_start_scalar);
+            data.extend_from_slice(&volume.uw_fog_color);
+            data.extend_from_slice(&volume.reserved_7c);
+            push_u16(&mut data, volume.fog_filter_id);
+            data.extend_from_slice(&volume.reserved_82);
+            debug_assert_eq!(data.len() % 140, 0);
+        }
+        write_chunk(writer, b"MFOB", &data)?;
+    }
+
+    if !root.fog_filters.is_empty() || has_present(&root.present_chunks, "MFED") {
+        let mut data = Vec::with_capacity(root.fog_filters.len() * 16);
+        for filter in &root.fog_filters {
+            push_u16(&mut data, filter.fog_filter_id);
+            data.extend_from_slice(&filter.reserved);
+        }
+        write_chunk(writer, b"MFED", &data)?;
+    }
+
     if !root.convex_volume_planes.is_empty() || has_present(&root.present_chunks, "MCVP") {
         let mut data = Vec::with_capacity(root.convex_volume_planes.len() * 16);
         for plane in &root.convex_volume_planes {

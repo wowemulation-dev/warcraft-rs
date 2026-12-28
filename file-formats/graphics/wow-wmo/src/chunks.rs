@@ -195,6 +195,40 @@ pub struct MfogEntry {
     pub uw_fog_color: [u8; 4],
 }
 
+/// MFOB - 140-byte 1.60.1 fog volume record.
+///
+/// The first 96 bytes hold six clipping planes; `range` is the value at
+/// `+0x60`. A 24-byte fog parameter block begins at `+0x64` (the offset
+/// passed by the client callback `0x141bb5470`), and the fog filter index
+/// is the `u16` at `+0x80`. The remaining bytes are preserved verbatim.
+#[derive(Debug, Clone, PartialEq, BinRead)]
+#[br(little)]
+pub struct MfobEntry {
+    pub planes: [[f32; 4]; 6],
+    pub range: f32,
+    pub fog_end: f32,
+    pub fog_start_scalar: f32,
+    pub fog_color: [u8; 4],
+    pub uw_fog_end: f32,
+    pub uw_fog_start_scalar: f32,
+    pub uw_fog_color: [u8; 4],
+    pub reserved_7c: [u8; 4],
+    pub fog_filter_id: u16,
+    pub reserved_82: [u8; 10],
+}
+
+/// MFED - 16-byte 1.60.1 fog filter record.
+///
+/// The client reads the `u16` at `+0x00` as a bit index into the scene mask
+/// (`scene + 0x1f0`, `bit = id & 0x3f`, `word = id >> 6`). The remaining
+/// bytes are preserved verbatim.
+#[derive(Debug, Clone, PartialEq, BinRead)]
+#[br(little)]
+pub struct MfedEntry {
+    pub fog_filter_id: u16,
+    pub reserved: [u8; 14],
+}
+
 /// MCVP - Convex volume planes (Cataclysm+)
 #[derive(Debug, Clone, BinRead)]
 #[br(little)]

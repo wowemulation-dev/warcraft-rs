@@ -358,4 +358,79 @@ mod tests {
             .unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
+    #[test]
+    fn test_mfob_and_mfed_1601_chunks_round_trip() {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        let mver_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MVER"),
+            size: 4,
+        };
+        mver_header.write(&mut cursor).unwrap();
+        cursor.write_all(&17u32.to_le_bytes()).unwrap();
+
+        let mohd_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MOHD"),
+            size: 64,
+        };
+        mohd_header.write(&mut cursor).unwrap();
+        cursor.write_all(&[0u8; 64]).unwrap();
+
+        let mut mfob = vec![0u8; 140];
+        for (index, plane) in (0..6u32).enumerate() {
+            for (axis, value) in plane.to_le_bytes().into_iter().enumerate() {
+                mfob[index * 16 + axis] = value;
+            }
+        }
+        // Put a recognizable bound/range and fog block at +0x60/+0x64.
+        mfob[0x60..0x64].copy_from_slice(&3.5f32.to_le_bytes());
+        mfob[0x64..0x68].copy_from_slice(&200.0f32.to_le_bytes());
+        mfob[0x68..0x6c].copy_from_slice(&0.25f32.to_le_bytes());
+        mfob[0x6c..0x70].copy_from_slice(&[10, 20, 30, 255]);
+        mfob[0x70..0x74].copy_from_slice(&300.0f32.to_le_bytes());
+        mfob[0x74..0x78].copy_from_slice(&0.5f32.to_le_bytes());
+        mfob[0x78..0x7c].copy_from_slice(&[40, 50, 60, 255]);
+        mfob[0x80..0x82].copy_from_slice(&0x1234u16.to_le_bytes());
+        let mfob_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MFOB"),
+            size: mfob.len() as u32,
+        };
+        mfob_header.write(&mut cursor).unwrap();
+        cursor.write_all(&mfob).unwrap();
+
+        let mut mfed = vec![0u8; 16];
+        mfed[0..2].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        mfed[15] = 0xAA;
+        let mfed_header = ChunkHeader {
+            id: ChunkId::from_bytes(*b"MFED"),
+            size: mfed.len() as u32,
+        };
+        mfed_header.write(&mut cursor).unwrap();
+        cursor.write_all(&mfed).unwrap();
+
+        let mut read_cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut read_cursor).unwrap();
+        assert_eq!(discovery.unknown_count(), 0);
+        read_cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let root = parse_root_file(&mut read_cursor, discovery).unwrap();
+        assert_eq!(root.fog_volumes.len(), 1);
+        assert_eq!(root.fog_volumes[0].range, 3.5);
+        assert_eq!(root.fog_volumes[0].fog_end, 200.0);
+        assert_eq!(root.fog_volumes[0].fog_color, [10, 20, 30, 255]);
+        assert_eq!(root.fog_volumes[0].fog_filter_id, 0x1234);
+        assert_eq!(root.fog_filters.len(), 1);
+        assert_eq!(root.fog_filters[0].fog_filter_id, 0xBEEF);
+        assert_eq!(root.fog_filters[0].reserved[13], 0xAA);
+
+        let bytes = crate::to_bytes_parsed_root_checked(&root).expect("root roundtrip");
+        let mut reparsed_cursor = Cursor::new(bytes);
+        let reparsed = crate::parse_wmo(&mut reparsed_cursor).unwrap();
+        let crate::ParsedWmo::Root(reparsed) = reparsed else {
+            panic!("expected root");
+        };
+        assert_eq!(reparsed.fog_volumes, root.fog_volumes);
+        assert_eq!(reparsed.fog_filters, root.fog_filters);
+        assert!(reparsed.present_chunks.iter().any(|id| id == "MFOB"));
+        assert!(reparsed.present_chunks.iter().any(|id| id == "MFED"));
+    }
 }

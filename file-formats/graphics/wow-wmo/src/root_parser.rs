@@ -1,8 +1,8 @@
 use crate::chunk_discovery::ChunkDiscovery;
 use crate::chunks::{
-    GfidEntry, McvpEntry, MfogEntry, ModdEntry, ModiEntry, ModsEntry, MogiEntry, MoltEntry,
-    MolvEntry, Mom3Entry, MomtEntry, MopeEntry, MoprEntry, MoptEntry, MopvEntry, Mosb, Motx,
-    MouvEntry, MovbEntry, MovvEntry,
+    GfidEntry, McvpEntry, MfedEntry, MfobEntry, MfogEntry, ModdEntry, ModiEntry, ModsEntry,
+    MogiEntry, MoltEntry, MolvEntry, Mom3Entry, MomtEntry, MopeEntry, MoprEntry, MoptEntry,
+    MopvEntry, Mosb, Motx, MouvEntry, MovbEntry, MovvEntry,
 };
 use binrw::{BinRead, BinReaderExt};
 use std::collections::HashMap;
@@ -436,6 +436,10 @@ pub struct WmoRoot {
     pub doodad_defs: Vec<ModdEntry>,
     /// Fog definitions (MFOG)
     pub fogs: Vec<MfogEntry>,
+    /// 1.60.1 fog volumes (MFOB, 140-byte records)
+    pub fog_volumes: Vec<MfobEntry>,
+    /// 1.60.1 fog filters (MFED, 16-byte records)
+    pub fog_filters: Vec<MfedEntry>,
     /// Convex volume planes (MCVP - Cataclysm+)
     pub convex_volume_planes: Vec<McvpEntry>,
     /// UV transformations (MOUV - Legion+)
@@ -556,6 +560,8 @@ pub fn parse_root_file<R: Read + Seek>(
         doodad_name_offsets: Vec::new(),
         doodad_defs: Vec::new(),
         fogs: Vec::new(),
+        fog_volumes: Vec::new(),
+        fog_filters: Vec::new(),
         convex_volume_planes: Vec::new(),
         uv_transforms: Vec::new(),
         portal_extras: Vec::new(),
@@ -731,6 +737,20 @@ pub fn parse_root_file<R: Read + Seek>(
                 let count = chunk_info.size / 48; // Each fog is 48 bytes
                 for _ in 0..count {
                     root.fogs.push(MfogEntry::read(reader)?);
+                }
+            }
+            "MFOB" => {
+                // Read 1.60.1 fog volumes (140-byte records)
+                let count = chunk_info.size / 140;
+                for _ in 0..count {
+                    root.fog_volumes.push(MfobEntry::read(reader)?);
+                }
+            }
+            "MFED" => {
+                // Read 1.60.1 fog filter records (16 bytes each)
+                let count = chunk_info.size / 16;
+                for _ in 0..count {
+                    root.fog_filters.push(MfedEntry::read(reader)?);
                 }
             }
             "MCVP" => {
