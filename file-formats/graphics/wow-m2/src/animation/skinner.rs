@@ -254,6 +254,37 @@ fn quat_mul(left: Quat, right: Quat) -> Quat {
     }
 }
 
+/// Apply the pinned client `0x141965010` SetBoneFlags operation.
+///
+/// `bone_id == -1` selects bone index 0; other ids resolve through the
+/// model bone-id table, and an absent or out-of-range id is a no-op. The
+/// runtime node flags at `node+0x58` become
+/// `(old_flags & !mask) | (value & mask)`.
+pub fn apply_set_bone_flags(
+    bone_ids: &[i32],
+    node_flags: &mut [u32],
+    bone_id: i32,
+    value: u32,
+    mask: u32,
+) -> Option<usize> {
+    let index = if bone_id == -1 {
+        0
+    } else {
+        bone_ids.iter().position(|id| *id == bone_id)?
+    };
+    if index >= node_flags.len() {
+        return None;
+    }
+    node_flags[index] = (node_flags[index] & !mask) | (value & mask);
+    Some(index)
+}
+
+fn merge_node_flags(bones: &mut [ResolvedBone], node_flags: &[u32]) {
+    for (index, bone) in bones.iter_mut().enumerate() {
+        bone.flags |= node_flags.get(index).copied().unwrap_or(0);
+    }
+}
+
 /// Skeletal skinning pose sampled from an [`AnimationManager`].
 #[derive(Debug, Clone)]
 pub struct AnimationSkinner {
@@ -272,17 +303,27 @@ impl AnimationSkinner {
     /// a valid model-space pose.
     #[must_use]
     pub fn from_animation(manager: &AnimationManager) -> Self {
-        let bones = manager.bones();
-        let translations: Vec<Vec3> = (0..bones.len())
+        Self::from_animation_with_node_flags(manager, &[])
+    }
+
+    /// Build a model-space skinning pose with per-bone runtime node flags ORed
+    /// into the file bone flags, matching the client `bone_flags | node_flags`
+    /// merge in `0x14196ccbc`.
+    #[must_use]
+    pub fn from_animation_with_node_flags(manager: &AnimationManager, node_flags: &[u32]) -> Self {
+        let source = manager.bones();
+        let mut bones = source.to_vec();
+        merge_node_flags(&mut bones, node_flags);
+        let translations: Vec<Vec3> = (0..source.len())
             .map(|index| manager.get_bone_translation(index))
             .collect();
-        let rotations: Vec<Quat> = (0..bones.len())
+        let rotations: Vec<Quat> = (0..source.len())
             .map(|index| manager.get_bone_rotation(index))
             .collect();
-        let scales: Vec<Vec3> = (0..bones.len())
+        let scales: Vec<Vec3> = (0..source.len())
             .map(|index| manager.get_bone_scale(index))
             .collect();
-        Self::from_bone_values(bones, &translations, &rotations, &scales)
+        Self::from_bone_values(&bones, &translations, &rotations, &scales)
     }
 
     /// Build a model-space skinning pose by blending two animation poses per
@@ -299,9 +340,24 @@ impl AnimationSkinner {
         to: &AnimationManager,
         weight: f32,
     ) -> Self {
+        Self::from_animation_blend_with_node_flags(from, to, weight, &[])
+    }
+
+    /// Blend two animation poses with per-bone runtime node flags merged into
+    /// the file bone flags before hierarchy computation.
+    #[must_use]
+    pub fn from_animation_blend_with_node_flags(
+        from: &AnimationManager,
+        to: &AnimationManager,
+        weight: f32,
+        node_flags: &[u32],
+    ) -> Self {
         let weight = weight.clamp(0.0, 1.0);
-        Self::from_weighted_animations(&[(from, 1.0 - weight), (to, weight)])
-            .unwrap_or_else(|| Self::from_animation(from))
+        Self::from_weighted_animations_with_node_flags(
+            &[(from, 1.0 - weight), (to, weight)],
+            node_flags,
+        )
+        .unwrap_or_else(|| Self::from_animation_with_node_flags(from, node_flags))
     }
 
     /// Build a model-space skinning pose by blending any number of animation
@@ -315,13 +371,24 @@ impl AnimationSkinner {
     /// has a different bone count.
     #[must_use]
     pub fn from_weighted_animations(weighted: &[(&AnimationManager, f32)]) -> Option<Self> {
+        Self::from_weighted_animations_with_node_flags(weighted, &[])
+    }
+
+    /// Weighted multi-animation pose with per-bone runtime node flags merged
+    /// into file bone flags.
+    #[must_use]
+    pub fn from_weighted_animations_with_node_flags(
+        weighted: &[(&AnimationManager, f32)],
+        node_flags: &[u32],
+    ) -> Option<Self> {
         let first = weighted.first()?.0;
-        let bones = first.bones();
+        let source_bones = first.bones();
+        let bone_count = source_bones.len();
         if weighted
             .iter()
-            .any(|(manager, _)| manager.bones().len() != bones.len())
+            .any(|(manager, _)| manager.bones().len() != bone_count)
         {
-            return Some(Self::from_animation(first));
+            return Some(Self::from_animation_with_node_flags(first, node_flags));
         }
         let samples: Vec<(&AnimationManager, f32)> = weighted
             .iter()
@@ -334,18 +401,23 @@ impl AnimationSkinner {
             })
             .collect();
         if samples.is_empty() {
-            return Some(Self::from_animation(first));
+            return Some(Self::from_animation_with_node_flags(first, node_flags));
         }
         if samples.len() == 1 {
-            return Some(Self::from_animation(samples[0].0));
+            return Some(Self::from_animation_with_node_flags(
+                samples[0].0,
+                node_flags,
+            ));
         }
         let total_weight: f32 = samples.iter().map(|(_, weight)| *weight).sum();
         if total_weight <= f32::EPSILON {
-            return Some(Self::from_animation(first));
+            return Some(Self::from_animation_with_node_flags(first, node_flags));
         }
-        let mut translations = vec![Vec3::ZERO; bones.len()];
-        let mut scales = vec![Vec3::ZERO; bones.len()];
-        let mut rotations = vec![Quat::IDENTITY; bones.len()];
+        let mut bones = source_bones.to_vec();
+        merge_node_flags(&mut bones, node_flags);
+        let mut translations = vec![Vec3::ZERO; bone_count];
+        let mut scales = vec![Vec3::ZERO; bone_count];
+        let mut rotations = vec![Quat::IDENTITY; bone_count];
         for (bone_index, rotation) in rotations.iter_mut().enumerate() {
             let mut accumulated_weight = 0.0_f32;
             for (sample_index, (manager, weight)) in samples.iter().enumerate() {
@@ -375,7 +447,7 @@ impl AnimationSkinner {
             }
         }
         Some(Self::from_bone_values(
-            bones,
+            &bones,
             &translations,
             &rotations,
             &scales,
@@ -393,24 +465,37 @@ impl AnimationSkinner {
     /// reset on override bones), matching `0x14196cb80` at `0x14196ccd1`.
     #[must_use]
     pub fn from_animation_layers(layers: &[AnimationLayer<'_>]) -> Option<Self> {
+        Self::from_animation_layers_with_node_flags(layers, &[])
+    }
+
+    /// Layered animation pose with per-bone runtime node flags merged into
+    /// file bone flags before hierarchy computation.
+    #[must_use]
+    pub fn from_animation_layers_with_node_flags(
+        layers: &[AnimationLayer<'_>],
+        node_flags: &[u32],
+    ) -> Option<Self> {
         let first = layers.first()?.manager;
-        let bones = first.bones();
+        let source_bones = first.bones();
+        let bone_count = source_bones.len();
         if layers
             .iter()
-            .any(|layer| layer.manager.bones().len() != bones.len())
+            .any(|layer| layer.manager.bones().len() != bone_count)
         {
-            return Some(Self::from_animation(first));
+            return Some(Self::from_animation_with_node_flags(first, node_flags));
         }
-        if bones.is_empty() {
-            return Some(Self::from_animation(first));
+        if bone_count == 0 {
+            return Some(Self::from_animation_with_node_flags(first, node_flags));
         }
-        let mut translations: Vec<Vec3> = (0..bones.len())
+        let mut bones = source_bones.to_vec();
+        merge_node_flags(&mut bones, node_flags);
+        let mut translations: Vec<Vec3> = (0..bone_count)
             .map(|index| first.get_bone_translation(index))
             .collect();
-        let mut rotations: Vec<Quat> = (0..bones.len())
+        let mut rotations: Vec<Quat> = (0..bone_count)
             .map(|index| first.get_bone_rotation(index))
             .collect();
-        let mut scales: Vec<Vec3> = (0..bones.len())
+        let mut scales: Vec<Vec3> = (0..bone_count)
             .map(|index| first.get_bone_scale(index))
             .collect();
         for layer in layers.iter().skip(1) {
@@ -418,10 +503,10 @@ impl AnimationSkinner {
                 continue;
             }
             let effective_mask = layer.mask_weights.map_or_else(
-                || vec![1.0_f32; bones.len()],
-                |weights| resolve_bone_mask_weights(bones, weights, layer.mask_overrides),
+                || vec![1.0_f32; bone_count],
+                |weights| resolve_bone_mask_weights(&bones, weights, layer.mask_overrides),
             );
-            for index in 0..bones.len() {
+            for index in 0..bone_count {
                 let mask_weight = effective_mask.get(index).copied().unwrap_or(1.0);
                 let weight = (layer.weight * mask_weight).clamp(0.0, 1.0);
                 if weight <= f32::EPSILON {
@@ -458,7 +543,7 @@ impl AnimationSkinner {
             }
         }
         Some(Self::from_bone_values(
-            bones,
+            &bones,
             &translations,
             &rotations,
             &scales,
@@ -1316,6 +1401,39 @@ mod tests {
         assert!((point.position.x - (4.0 + 1.5 * 0.5_f32.sqrt())).abs() < 1e-4);
         assert!((point.position.y - 1.5 * 0.5_f32.sqrt()).abs() < 1e-4);
     }
+    #[test]
+    fn set_bone_flags_applies_client_mask_and_replaces_runtime_flags() {
+        let bone_ids = [10, 20, -1];
+        let mut node_flags = [0u32; 3];
+        assert_eq!(
+            apply_set_bone_flags(&bone_ids, &mut node_flags, 20, 0x4, 0x7),
+            Some(1)
+        );
+        assert_eq!(node_flags, [0, 0x4, 0]);
+        assert_eq!(
+            apply_set_bone_flags(&bone_ids, &mut node_flags, 20, 0x1, 0x1),
+            Some(1)
+        );
+        assert_eq!(node_flags, [0, 0x5, 0]);
+        assert_eq!(
+            apply_set_bone_flags(&bone_ids, &mut node_flags, 20, 0, 0x1),
+            Some(1)
+        );
+        assert_eq!(node_flags, [0, 0x4, 0]);
+        assert_eq!(
+            apply_set_bone_flags(&bone_ids, &mut node_flags, -1, 0x2, 0x2),
+            Some(0)
+        );
+        assert_eq!(node_flags, [0x2, 0x4, 0]);
+        // Bone id -1 does not alias the literal -1 table entry: only the
+        // client's special-case index zero path applies.
+        assert_eq!(
+            apply_set_bone_flags(&bone_ids, &mut node_flags, 99, 1, 1),
+            None
+        );
+        assert_eq!(node_flags, [0x2, 0x4, 0]);
+    }
+
     #[test]
     fn bone_post_pass_selects_eager_unmarked_bones_without_skipping() {
         use crate::animation::types::ResolvedTrack;

@@ -50,9 +50,9 @@ pub use manager::{
 };
 pub use skinner::{
     AnimationLayer, AnimationSkinner, BONE_POST_UPDATE_FLAGS, BillboardInfluence, BillboardMode,
-    SkinnedBillboardVertex, SkinnedVertex, bone_post_pass_updates, bone_post_pass_updated_bones,
-    resolve_bone_mask_weights, weighted_additive_rotation, weighted_additive_scale,
-    weighted_additive_translation,
+    SkinnedBillboardVertex, SkinnedVertex, apply_set_bone_flags, bone_post_pass_updates,
+    bone_post_pass_updated_bones, resolve_bone_mask_weights, weighted_additive_rotation,
+    weighted_additive_scale, weighted_additive_translation,
 };
 pub use state::{AnimationState, LcgRng};
 pub use types::{Fixedi16, Lerp, Quat, ResolvedTrack, Vec3};
