@@ -330,10 +330,10 @@ pub struct Mtl3ShaderParam {
     pub aux1_offset_words: u32,
     /// Parsed 0x18-byte parameter entries.
     pub entries: Vec<Mtl3ShaderParamEntry>,
-    /// First auxiliary dword array (`field_14` words from `+0x20` offset).
-    pub aux0_words: Vec<u32>,
-    /// Second auxiliary dword array (`field_18` words from `+0x24` offset).
-    pub aux1_words: Vec<u32>,
+    /// First auxiliary u16 array (`field_14` values from `+0x20` offset).
+    pub aux0_values: Vec<u16>,
+    /// Second auxiliary u16 array (`field_18` values from `+0x24` offset).
+    pub aux1_values: Vec<u16>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
 }
@@ -353,6 +353,12 @@ pub struct Mtl3ShaderParamEntry {
     pub offset_10_words: u32,
     /// Trailing reserved dword (`+0x14`).
     pub reserved: u32,
+    /// `value0` 64-bit values copied from the `+0x08` pointer.
+    pub u64_values: Vec<u64>,
+    /// `value0` 16-bit values copied from the `+0x0c` pointer.
+    pub u16_values: Vec<u16>,
+    /// `value0` 32-bit values copied from the `+0x10` pointer.
+    pub u32_values: Vec<u32>,
 }
 
 /// `m3SS` shader-stream or `m3ST` shader-table chunk inside `m3SH`.
@@ -380,6 +386,12 @@ pub struct Mtl3ShaderTable {
     pub offset_24_words: u32,
     /// Word offset at `+0x28` (runtime table pointer).
     pub offset_28_words: u32,
+    /// `field_10` 64-bit values copied from the `+0x14` pointer.
+    pub u64_values_14: Vec<u64>,
+    /// `count_1c` 16-bit values copied from the `+0x24` pointer.
+    pub u16_values_24: Vec<u16>,
+    /// `count_20` 16-bit values copied from the `+0x28` pointer.
+    pub u16_values_28: Vec<u16>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
 }
@@ -414,6 +426,45 @@ pub struct Mtl3ShaderUploadLayout {
     pub total_bytes: usize,
     /// `0x1438e8250` output word 1 (`param_value_offset + field_words*8`).
     pub second_offset: usize,
+}
+
+/// One repacked `m3SP` entry in the deterministic upload copy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mtl3ShaderUploadEntry {
+    /// Source `value0` dword (element count for the three referenced arrays).
+    pub value0: u32,
+    /// Source `value1` dword (extra byte count added by the caller).
+    pub value1: u32,
+    /// Offset of the u64 array inside `primary_bytes`.
+    pub primary_offset: usize,
+    /// Offset of the u16 array inside `secondary_bytes`.
+    pub secondary_u16_offset: usize,
+    /// Offset of the u32 array inside `secondary_bytes`.
+    pub secondary_u32_offset: usize,
+}
+
+/// Deterministic materialization of the pinned `0x1438e7de0`/`0x1438e82f0`
+/// shader upload-copy path.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mtl3ShaderUploadCopy {
+    /// Repacked parameter-entry descriptors.
+    pub entries: Vec<Mtl3ShaderUploadEntry>,
+    /// Primary upload region: m3SP u64 arrays followed by m3ST then m3SS
+    /// u64 arrays.
+    pub primary_bytes: Vec<u8>,
+    /// Secondary upload region: m3SP u16/u32/aux arrays followed by m3ST
+    /// and m3SS u16 count arrays.
+    pub secondary_bytes: Vec<u8>,
+    /// Offset of the m3ST u64 array inside `primary_bytes`.
+    pub table_primary_offset: usize,
+    /// Offset of the m3ST u16 arrays inside `secondary_bytes`.
+    pub table_secondary_offset: usize,
+    /// Offset of the m3SP aux0 u16 array inside `secondary_bytes`.
+    pub aux0_offset: usize,
+    /// Offset of the m3SP aux1 u16 array inside `secondary_bytes`.
+    pub aux1_offset: usize,
+    /// Required upload capacity from `0x1438e9ff0`.
+    pub required_bytes: usize,
 }
 
 /// One `m3SH` shader chunk inside an `m3SL` shader library.
@@ -496,6 +547,129 @@ impl Mtl3Shader {
                 .saturating_mul(8),
         );
         layout
+    }
+
+    /// Build the deterministic m3SP/m3ST/m3SS upload copy bytes.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn build_upload_copy(&self) -> Mtl3ShaderUploadCopy {
+        fn align4(value: usize) -> usize {
+            value.saturating_add(3) & !3
+        }
+        fn push_u16(out: &mut Vec<u8>, value: u16) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn pad_to(out: &mut Vec<u8>, target: usize) {
+            if out.len() < target {
+                out.resize(target, 0);
+            }
+        }
+        let layout = self.upload_layout();
+        let mut copy = Mtl3ShaderUploadCopy {
+            entries: Vec::new(),
+            primary_bytes: Vec::new(),
+            secondary_bytes: Vec::new(),
+            table_primary_offset: 0,
+            table_secondary_offset: 0,
+            aux0_offset: 0,
+            aux1_offset: 0,
+            required_bytes: 0,
+        };
+        if let Some(param) = self.params.last() {
+            for entry in &param.entries {
+                let primary_offset = copy.primary_bytes.len();
+                for value in &entry.u64_values {
+                    copy.primary_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                let secondary_u16_offset = copy.secondary_bytes.len();
+                for value in &entry.u16_values {
+                    push_u16(&mut copy.secondary_bytes, *value);
+                }
+                let padded_u16 = usize::try_from(entry.value0.saturating_add(1) & !1)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(2);
+                pad_to(
+                    &mut copy.secondary_bytes,
+                    secondary_u16_offset.saturating_add(padded_u16),
+                );
+                let secondary_u32_offset = copy.secondary_bytes.len();
+                for value in &entry.u32_values {
+                    copy.secondary_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                copy.entries.push(Mtl3ShaderUploadEntry {
+                    value0: entry.value0,
+                    value1: entry.value1,
+                    primary_offset,
+                    secondary_u16_offset,
+                    secondary_u32_offset,
+                });
+            }
+            copy.aux0_offset = copy.secondary_bytes.len();
+            for value in &param.aux0_values {
+                push_u16(&mut copy.secondary_bytes, *value);
+            }
+            pad_to(
+                &mut copy.secondary_bytes,
+                copy.aux0_offset
+                    .saturating_add(align4(usize::from(param.field_14).saturating_mul(2))),
+            );
+            copy.aux1_offset = copy.secondary_bytes.len();
+            for value in &param.aux1_values {
+                push_u16(&mut copy.secondary_bytes, *value);
+            }
+            let aux1_end = copy
+                .aux1_offset
+                .saturating_add(usize::from(param.field_18).saturating_mul(2));
+            pad_to(&mut copy.secondary_bytes, align4(aux1_end));
+        }
+        pad_to(&mut copy.secondary_bytes, layout.param_entry_bytes);
+        copy.table_primary_offset = copy.primary_bytes.len();
+        copy.table_secondary_offset = copy.secondary_bytes.len();
+        for tag in [MTL3_NESTED_SHADER_TABLE, MTL3_NESTED_SHADER_STREAM] {
+            if let Some(table) = self.tables.iter().rev().find(|table| table.tag == tag) {
+                for value in &table.u64_values_14 {
+                    copy.primary_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        for tag in [MTL3_NESTED_SHADER_TABLE, MTL3_NESTED_SHADER_STREAM] {
+            if let Some(table) = self.tables.iter().rev().find(|table| table.tag == tag) {
+                let start = copy.secondary_bytes.len();
+                for value in &table.u16_values_24 {
+                    push_u16(&mut copy.secondary_bytes, *value);
+                }
+                pad_to(
+                    &mut copy.secondary_bytes,
+                    start.saturating_add(align4(usize::from(table.count_1c).saturating_mul(2))),
+                );
+                let start = copy.secondary_bytes.len();
+                for value in &table.u16_values_28 {
+                    push_u16(&mut copy.secondary_bytes, *value);
+                }
+                pad_to(
+                    &mut copy.secondary_bytes,
+                    start.saturating_add(align4(usize::from(table.count_20).saturating_mul(2))),
+                );
+            }
+        }
+        let mut required_bytes = layout
+            .second_offset
+            .saturating_add(layout.total_bytes)
+            .saturating_add(
+                usize::try_from(layout.table_field_words)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(4),
+            )
+            .saturating_add(layout.param_entry_value1_bytes);
+        if layout.param_entry_count > 1 {
+            required_bytes = required_bytes.saturating_add(
+                usize::try_from(layout.param_entry_count)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(8),
+            );
+        }
+        copy.required_bytes = required_bytes;
+        copy
     }
 }
 
@@ -1228,26 +1402,47 @@ fn parse_shader_param(sub: &[u8]) -> Result<Mtl3ShaderParam, M3Error> {
                     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
                 })
         };
+        let value0 = word(0);
+        let value1 = word(4);
+        let offsets = [word(8), word(12), word(16)];
         entries.push(Mtl3ShaderParamEntry {
-            value0: word(0),
-            value1: word(4),
-            offset_08_words: word(8),
-            offset_0c_words: word(12),
-            offset_10_words: word(16),
+            value0,
+            value1,
+            offset_08_words: offsets[0],
+            offset_0c_words: offsets[1],
+            offset_10_words: offsets[2],
             reserved: word(20),
+            u64_values: read_chunk_u64_array(
+                sub,
+                offsets[0],
+                value0,
+                "mtl3lib m3SP entry u64 array",
+            )?,
+            u16_values: read_chunk_u16_array(
+                sub,
+                offsets[1],
+                value0,
+                "mtl3lib m3SP entry u16 array",
+            )?,
+            u32_values: read_chunk_u32_array(
+                sub,
+                offsets[2],
+                value0,
+                "mtl3lib m3SP entry u32 array",
+            )?,
         });
     }
-    let aux0_words = read_chunk_u32_array(
+    let aux0_values = read_chunk_u16_array(
         sub,
         aux0_offset_words,
         u32::from(field_14),
-        "mtl3lib m3SP field_a array",
+        "mtl3lib m3SP aux0 array",
     )?;
-    let aux1_words = read_chunk_u32_array(
+    let aux1_values = read_chunk_u16_array(
         sub,
         aux1_offset_words,
         u32::from(field_18),
-        "mtl3lib m3SP field_b array",
+        "mtl3lib m3SP aux1 array",
     )?;
     Ok(Mtl3ShaderParam {
         version,
@@ -1260,8 +1455,8 @@ fn parse_shader_param(sub: &[u8]) -> Result<Mtl3ShaderParam, M3Error> {
         aux0_offset_words,
         aux1_offset_words,
         entries,
-        aux0_words,
-        aux1_words,
+        aux0_values,
+        aux1_values,
         payload: payload.to_vec(),
     })
 }
@@ -1276,18 +1471,41 @@ fn parse_shader_table(sub: &[u8], tag: u32) -> Result<Mtl3ShaderTable, M3Error> 
     let size_words = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
     let unknown = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
     let payload = sub.get(16..).unwrap_or_default();
+    let field_10 = payload_u32(payload, 0);
+    let offset_14_words = payload_u32(payload, 4);
+    let field_18 = payload_u32(payload, 8);
+    let counts = [payload_u16(payload, 12), payload_u16(payload, 16)];
+    let offsets = [payload_u32(payload, 20), payload_u32(payload, 24)];
     Ok(Mtl3ShaderTable {
         tag,
         version,
         size_words,
         unknown,
-        field_10: payload_u32(payload, 0),
-        offset_14_words: payload_u32(payload, 4),
-        field_18: payload_u32(payload, 8),
-        count_1c: payload_u16(payload, 12),
-        count_20: payload_u16(payload, 16),
-        offset_24_words: payload_u32(payload, 20),
-        offset_28_words: payload_u32(payload, 24),
+        field_10,
+        offset_14_words,
+        field_18,
+        count_1c: counts[0],
+        count_20: counts[1],
+        offset_24_words: offsets[0],
+        offset_28_words: offsets[1],
+        u64_values_14: read_chunk_u64_array(
+            sub,
+            offset_14_words,
+            field_10,
+            "mtl3lib table u64 array",
+        )?,
+        u16_values_24: read_chunk_u16_array(
+            sub,
+            offsets[0],
+            u32::from(counts[0]),
+            "mtl3lib table u16 count1 array",
+        )?,
+        u16_values_28: read_chunk_u16_array(
+            sub,
+            offsets[1],
+            u32::from(counts[1]),
+            "mtl3lib table u16 count2 array",
+        )?,
         payload: payload.to_vec(),
     })
 }
@@ -1831,43 +2049,65 @@ mod tests {
         // m3Ml: value at +0x10, nested m3MD offset at +0x14 (chunk word 8).
         let entry_chunk = chunk_with_nested(b"m3Ml", &[0x1234_5678, 8, 0, 0], &definition_chunk);
 
-        // m3SP: one 0x18-byte entry, one field_a word, two field_b words.
-        let mut parameter_words = vec![0u32; 15];
+        // m3SP: one inline entry with referenced u64/u16/u32 arrays and
+        // two aux u16 arrays.
+        let mut parameter_words = vec![0u32; 21];
         parameter_words[0] = 1; // entry_count
-        parameter_words[1] = 1; // field_14 (field_a count)
-        parameter_words[2] = 2; // field_18 (field_b count)
+        parameter_words[1] = 1; // field_14 (aux0 count)
+        parameter_words[2] = 2; // field_18 (aux1 count)
         parameter_words[3] = 10; // entries offset words
-        parameter_words[4] = 16; // field_a offset words
-        parameter_words[5] = 17; // field_b offset words
-        parameter_words[6] = 2;
-        parameter_words[7] = 4;
-        parameter_words[8] = 31;
-        parameter_words[9] = 32;
-        parameter_words[10] = 33;
+        parameter_words[4] = 23; // aux0 offset words
+        parameter_words[5] = 24; // aux1 offset words
+        parameter_words[6] = 2; // value0
+        parameter_words[7] = 4; // value1
+        parameter_words[8] = 16; // u64 array offset words
+        parameter_words[9] = 20; // u16 array offset words
+        parameter_words[10] = 21; // u32 array offset words
         parameter_words[11] = 0;
-        parameter_words[12] = 0x7777_8888;
-        parameter_words[13] = 0x9999_AAAA;
-        parameter_words[14] = 0xBBBB_CCCC;
+        parameter_words[12] = 0x5566_7788;
+        parameter_words[13] = 0x1122_3344;
+        parameter_words[14] = 0xDDEE_FF00;
+        parameter_words[15] = 0x99AA_BBCC;
+        parameter_words[16] = 0xBBBB_AAAA;
+        parameter_words[17] = 0x1234_5678;
+        parameter_words[18] = 0x9ABC_DEF0;
+        parameter_words[19] = 0x0000_7777;
+        parameter_words[20] = 0x9999_8888;
         let parameter_chunk = chunk_words(b"m3SP", 2, 0, &parameter_words);
 
-        let mut stream_words = vec![0u32; 12];
+        let mut stream_words = vec![0u32; 16];
         stream_words[0] = 3;
-        stream_words[1] = 14;
-        stream_words[2] = 0x2222_0000;
+        stream_words[1] = 11;
+        stream_words[2] = 0;
         stream_words[3] = 3;
-        stream_words[4] = 0;
-        stream_words[5] = 15;
-        stream_words[6] = 16;
+        stream_words[4] = 1;
+        stream_words[5] = 17;
+        stream_words[6] = 19;
+        stream_words[7] = 0x0506_0708;
+        stream_words[8] = 0x0102_0304;
+        stream_words[9] = 0x1516_1718;
+        stream_words[10] = 0x1112_1314;
+        stream_words[11] = 0x2526_2728;
+        stream_words[12] = 0x2122_2324;
+        stream_words[13] = 0xBBBB_AAAA;
+        stream_words[14] = 0x0000_CCCC;
+        stream_words[15] = 0x0000_DDDD;
         let stream_chunk = chunk_words(b"m3SS", 2, 0, &stream_words);
 
-        let mut table_words = vec![0u32; 12];
+        let mut table_words = vec![0u32; 13];
         table_words[0] = 2;
-        table_words[1] = 12;
-        table_words[2] = 0x4444_0000;
-        table_words[3] = 0x0001_0002;
-        table_words[4] = 0;
-        table_words[5] = 13;
-        table_words[6] = 14;
+        table_words[1] = 11;
+        table_words[2] = 0;
+        table_words[3] = 2;
+        table_words[4] = 1;
+        table_words[5] = 15;
+        table_words[6] = 16;
+        table_words[7] = 0x3536_3738;
+        table_words[8] = 0x3132_3334;
+        table_words[9] = 0x4546_4748;
+        table_words[10] = 0x4142_4344;
+        table_words[11] = 0xE2E2_E1E1;
+        table_words[12] = 0x0000_E3E3;
         let table_chunk = chunk_words(b"m3ST", 2, 0, &table_words);
 
         let nested = [parameter_chunk, stream_chunk, table_chunk, definition_chunk].concat();
@@ -1937,20 +2177,42 @@ mod tests {
         assert_eq!(param.entries.len(), 1);
         assert_eq!(param.entries[0].value0, 2);
         assert_eq!(param.entries[0].value1, 4);
-        assert_eq!(param.entries[0].offset_08_words, 31);
-        assert_eq!(param.entries[0].offset_0c_words, 32);
-        assert_eq!(param.entries[0].offset_10_words, 33);
-        assert_eq!(param.aux0_words, vec![0x7777_8888]);
-        assert_eq!(param.aux1_words, vec![0x9999_AAAA, 0xBBBB_CCCC]);
+        assert_eq!(param.entries[0].offset_08_words, 16);
+        assert_eq!(param.entries[0].offset_0c_words, 20);
+        assert_eq!(param.entries[0].offset_10_words, 21);
+        assert_eq!(
+            param.entries[0].u64_values,
+            vec![0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00]
+        );
+        assert_eq!(param.entries[0].u16_values, vec![0xAAAA, 0xBBBB]);
+        assert_eq!(param.entries[0].u32_values, vec![0x1234_5678, 0x9ABC_DEF0]);
+        assert_eq!(param.aux0_values, vec![0x7777]);
+        assert_eq!(param.aux1_values, vec![0x8888, 0x9999]);
         assert_eq!(shader.tables.len(), 2);
         assert_eq!(shader.tables[0].tag, MTL3_NESTED_SHADER_STREAM);
         assert_eq!(shader.tables[0].field_10, 3);
         assert_eq!(shader.tables[0].count_1c, 3);
-        assert_eq!(shader.tables[0].offset_24_words, 15);
+        assert_eq!(shader.tables[0].offset_24_words, 17);
+        assert_eq!(
+            shader.tables[0].u64_values_14,
+            vec![
+                0x0102_0304_0506_0708,
+                0x1112_1314_1516_1718,
+                0x2122_2324_2526_2728
+            ]
+        );
+        assert_eq!(shader.tables[0].u16_values_24, vec![0xAAAA, 0xBBBB, 0xCCCC]);
+        assert_eq!(shader.tables[0].u16_values_28, vec![0xDDDD]);
         assert_eq!(shader.tables[1].tag, MTL3_NESTED_SHADER_TABLE);
         assert_eq!(shader.tables[1].field_10, 2);
         assert_eq!(shader.tables[1].count_1c, 2);
-        assert_eq!(shader.tables[1].offset_28_words, 14);
+        assert_eq!(shader.tables[1].offset_28_words, 16);
+        assert_eq!(
+            shader.tables[1].u64_values_14,
+            vec![0x3132_3334_3536_3738, 0x4142_4344_4546_4748]
+        );
+        assert_eq!(shader.tables[1].u16_values_24, vec![0xE1E1, 0xE2E2]);
+        assert_eq!(shader.tables[1].u16_values_28, vec![0xE3E3]);
         assert_eq!(shader.definitions.len(), 1);
         assert_eq!(shader.definitions[0].field_10, 0x5566_7788_1122_3344);
         let layout = shader.upload_layout();
@@ -1961,10 +2223,38 @@ mod tests {
         assert_eq!(layout.param_entry_bytes, 20);
         assert_eq!(layout.param_value_offset, 16);
         assert_eq!(layout.param_entry_value1_bytes, 4);
-        assert_eq!(layout.table_array_bytes, 12);
+        assert_eq!(layout.table_array_bytes, 20);
         assert_eq!(layout.table_field_words, 5);
-        assert_eq!(layout.total_bytes, 32);
+        assert_eq!(layout.total_bytes, 40);
         assert_eq!(layout.second_offset, 56);
+        let copy = shader.build_upload_copy();
+        assert_eq!(copy.entries.len(), 1);
+        assert_eq!(copy.entries[0].value0, 2);
+        assert_eq!(copy.entries[0].value1, 4);
+        assert_eq!(copy.entries[0].primary_offset, 0);
+        assert_eq!(copy.entries[0].secondary_u16_offset, 0);
+        assert_eq!(copy.entries[0].secondary_u32_offset, 4);
+        assert_eq!(copy.aux0_offset, 12);
+        assert_eq!(copy.aux1_offset, 16);
+        assert_eq!(copy.table_primary_offset, 16);
+        assert_eq!(copy.table_secondary_offset, 20);
+        assert_eq!(copy.primary_bytes.len(), 56);
+        assert_eq!(copy.secondary_bytes.len(), 40);
+        assert_eq!(copy.required_bytes, 120);
+        assert_eq!(
+            &copy.primary_bytes[..16],
+            [0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00]
+                .map(u64::to_le_bytes)
+                .concat()
+        );
+        assert_eq!(
+            &copy.secondary_bytes[16..20],
+            [0x8888u16, 0x9999].map(u16::to_le_bytes).concat()
+        );
+        assert_eq!(
+            &copy.secondary_bytes[36..38],
+            [0xDDDDu16].map(u16::to_le_bytes).concat()
+        );
     }
 
     #[test]
