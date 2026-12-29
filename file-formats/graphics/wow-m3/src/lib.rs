@@ -52,6 +52,10 @@ pub const M3_PT_RDHS: u32 = u32::from_le_bytes(*b"RDHS");
 pub const M3_PT_SIME: u32 = u32::from_le_bytes(*b"SIME");
 /// `M3PT` nested slot `+0x30`.
 pub const M3_PT_SRUB: u32 = u32::from_le_bytes(*b"SRUB");
+/// Runtime template record stride (`0x90` bytes at `CM3Model+0x1368`).
+pub const M3_PT_RUNTIME_RECORD_BYTES: usize = 0x90;
+/// Runtime word initialized at template record `+0x88` (`0x1419c3050`).
+pub const M3_PT_RUNTIME_DEFAULT_WORD: u16 = 0x0604;
 
 /// Nested mesh version chunk tag.
 pub const M3_MESH_VERSION: u32 = u32::from_le_bytes(*b"M3VR");
@@ -756,6 +760,34 @@ pub struct M3ParticleTemplate {
     pub subchunks: Vec<M3ParticleSubchunk>,
 }
 
+/// One `M3PT` nested slot with its pinned runtime pointer offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3ParticleTemplateSlot<'a> {
+    /// Raw four-character nested tag.
+    pub tag: u32,
+    /// Decoded tag name.
+    pub name: String,
+    /// Runtime record pointer offset (`+0x00..+0x30`), when pinned.
+    pub runtime_offset: Option<u32>,
+    /// Raw nested payload bytes.
+    pub payload: &'a [u8],
+}
+
+/// Pinned runtime pointer offset for an `M3PT` nested subchunk tag.
+#[must_use]
+pub fn particle_template_slot_offset(tag: u32) -> Option<u32> {
+    match tag {
+        M3_PT_TD3P => Some(0x00),
+        M3_PT_ILAM => Some(0x08),
+        M3_PT_SLAM => Some(0x10),
+        M3_PT_NIAM => Some(0x18),
+        M3_PT_RDHS => Some(0x20),
+        M3_PT_SIME => Some(0x28),
+        M3_PT_SRUB => Some(0x30),
+        _ => None,
+    }
+}
+
 impl M3ParticleTemplate {
     /// Return the first nested subchunk payload for `tag`.
     #[must_use]
@@ -772,6 +804,20 @@ impl M3ParticleTemplate {
         self.subchunks
             .iter()
             .map(|subchunk| tag_string(subchunk.tag))
+            .collect()
+    }
+
+    /// Nested slots with pinned runtime pointer offsets in file order.
+    #[must_use]
+    pub fn slots(&self) -> Vec<M3ParticleTemplateSlot<'_>> {
+        self.subchunks
+            .iter()
+            .map(|subchunk| M3ParticleTemplateSlot {
+                tag: subchunk.tag,
+                name: tag_string(subchunk.tag),
+                runtime_offset: particle_template_slot_offset(subchunk.tag),
+                payload: subchunk.payload.as_slice(),
+            })
             .collect()
     }
 }
@@ -2532,6 +2578,22 @@ mod tests {
         assert_eq!(template.tags(), vec!["TD3P", "NIAM", "RDHS"]);
         assert_eq!(template.payload(M3_PT_NIAM), Some(b"main".as_slice()));
         assert_eq!(template.payload(M3_PT_SIME), None);
+        let slots = template.slots();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].name, "TD3P");
+        assert_eq!(slots[0].runtime_offset, Some(0x00));
+        assert_eq!(slots[1].name, "NIAM");
+        assert_eq!(slots[1].runtime_offset, Some(0x18));
+        assert_eq!(slots[1].payload, b"main");
+        assert_eq!(slots[2].name, "RDHS");
+        assert_eq!(slots[2].runtime_offset, Some(0x20));
+        assert_eq!(particle_template_slot_offset(M3_PT_ILAM), Some(0x08));
+        assert_eq!(particle_template_slot_offset(M3_PT_SLAM), Some(0x10));
+        assert_eq!(particle_template_slot_offset(M3_PT_SIME), Some(0x28));
+        assert_eq!(particle_template_slot_offset(M3_PT_SRUB), Some(0x30));
+        assert_eq!(particle_template_slot_offset(0), None);
+        assert_eq!(M3_PT_RUNTIME_RECORD_BYTES, 0x90);
+        assert_eq!(M3_PT_RUNTIME_DEFAULT_WORD, 0x0604);
         let extra = parsed.extra_properties.as_ref().expect("extra");
         assert_eq!(extra.property_b, 7);
         assert_eq!(extra.payload, b"extra");
