@@ -94,5 +94,5 @@ pub use semantic_diff::{WdlSemanticDiff, compare_wdl};
 
 // Re-export primary types
 pub use error::{Result, WdlError};
-pub use types::WdlFile;
+pub use types::{UnknownChunk, WdlFile};
 pub use version::WdlVersion;

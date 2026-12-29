@@ -3,13 +3,85 @@
 use crate::error::{Result, WdlError};
 use crate::types::{
     BoundingBox, Chunk, HeightMapTile, HolesData, M2Placement, M2VisibilityInfo, M2WmoPlacement,
-    MODF_MAGIC, MWID_MAGIC, MWMO_MAGIC, ModelPlacement, Vec3d, WdlFile,
+    MODF_MAGIC, MWID_MAGIC, MWMO_MAGIC, ModelPlacement, UnknownChunk, Vec3d, WdlFile,
+    is_unknown_wdl_chunk, parse_unknown_fourcc,
 };
 use crate::version::WdlVersion;
 
 const MAP_GRID_SIZE: u32 = 64;
 
 impl WdlFile {
+    /// Return preserved unrecognized top-level chunks in file order.
+    #[must_use]
+    pub fn unknown_chunks(&self) -> Vec<UnknownChunk> {
+        self.chunks
+            .iter()
+            .filter(|chunk| is_unknown_wdl_chunk(chunk.magic))
+            .map(|chunk| UnknownChunk {
+                magic: chunk.magic,
+                data: chunk.data.clone(),
+            })
+            .collect()
+    }
+
+    /// Add or replace an unrecognized top-level chunk by logical fourcc.
+    pub fn set_unknown_chunk(&mut self, fourcc: &str, data: Vec<u8>) -> Result<()> {
+        let chunk = UnknownChunk::from_fourcc(fourcc, data)?;
+        let size = u32::try_from(chunk.data.len()).map_err(|_| {
+            WdlError::ValidationError("unknown chunk payload exceeds u32".to_string())
+        })?;
+        if let Some(existing) = self
+            .chunks
+            .iter_mut()
+            .find(|existing| existing.magic == chunk.magic)
+        {
+            existing.size = size;
+            existing.data = chunk.data;
+        } else {
+            self.chunks.push(Chunk {
+                magic: chunk.magic,
+                size,
+                data: chunk.data,
+            });
+        }
+        Ok(())
+    }
+
+    /// Remove an unrecognized top-level chunk by logical fourcc.
+    ///
+    /// Returns `true` when a chunk was removed.
+    pub fn remove_unknown_chunk(&mut self, fourcc: &str) -> Result<bool> {
+        let magic = parse_unknown_fourcc(fourcc)?;
+        let before = self.chunks.len();
+        self.chunks.retain(|chunk| chunk.magic != magic);
+        Ok(self.chunks.len() != before)
+    }
+
+    /// Replace all preserved unrecognized top-level chunks while keeping known
+    /// chunks intact. Used by undo/redo restoration.
+    pub fn replace_unknown_chunks(&mut self, chunks: &[UnknownChunk]) -> Result<()> {
+        let mut replacement = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if !is_unknown_wdl_chunk(chunk.magic) {
+                return Err(WdlError::ValidationError(
+                    "replacement unknown chunk conflicts with a known WDL chunk".to_string(),
+                ));
+            }
+            let size = u32::try_from(chunk.data.len()).map_err(|_| {
+                WdlError::ValidationError("unknown chunk payload exceeds u32".to_string())
+            })?;
+            replacement.push(Chunk {
+                magic: chunk.magic,
+                size,
+                data: chunk.data.clone(),
+            });
+        }
+        self.chunks
+            .retain(|chunk| !is_unknown_wdl_chunk(chunk.magic));
+        self.chunks.extend(replacement);
+        Ok(())
+    }
+
     /// Build a new WDL file with zeroed heightmap and hole data for the given tiles.
     ///
     /// Empty MWMO/MWID/MODF chunks are included for versions that use WMO chunks,
@@ -793,5 +865,49 @@ mod tests {
                 .add_wmo_placement("World\\wmo\\bad.wmo".to_string(), bad)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn unknown_chunk_authoring_roundtrips_and_rejects_known_names() {
+        let mut file = WdlFile::create_empty(WdlVersion::Forever, &[]).unwrap();
+        file.set_unknown_chunk("JUNK", vec![1, 2, 3]).unwrap();
+        assert_eq!(file.unknown_chunks().len(), 1);
+        let chunk = &file.unknown_chunks()[0];
+        assert_eq!(chunk.fourcc(), "JUNK");
+        assert_eq!(chunk.magic, *b"KNUJ");
+        assert_eq!(chunk.data, vec![1, 2, 3]);
+        file.set_unknown_chunk("JUNK", vec![4, 5]).unwrap();
+        assert_eq!(file.unknown_chunks().len(), 1);
+        assert_eq!(file.unknown_chunks()[0].data, vec![4, 5]);
+        file.set_unknown_chunk("ABCD", vec![9]).unwrap();
+        assert_eq!(file.unknown_chunks().len(), 2);
+        let bytes = WdlParser::with_version(WdlVersion::Forever)
+            .to_bytes_checked(&file)
+            .unwrap();
+        let mut parsed = WdlParser::with_version(WdlVersion::Forever)
+            .parse(&mut Cursor::new(&bytes))
+            .unwrap();
+        let chunks = parsed.unknown_chunks();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].fourcc(), "JUNK");
+        assert_eq!(chunks[0].data, vec![4, 5]);
+        assert_eq!(chunks[1].fourcc(), "ABCD");
+        assert_eq!(chunks[1].data, vec![9]);
+        assert!(parsed.remove_unknown_chunk("JUNK").unwrap());
+        assert!(!parsed.remove_unknown_chunk("JUNK").unwrap());
+        assert_eq!(parsed.unknown_chunks().len(), 1);
+        assert!(parsed.set_unknown_chunk("MVER", vec![]).is_err());
+        assert!(parsed.set_unknown_chunk("MAHO", vec![]).is_err());
+        assert!(parsed.set_unknown_chunk("ABC", vec![]).is_err());
+        assert!(parsed.set_unknown_chunk("AB\nD", vec![]).is_err());
+        assert!(parsed.remove_unknown_chunk("BAD").is_err());
+        let snapshot = parsed.unknown_chunks();
+        parsed.remove_unknown_chunk("ABCD").unwrap();
+        assert_eq!(parsed.unknown_chunks().len(), 0);
+        parsed.replace_unknown_chunks(&snapshot).unwrap();
+        assert_eq!(parsed.unknown_chunks(), snapshot);
+        let mut bad = snapshot.clone();
+        bad[0].magic = *b"REVM";
+        assert!(parsed.replace_unknown_chunks(&bad).is_err());
     }
 }

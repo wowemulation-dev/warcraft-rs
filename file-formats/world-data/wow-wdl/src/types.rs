@@ -129,6 +129,48 @@ pub(crate) fn is_unknown_wdl_chunk(magic: [u8; 4]) -> bool {
     )
 }
 
+/// An unrecognized top-level WDL chunk preserved verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownChunk {
+    /// Four-byte chunk magic as stored in the file (reversed ASCII).
+    pub magic: [u8; 4],
+    /// Raw chunk payload.
+    pub data: Vec<u8>,
+}
+
+impl UnknownChunk {
+    /// Build an unknown chunk from a logical four-character chunk name.
+    pub fn from_fourcc(fourcc: &str, data: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            magic: parse_unknown_fourcc(fourcc)?,
+            data,
+        })
+    }
+
+    /// Return the logical four-character chunk name in file order.
+    #[must_use]
+    pub fn fourcc(&self) -> String {
+        String::from_utf8_lossy(&[self.magic[3], self.magic[2], self.magic[1], self.magic[0]])
+            .into_owned()
+    }
+}
+
+pub(crate) fn parse_unknown_fourcc(fourcc: &str) -> Result<[u8; 4]> {
+    let bytes = fourcc.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_graphic) {
+        return Err(WdlError::ValidationError(
+            "unknown chunk name must be exactly four printable ASCII characters".to_string(),
+        ));
+    }
+    let magic = [bytes[3], bytes[2], bytes[1], bytes[0]];
+    if !is_unknown_wdl_chunk(magic) {
+        return Err(WdlError::ValidationError(
+            "unknown chunk name conflicts with a known WDL chunk".to_string(),
+        ));
+    }
+    Ok(magic)
+}
+
 /// A chunk in a WDL file
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
