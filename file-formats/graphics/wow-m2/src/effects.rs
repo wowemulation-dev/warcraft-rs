@@ -1263,6 +1263,12 @@ pub struct RibbonSample {
     pub start: [f32; 3],
     /// Oldest trail point in model space.
     pub end: [f32; 3],
+    /// Pinned half-width direction vector at the newest trail point, or zero
+    /// when the caller should use the legacy screen-space perpendicular strip.
+    pub start_offset: [f32; 3],
+    /// Pinned half-width direction vector at the oldest trail point, or zero
+    /// when the caller should use the legacy screen-space perpendicular strip.
+    pub end_offset: [f32; 3],
     /// Maximum half width in model units.
     pub half_width: f32,
     /// Distance above the trail centerline in model units.
@@ -1414,6 +1420,8 @@ pub fn sample_ribbons(
             segments.push(RibbonSample {
                 start,
                 end,
+                start_offset: [0.0; 3],
+                end_offset: [0.0; 3],
                 half_width: width * 0.5,
                 height_above,
                 height_below,

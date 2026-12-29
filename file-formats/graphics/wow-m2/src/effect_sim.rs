@@ -178,6 +178,17 @@ pub fn ribbon_edge_center(
     ]
 }
 
+/// Pinned ribbon edge half-width vector from `0x141a5d9c0`.
+///
+/// The top endpoint is `position + up * height_above` and the bottom is
+/// `position - up * height_below`, so the half-vector from the edge midpoint
+/// to either endpoint is `up * (height_above + height_below) * 0.5`.
+#[must_use]
+pub fn ribbon_edge_offset(up: [f32; 3], height_above: f32, height_below: f32) -> [f32; 3] {
+    let half = (height_above + height_below) * 0.5;
+    [up[0] * half, up[1] * half, up[2] * half]
+}
+
 /// Deterministic frame-stepped particle and ribbon simulation state.
 #[derive(Debug, Clone)]
 pub struct M2EffectSimulator {
@@ -227,6 +238,7 @@ struct RibbonSimState {
 #[derive(Debug, Clone, Copy)]
 struct SimRibbonEdge {
     center: [f32; 3],
+    offset: [f32; 3],
     half_width: f32,
     remaining: f32,
 }
@@ -386,11 +398,11 @@ impl M2EffectSimulator {
             }
             let mut edges = Vec::with_capacity(state.edges.len());
             for edge in state.edges.iter().rev() {
-                edges.push((edge.center, edge.half_width));
+                edges.push((edge.center, edge.offset, edge.half_width));
             }
             for pair in edges.windows(2) {
-                let (start, start_half_width) = pair[0];
-                let (end, end_half_width) = pair[1];
+                let (start, start_offset, start_half_width) = pair[0];
+                let (end, end_offset, end_half_width) = pair[1];
                 let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
                 let length_squared =
                     delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
@@ -400,6 +412,8 @@ impl M2EffectSimulator {
                 segments.push(RibbonSample {
                     start,
                     end,
+                    start_offset,
+                    end_offset,
                     half_width: (start_half_width + end_half_width) * 0.5,
                     height_above: visual.height_above,
                     height_below: visual.height_below,
@@ -897,6 +911,7 @@ impl M2EffectSimulator {
             };
             let center =
                 ribbon_edge_center(base_position, up, visual.height_above, visual.height_below);
+            let offset = ribbon_edge_offset(up, visual.height_above, visual.height_below);
             let duplicate = state.edges.back().is_some_and(|last| {
                 let delta = [
                     center[0] - last.center[0],
@@ -913,6 +928,7 @@ impl M2EffectSimulator {
                 ribbon_gravity_bounds_extension(lifetime, ribbon.gravity);
             state.edges.push_back(SimRibbonEdge {
                 center,
+                offset,
                 half_width: ((visual.height_above + visual.height_below).max(0.01)) * 0.5,
                 remaining: lifetime,
             });
@@ -1046,15 +1062,20 @@ fn integrate_particle(particle: &mut SimParticle, dt: f32) {
     // components below 1e-8 to zero.
     let old_velocity = particle.velocity;
     let acceleration = [0.0, 0.0, -particle.gravity];
-    for axis in 0..3 {
-        particle.velocity[axis] += acceleration[axis] * dt;
-        particle.position[axis] += old_velocity[axis] * dt + 0.5 * acceleration[axis] * dt * dt;
+    for ((velocity, position), (old_velocity, acceleration)) in particle
+        .velocity
+        .iter_mut()
+        .zip(particle.position.iter_mut())
+        .zip(old_velocity.into_iter().zip(acceleration))
+    {
+        *velocity += acceleration * dt;
+        *position += old_velocity * dt + 0.5 * acceleration * dt * dt;
     }
     let drag_dt = (particle.drag * dt).clamp(0.0, 1.0);
-    for axis in 0..3 {
-        particle.velocity[axis] -= particle.velocity[axis] * drag_dt;
-        if particle.velocity[axis].abs() < 1e-8 {
-            particle.velocity[axis] = 0.0;
+    for velocity in &mut particle.velocity {
+        *velocity -= *velocity * drag_dt;
+        if velocity.abs() < 1e-8 {
+            *velocity = 0.0;
         }
     }
 }
@@ -1193,6 +1214,8 @@ mod tests {
         assert_eq!(ribbon_gravity_bounds_extension(0.5, 1e-8), 0.0);
         let center = ribbon_edge_center([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], 0.75, 0.25);
         assert_eq!(center, [1.0, 2.0, 3.25]);
+        let offset = ribbon_edge_offset([0.0, 0.0, 1.0], 0.75, 0.25);
+        assert_eq!(offset, [0.0, 0.0, 0.5]);
     }
 
     #[test]
