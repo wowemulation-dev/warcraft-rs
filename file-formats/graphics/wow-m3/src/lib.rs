@@ -21,6 +21,30 @@ pub const M3_CHUNK_INSTANCES: u32 = u32::from_le_bytes(*b"M3SI");
 pub const M3_CHUNK_TRANSFORM: u32 = u32::from_le_bytes(*b"M3XF");
 /// `M3CL` collision chunk tag.
 pub const M3_CHUNK_COLLISION: u32 = u32::from_le_bytes(*b"M3CL");
+/// `M3ST` string table chunk tag.
+pub const M3_CHUNK_STRING_TABLE: u32 = u32::from_le_bytes(*b"M3ST");
+/// `M3VS` vertex shader chunk tag.
+pub const M3_CHUNK_VERTEX_SHADER: u32 = u32::from_le_bytes(*b"M3VS");
+/// `M3PT` particle template chunk tag.
+pub const M3_CHUNK_PARTICLES: u32 = u32::from_le_bytes(*b"M3PT");
+/// `M3EP` extra property chunk tag.
+pub const M3_CHUNK_EXTRA_PROPERTIES: u32 = u32::from_le_bytes(*b"M3EP");
+
+/// `M3PT` nested subchunk tags. The pinned 1.60.1 client compares
+/// byte-reversed `FourCC` values; the constants keep the on-disk tag values.
+pub const M3_PT_TD3P: u32 = u32::from_le_bytes(*b"TD3P");
+/// `M3PT` nested material/hash slot `+0x08`.
+pub const M3_PT_ILAM: u32 = u32::from_le_bytes(*b"ILAM");
+/// `M3PT` nested shader slot `+0x10`.
+pub const M3_PT_SLAM: u32 = u32::from_le_bytes(*b"SLAM");
+/// `M3PT` nested main slot `+0x18`.
+pub const M3_PT_NIAM: u32 = u32::from_le_bytes(*b"NIAM");
+/// `M3PT` nested shader slot `+0x20`.
+pub const M3_PT_RDHS: u32 = u32::from_le_bytes(*b"RDHS");
+/// `M3PT` nested emission slot `+0x28`.
+pub const M3_PT_SIME: u32 = u32::from_le_bytes(*b"SIME");
+/// `M3PT` nested slot `+0x30`.
+pub const M3_PT_SRUB: u32 = u32::from_le_bytes(*b"SRUB");
 
 /// Nested mesh version chunk tag.
 pub const M3_MESH_VERSION: u32 = u32::from_le_bytes(*b"M3VR");
@@ -668,6 +692,91 @@ pub struct M3Collision {
     pub unknown_chunks: Vec<M3RawChunk>,
 }
 
+/// `M3ST` string table payload.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct M3StringTable {
+    /// Chunk property A.
+    pub property_a: u32,
+    /// Chunk property B.
+    pub property_b: u32,
+    /// Raw NUL-delimited string bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl M3StringTable {
+    /// Decode the NUL-delimited string entries in order.
+    #[must_use]
+    pub fn strings(&self) -> Vec<String> {
+        self.bytes
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect()
+    }
+}
+
+/// `M3VS` vertex shader payload. The pinned parser requires version 1.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct M3VertexShader {
+    /// Chunk property A (version; pinned parser accepts only 1).
+    pub version: u32,
+    /// Chunk property B.
+    pub property_b: u32,
+    /// Raw shader payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// One 8-byte-header `M3PT` nested subchunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3ParticleSubchunk {
+    /// Raw on-disk tag value (see `M3_PT_*` constants).
+    pub tag: u32,
+    /// Raw payload bytes after the 8-byte tag/size header.
+    pub payload: Vec<u8>,
+}
+
+/// One `M3PT` particle template chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct M3ParticleTemplate {
+    /// Chunk property A.
+    pub property_a: u32,
+    /// Chunk property B.
+    pub property_b: u32,
+    /// Nested subchunks in file order.
+    pub subchunks: Vec<M3ParticleSubchunk>,
+}
+
+impl M3ParticleTemplate {
+    /// Return the first nested subchunk payload for `tag`.
+    #[must_use]
+    pub fn payload(&self, tag: u32) -> Option<&[u8]> {
+        self.subchunks
+            .iter()
+            .find(|subchunk| subchunk.tag == tag)
+            .map(|subchunk| subchunk.payload.as_slice())
+    }
+
+    /// Tags of the nested subchunks in file order.
+    #[must_use]
+    pub fn tags(&self) -> Vec<String> {
+        self.subchunks
+            .iter()
+            .map(|subchunk| tag_string(subchunk.tag))
+            .collect()
+    }
+}
+
+/// `M3EP` extra property payload preserved as typed raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct M3ExtraProperties {
+    /// Chunk property A.
+    pub property_a: u32,
+    /// Chunk property B.
+    pub property_b: u32,
+    /// Raw payload bytes.
+    pub payload: Vec<u8>,
+}
+
 /// Parsed M3 file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct M3File {
@@ -681,6 +790,14 @@ pub struct M3File {
     pub collision: Option<M3Collision>,
     /// 4x4 transform matrix.
     pub transform: Option<[[f32; 4]; 4]>,
+    /// `M3ST` string table.
+    pub string_table: Option<M3StringTable>,
+    /// `M3VS` vertex shader payload.
+    pub vertex_shader: Option<M3VertexShader>,
+    /// `M3PT` particle templates in chunk order.
+    pub particle_templates: Vec<M3ParticleTemplate>,
+    /// `M3EP` extra properties.
+    pub extra_properties: Option<M3ExtraProperties>,
     /// Unknown outer chunks.
     pub unknown_chunks: Vec<M3RawChunk>,
 }
@@ -1325,6 +1442,58 @@ fn parse_collision(header: M3ChunkHeader, payload: &[u8]) -> Result<M3Collision,
     Ok(collision)
 }
 
+fn parse_particle_template(
+    header: M3ChunkHeader,
+    payload: &[u8],
+) -> Result<M3ParticleTemplate, M3Error> {
+    let mut template = M3ParticleTemplate {
+        property_a: header.property_a,
+        property_b: header.property_b,
+        subchunks: Vec::new(),
+    };
+    let mut cursor = Cursor::new(payload);
+    while cursor.remaining() > 0 {
+        if cursor.remaining() < 8 {
+            return Err(M3Error::Truncated {
+                offset: cursor.pos,
+                needed: 8,
+                available: cursor.remaining(),
+            });
+        }
+        let offset = cursor.pos;
+        let tag = cursor.read_u32()?;
+        let size = cursor.read_u32()? as usize;
+        let end = offset
+            .checked_add(8)
+            .and_then(|value| value.checked_add(size))
+            .ok_or_else(|| M3Error::InvalidChunkSize {
+                tag: tag_string(tag),
+                size,
+                offset,
+            })?;
+        if end > payload.len() {
+            return Err(M3Error::InvalidChunkSize {
+                tag: tag_string(tag),
+                size,
+                offset,
+            });
+        }
+        let data = payload
+            .get(offset + 8..end)
+            .ok_or_else(|| M3Error::InvalidChunkSize {
+                tag: tag_string(tag),
+                size,
+                offset,
+            })?;
+        template.subchunks.push(M3ParticleSubchunk {
+            tag,
+            payload: data.to_vec(),
+        });
+        cursor.pos = end;
+    }
+    Ok(template)
+}
+
 /// Parse an M3 container from bytes.
 ///
 /// # Errors
@@ -1392,6 +1561,37 @@ pub fn parse_m3(data: &[u8]) -> Result<M3File, M3Error> {
             }
             M3_CHUNK_COLLISION => {
                 file.collision = Some(parse_collision(header, payload)?);
+            }
+            M3_CHUNK_STRING_TABLE => {
+                file.string_table = Some(M3StringTable {
+                    property_a: header.property_a,
+                    property_b: header.property_b,
+                    bytes: payload.to_vec(),
+                });
+            }
+            M3_CHUNK_VERTEX_SHADER => {
+                if property_a != 1 {
+                    return Err(M3Error::UnsupportedVersion {
+                        version: property_a,
+                        kind: "M3VS".to_string(),
+                    });
+                }
+                file.vertex_shader = Some(M3VertexShader {
+                    version: property_a,
+                    property_b,
+                    payload: payload.to_vec(),
+                });
+            }
+            M3_CHUNK_PARTICLES => {
+                file.particle_templates
+                    .push(parse_particle_template(header, payload)?);
+            }
+            M3_CHUNK_EXTRA_PROPERTIES => {
+                file.extra_properties = Some(M3ExtraProperties {
+                    property_a,
+                    property_b,
+                    payload: payload.to_vec(),
+                });
             }
             M3_CHUNK_TRANSFORM => {
                 if payload.len() < 64 {
@@ -1877,6 +2077,58 @@ pub fn write_m3(file: &M3File) -> Result<Vec<u8>, M3Error> {
         push_f32_vec(&mut payload, matrix);
         push_chunk(&mut out, M3_CHUNK_TRANSFORM, 0, 0, &payload);
     }
+    if let Some(table) = &file.string_table {
+        push_chunk(
+            &mut out,
+            M3_CHUNK_STRING_TABLE,
+            table.property_a,
+            table.property_b,
+            &table.bytes,
+        );
+    }
+    if let Some(shader) = &file.vertex_shader {
+        if shader.version != 1 {
+            return Err(M3Error::UnsupportedVersion {
+                version: shader.version,
+                kind: "M3VS".to_string(),
+            });
+        }
+        push_chunk(
+            &mut out,
+            M3_CHUNK_VERTEX_SHADER,
+            shader.version,
+            shader.property_b,
+            &shader.payload,
+        );
+    }
+    for template in &file.particle_templates {
+        let mut payload = Vec::new();
+        for subchunk in &template.subchunks {
+            payload.extend_from_slice(&subchunk.tag.to_le_bytes());
+            payload.extend_from_slice(
+                &u32::try_from(subchunk.payload.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(&subchunk.payload);
+        }
+        push_chunk(
+            &mut out,
+            M3_CHUNK_PARTICLES,
+            template.property_a,
+            template.property_b,
+            &payload,
+        );
+    }
+    if let Some(extra) = &file.extra_properties {
+        push_chunk(
+            &mut out,
+            M3_CHUNK_EXTRA_PROPERTIES,
+            extra.property_a,
+            extra.property_b,
+            &extra.payload,
+        );
+    }
     for chunk in &file.unknown_chunks {
         push_chunk(
             &mut out,
@@ -2162,6 +2414,129 @@ mod tests {
         assert!(matches!(
             parse_m3(&data),
             Err(M3Error::InvalidChunkSize { .. } | M3Error::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_typed_string_shader_particle_and_extra_chunks() {
+        let file = M3File {
+            header: Some(M3Header {
+                version: 1,
+                property_b: 0,
+                unknown0: 0,
+                unknown1_a: 0,
+                unknown1_b: 0,
+                unknown2: 0,
+                unknown3: 0,
+                unknown4: 0,
+                unknown5: 0,
+                flags: 0,
+                bounding_box_min: [0.0; 3],
+                bounding_box_max: [0.0; 3],
+                radius: 0.0,
+                bounding_box2_min: [0.0; 3],
+                bounding_box2_max: [0.0; 3],
+                radius2: 0.0,
+                particle_count: 0,
+                unknown_byte0: 0,
+                unknown_byte1: 0,
+                unknown_byte2: 0,
+            }),
+            mesh: Some(M3Mesh {
+                mesh_version: M3MeshVersion {
+                    version: 3,
+                    unknown: 0,
+                },
+                vertices: vec![[0.0, 0.0, 0.0]],
+                indices: vec![0],
+                geosets: vec![M3Geoset {
+                    index_start: 0,
+                    index_count: 1,
+                    vertex_start: 0,
+                    vertex_count: 1,
+                    ..M3Geoset::default()
+                }],
+                lods: vec![M3LodLevel::default()],
+                ..M3Mesh::default()
+            }),
+            string_table: Some(M3StringTable {
+                property_a: 4,
+                property_b: 5,
+                bytes: b"main\0emitter\0".to_vec(),
+            }),
+            vertex_shader: Some(M3VertexShader {
+                version: 1,
+                property_b: 9,
+                payload: b"vs!".to_vec(),
+            }),
+            particle_templates: vec![M3ParticleTemplate {
+                property_a: 2,
+                property_b: 3,
+                subchunks: vec![
+                    M3ParticleSubchunk {
+                        tag: M3_PT_TD3P,
+                        payload: vec![1, 2, 3, 4],
+                    },
+                    M3ParticleSubchunk {
+                        tag: M3_PT_NIAM,
+                        payload: b"main".to_vec(),
+                    },
+                    M3ParticleSubchunk {
+                        tag: M3_PT_RDHS,
+                        payload: vec![0; 16],
+                    },
+                ],
+            }],
+            extra_properties: Some(M3ExtraProperties {
+                property_a: 6,
+                property_b: 7,
+                payload: b"extra".to_vec(),
+            }),
+            ..M3File::default()
+        };
+        let bytes = write_m3(&file).expect("write typed chunks");
+        let parsed = parse_m3(&bytes).expect("parse typed chunks");
+        let table = parsed.string_table.as_ref().expect("string table");
+        assert_eq!(table.strings(), vec!["main", "emitter"]);
+        assert_eq!(table.property_a, 4);
+        let shader = parsed.vertex_shader.as_ref().expect("vertex shader");
+        assert_eq!(shader.version, 1);
+        assert_eq!(shader.payload, b"vs!");
+        assert_eq!(parsed.particle_templates.len(), 1);
+        let template = &parsed.particle_templates[0];
+        assert_eq!(template.tags(), vec!["TD3P", "NIAM", "RDHS"]);
+        assert_eq!(template.payload(M3_PT_NIAM), Some(b"main".as_slice()));
+        assert_eq!(template.payload(M3_PT_SIME), None);
+        let extra = parsed.extra_properties.as_ref().expect("extra");
+        assert_eq!(extra.property_b, 7);
+        assert_eq!(extra.payload, b"extra");
+        assert_eq!(parsed, parse_m3(&write_m3(&parsed).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn rejects_invalid_vertex_shader_version_and_truncated_particle() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&chunk(b"M3DT", 1, 0, &[0u8; 88]));
+        let mut mesh_payload = Vec::new();
+        mesh_payload.extend_from_slice(&chunk(b"M3VR", 3, 0, &[]));
+        data.extend_from_slice(&chunk(b"MES3", 0, 0, &mesh_payload));
+        data.extend_from_slice(&chunk(b"M3VS", 2, 0, &[]));
+        assert!(matches!(
+            parse_m3(&data),
+            Err(M3Error::UnsupportedVersion { .. })
+        ));
+        let mut data = Vec::new();
+        data.extend_from_slice(&chunk(b"M3DT", 1, 0, &[0u8; 88]));
+        data.extend_from_slice(&chunk(b"MES3", 0, 0, &mesh_payload));
+        data.extend_from_slice(&chunk(
+            b"M3PT",
+            0,
+            0,
+            &[b'N', b'I', b'A', b'M', 0xff, 0, 0, 0],
+        ));
+        assert!(matches!(
+            parse_m3(&data),
+            Err(M3Error::InvalidChunkSize { .. })
         ));
     }
 
