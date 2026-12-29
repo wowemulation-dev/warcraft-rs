@@ -198,10 +198,12 @@ pub use effect_sim::{
     pinned_spawn_age, pinned_spawn_mode1_aux, pinned_spawn_mode2_aux, pinned_spawn_speed,
     pinned_spherical_direction, pinned_spline_sample, ribbon_bezier_coefficients,
     ribbon_bezier_point, ribbon_control_points, ribbon_curve_arc_length, ribbon_curve_length,
-    ribbon_draw_gravity_offset, ribbon_draw_lod_scale, ribbon_draw_segments,
-    ribbon_draw_terminal_scale, ribbon_draw_u_parameters, ribbon_edge_center, ribbon_edge_offset,
+    ribbon_draw_gravity_offset, ribbon_draw_lod_scale, ribbon_draw_pack_colors,
+    ribbon_draw_segments, ribbon_draw_terminal_scale, ribbon_draw_u_parameters,
+    ribbon_draw_unpack_color, ribbon_edge_center, ribbon_edge_offset,
     ribbon_gravity_bounds_extension, ribbon_smoothing_factor, ribbon_tessellation_segments,
-    runtime_particle_flags, scene_wind_velocity_delta, scene_wind_velocity_delta_with_matrix,
+    ribbon_visibility_collapse, runtime_particle_flags, scene_wind_velocity_delta,
+    scene_wind_velocity_delta_with_matrix,
 };
 pub use effects::{
     BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonCurve,

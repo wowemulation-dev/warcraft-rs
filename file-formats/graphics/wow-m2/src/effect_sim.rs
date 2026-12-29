@@ -776,6 +776,69 @@ pub fn ribbon_draw_terminal_scale(visibility: f32, segments: usize) -> f32 {
     visibility * (PINNED_RIBBON_DRAW_TERMINAL_EPSILON + 1.0 / denominator)
 }
 
+/// Unpack a packed M2 ARGB color with `0x1405e96c0` byte order into RGBA.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn ribbon_draw_unpack_color(packed: u32) -> [f32; 4] {
+    let channel = |shift: u32| ((packed >> shift) & 0xff) as f32 / 255.0;
+    [channel(16), channel(8), channel(0), channel(24)]
+}
+
+/// Pinned ribbon draw color packing from `0x141a62a54..0x141a62b7a`.
+///
+/// Returns the two RGBA constant-buffer colors (`+0xb0` and `+0xc0`).
+/// Shader families `0` and `2` premultiply RGB by the clamped parameter alpha;
+/// family `2` also forces the packed alpha to `1.0`.
+#[must_use]
+pub fn ribbon_draw_pack_colors(
+    state_color_a: u32,
+    state_color_b: u32,
+    params_color: [f32; 4],
+    shader_family: u32,
+) -> ([f32; 4], [f32; 4]) {
+    let alpha = params_color[3].clamp(0.0, 1.0);
+    let mut rgb = params_color;
+    let mut alpha_out = alpha;
+    if shader_family == 0 || shader_family == 2 {
+        rgb[0] *= alpha;
+        rgb[1] *= alpha;
+        rgb[2] *= alpha;
+        if shader_family == 2 {
+            alpha_out = 1.0;
+        }
+    }
+    let mut primary = ribbon_draw_unpack_color(state_color_a);
+    let mut secondary = ribbon_draw_unpack_color(state_color_b);
+    for color in [&mut primary, &mut secondary] {
+        color[0] *= rgb[0];
+        color[1] *= rgb[1];
+        color[2] *= rgb[2];
+        color[3] *= alpha_out;
+    }
+    (primary, secondary)
+}
+
+/// Pinned visibility-collapse lifetime shift from `0x141a5f4e0`.
+///
+/// The routine scans active entries from oldest to newest, takes the first
+/// positive remaining lifetime, and subtracts it from every entry. The
+/// returned shift is stored at `state+0x84` so draw gravity age
+/// `lifetime - remaining - shift` stays continuous.
+#[must_use]
+pub fn ribbon_visibility_collapse(remaining: &mut [f32]) -> f32 {
+    let shift = remaining
+        .iter()
+        .copied()
+        .find(|value| *value > 0.0)
+        .unwrap_or(0.0);
+    if shift != 0.0 {
+        for value in remaining {
+            *value -= shift;
+        }
+    }
+    shift
+}
+
 fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let length_squared = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
     if length_squared > 2.384_185_8e-7 {
@@ -1078,6 +1141,7 @@ struct RibbonSimState {
     entries: VecDeque<SimRibbonEntry>,
     gravity_bounds_extension: f32,
     time_offset: f32,
+    visible: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1121,6 +1185,7 @@ impl M2EffectSimulator {
                 entries: VecDeque::new(),
                 gravity_bounds_extension: 0.0,
                 time_offset: 0.0,
+                visible: true,
             })
             .collect();
         Self {
@@ -1197,6 +1262,20 @@ impl M2EffectSimulator {
             .iter()
             .map(|state| state.gravity_bounds_extension)
             .collect()
+    }
+
+    /// Pinned per-ribbon visibility-collapse time offsets (`state+0x84`).
+    #[must_use]
+    pub fn ribbon_time_offsets(&self) -> Vec<f32> {
+        self.ribbons.iter().map(|state| state.time_offset).collect()
+    }
+
+    /// Toggle ribbon visibility through the pinned collapse path
+    /// (`0x141a5f4e0`). Returns the time offset stored in `state+0x84`.
+    pub fn set_ribbon_visibility(&mut self, index: usize, visible: bool) -> f32 {
+        self.ribbons
+            .get_mut(index)
+            .map_or(0.0, |state| apply_ribbon_visibility(state, visible))
     }
 
     /// Render-ready particle samples from the current simulation state.
@@ -1880,9 +1959,15 @@ impl M2EffectSimulator {
         dt: f32,
     ) {
         for (index, ribbon) in model.ribbon_emitters.iter().enumerate() {
+            let Some(visual) = ribbon_visual(model, &[], ribbon, index, animation, animation)
+            else {
+                continue;
+            };
             let Some(state) = self.ribbons.get_mut(index) else {
                 continue;
             };
+            let visible = visual.visibility > 0.001;
+            apply_ribbon_visibility(state, visible);
             for point in &mut state.points {
                 point.remaining -= dt;
             }
@@ -1891,11 +1976,7 @@ impl M2EffectSimulator {
                 entry.remaining -= dt;
             }
             state.entries.retain(|entry| entry.remaining > 0.0);
-            let Some(visual) = ribbon_visual(model, &[], ribbon, index, animation, animation)
-            else {
-                continue;
-            };
-            if visual.alpha <= 0.001 {
+            if !visible || visual.alpha <= 0.001 {
                 continue;
             }
             let base_position = match skinner {
@@ -2059,10 +2140,33 @@ struct RibbonVisual {
     uv_end: [f32; 2],
     color: [f32; 3],
     alpha: f32,
+    visibility: f32,
     height_above: f32,
     height_below: f32,
     texture_slot: usize,
     blend_mode: M2BlendMode,
+}
+
+fn apply_ribbon_visibility(state: &mut RibbonSimState, visible: bool) -> f32 {
+    if state.visible == visible {
+        return 0.0;
+    }
+    state.visible = visible;
+    if visible || state.entries.is_empty() {
+        return 0.0;
+    }
+    let mut remaining: Vec<f32> = state.entries.iter().map(|entry| entry.remaining).collect();
+    let shift = ribbon_visibility_collapse(&mut remaining);
+    for (entry, value) in state.entries.iter_mut().zip(&remaining) {
+        entry.remaining = *value;
+    }
+    for point in &mut state.points {
+        point.remaining -= shift;
+    }
+    state.entries.retain(|entry| entry.remaining > 0.0);
+    state.points.retain(|point| point.remaining > 0.0);
+    state.time_offset = shift;
+    shift
 }
 
 fn ribbon_visual(
@@ -2098,13 +2202,15 @@ fn ribbon_visual(
             .get(material_index)
             .map_or(4, |material| material.blend_mode.bits()),
     );
-    let (color, alpha, height_above, height_below) =
+    let (color, alpha, visibility, height_above, height_below) =
         if let (Some(_base), Some(anim)) = (base_animation, animation) {
             let c = anim.get_ribbon_color(index);
-            let a = anim.get_ribbon_alpha(index) * anim.get_ribbon_visibility(index);
+            let visibility = anim.get_ribbon_visibility(index);
+            let a = anim.get_ribbon_alpha(index) * visibility;
             (
                 [c.r, c.g, c.b],
                 a,
+                visibility,
                 anim.get_ribbon_height_above(index),
                 anim.get_ribbon_height_below(index),
             )
@@ -2144,9 +2250,10 @@ fn ribbon_visual(
                 .first()
                 .copied()
                 .unwrap_or(0.0);
-            ([c.r, c.g, c.b], a, above, below)
+            ([c.r, c.g, c.b], a, 1.0, above, below)
         };
     let alpha = alpha.clamp(0.0, 1.0);
+    let visibility = visibility.clamp(0.0, 1.0);
     let height_above = height_above.abs().max(0.0);
     let height_below = height_below.abs().max(0.0);
     let slot = animation.map_or(0, |anim| anim.get_ribbon_texture_slot(index));
@@ -2164,6 +2271,7 @@ fn ribbon_visual(
         uv_end: [u_max, v_max],
         color,
         alpha,
+        visibility,
         height_above,
         height_below,
         texture_slot,
@@ -2734,6 +2842,24 @@ mod tests {
         assert!((ribbon_draw_gravity_offset(1.0, 0.5, 0.0, -4.0) + 1.5).abs() < 1e-6);
         assert!((ribbon_draw_terminal_scale(1.0, 2) - 2.0001).abs() < 1e-4);
         assert!((ribbon_draw_terminal_scale(0.5, 2) - 1.00005).abs() < 1e-4);
+        let unpacked = ribbon_draw_unpack_color(0x1122_3344);
+        assert!((unpacked[0] - 34.0 / 255.0).abs() < 1e-6);
+        assert!((unpacked[1] - 51.0 / 255.0).abs() < 1e-6);
+        assert!((unpacked[2] - 68.0 / 255.0).abs() < 1e-6);
+        assert!((unpacked[3] - 17.0 / 255.0).abs() < 1e-6);
+        let params = [0.5, 0.25, 1.0, 0.5];
+        let (alpha_family, secondary) = ribbon_draw_pack_colors(u32::MAX, u32::MAX, params, 0);
+        assert_eq!(alpha_family, secondary);
+        assert!((alpha_family[0] - 0.25).abs() < 1e-6);
+        assert!((alpha_family[1] - 0.125).abs() < 1e-6);
+        assert!((alpha_family[2] - 0.5).abs() < 1e-6);
+        assert!((alpha_family[3] - 0.5).abs() < 1e-6);
+        let (opaque_family, _) = ribbon_draw_pack_colors(u32::MAX, u32::MAX, params, 2);
+        assert!((opaque_family[0] - 0.25).abs() < 1e-6);
+        assert!((opaque_family[3] - 1.0).abs() < 1e-6);
+        let (additive_family, _) = ribbon_draw_pack_colors(u32::MAX, u32::MAX, params, 3);
+        assert!((additive_family[0] - 0.5).abs() < 1e-6);
+        assert!((additive_family[3] - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -2779,6 +2905,31 @@ mod tests {
                 .iter()
                 .any(|sample| sample.curve.unwrap().gravity_offset > 0.0)
         );
+        let before: Vec<f32> = samples
+            .iter()
+            .map(|sample| sample.curve.unwrap().gravity_offset)
+            .collect();
+        let oldest_remaining = samples[3].curve.unwrap().remaining;
+        let shift = simulator.set_ribbon_visibility(0, false);
+        assert!((shift - oldest_remaining).abs() < 1e-5);
+        assert!((simulator.ribbon_time_offsets()[0] - shift).abs() < 1e-5);
+        let after = simulator.ribbon_samples(&model, &[], None, None);
+        assert_eq!(after.len(), 3);
+        for (after_sample, before_offset) in after.iter().zip(&before) {
+            assert!((after_sample.curve.unwrap().gravity_offset - before_offset).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn ribbon_visibility_collapse_matches_pinned_shift() {
+        let mut remaining = [0.1, 0.3, 0.5];
+        let shift = ribbon_visibility_collapse(&mut remaining);
+        assert!((shift - 0.1).abs() < 1e-6);
+        assert!(remaining[0].abs() < 1e-6);
+        assert!((remaining[1] - 0.2).abs() < 1e-6);
+        assert!((remaining[2] - 0.4).abs() < 1e-6);
+        let mut empty = [0.0, -1.0];
+        assert_eq!(ribbon_visibility_collapse(&mut empty), 0.0);
     }
 
     #[test]
