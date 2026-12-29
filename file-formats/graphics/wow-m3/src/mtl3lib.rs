@@ -1247,6 +1247,364 @@ impl Mtl3EditableLibrary {
         self.commit()
     }
 
+    fn relocate_word(word: u32, old_tail_start: usize, old_chunk_words: usize, delta: i64) -> u32 {
+        let value = usize::try_from(word).unwrap_or(usize::MAX);
+        if value >= old_tail_start && value < old_chunk_words {
+            let shifted = i64::from(word).saturating_add(delta);
+            u32::try_from(shifted).unwrap_or(word)
+        } else {
+            word
+        }
+    }
+
+    fn rebuilt_record_bytes(
+        tag: u32,
+        version: u32,
+        unknown: u32,
+        records: &[Vec<u32>],
+        records_offset_words: usize,
+        extra_header_words: &[u32],
+        tail_words: &[u32],
+    ) -> Result<Vec<u8>, M3Error> {
+        let record_word_total = records
+            .iter()
+            .try_fold(0usize, |total, record| total.checked_add(record.len()))
+            .ok_or_else(|| M3Error::InvalidString("mtl3lib record size overflow".to_string()))?;
+        let total_words = 4usize
+            .checked_add(2)
+            .and_then(|value| value.checked_add(extra_header_words.len()))
+            .and_then(|value| value.checked_add(record_word_total))
+            .and_then(|value| value.checked_add(tail_words.len()))
+            .ok_or_else(|| M3Error::InvalidString("mtl3lib chunk size overflow".to_string()))?;
+        let total_words_u32 = u32::try_from(total_words)
+            .map_err(|_| M3Error::InvalidString("mtl3lib chunk exceeds 32-bit size".to_string()))?;
+        let mut out = Vec::with_capacity(total_words * 4);
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&total_words_u32.to_le_bytes());
+        out.extend_from_slice(&unknown.to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(records.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u32::try_from(records_offset_words)
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for word in extra_header_words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        for record in records {
+            for word in record {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        for word in tail_words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Duplicate one `m3S2` shader record, preserving unknown tail data and
+    /// relocating its chunk-relative word pointers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range source/insert indices or malformed
+    /// chunk bytes.
+    pub fn duplicate_shader_record(
+        &mut self,
+        source_index: usize,
+        insert_index: usize,
+    ) -> Result<(), M3Error> {
+        let set = self
+            .library
+            .shader_set()
+            .cloned()
+            .ok_or_else(|| M3Error::MissingChunk("m3S2".to_string()))?;
+        if source_index >= set.records.len() {
+            return Err(M3Error::InvalidIndex {
+                index: source_index,
+                kind: "mtl3lib m3S2 record".to_string(),
+                count: set.records.len(),
+            });
+        }
+        if insert_index > set.records.len() {
+            return Err(M3Error::InvalidIndex {
+                index: insert_index,
+                kind: "mtl3lib m3S2 insert".to_string(),
+                count: set.records.len() + 1,
+            });
+        }
+        let mut records = set.records;
+        let duplicate = records[source_index].clone();
+        records.insert(insert_index, duplicate);
+        self.rebuild_shader_chunk(&records)
+    }
+
+    /// Remove one `m3S2` shader record, preserving unknown tail data and
+    /// relocating its chunk-relative word pointers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range record index or malformed chunk
+    /// bytes.
+    pub fn remove_shader_record(&mut self, record_index: usize) -> Result<(), M3Error> {
+        let set = self
+            .library
+            .shader_set()
+            .cloned()
+            .ok_or_else(|| M3Error::MissingChunk("m3S2".to_string()))?;
+        if record_index >= set.records.len() {
+            return Err(M3Error::InvalidIndex {
+                index: record_index,
+                kind: "mtl3lib m3S2 record".to_string(),
+                count: set.records.len(),
+            });
+        }
+        let mut records = set.records;
+        records.remove(record_index);
+        self.rebuild_shader_chunk(&records)
+    }
+
+    fn rebuild_shader_chunk(&mut self, records: &[Mtl3ShaderRecord]) -> Result<(), M3Error> {
+        let (chunk_offset, old_bytes_len, version) = self.chunk_header(MTL3_CHUNK_SHADERS, 0)?;
+        let old_chunk_words = old_bytes_len / 4;
+        let old_count = self.read_u32(chunk_offset + 16)? as usize;
+        let old_records_offset = self.read_u32(chunk_offset + 20)? as usize;
+        let old_record_words = if version <= 3 {
+            M3S2_COMPACT_RECORD_WORDS
+        } else {
+            M3S2_EXPANDED_RECORD_WORDS
+        };
+        let record_words = old_record_words;
+        let old_tail_start =
+            old_records_offset.saturating_add(old_count.saturating_mul(record_words));
+        if old_tail_start > old_chunk_words || old_records_offset < 6 {
+            return Err(M3Error::InvalidOffset {
+                offset: i64::try_from(old_records_offset).unwrap_or(i64::MAX),
+                len: old_bytes_len,
+            });
+        }
+        let old_chunk = self
+            .bytes
+            .get(chunk_offset..chunk_offset + old_bytes_len)
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(chunk_offset).unwrap_or(i64::MAX),
+                len: self.bytes.len(),
+            })?;
+        let chunk_u32 = |word_index: usize| -> u32 {
+            let byte = word_index * 4;
+            old_chunk.get(byte..byte + 4).map_or(0, |bytes| {
+                u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4]))
+            })
+        };
+        let mut extra_header_words = Vec::new();
+        for word_index in 6..old_records_offset {
+            extra_header_words.push(chunk_u32(word_index));
+        }
+        let new_tail_start =
+            old_records_offset.saturating_add(records.len().saturating_mul(record_words));
+        let delta = i64::try_from(new_tail_start)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(old_tail_start).unwrap_or(0));
+        let mut tail_words = Vec::with_capacity(old_chunk_words.saturating_sub(old_tail_start));
+        for word_index in old_tail_start..old_chunk_words {
+            tail_words.push(Self::relocate_word(
+                chunk_u32(word_index),
+                old_tail_start,
+                old_chunk_words,
+                delta,
+            ));
+        }
+        let mut record_words_out = Vec::with_capacity(records.len());
+        for record in records {
+            let mut words = vec![0u32; record_words];
+            for (index, chunk) in record.prefix.as_chunks::<4>().0.iter().enumerate() {
+                words[index] = u32::from_le_bytes(*chunk);
+            }
+            for (index, word) in record
+                .raw_words
+                .iter()
+                .take(record_words.saturating_sub(4))
+                .enumerate()
+            {
+                words[4 + index] = *word;
+            }
+            words[4] = record.shader_file_data_id;
+            words[5] = record.secondary_file_data_id;
+            words[6] = record.flags;
+            words[7] = record.unknown0;
+            if record_words > M3S2_COMPACT_RECORD_WORDS
+                && let Some(value) = record.expanded_float
+            {
+                words[M3S2_COMPACT_RECORD_WORDS] = value.to_bits();
+            }
+            for word in &mut words {
+                *word = Self::relocate_word(*word, old_tail_start, old_chunk_words, delta);
+            }
+            record_words_out.push(words);
+        }
+        let new_chunk = Self::rebuilt_record_bytes(
+            MTL3_CHUNK_SHADERS,
+            version,
+            self.read_u32(chunk_offset + 12)?,
+            &record_words_out,
+            old_records_offset,
+            &extra_header_words,
+            &tail_words,
+        )?;
+        self.bytes
+            .splice(chunk_offset..chunk_offset + old_bytes_len, new_chunk);
+        self.commit()
+    }
+
+    /// Duplicate one `m3M2` material record, preserving unknown tail data and
+    /// relocating its chunk-relative word pointers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range source/insert indices or malformed
+    /// chunk bytes.
+    pub fn duplicate_material_record(
+        &mut self,
+        source_index: usize,
+        insert_index: usize,
+    ) -> Result<(), M3Error> {
+        let set = self
+            .library
+            .material_set()
+            .cloned()
+            .ok_or_else(|| M3Error::MissingChunk("m3M2".to_string()))?;
+        if source_index >= set.records.len() {
+            return Err(M3Error::InvalidIndex {
+                index: source_index,
+                kind: "mtl3lib m3M2 record".to_string(),
+                count: set.records.len(),
+            });
+        }
+        if insert_index > set.records.len() {
+            return Err(M3Error::InvalidIndex {
+                index: insert_index,
+                kind: "mtl3lib m3M2 insert".to_string(),
+                count: set.records.len() + 1,
+            });
+        }
+        let mut records = set.records;
+        let duplicate = records[source_index].clone();
+        records.insert(insert_index, duplicate);
+        self.rebuild_material_chunk(&records)
+    }
+
+    /// Remove one `m3M2` material record, preserving unknown tail data and
+    /// relocating its chunk-relative word pointers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range record index or malformed chunk
+    /// bytes.
+    pub fn remove_material_record(&mut self, record_index: usize) -> Result<(), M3Error> {
+        let set = self
+            .library
+            .material_set()
+            .cloned()
+            .ok_or_else(|| M3Error::MissingChunk("m3M2".to_string()))?;
+        if record_index >= set.records.len() {
+            return Err(M3Error::InvalidIndex {
+                index: record_index,
+                kind: "mtl3lib m3M2 record".to_string(),
+                count: set.records.len(),
+            });
+        }
+        let mut records = set.records;
+        records.remove(record_index);
+        self.rebuild_material_chunk(&records)
+    }
+
+    fn rebuild_material_chunk(&mut self, records: &[Mtl3MaterialRecord]) -> Result<(), M3Error> {
+        let (chunk_offset, old_bytes_len, version) = self.chunk_header(MTL3_CHUNK_MATERIALS, 0)?;
+        let old_chunk_words = old_bytes_len / 4;
+        let old_count = self.read_u32(chunk_offset + 16)? as usize;
+        let old_records_offset = self.read_u32(chunk_offset + 20)? as usize;
+        let record_words = if version <= 3 {
+            M3M2_COMPACT_RECORD_WORDS
+        } else {
+            M3M2_EXPANDED_RECORD_WORDS
+        };
+        let old_tail_start =
+            old_records_offset.saturating_add(old_count.saturating_mul(record_words));
+        if old_tail_start > old_chunk_words || old_records_offset < 6 {
+            return Err(M3Error::InvalidOffset {
+                offset: i64::try_from(old_records_offset).unwrap_or(i64::MAX),
+                len: old_bytes_len,
+            });
+        }
+        let old_chunk = self
+            .bytes
+            .get(chunk_offset..chunk_offset + old_bytes_len)
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(chunk_offset).unwrap_or(i64::MAX),
+                len: self.bytes.len(),
+            })?;
+        let chunk_u32 = |word_index: usize| -> u32 {
+            let byte = word_index * 4;
+            old_chunk.get(byte..byte + 4).map_or(0, |bytes| {
+                u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4]))
+            })
+        };
+        let mut extra_header_words = Vec::new();
+        for word_index in 6..old_records_offset {
+            extra_header_words.push(chunk_u32(word_index));
+        }
+        let new_tail_start =
+            old_records_offset.saturating_add(records.len().saturating_mul(record_words));
+        let delta = i64::try_from(new_tail_start)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(old_tail_start).unwrap_or(0));
+        let mut tail_words = Vec::with_capacity(old_chunk_words.saturating_sub(old_tail_start));
+        for word_index in old_tail_start..old_chunk_words {
+            tail_words.push(Self::relocate_word(
+                chunk_u32(word_index),
+                old_tail_start,
+                old_chunk_words,
+                delta,
+            ));
+        }
+        let mut record_words_out = Vec::with_capacity(records.len());
+        for record in records {
+            let mut words = vec![0u32; record_words];
+            for (index, chunk) in record.guid.as_chunks::<4>().0.iter().enumerate() {
+                words[index] = u32::from_le_bytes(*chunk);
+            }
+            for (index, word) in record
+                .raw_words
+                .iter()
+                .take(record_words.saturating_sub(4))
+                .enumerate()
+            {
+                words[4 + index] = *word;
+            }
+            for word in &mut words {
+                *word = Self::relocate_word(*word, old_tail_start, old_chunk_words, delta);
+            }
+            record_words_out.push(words);
+        }
+        let new_chunk = Self::rebuilt_record_bytes(
+            MTL3_CHUNK_MATERIALS,
+            version,
+            self.read_u32(chunk_offset + 12)?,
+            &record_words_out,
+            old_records_offset,
+            &extra_header_words,
+            &tail_words,
+        )?;
+        self.bytes
+            .splice(chunk_offset..chunk_offset + old_bytes_len, new_chunk);
+        self.commit()
+    }
+
     /// Set one `m3M2` material sampler resource file data ID.
     ///
     /// # Errors
@@ -2824,5 +3182,94 @@ mod tests {
         assert!(editable.set_material_sampler_resource_id(0, 9, 1).is_err());
         let reparsed = Mtl3Library::parse(editable.bytes()).expect("reparse edited");
         assert_eq!(reparsed, *editable.library());
+    }
+
+    #[test]
+    fn editable_library_duplicates_and_removes_records_with_relocation() {
+        // m3S2: one compact record (42 words at chunk word 6) plus an
+        // 8-word tail at chunk word 48 with sampler hash, texture FDID, and an
+        // unknown tail pointer chain.
+        let mut s2 = vec![0u32; 52];
+        s2[0] = 1;
+        s2[1] = 6;
+        let rec = 2;
+        s2[rec + 4] = 5_446_714;
+        s2[rec + 5] = 6_684_718;
+        s2[rec + 6] = 0x1000;
+        s2[rec + 8] = 52;
+        s2[rec + 13] = 1;
+        s2[rec + 14] = 48;
+        s2[rec + 38] = 50;
+        s2[44] = 0xAAAA;
+        s2[45] = 0xBBBB;
+        s2[46] = 3_922_869;
+        s2[47] = 0;
+        s2[48] = 54;
+        s2[49] = 0;
+        s2[50] = 0xDEAD_BEEF;
+        s2[51] = 0;
+        let s2_chunk = chunk_words(b"m3S2", 2, 0, &s2);
+        let mut editable = Mtl3EditableLibrary::parse(&s2_chunk).expect("parse s2");
+        editable
+            .duplicate_shader_record(0, 0)
+            .expect("duplicate shader");
+        let set = editable.library().shader_set().expect("shader set").clone();
+        assert_eq!(set.records.len(), 2);
+        for record in &set.records {
+            assert_eq!(record.shader_file_data_id, 5_446_714);
+            assert_eq!(record.secondary_file_data_id, 6_684_718);
+            assert_eq!(record.texture_file_data_id, Some(3_922_869));
+            assert_eq!(record.vertex_sampler_hashes, vec![0xBBBB_0000_AAAAu64]);
+            assert_eq!(record.raw_words[4], 94);
+        }
+        assert!(editable.duplicate_shader_record(2, 0).is_err());
+        assert!(editable.duplicate_shader_record(0, 9).is_err());
+        assert!(editable.remove_shader_record(9).is_err());
+        editable.remove_shader_record(0).expect("remove shader");
+        assert_eq!(editable.bytes(), s2_chunk.as_slice());
+        let restored = editable.library().shader_set().expect("restored set");
+        assert_eq!(restored.records.len(), 1);
+        assert_eq!(restored.records[0].raw_words[4], 52);
+
+        // m3M2: one compact record (24 words at chunk word 6) plus a 3-word
+        // tail at chunk word 30 with sampler hash/resource data.
+        let mut m2 = vec![0u32; 29];
+        m2[0] = 1;
+        m2[1] = 6;
+        let mrec = 2;
+        for index in 0..4 {
+            m2[mrec + index] = 0x1111_1111;
+        }
+        m2[mrec + 8] = 31;
+        m2[mrec + 18] = 1;
+        m2[mrec + 19] = 30;
+        m2[mrec + 20] = 32;
+        m2[26] = 0x1234_5678;
+        m2[27] = 0x9ABC_DEF0;
+        m2[28] = 5_479_732;
+        let m2_chunk = chunk_words(b"m3M2", 2, 0, &m2);
+        let mut editable = Mtl3EditableLibrary::parse(&m2_chunk).expect("parse m2");
+        editable
+            .duplicate_material_record(0, 0)
+            .expect("duplicate material");
+        let set = editable
+            .library()
+            .material_set()
+            .expect("material set")
+            .clone();
+        assert_eq!(set.records.len(), 2);
+        for record in &set.records {
+            assert_eq!(record.guid, [0x11; 16]);
+            assert_eq!(record.sampler_hashes, vec![0x9ABC_DEF0_1234_5678]);
+            assert_eq!(record.sampler_resource_ids, vec![5_479_732]);
+            assert_eq!(record.raw_words[4], 55);
+        }
+        assert!(editable.duplicate_material_record(2, 0).is_err());
+        assert!(editable.remove_material_record(9).is_err());
+        editable.remove_material_record(0).expect("remove material");
+        assert_eq!(editable.bytes(), m2_chunk.as_slice());
+        let restored = editable.library().material_set().expect("restored set");
+        assert_eq!(restored.records.len(), 1);
+        assert_eq!(restored.records[0].raw_words[4], 31);
     }
 }
