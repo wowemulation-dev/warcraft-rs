@@ -307,6 +307,93 @@ pub struct Mtl3MaterialDefinition {
     pub payload: Vec<u8>,
 }
 
+/// Semantic view of one `m3MD` definition using the `0x1438e8770`
+/// runtime parameter groups.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mtl3MaterialDefinitionSemantics {
+    /// Primary definition hash (`field_10`, runtime `+0x00`).
+    pub definition_hash_a: u64,
+    /// Secondary definition hash (`field_18`, runtime `+0x08`).
+    pub definition_hash_b: u64,
+    /// Primary u64 keys copied from runtime `+0x18` (`field_20` count).
+    pub primary_keys: Vec<u64>,
+    /// Primary u16 values copied from runtime `+0x20` (`field_20` count).
+    pub primary_u16_values: Vec<u16>,
+    /// Primary u32 values copied from runtime `+0x28` (`field_20` count).
+    pub primary_u32_values: Vec<u32>,
+    /// Raw blob copied from runtime `+0x30` (`field_24` byte count).
+    pub raw_blob: Vec<u8>,
+    /// Secondary u64 keys copied from runtime `+0x40` (`field_38` count).
+    pub secondary_keys: Vec<u64>,
+    /// Secondary u32 values copied from runtime `+0x48` (`field_38` count).
+    pub secondary_u32_values: Vec<u32>,
+    /// Tertiary u64 keys copied from runtime `+0x58` (`field_44` count).
+    pub tertiary_keys: Vec<u64>,
+    /// Tertiary u32 values copied from runtime `+0x60` (`field_44` count).
+    pub tertiary_u32_values: Vec<u32>,
+    /// Definition flags/scalar copied from runtime `+0x68` (`field_50`).
+    pub flags: u32,
+}
+
+impl Mtl3MaterialDefinitionSemantics {
+    /// Look up the primary parameter entry for a u64 key.
+    #[must_use]
+    pub fn primary_entry(&self, key: u64) -> Option<Mtl3MaterialDefinitionPrimaryEntry> {
+        let index = self.primary_keys.iter().position(|value| *value == key)?;
+        Some(Mtl3MaterialDefinitionPrimaryEntry {
+            key,
+            value_u16: self.primary_u16_values.get(index).copied(),
+            value_u32: self.primary_u32_values.get(index).copied(),
+        })
+    }
+
+    /// Look up the secondary u32 value for a u64 key.
+    #[must_use]
+    pub fn secondary_value(&self, key: u64) -> Option<u32> {
+        let index = self.secondary_keys.iter().position(|value| *value == key)?;
+        self.secondary_u32_values.get(index).copied()
+    }
+
+    /// Look up the tertiary u32 value for a u64 key.
+    #[must_use]
+    pub fn tertiary_value(&self, key: u64) -> Option<u32> {
+        let index = self.tertiary_keys.iter().position(|value| *value == key)?;
+        self.tertiary_u32_values.get(index).copied()
+    }
+}
+
+/// One primary `m3MD` keyed parameter entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mtl3MaterialDefinitionPrimaryEntry {
+    /// Primary u64 key.
+    pub key: u64,
+    /// Companion u16 value at the same index, when present.
+    pub value_u16: Option<u16>,
+    /// Companion u32 value at the same index, when present.
+    pub value_u32: Option<u32>,
+}
+
+impl Mtl3MaterialDefinition {
+    /// Build the named semantic view of the pinned `0x1438e8770` runtime
+    /// copy layout.
+    #[must_use]
+    pub fn semantics(&self) -> Mtl3MaterialDefinitionSemantics {
+        Mtl3MaterialDefinitionSemantics {
+            definition_hash_a: self.field_10,
+            definition_hash_b: self.field_18,
+            primary_keys: self.u64_keys_20.clone(),
+            primary_u16_values: self.u16_values_20.clone(),
+            primary_u32_values: self.u32_values_20.clone(),
+            raw_blob: self.bytes_24.clone(),
+            secondary_keys: self.u64_keys_38.clone(),
+            secondary_u32_values: self.u32_values_38.clone(),
+            tertiary_keys: self.u64_keys_44.clone(),
+            tertiary_u32_values: self.u32_values_44.clone(),
+            flags: self.field_50,
+        }
+    }
+}
+
 /// One `m3SP` shader-parameter chunk inside `m3SH`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Mtl3ShaderParam {
@@ -2161,6 +2248,25 @@ mod tests {
         assert_eq!(definition.u32_values_38, vec![0x0A0B_0C0D]);
         assert_eq!(definition.u64_keys_44, vec![0x1112_1314_1516_1718]);
         assert_eq!(definition.u32_values_44, vec![0x191A_1B1C]);
+        let semantics = definition.semantics();
+        assert_eq!(semantics.definition_hash_a, 0x5566_7788_1122_3344);
+        assert_eq!(semantics.definition_hash_b, 0xDDEE_FF00_99AA_BBCC);
+        assert_eq!(semantics.raw_blob, vec![0xAA, 0xBB, 0xCC]);
+        assert_eq!(semantics.flags, 0x0BAD_C0DE);
+        let primary = semantics
+            .primary_entry(0x1122_3344_5566_7788)
+            .expect("primary entry");
+        assert_eq!(primary.value_u16, Some(0x1234));
+        assert_eq!(primary.value_u32, Some(0x1111_2222));
+        assert!(semantics.primary_entry(0xFFFF).is_none());
+        assert_eq!(
+            semantics.secondary_value(0x0102_0304_0506_0708),
+            Some(0x0A0B_0C0D)
+        );
+        assert_eq!(
+            semantics.tertiary_value(0x1112_1314_1516_1718),
+            Some(0x191A_1B1C)
+        );
 
         let shader_library = library.shader_library().expect("shader library");
         assert_eq!(shader_library.shaders.len(), 1);
