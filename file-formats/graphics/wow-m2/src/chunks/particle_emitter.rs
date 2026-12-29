@@ -72,6 +72,10 @@ pub const M2_PARTICLE_TAIL_STYLE: u32 = 0x0004_0000;
 pub const M2_PARTICLE_CLAMP_TAIL_TO_AGE: u32 = 0x0000_0400;
 /// Multi-texture particle flag; `texture_index` packs three 5-bit indices.
 pub const M2_PARTICLE_MULTI_TEXTURE: u32 = 0x1000_0000;
+/// Multi-texture combiner uses Modx4 instead of Modx2.
+pub const M2_PARTICLE_MULTITEX_USE_MODX4: u32 = 0x2000_0000;
+/// Multi-texture combiner uses three color layers instead of two.
+pub const M2_PARTICLE_MULTITEX_USE_3_COLORS: u32 = 0x4000_0000;
 
 /// Resolve the three texture slots selected by an emitter record.
 ///

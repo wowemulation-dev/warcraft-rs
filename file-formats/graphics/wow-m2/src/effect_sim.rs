@@ -23,7 +23,8 @@ use crate::effects::{
     scale_particle_spawn_rate, transform_particle_direction, transform_particle_point,
 };
 use crate::chunks::particle_emitter::{
-    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
+    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTITEX_USE_3_COLORS,
+    M2_PARTICLE_MULTITEX_USE_MODX4, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
     particle_texture_slots,
 };
 use crate::model::{M2Model, ParticleTrackType};
@@ -1155,6 +1156,8 @@ struct SimParticle {
     tail_style: bool,
     clamp_tail_to_age: bool,
     tail_length: f32,
+    multitex_use_modx4: bool,
+    multitex_use3_colors: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1373,6 +1376,8 @@ impl M2EffectSimulator {
                 tail_style: particle.tail_style,
                 clamp_tail_to_age: particle.clamp_tail_to_age,
                 tail_length: particle.tail_length,
+                multitex_use_modx4: particle.multitex_use_modx4,
+                multitex_use3_colors: particle.multitex_use3_colors,
             });
         }
         out
@@ -1948,6 +1953,8 @@ impl M2EffectSimulator {
             tail_style: emitter.flags.bits() & M2_PARTICLE_TAIL_STYLE != 0,
             clamp_tail_to_age: emitter.flags.bits() & M2_PARTICLE_CLAMP_TAIL_TO_AGE != 0,
             tail_length: emitter.tail_length,
+            multitex_use_modx4: emitter.flags.bits() & M2_PARTICLE_MULTITEX_USE_MODX4 != 0,
+            multitex_use3_colors: emitter.flags.bits() & M2_PARTICLE_MULTITEX_USE_3_COLORS != 0,
         });
     }
 

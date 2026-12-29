@@ -11,7 +11,8 @@ use crate::chunks::animation::M2AnimationBlock;
 use crate::chunks::color_animation::M2Color;
 use crate::chunks::material::{M2BlendMode, M2RenderFlags};
 use crate::chunks::particle_emitter::{
-    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
+    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTITEX_USE_3_COLORS,
+    M2_PARTICLE_MULTITEX_USE_MODX4, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
     M2ParticleEmitterType, particle_texture_slots,
 };
 use crate::common::{C3Vector, M2Array};
@@ -836,6 +837,10 @@ pub struct ParticleSample {
     pub clamp_tail_to_age: bool,
     /// Emitter tail length multiplier (`M2ParticleEmitter::tail_length`).
     pub tail_length: f32,
+    /// Multi-texture combiner uses Modx4 instead of Modx2 (`0x2000_0000`).
+    pub multitex_use_modx4: bool,
+    /// Multi-texture combiner uses three color layers (`0x4000_0000`).
+    pub multitex_use3_colors: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1288,6 +1293,8 @@ fn sample_particles_impl(
                 tail_style: emitter.flags.bits() & M2_PARTICLE_TAIL_STYLE != 0,
                 clamp_tail_to_age: emitter.flags.bits() & M2_PARTICLE_CLAMP_TAIL_TO_AGE != 0,
                 tail_length: emitter.tail_length,
+                multitex_use_modx4: emitter.flags.bits() & M2_PARTICLE_MULTITEX_USE_MODX4 != 0,
+                multitex_use3_colors: emitter.flags.bits() & M2_PARTICLE_MULTITEX_USE_3_COLORS != 0,
             });
         }
     }

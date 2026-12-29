@@ -178,9 +178,9 @@ pub use chunks::rendering_enhancements::{
     DETL_RECORD_BYTES, ParentEventData, ParentEventTrack, ResolvedParentEventTrack,
 };
 pub use chunks::particle_emitter::{
-    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_HEAD_STYLE, M2_PARTICLE_MULTI_TEXTURE,
-    M2_PARTICLE_TAIL_STYLE, M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags,
-    particle_texture_slots,
+    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_HEAD_STYLE, M2_PARTICLE_MULTITEX_USE_3_COLORS,
+    M2_PARTICLE_MULTITEX_USE_MODX4, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
+    M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags, particle_texture_slots,
 };
 pub use chunks::vertex::ValidationMode;
 pub use collision::{M2CollisionMesh, decode_collision_mesh};
