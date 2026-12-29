@@ -49,8 +49,9 @@ pub use manager::{
     ResolvedLight, ResolvedRibbon, ResolvedTextureAnimation, ResolvedTransparencyAnimation,
 };
 pub use skinner::{
-    AnimationLayer, AnimationSkinner, BillboardInfluence, BillboardMode, SkinnedBillboardVertex,
-    SkinnedVertex, resolve_bone_mask_weights, weighted_additive_rotation, weighted_additive_scale,
+    AnimationLayer, AnimationSkinner, BONE_UPDATE_GATE_FLAGS, BillboardInfluence, BillboardMode,
+    SkinnedBillboardVertex, SkinnedVertex, apply_bone_update_gates, bone_update_gate_skipped,
+    resolve_bone_mask_weights, weighted_additive_rotation, weighted_additive_scale,
     weighted_additive_translation,
 };
 pub use state::{AnimationState, LcgRng};
