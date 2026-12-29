@@ -2226,18 +2226,7 @@ fn wmo_shader_texture_count(shader: u32) -> usize {
 }
 
 fn wmo_specular_suffix(name: &str) -> String {
-    if let Some(stem) = name
-        .strip_suffix(".blp")
-        .or_else(|| name.strip_suffix(".BLP"))
-    {
-        if name.to_ascii_lowercase().ends_with("_s.blp") {
-            name.to_string()
-        } else {
-            format!("{stem}_s.blp")
-        }
-    } else {
-        name.to_string()
-    }
+    wow_wmo::wmo_specular_texture_name(name)
 }
 
 #[allow(clippy::too_many_arguments)]

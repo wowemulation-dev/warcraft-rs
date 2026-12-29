@@ -87,6 +87,14 @@ pub struct ResolvedWmoMaterialLayer {
 /// Render-ready WMO material state resolved from root tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedWmoMaterial {
+    /// Raw material shader id from `MOMT`.
+    pub shader: u32,
+    /// Effective shader id after the pinned missing-texture fallback to `4`.
+    pub effective_shader: u32,
+    /// Number of referenced textures that triggered the pinned fallback.
+    pub missing_texture_references: usize,
+    /// Whether the client-style missing-texture fallback changed the shader.
+    pub shader_fallback_applied: bool,
     /// First texture filename, if resolved from MOTX.
     pub texture_name: Option<String>,
     /// Raw MOMT texture fields when the root has no MOTX and stores
@@ -112,8 +120,6 @@ pub struct ResolvedWmoMaterial {
     pub two_sided: bool,
     /// Raw MOMT material flags.
     pub flags: u32,
-    /// WMO shader type.
-    pub shader: u32,
     /// Material diffuse color as normalized RGBA.
     ///
     /// MOMT stores colors as BGRA bytes; this field converts them to
@@ -252,12 +258,23 @@ impl WmoRoot {
             texture_references[2],
         ];
         let texture_name = self.material_texture_name(texture_references[0]);
-        let texture2_name = self.material_texture_name(texture_references[1]);
+        let legacy_specular = material.shader == 8 && !uses_file_data_ids;
+        let texture2_name = self
+            .material_texture_name(texture_references[1])
+            .map(|name| {
+                if legacy_specular {
+                    wmo_specular_texture_name(&name)
+                } else {
+                    name
+                }
+            });
         let texture3_name = self.material_texture_name(texture_references[2]);
         let uv_offsets = self.material_uv_offsets(material_id, time_ms);
         let clamp_s = material.flags & 0x20 != 0;
         let clamp_t = material.flags & 0x40 != 0;
         let layer_count = wmo_shader_texture_count(material.shader);
+        let allows_zero_references = matches!(material.shader, 21 | 23);
+        let mut missing_texture_references = 0usize;
         let mut layers = Vec::with_capacity(layer_count);
         for (slot, reference) in texture_references
             .iter()
@@ -265,9 +282,6 @@ impl WmoRoot {
             .enumerate()
             .take(layer_count.min(crate::chunks::WMO_MOMT_TEXTURE_SLOT_COUNT))
         {
-            if uses_file_data_ids && reference == 0 {
-                continue;
-            }
             let mapping = match (slot, material.shader) {
                 (1, 3 | 5 | 11 | 12 | 17) => WmoTextureMapping::EnvironmentMap,
                 (2, 7) => WmoTextureMapping::EnvironmentMap,
@@ -279,6 +293,21 @@ impl WmoRoot {
                 _ => [0.0, 0.0],
             };
             if uses_file_data_ids {
+                if reference == 0 {
+                    if allows_zero_references {
+                        layers.push(ResolvedWmoMaterialLayer {
+                            texture_name: None,
+                            texture_file_data_id: None,
+                            mapping,
+                            uv_offset,
+                            clamp_s,
+                            clamp_t,
+                        });
+                    } else {
+                        missing_texture_references += 1;
+                    }
+                    continue;
+                }
                 layers.push(ResolvedWmoMaterialLayer {
                     texture_name: None,
                     texture_file_data_id: Some(reference),
@@ -287,17 +316,43 @@ impl WmoRoot {
                     clamp_s,
                     clamp_t,
                 });
-            } else if let Some(texture_name) = self.material_texture_name(reference) {
-                layers.push(ResolvedWmoMaterialLayer {
-                    texture_name: Some(texture_name),
-                    texture_file_data_id: None,
-                    mapping,
-                    uv_offset,
-                    clamp_s,
-                    clamp_t,
+            } else {
+                let name = self.material_texture_name(reference).map(|name| {
+                    if legacy_specular && slot == 1 {
+                        wmo_specular_texture_name(&name)
+                    } else {
+                        name
+                    }
                 });
+                if let Some(texture_name) = name {
+                    layers.push(ResolvedWmoMaterialLayer {
+                        texture_name: Some(texture_name),
+                        texture_file_data_id: None,
+                        mapping,
+                        uv_offset,
+                        clamp_s,
+                        clamp_t,
+                    });
+                } else if allows_zero_references {
+                    layers.push(ResolvedWmoMaterialLayer {
+                        texture_name: None,
+                        texture_file_data_id: None,
+                        mapping,
+                        uv_offset,
+                        clamp_s,
+                        clamp_t,
+                    });
+                } else {
+                    missing_texture_references += 1;
+                }
             }
         }
+        let shader_fallback_applied = missing_texture_references > 0 && !allows_zero_references;
+        let effective_shader = if shader_fallback_applied {
+            4
+        } else {
+            material.shader
+        };
         Some(ResolvedWmoMaterial {
             texture_name,
             texture_file_data_ids,
@@ -311,6 +366,9 @@ impl WmoRoot {
             two_sided: material.is_two_sided(),
             flags: material.flags,
             shader: material.shader,
+            effective_shader,
+            missing_texture_references,
+            shader_fallback_applied,
             diffuse_color: normalize_bgra(material.diff_color),
             emissive_color: normalize_bgra(material.emissive_color),
             sidn_color: normalize_bgra(material.frame_emissive_color),
@@ -366,6 +424,29 @@ pub fn wmo_shader_combination(shader: u32) -> Option<[u32; 3]> {
 #[must_use]
 pub fn wmo_shader_texture_count(shader: u32) -> usize {
     wmo_shader_combination(shader).map_or(1, |row| usize::try_from(row[0]).unwrap_or(1))
+}
+
+/// Derive the legacy shader-8 specular texture name from a MOTX name.
+///
+/// The pinned 1.60.1 helper `0x1439945b0` replaces the extension after the
+/// last path separator with `_s.blp` (the literal at `0x1441c0e40`). It
+/// applies only to legacy roots with a `MOTX` table; modern FileDataID
+/// roots store the specular FileDataID directly in the second slot.
+#[must_use]
+pub fn wmo_specular_texture_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut dot = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'.' => dot = Some(index),
+            b'/' | b'\\' => dot = None,
+            _ => {}
+        }
+    }
+    let prefix_end = dot.unwrap_or(bytes.len());
+    let mut result = String::from_utf8_lossy(&bytes[..prefix_end]).into_owned();
+    result.push_str("_s.blp");
+    result
 }
 
 fn normalize_bgra(raw: [u8; 4]) -> [f32; 4] {
@@ -866,6 +947,9 @@ mod resolved_material_flag_tests {
             two_sided: false,
             flags: 0x02 | 0x08 | 0x10 | 0x20 | 0x40,
             shader: 0,
+            effective_shader: 0,
+            missing_texture_references: 0,
+            shader_fallback_applied: false,
             diffuse_color: [1.0; 4],
             emissive_color: [0.0; 4],
             sidn_color: [0.0; 4],

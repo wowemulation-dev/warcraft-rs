@@ -540,4 +540,90 @@ mod tests {
         assert_eq!(material.texture_reference(6), Some(700));
         assert_eq!(material.texture_references()[..5], [1, 2, 3, 4, 5]);
     }
+
+    #[test]
+    fn resolves_legacy_shader8_specular_and_zero_reference_policies() {
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        let build_root = |momt: &[u8], motx: Option<&[u8]>| {
+            let mut data = Vec::new();
+            let mut cursor = Cursor::new(&mut data);
+            write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+            write(&mut cursor, b"MOHD", &[0u8; 64]);
+            if let Some(motx) = motx {
+                write(&mut cursor, b"MOTX", motx);
+            }
+            write(&mut cursor, b"MOMT", momt);
+            let mut read_cursor = Cursor::new(data);
+            let discovery = discover_chunks(&mut read_cursor).unwrap();
+            read_cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
+            parse_root_file(&mut read_cursor, discovery).unwrap()
+        };
+
+        assert_eq!(
+            crate::wmo_specular_texture_name("DUNGEONS\\TEXTURES\\WALLS\\FOO.BLP"),
+            "DUNGEONS\\TEXTURES\\WALLS\\FOO_s.blp"
+        );
+        assert_eq!(crate::wmo_specular_texture_name("FOO.BLP"), "FOO_s.blp");
+        assert_eq!(
+            crate::wmo_specular_texture_name("dir.with.dot/FOO"),
+            "dir.with.dot/FOO_s.blp"
+        );
+
+        let motx = b"foo.BLP\0bar.BLP\0";
+        let mut momt_legacy = vec![0u8; 64];
+        momt_legacy[4..8].copy_from_slice(&8u32.to_le_bytes());
+        momt_legacy[0x0C..0x10].copy_from_slice(&0u32.to_le_bytes());
+        momt_legacy[0x18..0x1C].copy_from_slice(&8u32.to_le_bytes());
+        let legacy = build_root(&momt_legacy, Some(motx));
+        let legacy_material = legacy.resolve_material(0, 0.0).unwrap();
+        assert_eq!(legacy_material.shader, 8);
+        assert_eq!(legacy_material.effective_shader, 8);
+        assert!(!legacy_material.shader_fallback_applied);
+        assert_eq!(legacy_material.texture2_name.as_deref(), Some("bar_s.blp"));
+        assert_eq!(
+            legacy_material
+                .layers
+                .iter()
+                .map(|layer| layer.texture_name.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("foo.BLP"), Some("bar_s.blp")]
+        );
+
+        let mut momt_zero = vec![0u8; 64];
+        momt_zero[4..8].copy_from_slice(&23u32.to_le_bytes());
+        for (slot, offset) in crate::chunks::WMO_MOMT_TEXTURE_SLOT_OFFSETS
+            .iter()
+            .enumerate()
+        {
+            let value = if slot == 1 { 0 } else { 100 + slot as u32 };
+            momt_zero[*offset..*offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let zero_root = build_root(&momt_zero, None);
+        let zero_material = zero_root.resolve_material(0, 0.0).unwrap();
+        assert!(zero_root.uses_texture_file_data_ids());
+        assert_eq!(zero_material.shader_texture_count, 9);
+        assert_eq!(zero_material.layers.len(), 9);
+        assert_eq!(zero_material.layers[1].texture_file_data_id, None);
+        assert_eq!(zero_material.effective_shader, 23);
+        assert_eq!(zero_material.missing_texture_references, 0);
+        assert!(!zero_material.shader_fallback_applied);
+
+        let mut momt_missing = vec![0u8; 64];
+        momt_missing[4..8].copy_from_slice(&18u32.to_le_bytes());
+        momt_missing[0x0C..0x10].copy_from_slice(&101u32.to_le_bytes());
+        momt_missing[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes());
+        momt_missing[0x24..0x28].copy_from_slice(&303u32.to_le_bytes());
+        let missing_root = build_root(&momt_missing, None);
+        let missing_material = missing_root.resolve_material(0, 0.0).unwrap();
+        assert_eq!(missing_material.missing_texture_references, 1);
+        assert_eq!(missing_material.effective_shader, 4);
+        assert!(missing_material.shader_fallback_applied);
+    }
 }

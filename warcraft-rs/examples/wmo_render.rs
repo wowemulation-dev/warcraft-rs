@@ -184,19 +184,7 @@ fn wmo_shader_textures(shader: u32) -> usize {
 }
 
 fn specular_suffix(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    if let Some(stem) = name
-        .strip_suffix(".blp")
-        .or_else(|| name.strip_suffix(".BLP"))
-    {
-        if lower.ends_with("_s.blp") {
-            name.to_string()
-        } else {
-            format!("{stem}_s.blp")
-        }
-    } else {
-        name.to_string()
-    }
+    wow_wmo::wmo_specular_texture_name(name)
 }
 
 fn layer_for(

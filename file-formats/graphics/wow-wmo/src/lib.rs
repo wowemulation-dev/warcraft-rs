@@ -210,7 +210,7 @@ pub use chunk_id::ChunkId;
 pub use api::{ParseResult, ParsedWmo, discover_wmo_chunks, parse_wmo, parse_wmo_with_metadata};
 pub use root_parser::{
     ResolvedWmoMaterial, ResolvedWmoMaterialLayer, WMO_SHADER_COMBINATION_TABLE, WmoTextureMapping,
-    wmo_shader_combination, wmo_shader_texture_count,
+    wmo_shader_combination, wmo_shader_texture_count, wmo_specular_texture_name,
 };
 pub use chunks::{WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS};
 
