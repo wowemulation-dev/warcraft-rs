@@ -144,7 +144,7 @@ pub mod visualizer;
 #[cfg(test)]
 mod missing_chunks_test;
 
-pub use converter::WmoConverter;
+pub use converter::{WmoConverter, WmoForeverTables};
 pub use semantic_diff::{
     WmoGroupSemanticDiff, WmoRootSemanticDiff, compare_wmo_groups, compare_wmo_roots,
 };

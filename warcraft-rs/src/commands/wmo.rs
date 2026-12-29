@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use wow_wmo::{
-    ParsedWmo, WmoVersion, WmoValidator, parse_wmo_with_metadata, write_parsed_group,
-    write_parsed_root,
+    ParsedWmo, WmoForeverTables, WmoVersion, WmoValidator, parse_wmo_with_metadata,
+    write_parsed_group, write_parsed_root,
 };
 
 #[derive(Subcommand)]
@@ -45,9 +45,13 @@ pub enum WmoCommands {
         /// Output WMO file
         output: String,
 
-        /// Target version (e.g., "WotLK", "Cataclysm", "MoP")
+        /// Target version (e.g., "WotLK", "Cataclysm", "MoP", "Forever")
         #[arg(long)]
         version: String,
+
+        /// JSON table of native Forever GFID/MOMT/MODI FileDataIDs
+        #[arg(long)]
+        forever_tables: Option<std::path::PathBuf>,
     },
 
     /// Compare semantic content of two WMO files (root or group)
@@ -148,7 +152,8 @@ pub fn execute(command: WmoCommands) -> Result<()> {
             input,
             output,
             version,
-        } => convert(&input, &output, &version),
+            forever_tables,
+        } => convert(&input, &output, &version, forever_tables.as_deref()),
         WmoCommands::Compare { source, target } => compare(&source, &target),
         WmoCommands::Export { .. } => {
             anyhow::bail!("WMO export functionality not yet implemented");
@@ -607,11 +612,65 @@ fn validate(path: &str, show_warnings: bool, detailed: bool) -> Result<()> {
     Ok(())
 }
 
-fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmoForeverTablesFile {
+    group_file_ids: Vec<u32>,
+    #[serde(default)]
+    textures: Vec<WmoForeverTextureEntry>,
+    #[serde(default)]
+    doodads: Vec<WmoForeverDoodadEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmoForeverTextureEntry {
+    texture: String,
+    fdid: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmoForeverDoodadEntry {
+    name: String,
+    fdid: u32,
+}
+
+fn load_wmo_forever_tables(path: &Path) -> Result<WmoForeverTables> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read Forever WMO tables {}", path.display()))?;
+    let parsed: WmoForeverTablesFile = serde_json::from_str(&text)
+        .with_context(|| format!("parse Forever WMO tables {}", path.display()))?;
+    let mut tables = WmoForeverTables {
+        group_file_ids: parsed.group_file_ids,
+        ..WmoForeverTables::default()
+    };
+    for entry in parsed.textures {
+        tables
+            .insert_texture(&entry.texture, entry.fdid)
+            .with_context(|| format!("invalid texture table entry '{}'", entry.texture))?;
+    }
+    for entry in parsed.doodads {
+        tables
+            .insert_doodad(&entry.name, entry.fdid)
+            .with_context(|| format!("invalid doodad table entry '{}'", entry.name))?;
+    }
+    Ok(tables)
+}
+
+fn convert(
+    input_path: &str,
+    output_path: &str,
+    version_str: &str,
+    forever_tables_path: Option<&Path>,
+) -> Result<()> {
     println!("Loading WMO file: {}", input_path);
 
     let target_version = WmoVersion::from_expansion_name(version_str)
         .with_context(|| format!("Invalid target version: {}", version_str))?;
+    if forever_tables_path.is_some() && target_version != WmoVersion::Forever {
+        anyhow::bail!("--forever-tables requires --version Forever");
+    }
 
     println!(
         "Target version: {} ({})",
@@ -651,6 +710,17 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
                 target_version.expansion_name(),
                 target_version.to_raw()
             );
+            if let Some(tables_path) = forever_tables_path {
+                let tables = load_wmo_forever_tables(tables_path)?;
+                root.configure_forever_file_data_ids(&tables)
+                    .with_context(|| "Failed to configure native Forever WMO FileDataIDs")?;
+                println!(
+                    "  Native Forever tables: GFID={} MODI={} materials={}",
+                    root.group_file_ids.len(),
+                    root.doodad_ids.len(),
+                    root.materials.len()
+                );
+            }
             root.version = target_version.to_raw();
             write_parsed_root(&mut output_writer, &root)
                 .with_context(|| "Failed to write converted WMO root")?;
@@ -660,6 +730,9 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
             println!("  Doodad sets: {}", root.doodad_sets.len());
         }
         ParsedWmo::Group(mut group) => {
+            if forever_tables_path.is_some() {
+                anyhow::bail!("--forever-tables requires a WMO root input file");
+            }
             let source_version = group.version;
             println!(
                 "Converting group WMO from raw version {} to {} ({})",
