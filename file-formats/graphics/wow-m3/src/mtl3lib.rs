@@ -935,6 +935,364 @@ impl Mtl3Library {
     }
 }
 
+/// Editable `.mtl3lib` container that patches fixed-size binary fields in
+/// place while re-validating the parsed library after each edit.
+#[derive(Debug, Clone)]
+pub struct Mtl3EditableLibrary {
+    bytes: Vec<u8>,
+    library: Mtl3Library,
+}
+
+impl Mtl3EditableLibrary {
+    /// Parse a `.mtl3lib` container for binary field editing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the container cannot be parsed.
+    pub fn parse(data: &[u8]) -> Result<Self, M3Error> {
+        let library = Mtl3Library::parse(data)?;
+        Ok(Self {
+            bytes: data.to_vec(),
+            library,
+        })
+    }
+
+    /// Parsed library view.
+    #[must_use]
+    pub const fn library(&self) -> &Mtl3Library {
+        &self.library
+    }
+
+    /// Current edited container bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn chunk_header(&self, tag: u32, ordinal: usize) -> Result<(usize, usize, u32), M3Error> {
+        let mut offset = 0usize;
+        let mut found = 0usize;
+        while offset.saturating_add(16) <= self.bytes.len() {
+            let tag_word =
+                u32::from_le_bytes(self.bytes[offset..offset + 4].try_into().unwrap_or([0; 4]));
+            let version = u32::from_le_bytes(
+                self.bytes[offset + 4..offset + 8]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            );
+            let size_words = u32::from_le_bytes(
+                self.bytes[offset + 8..offset + 12]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            ) as usize;
+            let total_bytes =
+                size_words
+                    .checked_mul(4)
+                    .ok_or_else(|| M3Error::InvalidChunkSize {
+                        tag: tag_string(tag_word),
+                        size: size_words,
+                        offset,
+                    })?;
+            if total_bytes < 16 || offset.saturating_add(total_bytes) > self.bytes.len() {
+                return Err(M3Error::InvalidChunkSize {
+                    tag: tag_string(tag_word),
+                    size: total_bytes,
+                    offset,
+                });
+            }
+            if tag_word == tag {
+                if found == ordinal {
+                    return Ok((offset, total_bytes, version));
+                }
+                found += 1;
+            }
+            offset = offset.saturating_add(total_bytes);
+        }
+        Err(M3Error::InvalidIndex {
+            index: ordinal,
+            kind: format!("mtl3lib {} chunk", tag_string(tag)),
+            count: found,
+        })
+    }
+
+    fn read_u32(&self, offset: usize) -> Result<u32, M3Error> {
+        let bytes = self
+            .bytes
+            .get(offset..offset + 4)
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(offset).unwrap_or(i64::MAX),
+                len: self.bytes.len(),
+            })?;
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])))
+    }
+
+    fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), M3Error> {
+        let len = self.bytes.len();
+        let bytes =
+            self.bytes
+                .get_mut(offset..offset + 4)
+                .ok_or_else(|| M3Error::InvalidOffset {
+                    offset: i64::try_from(offset).unwrap_or(i64::MAX),
+                    len,
+                })?;
+        bytes.copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    fn record_layout(
+        &self,
+        tag: u32,
+        record_index: usize,
+        max_version: u32,
+        compact_words: usize,
+        expanded_words: usize,
+    ) -> Result<(usize, usize, usize), M3Error> {
+        let (chunk_offset, chunk_bytes_len, version) = self.chunk_header(tag, 0)?;
+        let record_count = self.read_u32(chunk_offset + 16)? as usize;
+        let records_offset_words = self.read_u32(chunk_offset + 20)? as usize;
+        if record_index >= record_count {
+            return Err(M3Error::InvalidIndex {
+                index: record_index,
+                kind: format!("mtl3lib {} record", tag_string(tag)),
+                count: record_count,
+            });
+        }
+        let record_words = if version <= max_version {
+            compact_words
+        } else {
+            expanded_words
+        };
+        let record_offset = chunk_offset
+            .checked_add(records_offset_words.saturating_mul(4))
+            .and_then(|value| value.checked_add(record_index.saturating_mul(record_words * 4)))
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(record_index).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            })?;
+        if record_offset.saturating_add(record_words * 4)
+            > chunk_offset.saturating_add(chunk_bytes_len)
+        {
+            return Err(M3Error::InvalidOffset {
+                offset: i64::try_from(record_offset).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            });
+        }
+        Ok((chunk_offset, record_offset, chunk_bytes_len))
+    }
+
+    fn commit(&mut self) -> Result<(), M3Error> {
+        let library = Mtl3Library::parse(&self.bytes)?;
+        self.library = library;
+        Ok(())
+    }
+
+    /// Set one `m3S2` shader record's primary shader file data ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range record indices or malformed bytes.
+    pub fn set_shader_file_data_id(
+        &mut self,
+        record_index: usize,
+        file_data_id: u32,
+    ) -> Result<(), M3Error> {
+        let (_, record_offset, _) = self.record_layout(
+            MTL3_CHUNK_SHADERS,
+            record_index,
+            3,
+            M3S2_COMPACT_RECORD_WORDS,
+            M3S2_EXPANDED_RECORD_WORDS,
+        )?;
+        self.write_u32(record_offset + 16, file_data_id)?;
+        self.commit()
+    }
+
+    /// Set one `m3S2` shader record's secondary resource file data ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range record indices or malformed bytes.
+    pub fn set_shader_secondary_file_data_id(
+        &mut self,
+        record_index: usize,
+        file_data_id: u32,
+    ) -> Result<(), M3Error> {
+        let (_, record_offset, _) = self.record_layout(
+            MTL3_CHUNK_SHADERS,
+            record_index,
+            3,
+            M3S2_COMPACT_RECORD_WORDS,
+            M3S2_EXPANDED_RECORD_WORDS,
+        )?;
+        self.write_u32(record_offset + 20, file_data_id)?;
+        self.commit()
+    }
+
+    /// Set one `m3S2` shader record's flags word.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range record indices or malformed bytes.
+    pub fn set_shader_flags(&mut self, record_index: usize, flags: u32) -> Result<(), M3Error> {
+        let (_, record_offset, _) = self.record_layout(
+            MTL3_CHUNK_SHADERS,
+            record_index,
+            3,
+            M3S2_COMPACT_RECORD_WORDS,
+            M3S2_EXPANDED_RECORD_WORDS,
+        )?;
+        self.write_u32(record_offset + 24, flags)?;
+        self.commit()
+    }
+
+    /// Set one `m3S2` shader record's referenced texture file data ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range record indices, invalid texture array
+    /// offsets, or malformed bytes.
+    pub fn set_shader_texture_file_data_id(
+        &mut self,
+        record_index: usize,
+        file_data_id: u32,
+    ) -> Result<(), M3Error> {
+        let (chunk_offset, record_offset, chunk_bytes_len) = self.record_layout(
+            MTL3_CHUNK_SHADERS,
+            record_index,
+            3,
+            M3S2_COMPACT_RECORD_WORDS,
+            M3S2_EXPANDED_RECORD_WORDS,
+        )?;
+        let texture_offset_words = self.read_u32(record_offset + 38 * 4)? as usize;
+        let texture_offset = chunk_offset
+            .checked_add(texture_offset_words.saturating_mul(4))
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(texture_offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            })?;
+        if texture_offset.saturating_add(4) > chunk_offset.saturating_add(chunk_bytes_len) {
+            return Err(M3Error::InvalidOffset {
+                offset: i64::try_from(texture_offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            });
+        }
+        self.write_u32(texture_offset, file_data_id)?;
+        self.commit()
+    }
+
+    /// Set one `m3M2` material uniform float word (`uniform_index * stride`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range record/uniform indices, non-finite
+    /// values, invalid data offsets, or malformed bytes.
+    pub fn set_material_uniform_float(
+        &mut self,
+        record_index: usize,
+        uniform_index: usize,
+        value: f32,
+    ) -> Result<(), M3Error> {
+        if !value.is_finite() {
+            return Err(M3Error::InvalidString(
+                "mtl3lib uniform float must be finite".to_string(),
+            ));
+        }
+        let (chunk_offset, record_offset, chunk_bytes_len) = self.record_layout(
+            MTL3_CHUNK_MATERIALS,
+            record_index,
+            3,
+            M3M2_COMPACT_RECORD_WORDS,
+            M3M2_EXPANDED_RECORD_WORDS,
+        )?;
+        let uniform_count = self.read_u32(record_offset + 0x30)? as usize;
+        let stride_words = self.read_u32(record_offset + 0x34)? as usize;
+        if uniform_index >= uniform_count {
+            return Err(M3Error::InvalidIndex {
+                index: uniform_index,
+                kind: "mtl3lib m3M2 uniform".to_string(),
+                count: uniform_count,
+            });
+        }
+        if stride_words == 0 {
+            return Err(M3Error::InvalidString(
+                "mtl3lib m3M2 uniform stride is zero".to_string(),
+            ));
+        }
+        if stride_words < 3 {
+            return Err(M3Error::InvalidString(
+                "mtl3lib m3M2 float uniform stride must be at least 3 words".to_string(),
+            ));
+        }
+        let data_offset_words = self.read_u32(record_offset + 0x3c)? as usize;
+        let data_offset = chunk_offset
+            .checked_add(data_offset_words.saturating_mul(4))
+            .and_then(|offset| offset.checked_add(uniform_index.saturating_mul(stride_words * 4)))
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(data_offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            })?;
+        let value_offset = data_offset
+            .checked_add(8)
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(data_offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            })?;
+        if value_offset.saturating_add(4) > chunk_offset.saturating_add(chunk_bytes_len) {
+            return Err(M3Error::InvalidOffset {
+                offset: i64::try_from(data_offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            });
+        }
+        self.write_u32(value_offset, value.to_bits())?;
+        self.commit()
+    }
+
+    /// Set one `m3M2` material sampler resource file data ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range record/sampler indices, invalid
+    /// array offsets, or malformed bytes.
+    pub fn set_material_sampler_resource_id(
+        &mut self,
+        record_index: usize,
+        sampler_index: usize,
+        resource_id: u32,
+    ) -> Result<(), M3Error> {
+        let (chunk_offset, record_offset, chunk_bytes_len) = self.record_layout(
+            MTL3_CHUNK_MATERIALS,
+            record_index,
+            3,
+            M3M2_COMPACT_RECORD_WORDS,
+            M3M2_EXPANDED_RECORD_WORDS,
+        )?;
+        let sampler_count = self.read_u32(record_offset + 0x48)? as usize;
+        if sampler_index >= sampler_count {
+            return Err(M3Error::InvalidIndex {
+                index: sampler_index,
+                kind: "mtl3lib m3M2 sampler".to_string(),
+                count: sampler_count,
+            });
+        }
+        let offset_words = self.read_u32(record_offset + 0x50)? as usize;
+        let offset = chunk_offset
+            .checked_add(offset_words.saturating_mul(4))
+            .and_then(|value| value.checked_add(sampler_index.saturating_mul(4)))
+            .ok_or_else(|| M3Error::InvalidOffset {
+                offset: i64::try_from(offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            })?;
+        if offset.saturating_add(4) > chunk_offset.saturating_add(chunk_bytes_len) {
+            return Err(M3Error::InvalidOffset {
+                offset: i64::try_from(offset_words).unwrap_or(i64::MAX),
+                len: chunk_bytes_len,
+            });
+        }
+        self.write_u32(offset, resource_id)?;
+        self.commit()
+    }
+}
+
 fn read_record_array(
     chunk_bytes: &[u8],
     record_count: u32,
@@ -2374,5 +2732,97 @@ mod tests {
             Mtl3Library::parse(&bytes),
             Err(M3Error::InvalidIndex { .. })
         ));
+    }
+
+    #[test]
+    fn editable_library_patches_shader_and_material_fields() {
+        let mut s2 = vec![0u32; 60];
+        s2[0] = 1;
+        s2[1] = 6;
+        let rec = 2;
+        s2[rec + 4] = 5_446_714;
+        s2[rec + 5] = 9_999_999;
+        s2[rec + 6] = 0x1000;
+        s2[rec + 13] = 1;
+        s2[rec + 14] = 50;
+        s2[rec + 19] = 1;
+        s2[rec + 20] = 52;
+        s2[rec + 36] = 1;
+        s2[rec + 37] = 50;
+        s2[rec + 39] = 1;
+        s2[rec + 40] = 52;
+        s2[rec + 38] = 54;
+        s2[50 - 4] = 0x1111_2222;
+        s2[51 - 4] = 0x3333_4444;
+        s2[52 - 4] = 0x5555_6666;
+        s2[53 - 4] = 0x7777_8888;
+        s2[54 - 4] = 3_922_869;
+        let s2_chunk = chunk_words(b"m3S2", 2, 0, &s2);
+
+        let mut m2 = vec![0u32; 40];
+        m2[0] = 1;
+        m2[1] = 6;
+        let mrec = 2;
+        for (index, word) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+            .into_iter()
+            .enumerate()
+        {
+            m2[mrec + index] = word;
+        }
+        m2[mrec + 12] = 1;
+        m2[mrec + 13] = 4;
+        m2[mrec + 14] = 34;
+        m2[mrec + 15] = 30;
+        m2[mrec + 18] = 1;
+        m2[mrec + 19] = 36;
+        m2[mrec + 20] = 38;
+        m2[26] = 14;
+        m2[27] = 0;
+        m2[28] = 1.0f32.to_bits();
+        m2[29] = 0;
+        m2[30] = 0xAAAA_BBBB;
+        m2[31] = 0xCCCC_DDDD;
+        m2[32] = 0x1234_5678;
+        m2[33] = 0x9ABC_DEF0;
+        m2[34] = 547_9732;
+        let m2_chunk = chunk_words(b"m3M2", 2, 0, &m2);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&s2_chunk);
+        bytes.extend_from_slice(&m2_chunk);
+        let original = bytes.clone();
+        let mut editable = Mtl3EditableLibrary::parse(&bytes).expect("parse editable");
+        editable
+            .set_shader_file_data_id(0, 5_446_715)
+            .expect("shader fdid");
+        editable
+            .set_shader_secondary_file_data_id(0, 6_649_072)
+            .expect("secondary fdid");
+        editable.set_shader_flags(0, 0x2000).expect("flags");
+        editable
+            .set_shader_texture_file_data_id(0, 3_922_869)
+            .expect("texture fdid");
+        editable
+            .set_material_uniform_float(0, 0, -0.25)
+            .expect("uniform float");
+        editable
+            .set_material_sampler_resource_id(0, 0, 3_922_869)
+            .expect("sampler resource");
+        assert_ne!(editable.bytes(), original.as_slice());
+        let library = editable.library();
+        let shader = &library.shader_set().expect("shader set").records[0];
+        assert_eq!(shader.shader_file_data_id, 5_446_715);
+        assert_eq!(shader.secondary_file_data_id, 6_649_072);
+        assert_eq!(shader.flags, 0x2000);
+        assert_eq!(shader.texture_file_data_id, Some(3_922_869));
+        let material = &library.material_set().expect("material set").records[0];
+        assert_eq!(material.uniform_data_words[2], (-0.25_f32).to_bits());
+        assert_eq!(material.sampler_resource_ids[0], 3_922_869);
+        assert!(editable.set_shader_flags(9, 0).is_err());
+        assert!(editable.set_material_uniform_float(0, 9, 0.5).is_err());
+        assert!(editable.set_material_uniform_float(0, 0, f32::NAN).is_err());
+        assert!(editable.set_material_sampler_resource_id(0, 9, 1).is_err());
+        let reparsed = Mtl3Library::parse(editable.bytes()).expect("reparse edited");
+        assert_eq!(reparsed, *editable.library());
     }
 }
