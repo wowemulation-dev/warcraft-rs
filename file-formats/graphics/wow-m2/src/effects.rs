@@ -1304,6 +1304,8 @@ pub struct RibbonCurve {
     pub gravity_offset: f32,
     /// Model-space axis of the gravity displacement.
     pub gravity_axis: [f32; 3],
+    /// Prune boundary visibility used by the terminal boundary scale.
+    pub tail_visibility: f32,
 }
 
 /// One sampled segment of an M2 ribbon emitter trail.
@@ -1413,6 +1415,15 @@ pub fn sample_ribbons(
         if alpha <= 0.001 {
             continue;
         }
+        let shader_family = crate::effect_sim::ribbon_draw_shader_family(blend_mode.bits());
+        let (packed, _) = crate::effect_sim::ribbon_draw_pack_colors(
+            u32::MAX,
+            u32::MAX,
+            [color[0], color[1], color[2], alpha],
+            shader_family,
+        );
+        let color = [packed[0], packed[1], packed[2]];
+        let alpha = packed[3];
         let height_above = height_above.abs().max(0.0);
         let height_below = height_below.abs().max(0.0);
         let width = (height_above + height_below).max(0.01);

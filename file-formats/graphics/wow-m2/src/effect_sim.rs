@@ -784,6 +784,18 @@ pub fn ribbon_draw_unpack_color(packed: u32) -> [f32; 4] {
     [channel(16), channel(8), channel(0), channel(24)]
 }
 
+/// Pinned material blend-mode to ribbon shader family table
+/// (`0x143da29e0`, values `[0, 0, 1, 0, 2, 0, 0, 0]`).
+#[must_use]
+pub fn ribbon_draw_shader_family(blend_mode: u16) -> u32 {
+    match blend_mode {
+        2 => 1,
+        4 => 2,
+        0 | 1 | 3 | 5 | 6 | 7 => 0,
+        _ => 0,
+    }
+}
+
 /// Pinned ribbon draw color packing from `0x141a62a54..0x141a62b7a`.
 ///
 /// Returns the two RGBA constant-buffer colors (`+0xb0` and `+0xc0`).
@@ -1142,6 +1154,7 @@ struct RibbonSimState {
     gravity_bounds_extension: f32,
     time_offset: f32,
     visible: bool,
+    tail_visibility: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1186,6 +1199,7 @@ impl M2EffectSimulator {
                 gravity_bounds_extension: 0.0,
                 time_offset: 0.0,
                 visible: true,
+                tail_visibility: 1.0,
             })
             .collect();
         Self {
@@ -1273,9 +1287,11 @@ impl M2EffectSimulator {
     /// Toggle ribbon visibility through the pinned collapse path
     /// (`0x141a5f4e0`). Returns the time offset stored in `state+0x84`.
     pub fn set_ribbon_visibility(&mut self, index: usize, visible: bool) -> f32 {
-        self.ribbons
-            .get_mut(index)
-            .map_or(0.0, |state| apply_ribbon_visibility(state, visible))
+        self.ribbons.get_mut(index).map_or(0.0, |state| {
+            let shift = apply_ribbon_visibility(state, visible);
+            prune_ribbon_state(state, 0.0);
+            shift
+        })
     }
 
     /// Render-ready particle samples from the current simulation state.
@@ -1365,6 +1381,20 @@ impl M2EffectSimulator {
             let ribbon_group = u32::try_from(index).unwrap_or(u32::MAX);
             let cell_u = visual.uv_end[0] - visual.uv_start[0];
             let half_width = (visual.height_above + visual.height_below).max(0.01) * 0.5;
+            let shader_family = ribbon_draw_shader_family(visual.blend_mode.bits());
+            let (packed_primary, _) = ribbon_draw_pack_colors(
+                u32::MAX,
+                u32::MAX,
+                [
+                    visual.color[0],
+                    visual.color[1],
+                    visual.color[2],
+                    visual.alpha,
+                ],
+                shader_family,
+            );
+            let packed_color = [packed_primary[0], packed_primary[1], packed_primary[2]];
+            let packed_alpha = packed_primary[3];
             for entry in state.entries.iter().rev() {
                 let u_start = u_cursor;
                 let u_end = u_start + entry.arc_length * inverse_length;
@@ -1396,8 +1426,8 @@ impl M2EffectSimulator {
                     height_below: visual.height_below,
                     uv_start: [visual.uv_start[0] + u_start * cell_u, visual.uv_start[1]],
                     uv_end: [visual.uv_start[0] + u_end * cell_u, visual.uv_end[1]],
-                    color: visual.color,
-                    alpha: visual.alpha,
+                    color: packed_color,
+                    alpha: packed_alpha,
                     texture_slot: visual.texture_slot,
                     blend_mode: visual.blend_mode,
                     curve: Some(RibbonCurve {
@@ -1415,6 +1445,7 @@ impl M2EffectSimulator {
                             ribbon.gravity,
                         ),
                         gravity_axis: [0.0, 0.0, 1.0],
+                        tail_visibility: state.tail_visibility,
                     }),
                 });
                 u_cursor = u_end;
@@ -1968,14 +1999,7 @@ impl M2EffectSimulator {
             };
             let visible = visual.visibility > 0.001;
             apply_ribbon_visibility(state, visible);
-            for point in &mut state.points {
-                point.remaining -= dt;
-            }
-            state.points.retain(|point| point.remaining > 0.0);
-            for entry in &mut state.entries {
-                entry.remaining -= dt;
-            }
-            state.entries.retain(|entry| entry.remaining > 0.0);
+            prune_ribbon_state(state, dt);
             if !visible || visual.alpha <= 0.001 {
                 continue;
             }
@@ -2163,10 +2187,41 @@ fn apply_ribbon_visibility(state: &mut RibbonSimState, visible: bool) -> f32 {
     for point in &mut state.points {
         point.remaining -= shift;
     }
-    state.entries.retain(|entry| entry.remaining > 0.0);
-    state.points.retain(|point| point.remaining > 0.0);
     state.time_offset = shift;
     shift
+}
+
+fn prune_ribbon_state(state: &mut RibbonSimState, dt: f32) -> f32 {
+    for point in &mut state.points {
+        point.remaining -= dt;
+    }
+    while state
+        .points
+        .front()
+        .is_some_and(|point| point.remaining <= 0.0)
+    {
+        state.points.pop_front();
+    }
+    for entry in &mut state.entries {
+        entry.remaining -= dt;
+    }
+    let mut last_expired = None;
+    while state
+        .entries
+        .front()
+        .is_some_and(|entry| entry.remaining <= 0.0)
+    {
+        last_expired = state.entries.pop_front().map(|entry| entry.remaining);
+    }
+    let visibility = match (last_expired, state.entries.front()) {
+        (Some(expired), Some(active)) if active.remaining > 0.0 => {
+            active.remaining / (active.remaining - expired)
+        }
+        _ => 1.0,
+    }
+    .clamp(0.0, 1.0);
+    state.tail_visibility = visibility;
+    visibility
 }
 
 fn ribbon_visual(
@@ -2930,6 +2985,36 @@ mod tests {
         assert!((remaining[2] - 0.4).abs() < 1e-6);
         let mut empty = [0.0, -1.0];
         assert_eq!(ribbon_visibility_collapse(&mut empty), 0.0);
+    }
+
+    #[test]
+    fn ribbon_tail_visibility_fades_after_expiry() {
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        let mut emitter = crate::chunks::ribbon_emitter::M2RibbonEmitter::new();
+        emitter.edge_lifetime = 1.0;
+        emitter.texture_rows = 1;
+        emitter.texture_cols = 1;
+        model.ribbon_emitters.push(emitter);
+        let mut simulator = M2EffectSimulator::new(&model, 11);
+        for step in 0..5 {
+            model.ribbon_emitters[0].position.x = step as f32;
+            simulator.step(&model, None, 0.3, 1.0, 1.0, 1);
+        }
+        let samples = simulator.ribbon_samples(&model, &[], None, None);
+        let tail = samples
+            .last()
+            .and_then(|sample| sample.curve)
+            .expect("ribbon curve");
+        assert!((tail.tail_visibility - 1.0 / 3.0).abs() < 1e-4);
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.curve.unwrap().tail_visibility > 0.0)
+        );
     }
 
     #[test]
