@@ -60,6 +60,41 @@ pub fn pinned_particle_lifetime(
     lifetime.max(0.001)
 }
 
+/// Pinned motion kill check from `0x141a0b2c0`.
+///
+/// Flags bit 12 enables the check. With bit 9 set, it tests the dot product
+/// of `position` and `old_velocity * dt`; with bit 9 clear, it tests
+/// `position - emitter_origin` instead. A strictly positive dot removes the
+/// particle (`al = 0`); zero or negative retains it.
+#[must_use]
+pub fn motion_kill_dot(
+    flags: u64,
+    position: [f32; 3],
+    old_velocity: [f32; 3],
+    dt: f32,
+    emitter_origin: [f32; 3],
+) -> bool {
+    if flags & (1 << 12) == 0 {
+        return false;
+    }
+    let dt_velocity = [
+        old_velocity[0] * dt,
+        old_velocity[1] * dt,
+        old_velocity[2] * dt,
+    ];
+    let dot = if flags & (1 << 9) != 0 {
+        position[0] * dt_velocity[0] + position[1] * dt_velocity[1] + position[2] * dt_velocity[2]
+    } else {
+        let relative = [
+            position[0] - emitter_origin[0],
+            position[1] - emitter_origin[1],
+            position[2] - emitter_origin[2],
+        ];
+        relative[0] * dt_velocity[0] + relative[1] * dt_velocity[1] + relative[2] * dt_velocity[2]
+    };
+    dot > 0.0
+}
+
 /// Deterministic frame-stepped particle and ribbon simulation state.
 #[derive(Debug, Clone)]
 pub struct M2EffectSimulator {
@@ -300,6 +335,7 @@ impl M2EffectSimulator {
         let substeps = (dt_seconds / PINNED_EFFECT_SUBSTEP_SECONDS).floor() as usize;
         let remainder = dt_seconds - substeps as f32 * PINNED_EFFECT_SUBSTEP_SECONDS;
         // Match `0x141a0e1c0`: bulk call at 0.1 s then remainder call.
+        let emitter_origins = emitter_origins(model, skinner);
         if substeps > 0 {
             for emitter_index in 0..model.particle_emitters.len() {
                 self.spawn_emitter(
@@ -312,7 +348,7 @@ impl M2EffectSimulator {
                 );
             }
             for _ in 0..substeps {
-                self.update_particles(model, PINNED_EFFECT_SUBSTEP_SECONDS);
+                self.update_particles(model, &emitter_origins, PINNED_EFFECT_SUBSTEP_SECONDS);
             }
         }
         if remainder > 0.0 {
@@ -326,7 +362,7 @@ impl M2EffectSimulator {
                     mt_density,
                 );
             }
-            self.update_particles(model, remainder);
+            self.update_particles(model, &emitter_origins, remainder);
         }
     }
 
@@ -608,9 +644,19 @@ impl M2EffectSimulator {
         });
     }
 
-    fn update_particles(&mut self, model: &M2Model, dt: f32) {
+    fn update_particles(&mut self, model: &M2Model, origins: &[[f32; 3]], dt: f32) {
         let mut index = 0usize;
         while index < self.particles.len() {
+            let emitter_index = self.particles[index].emitter_index;
+            let flags = self
+                .emitters
+                .get(emitter_index)
+                .map_or(0, |emitter| emitter.flags);
+            let origin = origins.get(emitter_index).copied().unwrap_or([0.0; 3]);
+            let gravity = model
+                .particle_emitters
+                .get(emitter_index)
+                .map_or(0.0, |emitter| emitter.gravity);
             let particle = &mut self.particles[index];
             particle.age += dt;
             if particle.age >= particle.lifetime {
@@ -619,11 +665,12 @@ impl M2EffectSimulator {
                 self.particles.swap_remove(index);
                 continue;
             }
-            let gravity = model
-                .particle_emitters
-                .get(particle.emitter_index)
-                .map_or(0.0, |emitter| emitter.gravity);
+            let old_velocity = particle.velocity;
             integrate_particle(particle, dt, gravity);
+            if motion_kill_dot(flags, particle.position, old_velocity, dt, origin) {
+                self.particles.swap_remove(index);
+                continue;
+            }
             index += 1;
         }
     }
@@ -859,6 +906,20 @@ pub fn runtime_particle_flags(file_flags: u32) -> u64 {
     flags
 }
 
+fn emitter_origins(model: &M2Model, skinner: &Option<AnimationSkinner>) -> Vec<[f32; 3]> {
+    model
+        .particle_emitters
+        .iter()
+        .map(|emitter| {
+            transform_particle_point(
+                skinner.as_ref(),
+                emitter.bone_index,
+                [emitter.position.x, emitter.position.y, emitter.position.z],
+            )
+        })
+        .collect()
+}
+
 fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -886,6 +947,55 @@ mod tests {
         assert_eq!(PINNED_EFFECT_SUBSTEP_SECONDS, 0.1);
         assert_eq!(PINNED_RIBBON_EDGE_CAPACITY, 64);
         assert_eq!(PINNED_RIBBON_MIN_LIFETIME, 0.25);
+    }
+
+    #[test]
+    fn motion_kill_dot_matches_pinned_bit12_and_bit9_branch() {
+        let no_flag = 1 << 9;
+        assert!(!motion_kill_dot(
+            no_flag,
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.0,
+            [0.0, 0.0, 0.0]
+        ));
+        let bit12_bit9 = (1 << 12) | (1 << 9);
+        assert!(motion_kill_dot(
+            bit12_bit9,
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.0,
+            [10.0, 0.0, 0.0]
+        ));
+        assert!(!motion_kill_dot(
+            bit12_bit9,
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            1.0,
+            [10.0, 0.0, 0.0]
+        ));
+        assert!(!motion_kill_dot(
+            bit12_bit9,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.0,
+            [0.0, 0.0, 0.0]
+        ));
+        let bit12_only = 1 << 12;
+        assert!(motion_kill_dot(
+            bit12_only,
+            [11.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.0,
+            [10.0, 0.0, 0.0]
+        ));
+        assert!(!motion_kill_dot(
+            bit12_only,
+            [9.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            1.0,
+            [10.0, 0.0, 0.0]
+        ));
     }
 
     #[test]
