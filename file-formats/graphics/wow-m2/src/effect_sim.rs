@@ -22,7 +22,10 @@ use crate::effects::{
     curve_color, particle_ramp_array, particle_track_f32, particle_uv_cell, read_u16_array,
     scale_particle_spawn_rate, transform_particle_direction, transform_particle_point,
 };
-use crate::chunks::particle_emitter::{M2_PARTICLE_MULTI_TEXTURE, particle_texture_slots};
+use crate::chunks::particle_emitter::{
+    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
+    particle_texture_slots,
+};
 use crate::model::{M2Model, ParticleTrackType};
 
 /// Maximum sub-step length from the pinned `0x141a0e1c0` scheduler.
@@ -1149,6 +1152,9 @@ struct SimParticle {
     aux: [f32; 4],
     scroll_phase: [f32; 4],
     scroll_scale: [f32; 2],
+    tail_style: bool,
+    clamp_tail_to_age: bool,
+    tail_length: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -1362,6 +1368,11 @@ impl M2EffectSimulator {
                 aux: particle.aux,
                 scroll_phase: particle.scroll_phase,
                 scroll_scale: particle.scroll_scale,
+                velocity: particle.velocity,
+                age: particle.age,
+                tail_style: particle.tail_style,
+                clamp_tail_to_age: particle.clamp_tail_to_age,
+                tail_length: particle.tail_length,
             });
         }
         out
@@ -1934,6 +1945,9 @@ impl M2EffectSimulator {
             aux,
             scroll_phase,
             scroll_scale,
+            tail_style: emitter.flags.bits() & M2_PARTICLE_TAIL_STYLE != 0,
+            clamp_tail_to_age: emitter.flags.bits() & M2_PARTICLE_CLAMP_TAIL_TO_AGE != 0,
+            tail_length: emitter.tail_length,
         });
     }
 

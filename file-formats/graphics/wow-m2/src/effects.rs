@@ -11,7 +11,8 @@ use crate::chunks::animation::M2AnimationBlock;
 use crate::chunks::color_animation::M2Color;
 use crate::chunks::material::{M2BlendMode, M2RenderFlags};
 use crate::chunks::particle_emitter::{
-    M2_PARTICLE_MULTI_TEXTURE, M2ParticleEmitterType, particle_texture_slots,
+    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
+    M2ParticleEmitterType, particle_texture_slots,
 };
 use crate::common::{C3Vector, M2Array};
 use crate::model::{M2Model, ParticleAnimationRaw, ParticleTrackType};
@@ -825,6 +826,16 @@ pub struct ParticleSample {
     /// Mode-2..4 per-layer UV spans decoded from emitter `multi_tex_scale`
     /// (`multi_tex_scale` bytes at `+0x2c/+0x2d`, runtime `+0x188/+0x18c`).
     pub scroll_scale: [f32; 2],
+    /// Particle velocity in model space used by tail-style streaks.
+    pub velocity: [f32; 3],
+    /// Particle age in seconds used by `ClampTailToAge`.
+    pub age: f32,
+    /// Tail-style streak flag (`0x0004_0000`).
+    pub tail_style: bool,
+    /// Clamp tail length to particle age (`0x0000_0400`).
+    pub clamp_tail_to_age: bool,
+    /// Emitter tail length multiplier (`M2ParticleEmitter::tail_length`).
+    pub tail_length: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -1272,6 +1283,11 @@ fn sample_particles_impl(
                 aux: [0.0; 4],
                 scroll_phase: [0.0; 4],
                 scroll_scale: [0.0; 2],
+                velocity,
+                age,
+                tail_style: emitter.flags.bits() & M2_PARTICLE_TAIL_STYLE != 0,
+                clamp_tail_to_age: emitter.flags.bits() & M2_PARTICLE_CLAMP_TAIL_TO_AGE != 0,
+                tail_length: emitter.tail_length,
             });
         }
     }

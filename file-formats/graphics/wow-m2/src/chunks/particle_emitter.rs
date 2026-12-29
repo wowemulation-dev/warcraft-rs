@@ -43,6 +43,8 @@ bitflags::bitflags! {
         const HEAD_STYLE = 0x00020000;
         /// Tail-style particle: streak along velocity (`0x0004_0000`).
         const TAIL_STYLE = 0x00040000;
+        /// Clamp tail-style streak length to particle age (`0x0000_0400`).
+        const CLAMP_TAIL_TO_AGE = 0x00000400;
         /// Use XYZ rotation instead of just Z
         const XYZ_ROTATION = 0x00080000;
         /// Unknown, was added in WoD (6.x)
@@ -66,6 +68,8 @@ bitflags::bitflags! {
 pub const M2_PARTICLE_HEAD_STYLE: u32 = 0x0002_0000;
 /// Tail-style particle streak flag.
 pub const M2_PARTICLE_TAIL_STYLE: u32 = 0x0004_0000;
+/// Clamp tail-style streak length to particle age.
+pub const M2_PARTICLE_CLAMP_TAIL_TO_AGE: u32 = 0x0000_0400;
 /// Multi-texture particle flag; `texture_index` packs three 5-bit indices.
 pub const M2_PARTICLE_MULTI_TEXTURE: u32 = 0x1000_0000;
 
