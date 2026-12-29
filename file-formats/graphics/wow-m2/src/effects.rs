@@ -320,7 +320,7 @@ impl ResolvedBatch {
     }
 }
 
-fn animation_first_f32(block: &M2AnimationBlock<f32>) -> Option<f32> {
+pub(crate) fn animation_first_f32(block: &M2AnimationBlock<f32>) -> Option<f32> {
     block.track.values.data.first().copied()
 }
 
@@ -364,7 +364,7 @@ fn first_nested_blob(bytes: &[u8], outer_count: u32, stride: usize) -> &[u8] {
     &[]
 }
 
-fn particle_track_f32(
+pub(crate) fn particle_track_f32(
     model: &M2Model,
     emitter_index: usize,
     track_type: ParticleTrackType,
@@ -377,7 +377,7 @@ fn particle_track_f32(
     value.is_finite().then_some(value)
 }
 
-fn particle_ramp_array(
+pub(crate) fn particle_ramp_array(
     model: &M2Model,
     emitter_index: usize,
     track_type: ParticleTrackType,
@@ -385,7 +385,7 @@ fn particle_ramp_array(
     particle_raw(model, emitter_index, track_type).map_or(&[], |raw| raw.values.as_slice())
 }
 
-fn decode_u16_ramp(bytes: &[u8]) -> Vec<u16> {
+pub(crate) fn decode_u16_ramp(bytes: &[u8]) -> Vec<u16> {
     bytes
         .as_chunks::<2>()
         .0
@@ -394,7 +394,7 @@ fn decode_u16_ramp(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn decode_color_ramp(bytes: &[u8]) -> Vec<[f32; 3]> {
+pub(crate) fn decode_color_ramp(bytes: &[u8]) -> Vec<[f32; 3]> {
     bytes
         .as_chunks::<12>()
         .0
@@ -409,7 +409,7 @@ fn decode_color_ramp(bytes: &[u8]) -> Vec<[f32; 3]> {
         .collect()
 }
 
-fn decode_scale_ramp(bytes: &[u8]) -> Vec<[f32; 2]> {
+pub(crate) fn decode_scale_ramp(bytes: &[u8]) -> Vec<[f32; 2]> {
     bytes
         .as_chunks::<8>()
         .0
@@ -429,7 +429,7 @@ fn ramp_position(timestamps: &[u16], index: usize) -> f32 {
         .map_or(0.0, |&t| f32::from(t) / 32767.0)
 }
 
-fn sample_ramp_scalar(timestamps: &[u16], keys: &[f32], life_t: f32) -> Option<f32> {
+pub(crate) fn sample_ramp_scalar(timestamps: &[u16], keys: &[f32], life_t: f32) -> Option<f32> {
     let sample = |index: usize| -> f32 { keys.get(index).copied().unwrap_or(0.0) };
     if keys.is_empty() {
         return None;
@@ -462,7 +462,11 @@ fn sample_ramp_scalar(timestamps: &[u16], keys: &[f32], life_t: f32) -> Option<f
     Some(sample(keys.len() - 1))
 }
 
-fn sample_ramp_vec2(timestamps: &[u16], keys: &[[f32; 2]], life_t: f32) -> Option<[f32; 2]> {
+pub(crate) fn sample_ramp_vec2(
+    timestamps: &[u16],
+    keys: &[[f32; 2]],
+    life_t: f32,
+) -> Option<[f32; 2]> {
     if keys.is_empty() {
         return None;
     }
@@ -474,7 +478,11 @@ fn sample_ramp_vec2(timestamps: &[u16], keys: &[[f32; 2]], life_t: f32) -> Optio
     ])
 }
 
-fn sample_ramp_color(timestamps: &[u16], keys: &[[f32; 3]], life_t: f32) -> Option<[f32; 3]> {
+pub(crate) fn sample_ramp_color(
+    timestamps: &[u16],
+    keys: &[[f32; 3]],
+    life_t: f32,
+) -> Option<[f32; 3]> {
     if keys.is_empty() {
         return None;
     }
@@ -501,7 +509,7 @@ fn sample_ramp_color(timestamps: &[u16], keys: &[[f32; 3]], life_t: f32) -> Opti
     Some(keys[keys.len() - 1])
 }
 
-fn sample_ramp_cell(timestamps: &[u16], keys: &[u16], life_t: f32) -> Option<u16> {
+pub(crate) fn sample_ramp_cell(timestamps: &[u16], keys: &[u16], life_t: f32) -> Option<u16> {
     if keys.is_empty() {
         return None;
     }
@@ -512,7 +520,7 @@ fn sample_ramp_cell(timestamps: &[u16], keys: &[u16], life_t: f32) -> Option<u16
     sample_ramp_scalar(timestamps, &values, life_t).map(|value| value.max(0.0).floor() as u16)
 }
 
-fn particle_uv_cell(rows: u16, cols: u16, cell: u16) -> ([f32; 2], [f32; 2]) {
+pub(crate) fn particle_uv_cell(rows: u16, cols: u16, cell: u16) -> ([f32; 2], [f32; 2]) {
     let rows = rows.max(1);
     let cols = cols.max(1);
     let cells = u32::from(rows) * u32::from(cols);
@@ -527,7 +535,7 @@ fn particle_uv_cell(rows: u16, cols: u16, cell: u16) -> ([f32; 2], [f32; 2]) {
     )
 }
 
-fn transform_particle_point(
+pub(crate) fn transform_particle_point(
     skinner: Option<&AnimationSkinner>,
     bone_index: u16,
     point: [f32; 3],
@@ -546,7 +554,7 @@ fn transform_particle_point(
     [transformed.x, transformed.y, transformed.z]
 }
 
-fn transform_particle_direction(
+pub(crate) fn transform_particle_direction(
     skinner: Option<&AnimationSkinner>,
     bone_index: u16,
     direction: [f32; 3],
@@ -795,14 +803,15 @@ pub struct ParticleSample {
     pub blend_mode: M2BlendMode,
 }
 
-struct ParticleRng(u64);
+#[derive(Debug, Clone)]
+pub(crate) struct ParticleRng(pub(crate) u64);
 
 impl ParticleRng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(if seed == 0 { 1 } else { seed })
     }
 
-    fn unit(&mut self) -> f32 {
+    pub(crate) fn unit(&mut self) -> f32 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -810,12 +819,12 @@ impl ParticleRng {
         ((self.0 >> 33) as u32) as f32 / u32::MAX as f32
     }
 
-    fn signed(&mut self) -> f32 {
+    pub(crate) fn signed(&mut self) -> f32 {
         self.unit() * 2.0 - 1.0
     }
 }
 
-fn curve3(values: [f32; 3], mid_point: f32, t: f32) -> f32 {
+pub(crate) fn curve3(values: [f32; 3], mid_point: f32, t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     let mid = mid_point.clamp(0.001, 0.999);
     if t < mid {
@@ -825,7 +834,7 @@ fn curve3(values: [f32; 3], mid_point: f32, t: f32) -> f32 {
     }
 }
 
-fn curve_color(values: [[u8; 4]; 3], mid_point: f32, t: f32) -> [f32; 4] {
+pub(crate) fn curve_color(values: [[u8; 4]; 3], mid_point: f32, t: f32) -> [f32; 4] {
     let mut out = [0.0; 4];
     for channel in 0..4 {
         let v = [
@@ -1233,7 +1242,7 @@ fn sample_particles_impl(
     particles
 }
 
-fn read_u16_array(data: &[u8], array: &M2Array<u16>) -> Vec<u16> {
+pub(crate) fn read_u16_array(data: &[u8], array: &M2Array<u16>) -> Vec<u16> {
     let start = array.offset as usize;
     let length = array.count as usize * 2;
     let Some(slice) = data.get(start..start.saturating_add(length)) else {

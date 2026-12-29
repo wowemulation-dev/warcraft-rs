@@ -145,6 +145,7 @@ pub mod collision;
 pub mod common;
 pub mod converter;
 pub mod coordinate;
+pub mod effect_sim;
 pub mod effects;
 pub mod embedded_skin;
 pub mod error;
@@ -183,6 +184,11 @@ pub use converter::M2Converter;
 pub use semantic_diff::{M2SemanticDiff, M2SkinSemanticDiff, compare_m2};
 pub use coordinate::{
     CoordinateSystem, CoordinateTransformer, transform_position, transform_quaternion,
+};
+pub use effect_sim::{
+    M2EffectSimulator, PINNED_EFFECT_SUBSTEP_SECONDS, PINNED_RIBBON_EDGE_CAPACITY,
+    PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON, particle_spawn_fade,
+    pinned_particle_lifetime, runtime_particle_flags,
 };
 pub use effects::{
     BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,

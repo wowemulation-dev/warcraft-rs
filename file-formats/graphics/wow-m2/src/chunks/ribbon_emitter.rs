@@ -12,7 +12,8 @@ use crate::version::M2Version;
 pub struct M2RibbonEmitter {
     /// Ribbon ID (normally -1)
     pub ribbon_id: u32,
-    /// Bone index that this emitter is attached to
+    /// Bone index that this emitter is attached to (file stores `u16` plus
+    /// two bytes of padding; pinned 1.60.1 runtime reads only the low word)
     pub bone_index: u32,
     /// Position of the emitter relative to the bone
     pub position: C3Vector,
@@ -54,7 +55,10 @@ impl M2RibbonEmitter {
     /// Parse a ribbon emitter from a reader based on the M2 version
     pub fn parse<R: Read + Seek>(reader: &mut R, version: u32) -> Result<Self> {
         let ribbon_id = reader.read_u32_le()?;
-        let bone_index = reader.read_u32_le()?;
+        // The on-disk field is a 16-bit bone index followed by two bytes the
+        // 1.60.1 client ignores (`movzx ..., word ptr [record + 4]`).
+        let bone_index = u32::from(reader.read_u16_le()?);
+        let _reserved = reader.read_u16_le()?;
         let position = C3Vector::parse(reader)?;
         let texture_indices = M2Array::parse(reader)?;
         let material_indices = M2Array::parse(reader)?;
@@ -111,7 +115,8 @@ impl M2RibbonEmitter {
     /// Write a ribbon emitter to a writer based on the M2 version
     pub fn write<W: Write>(&self, writer: &mut W, version: u32) -> Result<()> {
         writer.write_u32_le(self.ribbon_id)?;
-        writer.write_u32_le(self.bone_index)?;
+        writer.write_u16_le(u16::try_from(self.bone_index).unwrap_or(u16::MAX))?;
+        writer.write_u16_le(0)?;
         self.position.write(writer)?;
         self.texture_indices.write(writer)?;
         self.material_indices.write(writer)?;
