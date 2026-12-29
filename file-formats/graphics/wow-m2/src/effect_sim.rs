@@ -144,6 +144,40 @@ pub fn emitter_follow_vector(
     [delta[0] * factor, delta[1] * factor, delta[2] * factor]
 }
 
+/// Pinned ribbon gravity bounds extension from `0x141a5ef30`.
+///
+/// The age/prune routine skips gravity below `9.536743e-7`, multiplies the
+/// edge lifetime squared by `gravity * 1.5`, and extends the positive Z bound
+/// only when the result is positive.
+#[must_use]
+pub fn ribbon_gravity_bounds_extension(edge_lifetime: f32, gravity: f32) -> f32 {
+    if gravity.abs() < 9.536_743e-7 {
+        return 0.0;
+    }
+    let extension = edge_lifetime * edge_lifetime * gravity * 1.5;
+    extension.max(0.0)
+}
+
+/// Compute the pinned ribbon edge midpoint from `0x141a5d9c0`.
+///
+/// Top = `position + up * height_above`; bottom =
+/// `position - up * height_below`; the stored centerline midpoint is
+/// `position + up * (height_above - height_below) * 0.5`.
+#[must_use]
+pub fn ribbon_edge_center(
+    position: [f32; 3],
+    up: [f32; 3],
+    height_above: f32,
+    height_below: f32,
+) -> [f32; 3] {
+    let offset = (height_above - height_below) * 0.5;
+    [
+        position[0] + up[0] * offset,
+        position[1] + up[1] * offset,
+        position[2] + up[2] * offset,
+    ]
+}
+
 /// Deterministic frame-stepped particle and ribbon simulation state.
 #[derive(Debug, Clone)]
 pub struct M2EffectSimulator {
@@ -187,13 +221,14 @@ struct SimParticle {
 #[derive(Debug, Clone)]
 struct RibbonSimState {
     edges: VecDeque<SimRibbonEdge>,
+    gravity_bounds_extension: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct SimRibbonEdge {
     center: [f32; 3],
+    half_width: f32,
     remaining: f32,
-    initial_lifetime: f32,
 }
 
 impl M2EffectSimulator {
@@ -218,6 +253,7 @@ impl M2EffectSimulator {
         let ribbons = (0..model.ribbon_emitters.len())
             .map(|_| RibbonSimState {
                 edges: VecDeque::new(),
+                gravity_bounds_extension: 0.0,
             })
             .collect();
         Self {
@@ -265,6 +301,15 @@ impl M2EffectSimulator {
         self.emitters
             .iter()
             .map(|emitter| emitter.accumulator)
+            .collect()
+    }
+
+    /// Pinned per-ribbon gravity bounds extensions computed by the age loop.
+    #[must_use]
+    pub fn ribbon_gravity_bounds_extensions(&self) -> Vec<f32> {
+        self.ribbons
+            .iter()
+            .map(|state| state.gravity_bounds_extension)
             .collect()
     }
 
@@ -339,19 +384,13 @@ impl M2EffectSimulator {
             if visual.alpha <= 0.001 {
                 continue;
             }
-            let width = (visual.height_above + visual.height_below).max(0.01);
-            let mut points = Vec::with_capacity(state.edges.len());
+            let mut edges = Vec::with_capacity(state.edges.len());
             for edge in state.edges.iter().rev() {
-                let age = (edge.initial_lifetime - edge.remaining).max(0.0);
-                points.push([
-                    edge.center[0],
-                    edge.center[1],
-                    edge.center[2] - 0.5 * ribbon.gravity * age * age,
-                ]);
+                edges.push((edge.center, edge.half_width));
             }
-            for pair in points.windows(2) {
-                let start = pair[0];
-                let end = pair[1];
+            for pair in edges.windows(2) {
+                let (start, start_half_width) = pair[0];
+                let (end, end_half_width) = pair[1];
                 let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
                 let length_squared =
                     delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
@@ -361,7 +400,7 @@ impl M2EffectSimulator {
                 segments.push(RibbonSample {
                     start,
                     end,
-                    half_width: width * 0.5,
+                    half_width: (start_half_width + end_half_width) * 0.5,
                     height_above: visual.height_above,
                     height_below: visual.height_below,
                     uv_start: visual.uv_start,
@@ -821,7 +860,7 @@ impl M2EffectSimulator {
             if visual.alpha <= 0.001 {
                 continue;
             }
-            let center = match skinner {
+            let base_position = match skinner {
                 Some(skinner) => {
                     let transformed =
                         skinner.transform_bone_point(ribbon.bone_index as usize, ribbon.position);
@@ -829,6 +868,35 @@ impl M2EffectSimulator {
                 }
                 None => [ribbon.position.x, ribbon.position.y, ribbon.position.z],
             };
+            let up = match skinner {
+                Some(skinner) => {
+                    let transformed = skinner.transform_bone_direction(
+                        ribbon.bone_index as usize,
+                        crate::common::C3Vector {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 1.0,
+                        },
+                    );
+                    let direction = [transformed.x, transformed.y, transformed.z];
+                    let length = (direction[0] * direction[0]
+                        + direction[1] * direction[1]
+                        + direction[2] * direction[2])
+                        .sqrt();
+                    if length > 1e-6 {
+                        [
+                            direction[0] / length,
+                            direction[1] / length,
+                            direction[2] / length,
+                        ]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    }
+                }
+                None => [0.0, 0.0, 1.0],
+            };
+            let center =
+                ribbon_edge_center(base_position, up, visual.height_above, visual.height_below);
             let duplicate = state.edges.back().is_some_and(|last| {
                 let delta = [
                     center[0] - last.center[0],
@@ -841,10 +909,12 @@ impl M2EffectSimulator {
                 continue;
             }
             let lifetime = ribbon.edge_lifetime.max(PINNED_RIBBON_MIN_LIFETIME);
+            state.gravity_bounds_extension =
+                ribbon_gravity_bounds_extension(lifetime, ribbon.gravity);
             state.edges.push_back(SimRibbonEdge {
                 center,
+                half_width: ((visual.height_above + visual.height_below).max(0.01)) * 0.5,
                 remaining: lifetime,
-                initial_lifetime: lifetime,
             });
             while state.edges.len() > PINNED_RIBBON_EDGE_CAPACITY {
                 state.edges.pop_front();
@@ -1113,6 +1183,16 @@ mod tests {
             1.0,
             [10.0, 0.0, 0.0]
         ));
+    }
+
+    #[test]
+    fn ribbon_gravity_bounds_and_edge_center_match_pinned_math() {
+        let extension = ribbon_gravity_bounds_extension(0.5, 4.0);
+        assert!((extension - 1.5).abs() < 1e-6);
+        assert_eq!(ribbon_gravity_bounds_extension(0.5, -4.0), 0.0);
+        assert_eq!(ribbon_gravity_bounds_extension(0.5, 1e-8), 0.0);
+        let center = ribbon_edge_center([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], 0.75, 0.25);
+        assert_eq!(center, [1.0, 2.0, 3.25]);
     }
 
     #[test]
