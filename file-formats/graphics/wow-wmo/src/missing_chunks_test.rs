@@ -626,4 +626,80 @@ mod tests {
         assert_eq!(missing_material.effective_shader, 4);
         assert!(missing_material.shader_fallback_applied);
     }
+
+    #[test]
+    fn routes_secondary_mocv_and_moc2_streams_and_roundtrips() {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+
+        let mut mogp = Vec::new();
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0x2a05u32.to_le_bytes());
+        for _ in 0..6 {
+            mogp.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        for _ in 0..6 {
+            mogp.extend_from_slice(&0u16.to_le_bytes());
+        }
+        mogp.extend_from_slice(&[0u8; 4]);
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0i16.to_le_bytes());
+        mogp.extend_from_slice(&0i16.to_le_bytes());
+        assert_eq!(mogp.len(), 68);
+
+        let mut nested = Vec::new();
+        let write_nested = |out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]| {
+            let mut magic = *id;
+            magic.reverse();
+            out.extend_from_slice(&magic);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        write_nested(&mut nested, b"MOCV", &[10, 20, 30, 255]);
+        write_nested(&mut nested, b"MOCV", &[1, 2, 3, 4]);
+        write_nested(&mut nested, b"MOC2", &[5, 6, 7, 8]);
+        mogp.extend_from_slice(&nested);
+        write(&mut cursor, b"MOGP", &mogp);
+
+        let mut read_cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut read_cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.vertex_colors.len(), 1);
+        assert_eq!(group.vertex_colors[0].b, 10);
+        assert_eq!(group.secondary_vertex_colors.len(), 1);
+        assert_eq!(group.secondary_vertex_colors[0].a, 4);
+        assert_eq!(group.moc2_colors.len(), 1);
+        assert_eq!(group.moc2_colors[0].r, 7);
+
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        let rewritten = written.into_inner();
+        assert_eq!(rewritten, data);
+
+        let mut reparsed_cursor = Cursor::new(rewritten);
+        let crate::ParsedWmo::Group(reparsed) = crate::parse_wmo(&mut reparsed_cursor).unwrap()
+        else {
+            panic!("expected reparsed group");
+        };
+        let diff = crate::compare_wmo_groups(&group, &reparsed);
+        assert!(diff.content_fields_preserved());
+        assert!(diff.secondary_vertex_colors_equal && diff.moc2_colors_equal);
+
+        let mut clear_flags = group.clone();
+        clear_flags.flags &= !0x04;
+        assert!(!clear_flags.has_vertex_colors());
+    }
 }

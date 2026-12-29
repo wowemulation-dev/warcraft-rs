@@ -703,6 +703,26 @@ impl WmoValidator {
                 ),
             });
         }
+        if !group.secondary_vertex_colors.is_empty()
+            && group.secondary_vertex_colors.len() != vertex_count
+        {
+            report.add_warning(ValidationWarning::UnusualStructure {
+                field: "MOCV.secondary".to_string(),
+                explanation: format!(
+                    "secondary vertex color count {} does not match vertex count {vertex_count}",
+                    group.secondary_vertex_colors.len()
+                ),
+            });
+        }
+        if !group.moc2_colors.is_empty() && group.moc2_colors.len() != vertex_count {
+            report.add_warning(ValidationWarning::UnusualStructure {
+                field: "MOC2".to_string(),
+                explanation: format!(
+                    "MOC2 color count {} does not match vertex count {vertex_count}",
+                    group.moc2_colors.len()
+                ),
+            });
+        }
 
         if group.bounding_box.len() >= 6 {
             for axis in 0..3 {

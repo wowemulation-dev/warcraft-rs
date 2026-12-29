@@ -895,7 +895,8 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
         panic!("expected group");
     };
     assert_eq!(group.texture_coords.len(), 3);
-    assert_eq!(group.vertex_colors.len(), 3);
+    assert_eq!(group.vertex_colors.len(), 0);
+    assert_eq!(group.secondary_vertex_colors.len(), 3);
     assert_eq!(group.shadow_batches.len(), 1);
     assert_eq!(group.shadow_batches[0].count, 6);
     assert_eq!(group.mota_trailing_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);

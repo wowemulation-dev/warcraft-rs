@@ -9,6 +9,18 @@ use crate::wmo_group_types::WmoGroup as LegacyWmoGroup;
 use binrw::{BinRead, BinReaderExt};
 use std::io::{Read, Seek, SeekFrom};
 
+fn read_vertex_color_stream<R: Read + Seek>(
+    reader: &mut R,
+    byte_size: u32,
+) -> std::result::Result<Vec<MocvEntry>, Box<dyn std::error::Error>> {
+    let count = byte_size as usize / 4;
+    let mut colors = Vec::with_capacity(count);
+    for _ in 0..count {
+        colors.push(MocvEntry::read(reader)?);
+    }
+    Ok(colors)
+}
+
 /// WMO Group file structure with extended chunk support
 #[derive(Debug, Clone)]
 pub struct WmoGroup {
@@ -63,8 +75,13 @@ pub struct WmoGroup {
     pub texture_coords: Vec<MotvEntry>,
     /// Render batches (MOBA)
     pub render_batches: Vec<MobaEntry>,
-    /// Vertex colors (MOCV)
+    /// Primary vertex color stream (MOCV routed to client `+0x2e0`).
     pub vertex_colors: Vec<MocvEntry>,
+    /// Secondary vertex color stream (MOCV routed to client `+0x2e8` when
+    /// group flag `0x04` is clear or the primary stream is already set).
+    pub secondary_vertex_colors: Vec<MocvEntry>,
+    /// Third vertex color stream (`MOC2`, client `+0x2f0`).
+    pub moc2_colors: Vec<MocvEntry>,
     /// Light references (MOLR)
     pub light_refs: Vec<u16>,
     /// Doodad references (MODR)
@@ -316,6 +333,8 @@ pub fn parse_group_file<R: Read + Seek>(
         texture_coords: Vec::new(),
         render_batches: Vec::new(),
         vertex_colors: Vec::new(),
+        secondary_vertex_colors: Vec::new(),
+        moc2_colors: Vec::new(),
         light_refs: Vec::new(),
         doodad_refs: Vec::new(),
         bsp_nodes: Vec::new(),
@@ -426,11 +445,15 @@ pub fn parse_group_file<R: Read + Seek>(
                 }
             }
             "MOCV" => {
-                // Read vertex colors
-                let count = chunk_info.size / 4; // Each color is 4 bytes
-                for _ in 0..count {
-                    group.vertex_colors.push(MocvEntry::read(reader)?);
+                let colors = read_vertex_color_stream(reader, chunk_info.size)?;
+                if group.vertex_colors.is_empty() && (group.flags & 0x04) != 0 {
+                    group.vertex_colors = colors;
+                } else {
+                    group.secondary_vertex_colors = colors;
                 }
+            }
+            "MOC2" => {
+                group.moc2_colors = read_vertex_color_stream(reader, chunk_info.size)?;
             }
             "MOLR" => {
                 // Read light references
@@ -602,6 +625,18 @@ impl WmoGroup {
         self.flags & 0x04 != 0
     }
 
+    /// Whether a secondary MOCV color stream is present (`+0x2e8`).
+    #[must_use]
+    pub fn has_secondary_vertex_colors(&self) -> bool {
+        !self.secondary_vertex_colors.is_empty()
+    }
+
+    /// Whether the third `MOC2` color stream is present (`+0x2f0`).
+    #[must_use]
+    pub fn has_moc2_colors(&self) -> bool {
+        !self.moc2_colors.is_empty()
+    }
+
     /// Group flag `0x08`: exterior group.
     #[must_use]
     pub fn is_exterior(&self) -> bool {
@@ -738,10 +773,16 @@ fn parse_nested_chunks<R: Read + Seek>(
         let chunk_size = header.size;
         group.present_chunks.push(chunk_id.to_string());
         if !seen_chunks.insert(chunk_id.to_string()) {
-            let data = read_chunk_data(reader, chunk_size)?;
-            group.raw_extra_chunks.push((chunk_id.to_string(), data));
-            reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
-            continue;
+            let allow_secondary_mocv = chunk_id == "MOCV"
+                && (group.flags & 0x04) != 0
+                && !group.vertex_colors.is_empty()
+                && group.secondary_vertex_colors.is_empty();
+            if !allow_secondary_mocv {
+                let data = read_chunk_data(reader, chunk_size)?;
+                group.raw_extra_chunks.push((chunk_id.to_string(), data));
+                reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
+                continue;
+            }
         }
 
         // Check if we have enough remaining data for this chunk
@@ -797,11 +838,15 @@ fn parse_nested_chunks<R: Read + Seek>(
                 }
             }
             "MOCV" => {
-                // Read vertex colors
-                let count = chunk_size / 4; // Each color is 4 bytes (BGRA)
-                for _ in 0..count {
-                    group.vertex_colors.push(MocvEntry::read(reader)?);
+                let colors = read_vertex_color_stream(reader, chunk_size)?;
+                if group.vertex_colors.is_empty() && (group.flags & 0x04) != 0 {
+                    group.vertex_colors = colors;
+                } else {
+                    group.secondary_vertex_colors = colors;
                 }
+            }
+            "MOC2" => {
+                group.moc2_colors = read_vertex_color_stream(reader, chunk_size)?;
             }
             "MOLR" => {
                 // Read light references

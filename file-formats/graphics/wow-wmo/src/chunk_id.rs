@@ -84,6 +84,7 @@ impl ChunkId {
             b"NBOM" => "MOBN",
             b"RBOM" => "MOBR",
             b"VCOM" => "MOCV",
+            b"2COM" => "MOC2",
             b"QILM" => "MLIQ",
             b"XGOM" => "MOGX",
             b"2YPM" => "MPY2",

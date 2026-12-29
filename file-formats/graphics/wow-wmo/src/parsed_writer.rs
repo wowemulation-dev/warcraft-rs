@@ -586,15 +586,40 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         }
         nested_chunks.push(("MOBA".to_string(), data));
     }
-    if !group.vertex_colors.is_empty() || has_present(&group.present_chunks, "MOCV") {
-        let mut data = Vec::with_capacity(group.vertex_colors.len() * 4);
-        for color in &group.vertex_colors {
+    if !group.vertex_colors.is_empty()
+        || !group.secondary_vertex_colors.is_empty()
+        || has_present(&group.present_chunks, "MOCV")
+    {
+        let mut streams: Vec<&[crate::chunks::MocvEntry]> = Vec::new();
+        if !group.vertex_colors.is_empty() {
+            streams.push(&group.vertex_colors);
+        }
+        if !group.secondary_vertex_colors.is_empty() {
+            streams.push(&group.secondary_vertex_colors);
+        }
+        if streams.is_empty() {
+            streams.push(&group.vertex_colors);
+        }
+        for stream in streams {
+            let mut data = Vec::with_capacity(stream.len() * 4);
+            for color in stream {
+                data.push(color.b);
+                data.push(color.g);
+                data.push(color.r);
+                data.push(color.a);
+            }
+            nested_chunks.push(("MOCV".to_string(), data));
+        }
+    }
+    if !group.moc2_colors.is_empty() || has_present(&group.present_chunks, "MOC2") {
+        let mut data = Vec::with_capacity(group.moc2_colors.len() * 4);
+        for color in &group.moc2_colors {
             data.push(color.b);
             data.push(color.g);
             data.push(color.r);
             data.push(color.a);
         }
-        nested_chunks.push(("MOCV".to_string(), data));
+        nested_chunks.push(("MOC2".to_string(), data));
     }
     if !group.light_refs.is_empty() || has_present(&group.present_chunks, "MOLR") {
         let mut data = Vec::with_capacity(group.light_refs.len() * 2);
@@ -725,11 +750,8 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
     let mut nested = Vec::new();
     let mut remaining = nested_chunks;
     let mut extras = group.raw_extra_chunks.clone();
-    let mut emitted_first = std::collections::BTreeSet::new();
     for id in &group.present_chunks {
-        if emitted_first.insert(id.clone())
-            && let Some(pos) = remaining.iter().position(|(cid, _)| cid == id)
-        {
+        if let Some(pos) = remaining.iter().position(|(cid, _)| cid == id) {
             let (cid, payload) = remaining.remove(pos);
             let bytes: [u8; 4] = cid.as_bytes().try_into().unwrap();
             push_mogn_name(&mut nested, &bytes, &payload);

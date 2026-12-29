@@ -94,6 +94,8 @@ pub struct WmoGroupSemanticDiff {
     pub batches_equal: bool,
     pub indices_equal: bool,
     pub vertex_colors_equal: bool,
+    pub secondary_vertex_colors_equal: bool,
+    pub moc2_colors_equal: bool,
     pub bsp_nodes_equal: bool,
     pub liquid_equal: bool,
     pub doodad_refs_equal: bool,
@@ -111,6 +113,8 @@ impl WmoGroupSemanticDiff {
             && self.batches_equal
             && self.indices_equal
             && self.vertex_colors_equal
+            && self.secondary_vertex_colors_equal
+            && self.moc2_colors_equal
             && self.bsp_nodes_equal
             && self.liquid_equal
             && self.doodad_refs_equal
@@ -189,6 +193,11 @@ pub fn compare_wmo_groups(source: &WmoGroup, target: &WmoGroup) -> WmoGroupSeman
         batches_equal: same_debug(&source.render_batches, &target.render_batches),
         indices_equal: source.vertex_indices == target.vertex_indices,
         vertex_colors_equal: same_debug(&source.vertex_colors, &target.vertex_colors),
+        secondary_vertex_colors_equal: same_debug(
+            &source.secondary_vertex_colors,
+            &target.secondary_vertex_colors,
+        ),
+        moc2_colors_equal: same_debug(&source.moc2_colors, &target.moc2_colors),
         bsp_nodes_equal: same_debug(&source.bsp_nodes, &target.bsp_nodes)
             && source.bsp_face_indices == target.bsp_face_indices,
         liquid_equal: same_debug(
