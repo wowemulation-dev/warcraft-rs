@@ -67,45 +67,43 @@ impl SkinnedBillboardVertex {
     }
 }
 
-/// Bone update gate flags from the pinned client `0x14196fcd0` loop.
-pub const BONE_UPDATE_GATE_FLAGS: u32 = 0x0218_0000;
+/// Eager bone post-update flags from the pinned client `0x14196fcd0` pass.
+pub const BONE_POST_UPDATE_FLAGS: u32 = 0x0218_0000;
 
-/// Whether a bone update is skipped by the client gate mask.
+/// Whether the pinned `0x14196fcd0` post-pass calls `0x14196cb80` for a bone
+/// not yet marked in the per-frame updated bitmap.
 ///
-/// A bone whose flags intersect [`BONE_UPDATE_GATE_FLAGS`] is updated only
-/// when its bit is present in the dirty/update mask.
+/// The bitmap at `model+0x698` marks bones already evaluated this frame
+/// (`0x14196cb80` sets the bit; lazy update `0x14196c570` skips marked bones).
+/// The pass only adds updates for bone 0 and for bones whose file or runtime
+/// node flags intersect [`BONE_POST_UPDATE_FLAGS`] when their bit is clear.
+/// It never skips or resets animation.
 #[must_use]
-pub fn bone_update_gate_skipped(flags: u32, index: usize, dirty_mask: u64) -> bool {
-    (flags & BONE_UPDATE_GATE_FLAGS) != 0 && (index >= 64 || (dirty_mask & (1u64 << index)) == 0)
+pub fn bone_post_pass_updates(
+    flags: u32,
+    node_flags: u32,
+    index: usize,
+    updated_mask: u64,
+) -> bool {
+    let bit_set = index < 64 && (updated_mask & (1u64 << index)) != 0;
+    !bit_set && (index == 0 || ((flags | node_flags) & BONE_POST_UPDATE_FLAGS) != 0)
 }
 
-/// Reset gated bones that are not marked in `dirty_mask` to bind-pose values.
-///
-/// Returns the skipped resolved bone indices in model order.
-pub fn apply_bone_update_gates(
+/// Resolved bone indices the `0x14196fcd0` post-pass would update.
+#[must_use]
+pub fn bone_post_pass_updated_bones(
     bones: &[ResolvedBone],
-    translations: &mut [Vec3],
-    rotations: &mut [Quat],
-    scales: &mut [Vec3],
-    dirty_mask: u64,
+    node_flags: &[u32],
+    updated_mask: u64,
 ) -> Vec<usize> {
-    let mut skipped = Vec::new();
-    for (index, bone) in bones.iter().enumerate() {
-        if !bone_update_gate_skipped(bone.flags, index, dirty_mask) {
-            continue;
-        }
-        if let Some(translation) = translations.get_mut(index) {
-            *translation = Vec3::ZERO;
-        }
-        if let Some(rotation) = rotations.get_mut(index) {
-            *rotation = Quat::IDENTITY;
-        }
-        if let Some(scale) = scales.get_mut(index) {
-            *scale = Vec3::ONE;
-        }
-        skipped.push(index);
-    }
-    skipped
+    bones
+        .iter()
+        .enumerate()
+        .filter_map(|(index, bone)| {
+            let runtime_flags = node_flags.get(index).copied().unwrap_or(0);
+            bone_post_pass_updates(bone.flags, runtime_flags, index, updated_mask).then_some(index)
+        })
+        .collect()
 }
 
 /// Client-weighted additive translation delta: `value * weight`.
@@ -284,32 +282,6 @@ impl AnimationSkinner {
         let scales: Vec<Vec3> = (0..bones.len())
             .map(|index| manager.get_bone_scale(index))
             .collect();
-        Self::from_bone_values(bones, &translations, &rotations, &scales)
-    }
-
-    /// Build a model-space skinning pose honoring the pinned bone update gate.
-    ///
-    /// Bones whose flags intersect [`BONE_UPDATE_GATE_FLAGS`] stay at bind pose
-    /// unless their bit is set in `dirty_mask`. Other bones animate normally.
-    #[must_use]
-    pub fn from_animation_with_bone_gate_mask(manager: &AnimationManager, dirty_mask: u64) -> Self {
-        let bones = manager.bones();
-        let mut translations: Vec<Vec3> = (0..bones.len())
-            .map(|index| manager.get_bone_translation(index))
-            .collect();
-        let mut rotations: Vec<Quat> = (0..bones.len())
-            .map(|index| manager.get_bone_rotation(index))
-            .collect();
-        let mut scales: Vec<Vec3> = (0..bones.len())
-            .map(|index| manager.get_bone_scale(index))
-            .collect();
-        let _ = apply_bone_update_gates(
-            bones,
-            &mut translations,
-            &mut rotations,
-            &mut scales,
-            dirty_mask,
-        );
         Self::from_bone_values(bones, &translations, &rotations, &scales)
     }
 
@@ -1345,12 +1317,12 @@ mod tests {
         assert!((point.position.y - 1.5 * 0.5_f32.sqrt()).abs() < 1e-4);
     }
     #[test]
-    fn bone_update_gate_mask_skips_and_restores_gated_bones() {
+    fn bone_post_pass_selects_eager_unmarked_bones_without_skipping() {
         use crate::animation::types::ResolvedTrack;
         let bones = vec![
             ResolvedBone {
                 bone_id: 0,
-                flags: BONE_UPDATE_GATE_FLAGS | 0x200,
+                flags: 0x200,
                 parent_bone: -1,
                 translation: ResolvedTrack::empty(),
                 rotation: ResolvedTrack::empty(),
@@ -1359,6 +1331,24 @@ mod tests {
             },
             ResolvedBone {
                 bone_id: 1,
+                flags: BONE_POST_UPDATE_FLAGS | 0x200,
+                parent_bone: 0,
+                translation: ResolvedTrack::empty(),
+                rotation: ResolvedTrack::empty(),
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+            ResolvedBone {
+                bone_id: 2,
+                flags: 0,
+                parent_bone: 0,
+                translation: ResolvedTrack::empty(),
+                rotation: ResolvedTrack::empty(),
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+            ResolvedBone {
+                bone_id: 3,
                 flags: 0,
                 parent_bone: 0,
                 translation: ResolvedTrack::empty(),
@@ -1367,20 +1357,23 @@ mod tests {
                 pivot: Vec3::ZERO,
             },
         ];
-        let mut translations = vec![Vec3::new(1.0, 2.0, 3.0); 2];
-        let mut rotations = vec![Quat::IDENTITY; 2];
-        let mut scales = vec![Vec3::ONE; 2];
-        let skipped =
-            apply_bone_update_gates(&bones, &mut translations, &mut rotations, &mut scales, 0);
-        assert_eq!(skipped, vec![0]);
-        assert_eq!(translations[0], Vec3::ZERO);
-        assert_eq!(translations[1], Vec3::new(1.0, 2.0, 3.0));
-        let skipped =
-            apply_bone_update_gates(&bones, &mut translations, &mut rotations, &mut scales, 1);
-        assert!(skipped.is_empty());
-        assert!(bone_update_gate_skipped(BONE_UPDATE_GATE_FLAGS, 0, 0));
-        assert!(!bone_update_gate_skipped(BONE_UPDATE_GATE_FLAGS, 0, 1));
-        assert!(!bone_update_gate_skipped(0x200, 0, 0));
+        // Bone 0 is always selected while unmarked; flagged bone 1 is
+        // selected while unmarked; node flags add bone 3; bone 2 is not.
+        let node_flags = [0, 0, 0, BONE_POST_UPDATE_FLAGS];
+        assert!(bone_post_pass_updates(0x200, 0, 0, 0));
+        assert!(!bone_post_pass_updates(0x200, 0, 0, 1));
+        assert!(bone_post_pass_updates(BONE_POST_UPDATE_FLAGS, 0, 1, 0));
+        assert!(!bone_post_pass_updates(BONE_POST_UPDATE_FLAGS, 0, 1, 2));
+        assert!(!bone_post_pass_updates(0x200, 0, 2, 0));
+        assert!(bone_post_pass_updates(0, BONE_POST_UPDATE_FLAGS, 3, 0));
+        assert_eq!(
+            bone_post_pass_updated_bones(&bones, &node_flags, 0),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            bone_post_pass_updated_bones(&bones, &node_flags, 0b1011),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

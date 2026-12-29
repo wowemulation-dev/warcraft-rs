@@ -165,11 +165,11 @@ pub mod version;
 pub use anim::{AnimFile, AnimFormat, AnimMetadata, AnimSection, MemoryUsage};
 pub use animation::{
     AnimSequence, AnimationLayer, AnimationManager, AnimationManagerBuilder, AnimationSkinner,
-    AnimationState, BONE_UPDATE_GATE_FLAGS, BillboardInfluence, BillboardMode, BoneFlags,
+    AnimationState, BONE_POST_UPDATE_FLAGS, BillboardInfluence, BillboardMode, BoneFlags,
     BoneTransformComputer, ComputedBone, Fixedi16, Lerp, Mat4 as AnimMat4, Quat, ResolvedBone,
-    ResolvedTrack, SkinnedBillboardVertex, SkinnedVertex, Vec3 as AnimVec3,
-    apply_bone_update_gates, bone_update_gate_skipped, resolve_bone_mask_weights,
-    weighted_additive_rotation, weighted_additive_scale, weighted_additive_translation,
+    ResolvedTrack, SkinnedBillboardVertex, SkinnedVertex, Vec3 as AnimVec3, bone_post_pass_updates,
+    bone_post_pass_updated_bones, resolve_bone_mask_weights, weighted_additive_rotation,
+    weighted_additive_scale, weighted_additive_translation,
 };
 pub use chunks::event::{M2Event, M2EventType, ResolvedM2EventTrack};
 pub use chunks::rendering_enhancements::{
