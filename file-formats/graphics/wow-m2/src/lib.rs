@@ -187,8 +187,9 @@ pub use coordinate::{
 };
 pub use effect_sim::{
     M2EffectSimulator, PINNED_EFFECT_SUBSTEP_SECONDS, PINNED_RIBBON_EDGE_CAPACITY,
-    PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON, particle_spawn_fade, motion_kill_dot,
-    pinned_particle_lifetime, runtime_particle_flags,
+    PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON, emitter_follow_vector,
+    high_force_velocity_delta, motion_kill_dot, particle_spawn_fade, pinned_particle_lifetime,
+    runtime_particle_flags,
 };
 pub use effects::{
     BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,

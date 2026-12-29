@@ -95,6 +95,55 @@ pub fn motion_kill_dot(
     dot > 0.0
 }
 
+/// Pinned high-force velocity delta from `0x141a0e3d0`/`0x141a0b2c0`.
+///
+/// Runtime flags bit 31 uses the emitter wind vector, scaled by
+/// `dt * 0.5`. Bit 30 uses the scene global-wind callback; the standalone
+/// simulator has no scene callback and returns zero for that branch. Flags
+/// without either high bit skip the block entirely.
+#[must_use]
+pub fn high_force_velocity_delta(flags: u64, wind_vector: [f32; 3], dt: f32) -> [f32; 3] {
+    if flags & 0xC000_0000 == 0 || flags & (1 << 30) != 0 {
+        return [0.0; 3];
+    }
+    let scale = dt * 0.5;
+    [
+        wind_vector[0] * scale,
+        wind_vector[1] * scale,
+        wind_vector[2] * scale,
+    ]
+}
+
+/// Pinned emitter-follow displacement from `0x141a0d3e0` and the
+/// `0x141a0b2c0` bit-19 branch.
+///
+/// The client interpolates `follow_scale` at the emitter movement speed
+/// (`|delta| / dt`) between `follow_speed1`/`follow_scale1` and
+/// `follow_speed2`/`follow_scale2`, clamps the factor to `0..=1`, and scales
+/// the emitter movement delta by that factor.
+#[must_use]
+pub fn emitter_follow_vector(
+    delta: [f32; 3],
+    frame_dt: f32,
+    follow_speed1: f32,
+    follow_scale1: f32,
+    follow_speed2: f32,
+    follow_scale2: f32,
+) -> [f32; 3] {
+    if !frame_dt.is_finite() || frame_dt <= 0.0 {
+        return [0.0; 3];
+    }
+    let speed = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt() / frame_dt;
+    let (slope, intercept) = if (follow_speed2 - follow_speed1).abs() > f32::EPSILON {
+        let slope = (follow_scale2 - follow_scale1) / (follow_speed2 - follow_speed1);
+        (slope, follow_scale1 - follow_speed1 * slope)
+    } else {
+        (0.0, follow_scale1)
+    };
+    let factor = (speed * slope + intercept).clamp(0.0, 1.0);
+    [delta[0] * factor, delta[1] * factor, delta[2] * factor]
+}
+
 /// Deterministic frame-stepped particle and ribbon simulation state.
 #[derive(Debug, Clone)]
 pub struct M2EffectSimulator {
@@ -110,6 +159,7 @@ struct SimEmitter {
     flags: u64,
     rng: ParticleRng,
     previous_position: Option<[f32; 3]>,
+    follow_vector: [f32; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +170,7 @@ struct SimParticle {
     position: [f32; 3],
     velocity: [f32; 3],
     drag: f32,
+    gravity: f32,
     rotation0: f32,
     spin_speed: f32,
     scale_mult: [f32; 2],
@@ -160,6 +211,7 @@ impl M2EffectSimulator {
                         .map_or(0, |emitter| runtime_particle_flags(emitter.flags.bits())),
                     rng: ParticleRng::new(emitter_seed),
                     previous_position: None,
+                    follow_vector: [0.0; 3],
                 }
             })
             .collect();
@@ -343,35 +395,74 @@ impl M2EffectSimulator {
                     emitter_index,
                     skinner,
                     PINNED_EFFECT_SUBSTEP_SECONDS,
+                    dt_seconds,
                     density,
                     mt_density,
                 );
             }
+            let follow_steps: Vec<[f32; 3]> = self
+                .emitters
+                .iter()
+                .map(|emitter| {
+                    let scale = 1.0 / (substeps as f32 + 1.0);
+                    [
+                        emitter.follow_vector[0] * scale,
+                        emitter.follow_vector[1] * scale,
+                        emitter.follow_vector[2] * scale,
+                    ]
+                })
+                .collect();
             for _ in 0..substeps {
-                self.update_particles(model, &emitter_origins, PINNED_EFFECT_SUBSTEP_SECONDS);
+                self.update_particles(
+                    model,
+                    &emitter_origins,
+                    &follow_steps,
+                    PINNED_EFFECT_SUBSTEP_SECONDS,
+                );
             }
-        }
-        if remainder > 0.0 {
+            if remainder > 0.0 {
+                for emitter_index in 0..model.particle_emitters.len() {
+                    self.spawn_emitter(
+                        model,
+                        emitter_index,
+                        skinner,
+                        remainder,
+                        dt_seconds,
+                        density,
+                        mt_density,
+                    );
+                }
+                self.update_particles(model, &emitter_origins, &follow_steps, remainder);
+            }
+        } else if remainder > 0.0 {
             for emitter_index in 0..model.particle_emitters.len() {
                 self.spawn_emitter(
                     model,
                     emitter_index,
                     skinner,
                     remainder,
+                    dt_seconds,
                     density,
                     mt_density,
                 );
             }
-            self.update_particles(model, &emitter_origins, remainder);
+            let follow_steps: Vec<[f32; 3]> = self
+                .emitters
+                .iter()
+                .map(|emitter| emitter.follow_vector)
+                .collect();
+            self.update_particles(model, &emitter_origins, &follow_steps, remainder);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_emitter(
         &mut self,
         model: &M2Model,
         emitter_index: usize,
         skinner: &Option<AnimationSkinner>,
         dt: f32,
+        frame_dt: f32,
         density: f32,
         mt_density: f32,
     ) {
@@ -386,9 +477,22 @@ impl M2EffectSimulator {
             emitter.bone_index,
             [emitter.position.x, emitter.position.y, emitter.position.z],
         );
-        let distance = state
-            .previous_position
-            .map_or(0.0, |previous| distance3(previous, base_position));
+        let delta = state.previous_position.map_or([0.0; 3], |previous| {
+            [
+                base_position[0] - previous[0],
+                base_position[1] - previous[1],
+                base_position[2] - previous[2],
+            ]
+        });
+        let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let follow_vector = emitter_follow_vector(
+            delta,
+            frame_dt,
+            emitter.follow_speed1,
+            emitter.follow_scale1,
+            emitter.follow_speed2,
+            emitter.follow_scale2,
+        );
         let flags = state.flags;
         let lifespan = particle_track_f32(model, emitter_index, ParticleTrackType::Lifespan)
             .or_else(|| animation_first_f32(&emitter.lifespan_animation))
@@ -417,6 +521,7 @@ impl M2EffectSimulator {
         let mut new_accumulator = 0.0_f32;
         let state = &mut self.emitters[emitter_index];
         state.previous_position = Some(base_position);
+        state.follow_vector = follow_vector;
         // Burst path: flags bits 0x40 and 0x2, floor(rate), then clear 0x40.
         if state.flags & 0x40 != 0 && state.flags & 2 != 0 {
             burst_count = rate.floor() as usize;
@@ -621,8 +726,7 @@ impl M2EffectSimulator {
         } else {
             0
         };
-        let drag = 0.0_f32;
-        let _ = gravity;
+        let drag = emitter.drag;
         particles.push(SimParticle {
             emitter_index,
             age: 0.0,
@@ -630,6 +734,7 @@ impl M2EffectSimulator {
             position,
             velocity,
             drag,
+            gravity,
             rotation0: rotation,
             spin_speed,
             scale_mult,
@@ -644,7 +749,13 @@ impl M2EffectSimulator {
         });
     }
 
-    fn update_particles(&mut self, model: &M2Model, origins: &[[f32; 3]], dt: f32) {
+    fn update_particles(
+        &mut self,
+        model: &M2Model,
+        origins: &[[f32; 3]],
+        follow_steps: &[[f32; 3]],
+        dt: f32,
+    ) {
         let mut index = 0usize;
         while index < self.particles.len() {
             let emitter_index = self.particles[index].emitter_index;
@@ -653,10 +764,11 @@ impl M2EffectSimulator {
                 .get(emitter_index)
                 .map_or(0, |emitter| emitter.flags);
             let origin = origins.get(emitter_index).copied().unwrap_or([0.0; 3]);
-            let gravity = model
+            let follow = follow_steps.get(emitter_index).copied().unwrap_or([0.0; 3]);
+            let wind_vector = model
                 .particle_emitters
                 .get(emitter_index)
-                .map_or(0.0, |emitter| emitter.gravity);
+                .map_or([0.0; 3], |emitter| emitter.wind_vector);
             let particle = &mut self.particles[index];
             particle.age += dt;
             if particle.age >= particle.lifetime {
@@ -665,8 +777,20 @@ impl M2EffectSimulator {
                 self.particles.swap_remove(index);
                 continue;
             }
+            if flags & (1 << 19) != 0 && 2.0 * dt < particle.age {
+                particle.position[0] += follow[0];
+                particle.position[1] += follow[1];
+                particle.position[2] += follow[2];
+            }
+            let wind_delta = high_force_velocity_delta(flags, wind_vector, dt);
+            for (velocity, delta) in particle.velocity.iter_mut().zip(wind_delta) {
+                *velocity += delta;
+                if velocity.abs() < 1e-8 {
+                    *velocity = 0.0;
+                }
+            }
             let old_velocity = particle.velocity;
-            integrate_particle(particle, dt, gravity);
+            integrate_particle(particle, dt);
             if motion_kill_dot(flags, particle.position, old_velocity, dt, origin) {
                 self.particles.swap_remove(index);
                 continue;
@@ -847,11 +971,11 @@ fn ribbon_visual(
     })
 }
 
-fn integrate_particle(particle: &mut SimParticle, dt: f32, gravity: f32) {
+fn integrate_particle(particle: &mut SimParticle, dt: f32) {
     // Pinned `0x141a0b2c0`: integrate velocity/position, then drag and clamp
     // components below 1e-8 to zero.
     let old_velocity = particle.velocity;
-    let acceleration = [0.0, 0.0, -gravity];
+    let acceleration = [0.0, 0.0, -particle.gravity];
     for axis in 0..3 {
         particle.velocity[axis] += acceleration[axis] * dt;
         particle.position[axis] += old_velocity[axis] * dt + 0.5 * acceleration[axis] * dt * dt;
@@ -918,13 +1042,6 @@ fn emitter_origins(model: &M2Model, skinner: &Option<AnimationSkinner>) -> Vec<[
             )
         })
         .collect()
-}
-
-fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 #[cfg(test)]
@@ -996,6 +1113,24 @@ mod tests {
             1.0,
             [10.0, 0.0, 0.0]
         ));
+    }
+
+    #[test]
+    fn high_force_and_follow_match_pinned_branches() {
+        let wind = [2.0, -4.0, 6.0];
+        assert_eq!(
+            high_force_velocity_delta(1 << 31, wind, 0.5),
+            [0.5, -1.0, 1.5]
+        );
+        assert_eq!(high_force_velocity_delta(1 << 30, wind, 0.5), [0.0; 3]);
+        assert_eq!(high_force_velocity_delta(0, wind, 0.5), [0.0; 3]);
+        let follow = emitter_follow_vector([7.0, 0.0, 0.0], 1.0, 2.5, 0.7, 7.0, 0.9);
+        assert!((follow[0] - 6.3).abs() < 1e-5);
+        assert_eq!(follow[1], 0.0);
+        let clamped = emitter_follow_vector([100.0, 0.0, 0.0], 1.0, 2.5, 0.7, 7.0, 0.9);
+        assert_eq!(clamped[0], 100.0);
+        let parallel = emitter_follow_vector([4.0, 0.0, 0.0], 1.0, 5.0, 0.5, 5.0, 0.5);
+        assert!((parallel[0] - 2.0).abs() < 1e-6);
     }
 
     #[test]
