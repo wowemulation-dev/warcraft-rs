@@ -624,40 +624,50 @@ impl AnimationManager {
         self.get_current_value_with_default(&self.bones[bone_index].scale, Vec3::ONE)
     }
 
-    /// Whether the current animation state references a keyed track for this
-    /// bone. Tracks with global sequence indices use slot zero.
+    /// Per-channel track activity `(translation, rotation, scale)` for the
+    /// current (and optional next blend) animation state.
     #[must_use]
-    pub fn bone_has_active_track(&self, bone_index: usize) -> bool {
+    pub fn bone_active_tracks(&self, bone_index: usize) -> (bool, bool, bool) {
         let Some(current_index) = self.current_animation.animation_index else {
-            return false;
+            return (false, false, false);
         };
         let Some(bone) = self.bones.get(bone_index) else {
-            return false;
+            return (false, false, false);
         };
         let next_index = self.next_animation.animation_index;
         let track_active = |timestamps: &[Vec<u32>], global: bool| {
             let slot_for = |index: usize| if global { 0 } else { index };
-            let current_slot = slot_for(current_index);
             let current_has = timestamps
-                .get(current_slot)
+                .get(slot_for(current_index))
                 .is_some_and(|stamps| !stamps.is_empty());
             if current_has {
                 return true;
             }
             next_index.is_some_and(|next| {
-                let next_slot = slot_for(next);
                 timestamps
-                    .get(next_slot)
+                    .get(slot_for(next))
                     .is_some_and(|stamps| !stamps.is_empty())
             })
         };
-        track_active(
-            &bone.translation.timestamps,
-            bone.translation.uses_global_sequence(),
-        ) || track_active(
-            &bone.rotation.timestamps,
-            bone.rotation.uses_global_sequence(),
-        ) || track_active(&bone.scale.timestamps, bone.scale.uses_global_sequence())
+        (
+            track_active(
+                &bone.translation.timestamps,
+                bone.translation.uses_global_sequence(),
+            ),
+            track_active(
+                &bone.rotation.timestamps,
+                bone.rotation.uses_global_sequence(),
+            ),
+            track_active(&bone.scale.timestamps, bone.scale.uses_global_sequence()),
+        )
+    }
+
+    /// Whether the current animation state references any keyed track for this
+    /// bone. Tracks with global sequence indices use slot zero.
+    #[must_use]
+    pub fn bone_has_active_track(&self, bone_index: usize) -> bool {
+        let (translation, rotation, scale) = self.bone_active_tracks(bone_index);
+        translation || rotation || scale
     }
 
     /// Get bone data (for computing transforms)

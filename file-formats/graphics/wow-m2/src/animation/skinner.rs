@@ -399,13 +399,26 @@ impl AnimationSkinner {
         merge_node_flags(&mut bones, node_flags);
         for (index, bone) in bones.iter().enumerate() {
             let runtime_flags = node_flags.get(index).copied().unwrap_or(0);
-            let active = manager.bone_has_active_track(index)
-                || index == 0
-                || ((bone.flags | runtime_flags) & BONE_POST_UPDATE_FLAGS) != 0;
-            if active {
-                cache.translations[index] = manager.get_bone_translation(index);
-                cache.rotations[index] = manager.get_bone_rotation(index);
-                cache.scales[index] = manager.get_bone_scale(index);
+            let (translation_active, rotation_active, scale_active) =
+                manager.bone_active_tracks(index);
+            let any_active = translation_active || rotation_active || scale_active;
+            let forced = index == 0 || ((bone.flags | runtime_flags) & BONE_POST_UPDATE_FLAGS) != 0;
+            if any_active || forced {
+                cache.translations[index] = if translation_active || forced {
+                    manager.get_bone_translation(index)
+                } else {
+                    Vec3::ZERO
+                };
+                cache.rotations[index] = if rotation_active || forced {
+                    manager.get_bone_rotation(index)
+                } else {
+                    Quat::IDENTITY
+                };
+                cache.scales[index] = if scale_active || forced {
+                    manager.get_bone_scale(index)
+                } else {
+                    Vec3::ONE
+                };
                 cache.updated[index] = true;
             } else {
                 cache.updated[index] = false;
@@ -1586,6 +1599,97 @@ mod tests {
         assert_eq!(second.bone_transforms()[1], first_bone1);
         assert_eq!(second.bone_transforms()[2], first_bone2);
         assert_ne!(second.bone_transforms()[0], first.bone_transforms()[0]);
+    }
+
+    #[test]
+    fn bone_pose_retention_resets_missing_channels_on_partial_tracks() {
+        use crate::animation::types::{ResolvedTrack, Vec3};
+        let mut translation = ResolvedTrack::<Vec3>::empty();
+        translation.timestamps = vec![vec![0, 1000], Vec::new()];
+        translation.values = vec![
+            vec![
+                Vec3 {
+                    x: 4.0,
+                    y: 5.0,
+                    z: 6.0,
+                };
+                2
+            ],
+            Vec::new(),
+        ];
+        let mut rotation = ResolvedTrack::<Quat>::empty();
+        rotation.timestamps = vec![Vec::new(), vec![0, 1000]];
+        rotation.values = vec![
+            Vec::new(),
+            vec![
+                Quat {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                };
+                2
+            ],
+        ];
+        let bones = vec![
+            ResolvedBone {
+                bone_id: 0,
+                flags: 0,
+                parent_bone: -1,
+                translation: ResolvedTrack::empty(),
+                rotation: ResolvedTrack::empty(),
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+            ResolvedBone {
+                bone_id: 1,
+                flags: 0,
+                parent_bone: -1,
+                translation,
+                rotation,
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+        ];
+        let sequence = |id| AnimSequence {
+            id,
+            sub_id: 0,
+            duration: 1000,
+            movement_speed: 0.0,
+            flags: 0,
+            frequency: 0,
+            replay_min: 0,
+            replay_max: 0,
+            blend_time: 0,
+            variation_next: -1,
+            alias_next: 0,
+            timeline_offset: 0,
+        };
+        let mut manager = AnimationManager::new(vec![], vec![sequence(0), sequence(1)], bones);
+        let mut cache = BonePoseRetention::new();
+        manager.set_animation_id(0);
+        manager.update(100.0);
+        let _ = AnimationSkinner::from_animation_with_retention(&manager, &[], &mut cache);
+        assert_eq!(cache.updated_bones(), vec![0, 1]);
+        let first_translation = cache.translations[1];
+        assert_eq!(
+            first_translation,
+            Vec3 {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0
+            }
+        );
+        assert_eq!(cache.rotations[1], Quat::IDENTITY);
+
+        manager.set_animation_id(1);
+        manager.update(100.0);
+        let _ = AnimationSkinner::from_animation_with_retention(&manager, &[], &mut cache);
+        assert_eq!(cache.updated_bones(), vec![0, 1]);
+        // Sequence 1 only keys rotation; the translation channel resets to
+        // its default rather than retaining sequence 0 translation.
+        assert_eq!(cache.translations[1], Vec3::ZERO);
+        assert_eq!(cache.rotations[1], Quat::IDENTITY);
     }
 
     #[test]
