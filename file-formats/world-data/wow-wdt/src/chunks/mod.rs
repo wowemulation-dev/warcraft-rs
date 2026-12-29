@@ -9,7 +9,7 @@ pub mod mphd;
 
 // Re-export chunk types
 pub use maid::MaidChunk;
-pub use mai2::{Mai2Chunk, Mai2Entry};
+pub use mai2::{MAI2_RESERVED_WORD_COUNT, Mai2Chunk, Mai2Entry};
 pub use mphd::{MphdChunk, MphdFlags};
 
 /// WDT file version (always 18)

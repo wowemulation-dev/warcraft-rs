@@ -7,13 +7,20 @@ use std::io::{Read, Write};
 /// Bytes per MAI2 tile entry: eight `u32` words.
 pub const MAI2_TILE_BYTES: usize = 8 * 4;
 
+/// Reserved words per MAI2 tile entry after the liquid-flow word.
+///
+/// The pinned 1.60.1 WDT parser (`0x141c2caa0`) copies only word 0 of each
+/// 32-byte MAI2 entry into tile state `+0x40` and preserves words 1..7
+/// verbatim; no client reader was located for the reserved words.
+pub const MAI2_RESERVED_WORD_COUNT: usize = 7;
+
 /// One tile's extended FileDataID entry (`MapFileDataIDs2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mai2Entry {
     /// Liquid-flow BLP FileDataID (R = +Y flow, G = -X flow, 128 = zero).
     pub liquid_flow_texture: u32,
     /// Seven reserved words preserved verbatim.
-    pub unknown: [u32; 7],
+    pub reserved: [u32; MAI2_RESERVED_WORD_COUNT],
 }
 
 impl Mai2Entry {
@@ -22,7 +29,7 @@ impl Mai2Entry {
     pub fn from_words(words: [u32; 8]) -> Self {
         Self {
             liquid_flow_texture: words[0],
-            unknown: [
+            reserved: [
                 words[1], words[2], words[3], words[4], words[5], words[6], words[7],
             ],
         }
@@ -33,14 +40,20 @@ impl Mai2Entry {
     pub fn to_words(self) -> [u32; 8] {
         [
             self.liquid_flow_texture,
-            self.unknown[0],
-            self.unknown[1],
-            self.unknown[2],
-            self.unknown[3],
-            self.unknown[4],
-            self.unknown[5],
-            self.unknown[6],
+            self.reserved[0],
+            self.reserved[1],
+            self.reserved[2],
+            self.reserved[3],
+            self.reserved[4],
+            self.reserved[5],
+            self.reserved[6],
         ]
+    }
+
+    /// True when any reserved word is non-zero.
+    #[must_use]
+    pub fn has_reserved_words(self) -> bool {
+        self.reserved.iter().any(|&word| word != 0)
     }
 }
 
@@ -67,8 +80,48 @@ impl Mai2Chunk {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.iter().all(|entry| {
-            entry.liquid_flow_texture == 0 && entry.unknown.iter().all(|&value| value == 0)
+            entry.liquid_flow_texture == 0 && entry.reserved.iter().all(|&value| value == 0)
         })
+    }
+
+    /// Reserved words for one tile, preserved verbatim from the chunk.
+    #[must_use]
+    pub fn reserved_words(&self, x: usize, y: usize) -> Option<[u32; MAI2_RESERVED_WORD_COUNT]> {
+        self.entries
+            .get(y.checked_mul(WDT_MAP_SIZE)?.checked_add(x)?)
+            .filter(|_| x < WDT_MAP_SIZE && y < WDT_MAP_SIZE)
+            .map(|entry| entry.reserved)
+    }
+
+    /// Set reserved words for one tile while preserving byte-exact layout.
+    pub fn set_reserved_words(
+        &mut self,
+        x: usize,
+        y: usize,
+        words: [u32; MAI2_RESERVED_WORD_COUNT],
+    ) -> Result<()> {
+        let index = Self::tile_index(x, y)?;
+        self.entries[index].reserved = words;
+        Ok(())
+    }
+
+    /// Number of tiles with at least one non-zero reserved word.
+    #[must_use]
+    pub fn reserved_nonzero_tiles(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.has_reserved_words())
+            .count()
+    }
+
+    /// Total number of non-zero reserved words across all tiles.
+    #[must_use]
+    pub fn reserved_nonzero_words(&self) -> usize {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.reserved.iter())
+            .filter(|&&word| word != 0)
+            .count()
     }
 
     /// Get the entry for a tile coordinate.
@@ -179,6 +232,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed, mai2);
+    }
+
+    #[test]
+    fn mai2_preserves_reserved_words_verbatim() {
+        let mut mai2 = Mai2Chunk::new();
+        assert_eq!(mai2.reserved_nonzero_tiles(), 0);
+        assert_eq!(mai2.reserved_nonzero_words(), 0);
+        assert_eq!(mai2.reserved_words(32, 48), Some([0; 7]));
+        let reserved = [11, 22, 33, 44, 55, 66, 77];
+        mai2.set_reserved_words(32, 48, reserved).unwrap();
+        assert_eq!(mai2.reserved_words(32, 48), Some(reserved));
+        assert_eq!(mai2.reserved_nonzero_tiles(), 1);
+        assert_eq!(mai2.reserved_nonzero_words(), 7);
+        assert!(mai2.set_reserved_words(64, 0, reserved).is_err());
+
+        let mut buffer = Vec::new();
+        mai2.write(&mut buffer).unwrap();
+        let parsed = Mai2Chunk::read(
+            &mut Cursor::new(buffer),
+            Mai2Chunk::expected_size().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed, mai2);
+        assert_eq!(parsed.reserved_words(32, 48), Some(reserved));
     }
 
     #[test]
