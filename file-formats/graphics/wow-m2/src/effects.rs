@@ -801,6 +801,11 @@ pub struct ParticleSample {
     pub texture_slot: usize,
     /// Blend mode.
     pub blend_mode: M2BlendMode,
+    /// Per-particle orientation quaternion from spawn helper `0x141a0ae80`
+    /// (`[0, 0, 0, 1]` identity for legacy samples).
+    pub orientation: [f32; 4],
+    /// Auxiliary spawn values from `0x141a0ae80`/`0x141a0b120`.
+    pub aux: [f32; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -1236,6 +1241,8 @@ fn sample_particles_impl(
                 alpha,
                 texture_slot,
                 blend_mode,
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                aux: [0.0; 4],
             });
         }
     }

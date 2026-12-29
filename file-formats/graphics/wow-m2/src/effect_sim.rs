@@ -19,8 +19,8 @@ use crate::chunks::material::M2BlendMode;
 use crate::chunks::particle_emitter::M2ParticleEmitterType;
 use crate::effects::{
     ParticleRng, ParticleSample, RibbonSample, animation_first_f32, curve3, curve_color,
-    particle_track_f32, particle_uv_cell, read_u16_array, scale_particle_spawn_rate,
-    transform_particle_direction, transform_particle_point,
+    particle_ramp_array, particle_track_f32, particle_uv_cell, read_u16_array,
+    scale_particle_spawn_rate, transform_particle_direction, transform_particle_point,
 };
 use crate::model::{M2Model, ParticleTrackType};
 
@@ -320,9 +320,84 @@ fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
+fn spline_point(bytes: &[u8], index: usize) -> Option<[f32; 3]> {
+    let offset = index.checked_mul(12)?;
+    let slice = bytes.get(offset..offset + 12)?;
+    Some([
+        f32::from_le_bytes(slice[0..4].try_into().unwrap()),
+        f32::from_le_bytes(slice[4..8].try_into().unwrap()),
+        f32::from_le_bytes(slice[8..12].try_into().unwrap()),
+    ])
+}
+
+/// Evaluate a uniform Catmull-Rom path over the raw `spline_points` array and
+/// return the point and normalized tangent. `0x141a18910` queries the spline
+/// object at `t` and its derivative through the virtual spline methods.
+#[must_use]
+pub fn pinned_spline_sample(spline_points: &[u8], t: f32) -> ([f32; 3], [f32; 3]) {
+    let count = spline_points.len() / 12;
+    if count == 0 {
+        return ([0.0; 3], [0.0, 0.0, 1.0]);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if count == 1 {
+        return (
+            spline_point(spline_points, 0).unwrap_or([0.0; 3]),
+            [0.0, 0.0, 1.0],
+        );
+    }
+    let scaled = t * (count - 1) as f32;
+    let segment = (scaled.floor() as usize).min(count - 2);
+    let local = scaled - segment as f32;
+    let point = |index: isize| -> [f32; 3] {
+        let clamped = index.clamp(0, count as isize - 1) as usize;
+        spline_point(spline_points, clamped).unwrap_or([0.0; 3])
+    };
+    let p0 = point(segment as isize - 1);
+    let p1 = point(segment as isize);
+    let p2 = point(segment as isize + 1);
+    let p3 = point(segment as isize + 2);
+    let mut position = [0.0; 3];
+    let mut tangent = [0.0; 3];
+    for axis in 0..3 {
+        let p0 = p0[axis];
+        let p1 = p1[axis];
+        let p2 = p2[axis];
+        let p3 = p3[axis];
+        let local_sq = local * local;
+        let local_cu = local_sq * local;
+        position[axis] = 0.5
+            * ((2.0 * p1)
+                + (-p0 + p2) * local
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * local_sq
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * local_cu);
+        tangent[axis] = 0.5
+            * ((-p0 + p2)
+                + 2.0 * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * local
+                + 3.0 * (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * local_sq);
+    }
+    (position, normalize_or(tangent, [0.0, 0.0, 1.0]))
+}
+
+fn rotate_around_axis(vector: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin_angle, cos_angle) = angle.sin_cos();
+    let cross = [
+        axis[1] * vector[2] - axis[2] * vector[1],
+        axis[2] * vector[0] - axis[0] * vector[2],
+        axis[0] * vector[1] - axis[1] * vector[0],
+    ];
+    let dot = axis[0] * vector[0] + axis[1] * vector[1] + axis[2] * vector[2];
+    [
+        vector[0] * cos_angle + cross[0] * sin_angle + axis[0] * dot * (1.0 - cos_angle),
+        vector[1] * cos_angle + cross[1] * sin_angle + axis[1] * dot * (1.0 - cos_angle),
+        vector[2] * cos_angle + cross[2] * sin_angle + axis[2] * dot * (1.0 - cos_angle),
+    ]
+}
+
 /// Pinned shape initializer used by spawn helper `0x141a0a990` through the
-/// virtual shape methods `0x141a18400` (plane), `0x141a18630` (sphere), and
-/// `0x141a18910` (spline). Returns local `(position, velocity)`.
+/// virtual shape methods `0x141a18400` (plane), `0x141a18630` (sphere),
+/// `0x141a18910` (spline), and `0x141a18e30` (bone). Returns local
+/// `(position, velocity)`.
 #[allow(clippy::too_many_arguments)]
 fn pinned_shape_spawn(
     emitter_type: M2ParticleEmitterType,
@@ -334,6 +409,7 @@ fn pinned_shape_spawn(
     area_width: f32,
     z_source: f32,
     flags: u32,
+    spline_points: &[u8],
     rng: &mut ParticleRng,
 ) -> ([f32; 3], [f32; 3]) {
     match emitter_type {
@@ -387,15 +463,78 @@ fn pinned_shape_spawn(
                 ],
             )
         }
-        _ => {
-            // Point/spline/bone fallback keeps the pinned spherical cone and
-            // speed variation; spline point curves remain a residual.
+        M2ParticleEmitterType::Spline => {
+            // `0x141a18910`: `t` is chosen in the clamped start/end bounds,
+            // the spline is sampled at `t`, velocity rotates the tangent by a
+            // signed angle and adds a radial offset when configured.
+            let start = area_length.clamp(0.0, 1.0);
+            let end = area_width.clamp(0.0, 1.0);
+            let t = if end > start {
+                start + rng.unit() * (end - start)
+            } else {
+                end
+            };
+            let (mut position, tangent) = pinned_spline_sample(spline_points, t);
+            let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
+            let direction = if z_source > 0.001 {
+                normalize_or(
+                    [position[0], position[1], position[2] - z_source],
+                    [0.0, 0.0, 1.0],
+                )
+            } else {
+                let axis = normalize_or([-tangent[1], tangent[0], 0.0], [1.0, 0.0, 0.0]);
+                let angle = rng.signed() * vertical_range;
+                let rotated = rotate_around_axis(tangent, axis, angle);
+                if horizontal_range > 0.001 {
+                    let perpendicular = normalize_or(
+                        [
+                            tangent[1] * axis[2] - tangent[2] * axis[1],
+                            tangent[2] * axis[0] - tangent[0] * axis[2],
+                            tangent[0] * axis[1] - tangent[1] * axis[0],
+                        ],
+                        [1.0, 0.0, 0.0],
+                    );
+                    let offset = rng.unit() * horizontal_range;
+                    for axis in 0..3 {
+                        position[axis] += perpendicular[axis] * offset;
+                    }
+                }
+                rotated
+            };
+            (
+                position,
+                [
+                    direction[0] * speed,
+                    direction[1] * speed,
+                    direction[2] * speed,
+                ],
+            )
+        }
+        M2ParticleEmitterType::Bone => {
+            // `0x141a18e30`: requires a bound bone model; the standalone
+            // fallback emits along +Z with pinned speed variation.
+            let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
+            let direction = if z_source > 0.001 {
+                [0.0, 0.0, -1.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            (
+                [0.0; 3],
+                [
+                    direction[0] * speed,
+                    direction[1] * speed,
+                    direction[2] * speed,
+                ],
+            )
+        }
+        M2ParticleEmitterType::Point => {
             let theta = rng.signed() * vertical_range;
             let phi = rng.signed() * horizontal_range;
             let direction = pinned_spherical_direction(theta, phi);
             let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
             (
-                [0.0, 0.0, 0.0],
+                [0.0; 3],
                 [
                     direction[0] * speed,
                     direction[1] * speed,
@@ -404,6 +543,20 @@ fn pinned_shape_spawn(
             )
         }
     }
+}
+
+fn normalize_quaternion(q: [f32; 4]) -> [f32; 4] {
+    let length_squared = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if length_squared <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inverse = length_squared.sqrt().recip();
+    [
+        q[0] * inverse,
+        q[1] * inverse,
+        q[2] * inverse,
+        q[3] * inverse,
+    ]
 }
 
 /// Deterministic frame-stepped particle and ribbon simulation state.
@@ -446,6 +599,8 @@ struct SimParticle {
     cols: u16,
     texture_slot: usize,
     blend_mode: M2BlendMode,
+    orientation: [f32; 4],
+    aux: [f32; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -605,6 +760,8 @@ impl M2EffectSimulator {
                 alpha,
                 texture_slot: particle.texture_slot,
                 blend_mode: particle.blend_mode,
+                orientation: particle.orientation,
+                aux: particle.aux,
             });
         }
         out
@@ -943,6 +1100,8 @@ impl M2EffectSimulator {
         let lifetime =
             pinned_particle_lifetime(lifetime_seed, emitter.lifespan_variation, lifespan, 1.0);
         let initial_age = pinned_spawn_age(age_fraction * age_dt, lifetime);
+        let spline_points =
+            particle_ramp_array(model, emitter_index, ParticleTrackType::SplinePoints);
         let (local_position, local_velocity) = pinned_shape_spawn(
             emitter.emitter_type,
             speed,
@@ -953,10 +1112,56 @@ impl M2EffectSimulator {
             area_width,
             z_source,
             emitter.flags.bits(),
+            spline_points,
             &mut state.rng,
         );
         let spawn_offset = local_position;
         let velocity = local_velocity;
+        let model_geometry = emitter.model_filename.count > 1
+            || emitter
+                .fallback_model_filename
+                .as_ref()
+                .is_some_and(|array| array.count > 1);
+        let (orientation, aux) = if emitter.flags.bits() & 0x1010_0000 != 0 {
+            let ranges = [
+                [emitter.tumble_min[0], emitter.tumble_max[0]],
+                [emitter.tumble_min[1], emitter.tumble_max[1]],
+                [emitter.tumble_min[2], emitter.tumble_max[2]],
+                [emitter.spin_speed, emitter.spin_speed_variation],
+            ];
+            let uniforms = [
+                state.rng.unit(),
+                state.rng.unit(),
+                state.rng.unit(),
+                state.rng.unit(),
+            ];
+            let signed_rolls = [state.rng.signed(), state.rng.signed()];
+            let (uniforms, range_values) = pinned_spawn_mode2_aux(ranges, uniforms, signed_rolls);
+            let q = normalize_quaternion([
+                uniforms[0] * 2.0 - 1.0,
+                uniforms[1] * 2.0 - 1.0,
+                uniforms[2] * 2.0 - 1.0,
+                uniforms[3] * 2.0 - 1.0,
+            ]);
+            (q, range_values)
+        } else if model_geometry {
+            let aux = pinned_spawn_mode1_aux(
+                emitter.base_spin,
+                emitter.base_spin_variation,
+                emitter.spin_speed,
+                emitter.spin_speed_variation,
+                [state.rng.unit(), state.rng.unit(), state.rng.unit()],
+                [
+                    state.rng.unit() >= 0.5,
+                    state.rng.unit() >= 0.5,
+                    state.rng.unit() >= 0.5,
+                ],
+                emitter.flags.bits() & 0x200 != 0,
+            );
+            ([0.0, 0.0, 0.0, 1.0], [aux[0], aux[1], aux[2], 0.0])
+        } else {
+            ([0.0, 0.0, 0.0, 1.0], [0.0; 4])
+        };
         let spawn_offset =
             transform_particle_direction(skinner.as_ref(), emitter.bone_index, spawn_offset);
         let velocity = transform_particle_direction(skinner.as_ref(), emitter.bone_index, velocity);
@@ -1012,6 +1217,8 @@ impl M2EffectSimulator {
             cols,
             texture_slot,
             blend_mode: M2BlendMode::from_bits_retain(u16::from(emitter.blending_type)),
+            orientation,
+            aux,
         });
     }
 
@@ -1466,6 +1673,58 @@ mod tests {
         );
         assert_eq!(uniforms, [0.1, 0.2, 0.3, 0.4]);
         assert_eq!(values, [1.5, 2.5, 2.5, 3.5]);
+    }
+
+    #[test]
+    fn mode2_aux_fields_reach_particle_samples() {
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        model
+            .particle_emitters
+            .push(crate::chunks::particle_emitter::M2ParticleEmitter {
+                texture_index: 0,
+                flags: crate::chunks::particle_emitter::M2ParticleFlags::from_bits_retain(
+                    0x1010_0000,
+                ),
+                emitter_type: M2ParticleEmitterType::Plane,
+                lifetime: 1.0,
+                emission_rate: 10.0,
+                ..Default::default()
+            });
+        let mut sim = M2EffectSimulator::new(&model, 11);
+        for _ in 0..5 {
+            sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        }
+        let samples = sim.particle_samples();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().any(|sample| {
+            sample.orientation != [0.0, 0.0, 0.0, 1.0]
+                || sample.aux.iter().any(|value| *value != 0.0)
+        }));
+    }
+
+    #[test]
+    fn pinned_spline_sampling_matches_catmull_rom_endpoints_and_tangent() {
+        let mut bytes = Vec::new();
+        for point in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.0]] {
+            for value in point {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let (start, tangent_start) = pinned_spline_sample(&bytes, 0.0);
+        assert_eq!(start, [0.0, 0.0, 0.0]);
+        assert!(tangent_start[0] > 0.0);
+        let (end, tangent_end) = pinned_spline_sample(&bytes, 1.0);
+        assert!((end[0] - 2.0).abs() < 1e-6 && (end[1] - 1.0).abs() < 1e-6);
+        assert!(tangent_end[0] > 0.0);
+        let (mid, _) = pinned_spline_sample(&bytes, 0.5);
+        assert!((mid[0] - 1.0).abs() < 1e-5);
+        let (empty, empty_tangent) = pinned_spline_sample(&[], 0.5);
+        assert_eq!(empty, [0.0; 3]);
+        assert_eq!(empty_tangent, [0.0, 0.0, 1.0]);
     }
 
     #[test]

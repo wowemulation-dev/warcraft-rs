@@ -190,9 +190,9 @@ pub use effect_sim::{
     PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON, SceneWindHook, SceneWindSample,
     emitter_follow_vector, high_force_velocity_delta, motion_kill_dot, particle_spawn_fade,
     pinned_lifetime_seed, pinned_particle_lifetime, pinned_spawn_age, pinned_spawn_mode1_aux,
-    pinned_spawn_mode2_aux, pinned_spawn_speed, pinned_spherical_direction, ribbon_edge_center,
-    ribbon_edge_offset, ribbon_gravity_bounds_extension, runtime_particle_flags,
-    scene_wind_velocity_delta,
+    pinned_spawn_mode2_aux, pinned_spawn_speed, pinned_spherical_direction, pinned_spline_sample,
+    ribbon_edge_center, ribbon_edge_offset, ribbon_gravity_bounds_extension,
+    runtime_particle_flags, scene_wind_velocity_delta,
 };
 pub use effects::{
     BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,
