@@ -4681,6 +4681,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wow-m3"
+version = "0.8.0"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "wow-mpq"
 version = "0.8.0"
 dependencies = [

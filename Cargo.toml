@@ -11,6 +11,7 @@ members = [
   # Graphics
   "file-formats/graphics/wow-blp",
   "file-formats/graphics/wow-m2",
+  "file-formats/graphics/wow-m3",
   "file-formats/graphics/wow-wmo",
 
   # Database
