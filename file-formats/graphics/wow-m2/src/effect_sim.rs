@@ -12,6 +12,7 @@
 //!   clamps edge lifetime to at least `0.25 s` (`0x141a5d620`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::animation::{AnimationManager, AnimationSkinner};
 use crate::chunks::material::M2BlendMode;
@@ -31,6 +32,126 @@ pub const PINNED_RIBBON_EDGE_CAPACITY: usize = 64;
 pub const PINNED_RIBBON_MIN_LIFETIME: f32 = 0.25;
 /// Pinned continuous-spawn rate epsilon (`0x34800000` = 2^-22).
 pub const PINNED_SPAWN_RATE_EPSILON: f32 = 2.384_185_8e-7;
+
+/// Pinned scene-global wind callback result from `0x141a0e3d0`.
+///
+/// The scene callback fills a direction vector and a scalar intensity for the
+/// emitter position and phase byte. `0x141a0e3d0` multiplies the vector by
+/// `scalar * dt * 0.5` after optionally rotating it by the emitter matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SceneWindSample {
+    pub vector: [f32; 3],
+    pub scalar: f32,
+}
+
+/// Scene-global wind hook consumed by the runtime-flags bit-30 branch of
+/// `0x141a0e3d0` (`scene + 0x151e0` callback pointer).
+pub trait SceneWindHook: Send + Sync + std::fmt::Debug {
+    fn sample(&self, position: [f32; 3], phase: u8) -> SceneWindSample;
+}
+
+/// Convert the signed roll used by `0x141a1e570`/`0x141a18910` into the
+/// per-particle lifetime key word.
+#[must_use]
+pub fn pinned_lifetime_seed(signed_roll: f32) -> i16 {
+    if signed_roll >= 1.0 {
+        32767
+    } else if signed_roll <= -1.0 {
+        -32767
+    } else {
+        (signed_roll * 32767.0 + 0.5) as i16
+    }
+}
+
+/// Initial particle age from `0x141a1e570`: `fmodf(dt * random, lifetime)`.
+#[must_use]
+pub fn pinned_spawn_age(dt_fraction: f32, lifetime: f32) -> f32 {
+    let lifetime = lifetime.max(0.001);
+    if !dt_fraction.is_finite() || !lifetime.is_finite() {
+        return 0.0;
+    }
+    dt_fraction % lifetime
+}
+
+/// Spherical direction used by the pinned plane/sphere shape initializers
+/// (`0x141a18400`/`0x141a18630`): `[cos(phi) sin(theta), sin(phi) sin(theta),
+/// cos(theta)]`.
+#[must_use]
+pub fn pinned_spherical_direction(theta: f32, phi: f32) -> [f32; 3] {
+    let (sin_theta, cos_theta) = theta.sin_cos();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    [cos_phi * sin_theta, sin_phi * sin_theta, cos_theta]
+}
+
+/// Pinned spawn speed from `0x141a1e510`:
+/// `(1 + signed_roll * variation) * base`.
+#[must_use]
+pub fn pinned_spawn_speed(base: f32, variation: f32, signed_roll: f32) -> f32 {
+    (1.0 + signed_roll * variation) * base
+}
+
+/// Pinned mode-1 (`0x141a0ae80`) auxiliary random values.
+#[must_use]
+pub fn pinned_spawn_mode1_aux(
+    base: f32,
+    range: f32,
+    scale_y: f32,
+    scale_z: f32,
+    rolls: [f32; 3],
+    sign_rolls: [bool; 3],
+    randomize_sign: bool,
+) -> [f32; 3] {
+    let mut values = [
+        base + rolls[0] * range,
+        (1.0 + rolls[1]) * scale_y,
+        (1.0 + rolls[2]) * scale_z,
+    ];
+    if randomize_sign {
+        for (value, positive) in values.iter_mut().zip(sign_rolls) {
+            *value *= if positive { 1.0 } else { -1.0 };
+        }
+    }
+    values
+}
+
+/// Pinned mode-2 (`0x141a0b120`) auxiliary random values.
+///
+/// `ranges` holds the four `(min, max)` pairs read from runtime emitter fields
+/// `+0x190/+0x1a0`, `+0x194/+0x1a4`, `+0x198/+0x1a8`, and `+0x19c/+0x1ac`.
+/// `uniforms` are four `[0, 1)` draws stored at particle `+0x20..+0x2c`.
+/// Two signed rolls drive the correlated pairs at particle `+0x30/+0x34` and
+/// `+0x38/+0x3c`.
+#[must_use]
+pub fn pinned_spawn_mode2_aux(
+    ranges: [[f32; 2]; 4],
+    uniforms: [f32; 4],
+    signed_rolls: [f32; 2],
+) -> ([f32; 4], [f32; 4]) {
+    let values = [
+        ranges[0][0] + signed_rolls[0] * ranges[0][1],
+        ranges[1][0] + signed_rolls[0] * ranges[1][1],
+        ranges[2][0] + signed_rolls[1] * ranges[2][1],
+        ranges[3][0] + signed_rolls[1] * ranges[3][1],
+    ];
+    (uniforms, values)
+}
+
+/// Pinned velocity delta for runtime flags bit 30 with a scene wind callback.
+///
+/// `0x141a0e3d0` multiplies the callback vector by its scalar and
+/// `dt * 0.5`; without a callback the branch leaves the vector zero.
+#[must_use]
+pub fn scene_wind_velocity_delta(flags: u64, sample: SceneWindSample, dt: f32) -> [f32; 3] {
+    if flags & (1 << 30) == 0 {
+        return [0.0; 3];
+    }
+    let scale = sample.scalar * dt * 0.5;
+    [
+        sample.vector[0] * scale,
+        sample.vector[1] * scale,
+        sample.vector[2] * scale,
+    ]
+}
 
 /// Movement-distance spawn fade factor applied by `0x141a0dac0`.
 ///
@@ -189,6 +310,102 @@ pub fn ribbon_edge_offset(up: [f32; 3], height_above: f32, height_below: f32) ->
     [up[0] * half, up[1] * half, up[2] * half]
 }
 
+fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let length_squared = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
+    if length_squared > 2.384_185_8e-7 {
+        let inverse = length_squared.sqrt().recip();
+        [value[0] * inverse, value[1] * inverse, value[2] * inverse]
+    } else {
+        fallback
+    }
+}
+
+/// Pinned shape initializer used by spawn helper `0x141a0a990` through the
+/// virtual shape methods `0x141a18400` (plane), `0x141a18630` (sphere), and
+/// `0x141a18910` (spline). Returns local `(position, velocity)`.
+#[allow(clippy::too_many_arguments)]
+fn pinned_shape_spawn(
+    emitter_type: M2ParticleEmitterType,
+    speed: f32,
+    speed_variation: f32,
+    vertical_range: f32,
+    horizontal_range: f32,
+    area_length: f32,
+    area_width: f32,
+    z_source: f32,
+    flags: u32,
+    rng: &mut ParticleRng,
+) -> ([f32; 3], [f32; 3]) {
+    match emitter_type {
+        M2ParticleEmitterType::Plane => {
+            // `0x141a18400`: y uses shape +0x3c, x uses shape +0x38.
+            let y = rng.signed() * area_width * 0.5;
+            let x = rng.signed() * area_length * 0.5;
+            let position = [x, y, 0.0];
+            let direction = if z_source > 0.001 {
+                normalize_or([x, y, -z_source], [0.0, 0.0, 1.0])
+            } else {
+                let theta = rng.signed() * vertical_range;
+                let phi = rng.signed() * horizontal_range;
+                pinned_spherical_direction(theta, phi)
+            };
+            let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
+            (
+                position,
+                [
+                    direction[0] * speed,
+                    direction[1] * speed,
+                    direction[2] * speed,
+                ],
+            )
+        }
+        M2ParticleEmitterType::Sphere => {
+            // `0x141a18630`: radius interpolates shape +0x38..+0x3c; angles
+            // come from shape +0x40/+0x44; shape +0x60 emits along +Z.
+            let radius = area_length + rng.unit() * (area_width - area_length);
+            let theta = rng.signed() * vertical_range;
+            let phi = rng.signed() * horizontal_range;
+            let radial = pinned_spherical_direction(theta, phi);
+            let position = [radial[0] * radius, radial[1] * radius, radial[2] * radius];
+            let direction = if z_source > 0.001 {
+                normalize_or(
+                    [position[0], position[1], position[2] - z_source],
+                    [0.0, 0.0, 1.0],
+                )
+            } else if flags & 0x100 != 0 {
+                [0.0, 0.0, 1.0]
+            } else {
+                radial
+            };
+            let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
+            (
+                position,
+                [
+                    direction[0] * speed,
+                    direction[1] * speed,
+                    direction[2] * speed,
+                ],
+            )
+        }
+        _ => {
+            // Point/spline/bone fallback keeps the pinned spherical cone and
+            // speed variation; spline point curves remain a residual.
+            let theta = rng.signed() * vertical_range;
+            let phi = rng.signed() * horizontal_range;
+            let direction = pinned_spherical_direction(theta, phi);
+            let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
+            (
+                [0.0, 0.0, 0.0],
+                [
+                    direction[0] * speed,
+                    direction[1] * speed,
+                    direction[2] * speed,
+                ],
+            )
+        }
+    }
+}
+
 /// Deterministic frame-stepped particle and ribbon simulation state.
 #[derive(Debug, Clone)]
 pub struct M2EffectSimulator {
@@ -196,6 +413,8 @@ pub struct M2EffectSimulator {
     ribbons: Vec<RibbonSimState>,
     particles: Vec<SimParticle>,
     max_particles: usize,
+    scene_wind_hook: Option<Arc<dyn SceneWindHook>>,
+    scene_wind_phase: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -273,7 +492,26 @@ impl M2EffectSimulator {
             ribbons,
             particles: Vec::new(),
             max_particles: 256,
+            scene_wind_hook: None,
+            scene_wind_phase: 0,
         }
+    }
+
+    /// Install or clear the scene-global wind callback used by runtime flags
+    /// bit 30 (`0x141a0e3d0` scene `+0x151e0` hook).
+    pub fn set_scene_wind_hook(&mut self, hook: Option<Arc<dyn SceneWindHook>>) {
+        self.scene_wind_hook = hook;
+    }
+
+    /// Set the phase byte passed to the scene wind callback (`emitter+0x2e0`).
+    pub fn set_scene_wind_phase(&mut self, phase: u8) {
+        self.scene_wind_phase = phase;
+    }
+
+    /// Whether a scene-global wind hook is installed.
+    #[must_use]
+    pub fn has_scene_wind_hook(&self) -> bool {
+        self.scene_wind_hook.is_some()
     }
 
     /// Advance particles and ribbons by one frame of `dt_seconds`.
@@ -599,6 +837,7 @@ impl M2EffectSimulator {
                 skinner,
                 base_position,
                 lifespan,
+                0.0,
                 &mut self.emitters,
                 &mut self.particles,
                 max_particles,
@@ -615,6 +854,7 @@ impl M2EffectSimulator {
                 skinner,
                 base_position,
                 lifespan,
+                dt,
                 &mut self.emitters,
                 &mut self.particles,
                 max_particles,
@@ -635,6 +875,7 @@ impl M2EffectSimulator {
         skinner: &Option<AnimationSkinner>,
         base_position: [f32; 3],
         lifespan: f32,
+        age_dt: f32,
         emitters: &mut [SimEmitter],
         particles: &mut Vec<SimParticle>,
         max_particles: usize,
@@ -663,6 +904,13 @@ impl M2EffectSimulator {
             particle_track_f32(model, emitter_index, ParticleTrackType::VerticalRange)
                 .or_else(|| animation_first_f32(&emitter.vertical_range_animation))
                 .unwrap_or(emitter.vertical_range);
+        let horizontal_range =
+            particle_track_f32(model, emitter_index, ParticleTrackType::HorizontalRange)
+                .or_else(|| animation_first_f32(&emitter.horizontal_range_animation))
+                .unwrap_or(emitter.horizontal_range);
+        let z_source = particle_track_f32(model, emitter_index, ParticleTrackType::ZSource)
+            .or_else(|| animation_first_f32(&emitter.z_source_animation))
+            .unwrap_or(0.0);
         let gravity = particle_track_f32(model, emitter_index, ParticleTrackType::Gravity)
             .or_else(|| animation_first_f32(&emitter.gravity_animation))
             .unwrap_or(emitter.gravity);
@@ -687,63 +935,28 @@ impl M2EffectSimulator {
         } else {
             emitter.color_values
         };
-        let r0 = state.rng.unit();
-        let r1 = state.rng.unit();
-        let r2 = state.rng.unit();
-        let r3 = state.rng.unit();
-        let (spawn_offset, direction) = match emitter.emitter_type {
-            M2ParticleEmitterType::Plane => {
-                let plane_width = if area_width > 0.0 {
-                    area_width
-                } else {
-                    area_length
-                };
-                let azimuth = r2 * std::f32::consts::TAU;
-                let elevation = r3 * vertical_range;
-                (
-                    [(r0 - 0.5) * area_length, (r1 - 0.5) * plane_width, 0.0],
-                    [
-                        elevation.sin() * azimuth.cos(),
-                        elevation.sin() * azimuth.sin(),
-                        elevation.cos().abs(),
-                    ],
-                )
-            }
-            M2ParticleEmitterType::Sphere => {
-                let elevation = r0 * vertical_range.max(0.001);
-                let azimuth = r1 * std::f32::consts::TAU;
-                let dir = [
-                    elevation.cos() * azimuth.cos(),
-                    elevation.cos() * azimuth.sin(),
-                    elevation.sin(),
-                ];
-                let max_radius = area_width.max(area_length);
-                let radius = if max_radius > 0.0 {
-                    area_length + r2 * (max_radius - area_length)
-                } else {
-                    0.0
-                };
-                ([dir[0] * radius, dir[1] * radius, dir[2] * radius], dir)
-            }
-            _ => {
-                let azimuth = r0 * std::f32::consts::TAU;
-                let elevation = r1 * vertical_range;
-                (
-                    [0.0, 0.0, 0.0],
-                    [
-                        elevation.sin() * azimuth.cos(),
-                        elevation.sin() * azimuth.sin(),
-                        elevation.cos().abs(),
-                    ],
-                )
-            }
-        };
-        let speed_scale = 1.0 + speed_variation * state.rng.signed();
-        let velocity = [
-            direction[0] * speed * speed_scale,
-            direction[1] * speed * speed_scale,
-            direction[2] * speed * speed_scale,
-        ];
+        // `0x141a1e570`: random age fraction, lifetime key word, and random
+        // seed word are drawn before the shape-specific initializer.
+        let age_fraction = state.rng.unit();
+        let lifetime_seed = pinned_lifetime_seed(state.rng.signed());
+        let _random_seed = (state.rng.unit() * 65535.0) as u16;
+        let lifetime =
+            pinned_particle_lifetime(lifetime_seed, emitter.lifespan_variation, lifespan, 1.0);
+        let initial_age = pinned_spawn_age(age_fraction * age_dt, lifetime);
+        let (local_position, local_velocity) = pinned_shape_spawn(
+            emitter.emitter_type,
+            speed,
+            speed_variation,
+            vertical_range,
+            horizontal_range,
+            area_length,
+            area_width,
+            z_source,
+            emitter.flags.bits(),
+            &mut state.rng,
+        );
+        let spawn_offset = local_position;
+        let velocity = local_velocity;
         let spawn_offset =
             transform_particle_direction(skinner.as_ref(), emitter.bone_index, spawn_offset);
         let velocity = transform_particle_direction(skinner.as_ref(), emitter.bone_index, velocity);
@@ -782,8 +995,8 @@ impl M2EffectSimulator {
         let drag = emitter.drag;
         particles.push(SimParticle {
             emitter_index,
-            age: 0.0,
-            lifetime: lifespan.max(0.001),
+            age: initial_age,
+            lifetime,
             position,
             velocity,
             drag,
@@ -809,6 +1022,8 @@ impl M2EffectSimulator {
         follow_steps: &[[f32; 3]],
         dt: f32,
     ) {
+        let scene_wind_hook = self.scene_wind_hook.clone();
+        let scene_wind_phase = self.scene_wind_phase;
         let mut index = 0usize;
         while index < self.particles.len() {
             let emitter_index = self.particles[index].emitter_index;
@@ -835,7 +1050,15 @@ impl M2EffectSimulator {
                 particle.position[1] += follow[1];
                 particle.position[2] += follow[2];
             }
-            let wind_delta = high_force_velocity_delta(flags, wind_vector, dt);
+            let wind_delta = if flags & (1 << 30) != 0 {
+                if let Some(hook) = &scene_wind_hook {
+                    scene_wind_velocity_delta(flags, hook.sample(origin, scene_wind_phase), dt)
+                } else {
+                    [0.0; 3]
+                }
+            } else {
+                high_force_velocity_delta(flags, wind_vector, dt)
+            };
             for (velocity, delta) in particle.velocity.iter_mut().zip(wind_delta) {
                 *velocity += delta;
                 if velocity.abs() < 1e-8 {
@@ -1204,6 +1427,107 @@ mod tests {
             1.0,
             [10.0, 0.0, 0.0]
         ));
+    }
+
+    #[test]
+    fn pinned_spawn_common_and_shape_helpers_match_re() {
+        assert_eq!(pinned_lifetime_seed(1.0), 32767);
+        assert_eq!(pinned_lifetime_seed(-1.0), -32767);
+        assert_eq!(pinned_lifetime_seed(0.0), 0);
+        assert_eq!(pinned_lifetime_seed(0.5), 16384);
+        assert_eq!(pinned_lifetime_seed(-0.5), -16383);
+        assert!((pinned_spawn_age(0.05, 2.0) - 0.05).abs() < 1e-6);
+        assert!((pinned_spawn_age(0.09, 0.1) - 0.09).abs() < 1e-6);
+        assert!((pinned_spawn_age(0.0005, 0.0) - 0.0005).abs() < 1e-9);
+        let up = pinned_spherical_direction(0.0, 0.0);
+        assert!((up[0]).abs() < 1e-6 && (up[1]).abs() < 1e-6 && (up[2] - 1.0).abs() < 1e-6);
+        let x = pinned_spherical_direction(std::f32::consts::FRAC_PI_2, 0.0);
+        assert!((x[0] - 1.0).abs() < 1e-6 && x[1].abs() < 1e-6 && x[2].abs() < 1e-6);
+        let y =
+            pinned_spherical_direction(std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        assert!(y[0].abs() < 1e-6 && (y[1] - 1.0).abs() < 1e-6 && y[2].abs() < 1e-6);
+        assert!((pinned_spawn_speed(2.0, 0.5, 0.5) - 2.5).abs() < 1e-6);
+        let mode1 = pinned_spawn_mode1_aux(
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            [0.25, 0.5, 0.75],
+            [true, false, true],
+            true,
+        );
+        assert!((mode1[0] - 1.5).abs() < 1e-6);
+        assert!((mode1[1] + 4.5).abs() < 1e-6);
+        assert!((mode1[2] - 7.0).abs() < 1e-6);
+        let (uniforms, values) = pinned_spawn_mode2_aux(
+            [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]],
+            [0.1, 0.2, 0.3, 0.4],
+            [0.5, -0.5],
+        );
+        assert_eq!(uniforms, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(values, [1.5, 2.5, 2.5, 3.5]);
+    }
+
+    #[test]
+    fn scene_wind_bit30_branch_matches_pinned_scaling_and_hook() {
+        let sample = SceneWindSample {
+            vector: [2.0, -4.0, 6.0],
+            scalar: 0.5,
+        };
+        assert_eq!(
+            scene_wind_velocity_delta(1 << 30, sample, 1.0),
+            [0.5, -1.0, 1.5]
+        );
+        assert_eq!(scene_wind_velocity_delta(0, sample, 1.0), [0.0; 3]);
+        assert_eq!(
+            high_force_velocity_delta(1 << 30, [2.0, -4.0, 6.0], 1.0),
+            [0.0; 3]
+        );
+
+        #[derive(Debug)]
+        struct ConstantWind;
+        impl SceneWindHook for ConstantWind {
+            fn sample(&self, position: [f32; 3], phase: u8) -> SceneWindSample {
+                assert_eq!(phase, 7);
+                assert_eq!(position, [1.0, 2.0, 3.0]);
+                SceneWindSample {
+                    vector: [1.0, 2.0, 3.0],
+                    scalar: 2.0,
+                }
+            }
+        }
+
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        model
+            .particle_emitters
+            .push(crate::chunks::particle_emitter::M2ParticleEmitter {
+                texture_index: 0,
+                flags: crate::chunks::particle_emitter::M2ParticleFlags::from_bits_retain(
+                    0x8000_0000,
+                ),
+                emitter_type: M2ParticleEmitterType::Point,
+                position: crate::common::C3Vector {
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                },
+                lifetime: 1.0,
+                emission_rate: 10.0,
+                ..Default::default()
+            });
+        let mut sim = M2EffectSimulator::new(&model, 7);
+        assert!(!sim.has_scene_wind_hook());
+        sim.set_scene_wind_phase(7);
+        sim.set_scene_wind_hook(Some(Arc::new(ConstantWind)));
+        assert!(sim.has_scene_wind_hook());
+        for _ in 0..5 {
+            sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        }
+        assert!(sim.particle_count() > 0);
     }
 
     #[test]
