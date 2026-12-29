@@ -11,7 +11,9 @@ use std::fmt;
 
 use thiserror::Error;
 
+pub mod anim3;
 pub mod mtl3lib;
+pub use anim3::*;
 pub use mtl3lib::*;
 
 /// `M3DT` outer header chunk tag.
@@ -32,6 +34,8 @@ pub const M3_CHUNK_VERTEX_SHADER: u32 = u32::from_le_bytes(*b"M3VS");
 pub const M3_CHUNK_PARTICLES: u32 = u32::from_le_bytes(*b"M3PT");
 /// `M3EP` extra property chunk tag.
 pub const M3_CHUNK_EXTRA_PROPERTIES: u32 = u32::from_le_bytes(*b"M3EP");
+/// `M3AN` binary Anim3 graph chunk tag (synthetic/editor extension).
+pub const M3_CHUNK_ANIM3: u32 = u32::from_le_bytes(*b"M3AN");
 
 /// `M3PT` nested subchunk tags. The pinned 1.60.1 client compares
 /// byte-reversed `FourCC` values; the constants keep the on-disk tag values.
@@ -175,6 +179,9 @@ pub enum M3Error {
         /// Payload byte length.
         len: usize,
     },
+    /// Invalid Anim3 chunk payload.
+    #[error("invalid Anim3 chunk: {0}")]
+    InvalidAnim3(String),
 }
 
 pub(crate) fn tag_string(tag: u32) -> String {
@@ -239,32 +246,32 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, M3Error> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, M3Error> {
         Ok(self.read_bytes(1)?[0])
     }
 
-    fn read_u16(&mut self) -> Result<u16, M3Error> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, M3Error> {
         let bytes = self.read_bytes(2)?;
         Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, M3Error> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, M3Error> {
         let bytes = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn read_i32(&mut self) -> Result<i32, M3Error> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, M3Error> {
         let bytes = self.read_bytes(4)?;
         Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn read_u64(&mut self) -> Result<u64, M3Error> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, M3Error> {
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(self.read_bytes(8)?);
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn read_f32(&mut self) -> Result<f32, M3Error> {
+    pub(crate) fn read_f32(&mut self) -> Result<f32, M3Error> {
         let bytes = self.read_bytes(4)?;
         Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
@@ -801,6 +808,8 @@ pub struct M3File {
     pub particle_templates: Vec<M3ParticleTemplate>,
     /// `M3EP` extra properties.
     pub extra_properties: Option<M3ExtraProperties>,
+    /// `M3AN` binary Anim3 graph chunk (synthetic/editor extension).
+    pub animation: Option<M3Anim3Chunk>,
     /// Unknown outer chunks.
     pub unknown_chunks: Vec<M3RawChunk>,
 }
@@ -1596,6 +1605,9 @@ pub fn parse_m3(data: &[u8]) -> Result<M3File, M3Error> {
                     payload: payload.to_vec(),
                 });
             }
+            M3_CHUNK_ANIM3 => {
+                file.animation = Some(parse_anim3_chunk(header, payload)?);
+            }
             M3_CHUNK_TRANSFORM => {
                 if payload.len() < 64 {
                     return Err(M3Error::InvalidBufferLength {
@@ -2130,6 +2142,16 @@ pub fn write_m3(file: &M3File) -> Result<Vec<u8>, M3Error> {
             extra.property_a,
             extra.property_b,
             &extra.payload,
+        );
+    }
+    if let Some(animation) = &file.animation {
+        let payload = write_anim3_payload(animation)?;
+        push_chunk(
+            &mut out,
+            M3_CHUNK_ANIM3,
+            animation.property_a,
+            animation.property_b,
+            &payload,
         );
     }
     for chunk in &file.unknown_chunks {
