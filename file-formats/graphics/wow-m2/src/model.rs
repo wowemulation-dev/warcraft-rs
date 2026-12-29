@@ -3943,9 +3943,9 @@ impl M2Model {
                     // Position is already correct after reading chunk_data
                 }
                 b"DETL" => {
-                    // Defer parsing until MD21 is available: DETL payloads are
-                    // 16-byte aligned, so the header light count is needed to
-                    // distinguish record bytes from trailing padding.
+                    // Defer parsing until MD21 is available: DETL payloads may
+                    // carry trailing zero alignment padding, so the header
+                    // light count separates 12-byte records from padding.
                     let mut payload = vec![0u8; header.size as usize];
                     reader.read_exact(&mut payload)?;
                     lighting_details_payload = Some(payload);
@@ -8803,7 +8803,6 @@ mod tests {
                     diffuse_color_multiplier_half: 0x3800,
                     unknown0: 0,
                     unknown1: 0,
-                    unknown2: 0,
                 }],
             }),
             recursive_particle_ids: Some(RecursiveParticleIds {
