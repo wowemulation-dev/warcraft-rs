@@ -1107,6 +1107,7 @@ pub struct M2EffectSimulator {
     ribbons: Vec<RibbonSimState>,
     particles: Vec<SimParticle>,
     max_particles: usize,
+    instance_flags: u32,
     scene_wind_hook: Option<Arc<dyn SceneWindHook>>,
     scene_wind_phase: u8,
 }
@@ -1207,9 +1208,24 @@ impl M2EffectSimulator {
             ribbons,
             particles: Vec::new(),
             max_particles: 256,
+            instance_flags: 0,
             scene_wind_hook: None,
             scene_wind_phase: 0,
         }
+    }
+
+    /// Set the pinned M2 instance creation flags (`instance+0x84`).
+    ///
+    /// Bit `0x800` selects runtime particle spawn mode `4` for every emitter
+    /// (`0x14195aa89`).
+    pub fn set_instance_flags(&mut self, instance_flags: u32) {
+        self.instance_flags = instance_flags;
+    }
+
+    /// Return the pinned M2 instance creation flags.
+    #[must_use]
+    pub const fn instance_flags(&self) -> u32 {
+        self.instance_flags
     }
 
     /// Install or clear the scene-global wind callback used by runtime flags
@@ -1635,6 +1651,7 @@ impl M2EffectSimulator {
         }
         let _ = new_accumulator;
         let max_particles = self.max_particles;
+        let instance_flags = self.instance_flags;
         for _ in 0..burst_count {
             Self::spawn_particle(
                 model,
@@ -1646,6 +1663,7 @@ impl M2EffectSimulator {
                 &mut self.emitters,
                 &mut self.particles,
                 max_particles,
+                instance_flags,
             );
         }
         let mut spawned = 0usize;
@@ -1663,6 +1681,7 @@ impl M2EffectSimulator {
                 &mut self.emitters,
                 &mut self.particles,
                 max_particles,
+                instance_flags,
             );
             spawned += 1;
         }
@@ -1684,6 +1703,7 @@ impl M2EffectSimulator {
         emitters: &mut [SimEmitter],
         particles: &mut Vec<SimParticle>,
         max_particles: usize,
+        instance_flags: u32,
     ) {
         if particles.len() >= max_particles {
             return;
@@ -1770,20 +1790,11 @@ impl M2EffectSimulator {
                 .fallback_model_filename
                 .as_ref()
                 .is_some_and(|array| array.count > 1);
-        // `0x14195aa89` runtime spawn mode: model geometry selects mode 1;
-        // multi-texture flags select modes 2/3/4, all using spawn helper
-        // `0x141a0b120`.
-        let mode = if emitter.flags.bits() & 0x1010_0000 != 0 {
-            if emitter.flags.bits() & 0x1000_0000 != 0 {
-                2
-            } else {
-                3
-            }
-        } else if model_geometry {
-            1
-        } else {
-            0
-        };
+        // `0x14195aa89` runtime spawn mode: instance flag `0x800` forces
+        // mode 4; otherwise multi-texture flags select 2/3, model geometry
+        // selects 1, and legacy sprites select 0. Modes 2..=4 share spawn
+        // helper `0x141a0b120`.
+        let mode = runtime_particle_mode(emitter.flags.bits(), model_geometry, instance_flags);
         let runtime_flags = state.flags;
         let (orientation, aux, scroll_phase, scroll_scale) = match mode {
             1 => {
@@ -2394,6 +2405,33 @@ fn integrate_particle(particle: &mut SimParticle, dt: f32) {
     }
 }
 
+/// Pinned M2 instance flag (`instance+0x84` bit 11) that forces particle
+/// spawn mode `4` in `0x14195aa89`.
+pub const M2_INSTANCE_FLAG_MODE4: u32 = 0x800;
+
+/// Select the runtime particle spawn mode from `0x14195aa89`.
+///
+/// The instance creation flag `0x800` has highest priority and forces mode
+/// `4`. Otherwise multi-texture emitter flags select mode `2` when bit 28 is
+/// set and mode `3` when it is clear; model geometry selects mode `1`; all
+/// other emitters use legacy mode `0`.
+#[must_use]
+pub fn runtime_particle_mode(emitter_flags: u32, model_geometry: bool, instance_flags: u32) -> u8 {
+    if instance_flags & M2_INSTANCE_FLAG_MODE4 != 0 {
+        4
+    } else if emitter_flags & 0x1010_0000 != 0 {
+        if emitter_flags & 0x1000_0000 != 0 {
+            2
+        } else {
+            3
+        }
+    } else if model_geometry {
+        1
+    } else {
+        0
+    }
+}
+
 /// Translate 32-bit file emitter flags into the runtime 64-bit flag word
 /// built by `0x14195aa89` (shared runtime bits 1/2/32, plus record mappings).
 #[must_use]
@@ -2688,6 +2726,74 @@ mod tests {
                 .scroll_phase
                 .iter()
                 .all(|phase| (0.0..1.0).contains(phase))
+        }));
+    }
+
+    #[test]
+    fn runtime_particle_mode_selects_mode4_from_instance_flag() {
+        assert_eq!(runtime_particle_mode(0, false, 0), 0);
+        assert_eq!(runtime_particle_mode(0, true, 0), 1);
+        assert_eq!(runtime_particle_mode(0x1000_0000, false, 0), 2);
+        assert_eq!(runtime_particle_mode(0x1000_0000, true, 0), 2);
+        assert_eq!(runtime_particle_mode(0x0010_0000, false, 0), 3);
+        assert_eq!(runtime_particle_mode(0x0010_0000, true, 0), 3);
+        assert_eq!(runtime_particle_mode(0, false, M2_INSTANCE_FLAG_MODE4), 4);
+        assert_eq!(runtime_particle_mode(0, true, M2_INSTANCE_FLAG_MODE4), 4);
+        assert_eq!(
+            runtime_particle_mode(0x1000_0000, false, M2_INSTANCE_FLAG_MODE4),
+            4
+        );
+        assert_eq!(
+            runtime_particle_mode(0x0010_0000, false, M2_INSTANCE_FLAG_MODE4),
+            4
+        );
+        assert_eq!(runtime_particle_mode(0, false, 0x2000), 0);
+    }
+
+    #[test]
+    fn mode4_instance_flag_overrides_emitter_mode_selection() {
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        for flags in [0x1000_0000, 0] {
+            model
+                .particle_emitters
+                .push(crate::chunks::particle_emitter::M2ParticleEmitter {
+                    texture_index: 0,
+                    flags: crate::chunks::particle_emitter::M2ParticleFlags::from_bits_retain(
+                        flags,
+                    ),
+                    emitter_type: M2ParticleEmitterType::Point,
+                    lifetime: 1.0,
+                    emission_rate: 10.0,
+                    multi_tex_scale: [0x21, 0x42],
+                    ..Default::default()
+                });
+        }
+        let mut default_sim = M2EffectSimulator::new(&model, 29);
+        assert_eq!(default_sim.instance_flags(), 0);
+        default_sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        let default_samples = default_sim.particle_samples();
+        let mut default_modes: Vec<u8> = default_samples.iter().map(|s| s.mode).collect();
+        default_modes.sort_unstable();
+        assert_eq!(default_modes, [0, 2]);
+
+        let mut sim = M2EffectSimulator::new(&model, 29);
+        sim.set_instance_flags(M2_INSTANCE_FLAG_MODE4);
+        assert_eq!(sim.instance_flags(), M2_INSTANCE_FLAG_MODE4);
+        sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        let samples = sim.particle_samples();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| sample.mode == 4));
+        assert!(samples.iter().all(|sample| {
+            sample
+                .scroll_phase
+                .iter()
+                .all(|phase| (0.0..1.0).contains(phase))
+                && (sample.scroll_scale[0] - (1.0 + 1.0 / 32.0)).abs() < 1e-6
+                && (sample.scroll_scale[1] - (2.0 + 2.0 / 32.0)).abs() < 1e-6
         }));
     }
 
