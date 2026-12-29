@@ -1930,6 +1930,357 @@ impl Mtl3EditableLibrary {
         })
     }
 
+    fn edit_shader(
+        &mut self,
+        shader_index: usize,
+        edit: impl FnOnce(&mut Mtl3Shader) -> Result<(), M3Error>,
+    ) -> Result<(), M3Error> {
+        self.edit_shader_library(|library| {
+            let count = library.shaders.len();
+            let shader =
+                library
+                    .shaders
+                    .get_mut(shader_index)
+                    .ok_or_else(|| M3Error::InvalidIndex {
+                        index: shader_index,
+                        kind: "mtl3lib m3SL shader".to_string(),
+                        count,
+                    })?;
+            edit(shader)
+        })
+    }
+
+    fn shader_param_entry_mut(
+        shader: &mut Mtl3Shader,
+        param_index: usize,
+        entry_index: usize,
+    ) -> Result<&mut Mtl3ShaderParamEntry, M3Error> {
+        let param_count = shader.params.len();
+        let param = shader
+            .params
+            .get_mut(param_index)
+            .ok_or_else(|| M3Error::InvalidIndex {
+                index: param_index,
+                kind: "mtl3lib m3SP parameter".to_string(),
+                count: param_count,
+            })?;
+        let entry_count = param.entries.len();
+        param
+            .entries
+            .get_mut(entry_index)
+            .ok_or_else(|| M3Error::InvalidIndex {
+                index: entry_index,
+                kind: "mtl3lib m3SP parameter entry".to_string(),
+                count: entry_count,
+            })
+    }
+
+    fn shader_table_mut(
+        shader: &mut Mtl3Shader,
+        table_index: usize,
+    ) -> Result<&mut Mtl3ShaderTable, M3Error> {
+        let count = shader.tables.len();
+        shader
+            .tables
+            .get_mut(table_index)
+            .ok_or_else(|| M3Error::InvalidIndex {
+                index: table_index,
+                kind: "mtl3lib m3SS/m3ST table".to_string(),
+                count,
+            })
+    }
+
+    /// Replace one `m3SH` shader's fixed scalar fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range shader index or malformed bytes.
+    pub fn set_shader_fields(
+        &mut self,
+        shader_index: usize,
+        field_10: u32,
+        field_14: u32,
+        field_18: u64,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            shader.field_10 = field_10;
+            shader.field_14 = field_14;
+            shader.field_18 = field_18;
+            Ok(())
+        })
+    }
+
+    /// Replace one `m3SP` parameter entry's three arrays and count word.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range indices, mismatched array lengths, or
+    /// malformed bytes.
+    pub fn set_shader_param_entry_arrays(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+        entry_index: usize,
+        u64_values: &[u64],
+        u16_values: &[u16],
+        u32_values: &[u32],
+    ) -> Result<(), M3Error> {
+        if u64_values.len() != u16_values.len() || u64_values.len() != u32_values.len() {
+            return Err(M3Error::InvalidBufferLength {
+                field: "m3SP entry arrays".to_string(),
+                format: "equal lengths".to_string(),
+                len: u64_values.len(),
+            });
+        }
+        let value0 = u32::try_from(u64_values.len())
+            .map_err(|_| M3Error::InvalidString("mtl3lib m3SP entry array too long".to_string()))?;
+        let u64_values = u64_values.to_vec();
+        let u16_values = u16_values.to_vec();
+        let u32_values = u32_values.to_vec();
+        self.edit_shader(shader_index, move |shader| {
+            let entry = Self::shader_param_entry_mut(shader, param_index, entry_index)?;
+            entry.value0 = value0;
+            entry.u64_values = u64_values;
+            entry.u16_values = u16_values;
+            entry.u32_values = u32_values;
+            Ok(())
+        })
+    }
+
+    /// Replace one `m3SP` parameter entry's scalar words and resize its arrays
+    /// to `value0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range indices, excessive counts, or
+    /// malformed bytes.
+    pub fn set_shader_param_entry_scalars(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+        entry_index: usize,
+        value0: u32,
+        value1: u32,
+        reserved: u32,
+    ) -> Result<(), M3Error> {
+        let count = usize::try_from(value0)
+            .ok()
+            .filter(|count| *count <= 1_000_000)
+            .ok_or_else(|| {
+                M3Error::InvalidString("mtl3lib m3SP entry count too large".to_string())
+            })?;
+        self.edit_shader(shader_index, move |shader| {
+            let entry = Self::shader_param_entry_mut(shader, param_index, entry_index)?;
+            entry.value0 = value0;
+            entry.value1 = value1;
+            entry.reserved = reserved;
+            entry.u64_values.resize(count, 0);
+            entry.u16_values.resize(count, 0);
+            entry.u32_values.resize(count, 0);
+            Ok(())
+        })
+    }
+
+    /// Replace one `m3SP` parameter's first auxiliary u16 array and `field_14`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index, count overflow, or malformed
+    /// bytes.
+    pub fn set_shader_param_aux0_values(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+        values: &[u16],
+    ) -> Result<(), M3Error> {
+        let field_14 = u16::try_from(values.len())
+            .map_err(|_| M3Error::InvalidString("mtl3lib m3SP aux0 too long".to_string()))?;
+        let values = values.to_vec();
+        self.edit_shader(shader_index, move |shader| {
+            let param_count = shader.params.len();
+            let param =
+                shader
+                    .params
+                    .get_mut(param_index)
+                    .ok_or_else(|| M3Error::InvalidIndex {
+                        index: param_index,
+                        kind: "mtl3lib m3SP parameter".to_string(),
+                        count: param_count,
+                    })?;
+            param.field_14 = field_14;
+            param.aux0_values = values;
+            Ok(())
+        })
+    }
+
+    /// Replace one `m3SP` parameter's second auxiliary u16 array and
+    /// `field_18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index, count overflow, or malformed
+    /// bytes.
+    pub fn set_shader_param_aux1_values(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+        values: &[u16],
+    ) -> Result<(), M3Error> {
+        let field_18 = u16::try_from(values.len())
+            .map_err(|_| M3Error::InvalidString("mtl3lib m3SP aux1 too long".to_string()))?;
+        let values = values.to_vec();
+        self.edit_shader(shader_index, move |shader| {
+            let param_count = shader.params.len();
+            let param =
+                shader
+                    .params
+                    .get_mut(param_index)
+                    .ok_or_else(|| M3Error::InvalidIndex {
+                        index: param_index,
+                        kind: "mtl3lib m3SP parameter".to_string(),
+                        count: param_count,
+                    })?;
+            param.field_18 = field_18;
+            param.aux1_values = values;
+            Ok(())
+        })
+    }
+
+    /// Append one `m3SP` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index, inconsistent entry array
+    /// lengths, or malformed bytes.
+    pub fn add_shader_param_entry(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+        entry: Mtl3ShaderParamEntry,
+    ) -> Result<(), M3Error> {
+        let count = usize::try_from(entry.value0).unwrap_or(usize::MAX);
+        if entry.u64_values.len() != count
+            || entry.u16_values.len() != count
+            || entry.u32_values.len() != count
+        {
+            return Err(M3Error::InvalidBufferLength {
+                field: "m3SP parameter entry".to_string(),
+                format: "value0".to_string(),
+                len: entry.u64_values.len(),
+            });
+        }
+        self.edit_shader(shader_index, move |shader| {
+            let param_count = shader.params.len();
+            let param =
+                shader
+                    .params
+                    .get_mut(param_index)
+                    .ok_or_else(|| M3Error::InvalidIndex {
+                        index: param_index,
+                        kind: "mtl3lib m3SP parameter".to_string(),
+                        count: param_count,
+                    })?;
+            param.entries.push(entry);
+            param.entry_count = u32::try_from(param.entries.len()).map_err(|_| {
+                M3Error::InvalidString("mtl3lib m3SP entry count overflow".to_string())
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Remove one `m3SP` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index or malformed bytes.
+    pub fn remove_shader_param_entry(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+        entry_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            let param_count = shader.params.len();
+            let param =
+                shader
+                    .params
+                    .get_mut(param_index)
+                    .ok_or_else(|| M3Error::InvalidIndex {
+                        index: param_index,
+                        kind: "mtl3lib m3SP parameter".to_string(),
+                        count: param_count,
+                    })?;
+            if entry_index >= param.entries.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3SP parameter entry".to_string(),
+                    count: param.entries.len(),
+                });
+            }
+            param.entries.remove(entry_index);
+            param.entry_count = u32::try_from(param.entries.len()).map_err(|_| {
+                M3Error::InvalidString("mtl3lib m3SP entry count overflow".to_string())
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Replace one `m3SS`/`m3ST` table's arrays and count fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index, count overflow, or malformed
+    /// bytes.
+    pub fn set_shader_table_arrays(
+        &mut self,
+        shader_index: usize,
+        table_index: usize,
+        u64_values: &[u64],
+        u16_values_24: &[u16],
+        u16_values_28: &[u16],
+    ) -> Result<(), M3Error> {
+        let field_10 = u32::try_from(u64_values.len()).map_err(|_| {
+            M3Error::InvalidString("mtl3lib m3SS/m3ST field_10 too long".to_string())
+        })?;
+        let count24 = u16::try_from(u16_values_24.len()).map_err(|_| {
+            M3Error::InvalidString("mtl3lib m3SS/m3ST count_1c too long".to_string())
+        })?;
+        let count28 = u16::try_from(u16_values_28.len()).map_err(|_| {
+            M3Error::InvalidString("mtl3lib m3SS/m3ST count_20 too long".to_string())
+        })?;
+        let u64_values = u64_values.to_vec();
+        let u16_values_24 = u16_values_24.to_vec();
+        let u16_values_28 = u16_values_28.to_vec();
+        self.edit_shader(shader_index, move |shader| {
+            let table = Self::shader_table_mut(shader, table_index)?;
+            table.field_10 = field_10;
+            table.count_1c = count24;
+            table.count_20 = count28;
+            table.u64_values_14 = u64_values;
+            table.u16_values_24 = u16_values_24;
+            table.u16_values_28 = u16_values_28;
+            Ok(())
+        })
+    }
+
+    /// Replace one `m3SS`/`m3ST` table's scalar `field_18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index or malformed bytes.
+    pub fn set_shader_table_field18(
+        &mut self,
+        shader_index: usize,
+        table_index: usize,
+        field_18: u32,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            let table = Self::shader_table_mut(shader, table_index)?;
+            table.field_18 = field_18;
+            Ok(())
+        })
+    }
+
     /// Duplicate one `m3SL` shader chunk, including nested `m3SP`/`m3SS`/
     /// `m3ST`/`m3MD` chunks.
     ///
