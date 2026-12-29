@@ -76,6 +76,9 @@ pub const M2_PARTICLE_MULTI_TEXTURE: u32 = 0x1000_0000;
 pub const M2_PARTICLE_MULTITEX_USE_MODX4: u32 = 0x2000_0000;
 /// Multi-texture combiner uses three color layers instead of two.
 pub const M2_PARTICLE_MULTITEX_USE_3_COLORS: u32 = 0x4000_0000;
+/// Bone-shape spawn variant (`0x0100_0000`) that blends child and parent
+/// bone pivots at the sampled geometry point (`0x141a199f0`).
+pub const M2_PARTICLE_BONE_PARENT_BLEND: u32 = 0x0100_0000;
 
 /// Resolve the three texture slots selected by an emitter record.
 ///

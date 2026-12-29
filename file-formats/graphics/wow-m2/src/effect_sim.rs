@@ -23,10 +23,11 @@ use crate::effects::{
     scale_particle_spawn_rate, transform_particle_direction, transform_particle_point,
 };
 use crate::chunks::particle_emitter::{
-    M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_MULTITEX_USE_3_COLORS,
-    M2_PARTICLE_MULTITEX_USE_MODX4, M2_PARTICLE_MULTI_TEXTURE, M2_PARTICLE_TAIL_STYLE,
-    particle_texture_slots,
+    M2_PARTICLE_BONE_PARENT_BLEND, M2_PARTICLE_CLAMP_TAIL_TO_AGE,
+    M2_PARTICLE_MULTITEX_USE_3_COLORS, M2_PARTICLE_MULTITEX_USE_MODX4, M2_PARTICLE_MULTI_TEXTURE,
+    M2_PARTICLE_TAIL_STYLE, particle_texture_slots,
 };
+use crate::common::C3Vector;
 use crate::model::{M2Model, ParticleTrackType};
 
 /// Maximum sub-step length from the pinned `0x141a0e1c0` scheduler.
@@ -945,6 +946,169 @@ fn rotate_around_axis(vector: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] 
 /// `0x141a18910` (spline), and `0x141a18e30` (bone). Returns local
 /// `(position, velocity)`.
 #[allow(clippy::too_many_arguments)]
+/// Pinned geometry epsilon (`0x1443e1e58`, `2^-22`).
+const PINNED_BONE_GEOMETRY_EPSILON: f32 = 2.384_185_8e-7;
+
+/// One active bone entry built by the pinned bound-model geometry pass
+/// (`0x141a19190`). `frame_a`/`frame_b` are the orthonormal offset basis
+/// stored in each 0x1c-byte runtime entry, and `bone_index` is its `+0x18`
+/// word.
+#[derive(Debug, Clone, Copy)]
+struct BoneGeometryEntry {
+    bone_index: usize,
+    parent_index: Option<usize>,
+    pivot: [f32; 3],
+    parent_pivot: Option<[f32; 3]>,
+    frame_a: [f32; 3],
+    frame_b: [f32; 3],
+}
+
+fn pinned_normalize3(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let length_sq = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
+    if length_sq > PINNED_BONE_GEOMETRY_EPSILON {
+        let inverse = length_sq.sqrt().recip();
+        [value[0] * inverse, value[1] * inverse, value[2] * inverse]
+    } else {
+        fallback
+    }
+}
+
+/// Build the bound geometry model's active-bone sample table.
+///
+/// Clean-room counterpart of `0x141a19190`, which marks bones referenced by
+/// the active skin (excluding flag `0x800`), allocates one 0x1c-byte entry
+/// per active bone, and stores a frame derived from the bone pivot delta plus
+/// the bone index at `+0x18`. When the skin lookup is absent this falls back
+/// to all non-`0x800` bones so standalone fixtures remain bindable.
+fn pinned_bone_geometry_entries(model: &M2Model) -> Vec<BoneGeometryEntry> {
+    if model.bones.is_empty() {
+        return Vec::new();
+    }
+    let mut active = vec![false; model.bones.len()];
+    let raw_max = model
+        .vertices
+        .iter()
+        .flat_map(|vertex| {
+            vertex
+                .bone_indices
+                .iter()
+                .zip(vertex.bone_weights.iter())
+                .filter(|(_, weight)| **weight > 0)
+                .map(|(index, _)| usize::from(*index))
+        })
+        .max();
+    let use_lookup = raw_max.is_some_and(|index| index >= model.bones.len())
+        && !model.raw_data.bone_lookup_table.is_empty();
+    let mut any = false;
+    for vertex in &model.vertices {
+        for (slot, weight) in vertex.bone_weights.iter().enumerate() {
+            if *weight == 0 {
+                continue;
+            }
+            let Some(&raw) = vertex.bone_indices.get(slot) else {
+                continue;
+            };
+            let index = if use_lookup {
+                model
+                    .raw_data
+                    .bone_lookup_table
+                    .get(usize::from(raw))
+                    .copied()
+                    .map(usize::from)
+            } else {
+                Some(usize::from(raw))
+            };
+            if let Some(index) = index
+                && let Some(bone) = model.bones.get(index)
+                && bone.flags.bits() & 0x800 == 0
+            {
+                active[index] = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        for (index, bone) in model.bones.iter().enumerate() {
+            if bone.flags.bits() & 0x800 == 0 {
+                active[index] = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for (bone_index, bone) in model.bones.iter().enumerate() {
+        if !active[bone_index] {
+            continue;
+        }
+        let pivot = [bone.pivot.x, bone.pivot.y, bone.pivot.z];
+        let parent_index = if bone.parent_bone >= 0 {
+            let parent = usize::try_from(bone.parent_bone).ok();
+            parent.filter(|index| *index < model.bones.len())
+        } else {
+            None
+        };
+        let parent_pivot = parent_index.map(|index| {
+            let parent = &model.bones[index];
+            [parent.pivot.x, parent.pivot.y, parent.pivot.z]
+        });
+        let (frame_a, frame_b) = if let Some(parent_pivot) = parent_pivot {
+            let delta = [
+                pivot[0] - parent_pivot[0],
+                pivot[1] - parent_pivot[1],
+                pivot[2] - parent_pivot[2],
+            ];
+            let len_xz_sq = delta[0] * delta[0] + delta[2] * delta[2];
+            let frame_a = if len_xz_sq > PINNED_BONE_GEOMETRY_EPSILON {
+                let inverse = len_xz_sq.sqrt().recip();
+                [delta[2] * inverse, 0.0, -delta[0] * inverse]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let cross = [
+                delta[1] * frame_a[2] - delta[2] * frame_a[1],
+                delta[2] * frame_a[0] - delta[0] * frame_a[2],
+                delta[0] * frame_a[1] - delta[1] * frame_a[0],
+            ];
+            let frame_b = pinned_normalize3(cross, [0.0, 0.0, 1.0]);
+            (frame_a, frame_b)
+        } else {
+            ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        };
+        entries.push(BoneGeometryEntry {
+            bone_index,
+            parent_index,
+            pivot,
+            parent_pivot,
+            frame_a,
+            frame_b,
+        });
+    }
+    entries
+}
+
+fn pinned_transform_bone_pivot(
+    skinner: Option<&AnimationSkinner>,
+    bone_index: usize,
+    pivot: [f32; 3],
+) -> [f32; 3] {
+    let Some(skinner) = skinner else {
+        return pivot;
+    };
+    let transformed = skinner.transform_bone_point(
+        bone_index,
+        C3Vector {
+            x: pivot[0],
+            y: pivot[1],
+            z: pivot[2],
+        },
+    );
+    [transformed.x, transformed.y, transformed.z]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pinned_shape_spawn(
     emitter_type: M2ParticleEmitterType,
     speed: f32,
@@ -956,6 +1120,8 @@ fn pinned_shape_spawn(
     z_source: f32,
     flags: u32,
     spline_points: &[u8],
+    bone_geometry: &[BoneGeometryEntry],
+    skinner: Option<&AnimationSkinner>,
     rng: &mut ParticleRng,
 ) -> ([f32; 3], [f32; 3]) {
     match emitter_type {
@@ -1057,16 +1223,58 @@ fn pinned_shape_spawn(
             )
         }
         M2ParticleEmitterType::Bone => {
-            // `0x141a18e30`: requires a bound bone model; the standalone
-            // fallback emits along +Z with pinned speed variation.
+            // `0x141a18e30` + `0x141a198f0`/`0x141a199f0` + `0x141a19060`:
+            // sample an active bone entry from the bound geometry model
+            // (`shape+0x60`), transform its pivot through the current pose,
+            // optionally blend with the parent bone pivot under flag
+            // `0x01000000`, then add the pinned frame-based random offset.
             let speed = pinned_spawn_speed(speed, speed_variation, rng.signed());
+            if bone_geometry.is_empty() {
+                let direction = if z_source > 0.001 {
+                    [0.0, 0.0, -1.0]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                return (
+                    [0.0; 3],
+                    [
+                        direction[0] * speed,
+                        direction[1] * speed,
+                        direction[2] * speed,
+                    ],
+                );
+            }
+            let sample = (rng.unit() * bone_geometry.len() as f32).floor() as usize;
+            let entry = bone_geometry[sample.min(bone_geometry.len() - 1)];
+            let child = pinned_transform_bone_pivot(skinner, entry.bone_index, entry.pivot);
+            let mut position = child;
+            if flags & M2_PARTICLE_BONE_PARENT_BLEND != 0
+                && let (Some(parent_index), Some(parent_pivot)) =
+                    (entry.parent_index, entry.parent_pivot)
+            {
+                let parent = pinned_transform_bone_pivot(skinner, parent_index, parent_pivot);
+                let fraction = rng.unit();
+                for axis in 0..3 {
+                    position[axis] = child[axis] + (parent[axis] - child[axis]) * fraction;
+                }
+            }
+            let radius = area_length + rng.unit() * (area_width - area_length);
+            let angle = rng.unit() * std::f32::consts::TAU;
+            let (sin_angle, cos_angle) = angle.sin_cos();
+            for axis in 0..3 {
+                position[axis] +=
+                    radius * (sin_angle * entry.frame_a[axis] + cos_angle * entry.frame_b[axis]);
+            }
             let direction = if z_source > 0.001 {
-                [0.0, 0.0, -1.0]
+                pinned_normalize3(
+                    [position[0], position[1], position[2] - z_source],
+                    [0.0, 0.0, 1.0],
+                )
             } else {
                 [0.0, 0.0, 1.0]
             };
             (
-                [0.0; 3],
+                position,
                 [
                     direction[0] * speed,
                     direction[1] * speed,
@@ -1113,6 +1321,7 @@ pub struct M2EffectSimulator {
     particles: Vec<SimParticle>,
     max_particles: usize,
     instance_flags: u32,
+    bone_geometry: Vec<BoneGeometryEntry>,
     scene_wind_hook: Option<Arc<dyn SceneWindHook>>,
     scene_wind_phase: u8,
 }
@@ -1221,6 +1430,7 @@ impl M2EffectSimulator {
             particles: Vec::new(),
             max_particles: 256,
             instance_flags: 0,
+            bone_geometry: pinned_bone_geometry_entries(model),
             scene_wind_hook: None,
             scene_wind_phase: 0,
         }
@@ -1683,6 +1893,7 @@ impl M2EffectSimulator {
                 0.0,
                 &mut self.emitters,
                 &mut self.particles,
+                &self.bone_geometry,
                 max_particles,
                 instance_flags,
             );
@@ -1701,6 +1912,7 @@ impl M2EffectSimulator {
                 dt,
                 &mut self.emitters,
                 &mut self.particles,
+                &self.bone_geometry,
                 max_particles,
                 instance_flags,
             );
@@ -1723,6 +1935,7 @@ impl M2EffectSimulator {
         age_dt: f32,
         emitters: &mut [SimEmitter],
         particles: &mut Vec<SimParticle>,
+        bone_geometry: &[BoneGeometryEntry],
         max_particles: usize,
         instance_flags: u32,
     ) {
@@ -1807,8 +2020,12 @@ impl M2EffectSimulator {
             z_source,
             emitter.flags.bits(),
             spline_points,
+            bone_geometry,
+            skinner.as_ref(),
             &mut state.rng,
         );
+        let geometry_absolute =
+            emitter.emitter_type == M2ParticleEmitterType::Bone && !bone_geometry.is_empty();
         let spawn_offset = local_position;
         let velocity = local_velocity;
         let model_geometry = emitter.model_filename.count > 1
@@ -1888,14 +2105,23 @@ impl M2EffectSimulator {
             }
             _ => ([0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 2]),
         };
-        let spawn_offset =
-            transform_particle_direction(skinner.as_ref(), emitter.bone_index, spawn_offset);
-        let velocity = transform_particle_direction(skinner.as_ref(), emitter.bone_index, velocity);
-        let position = [
-            base_position[0] + spawn_offset[0],
-            base_position[1] + spawn_offset[1],
-            base_position[2] + spawn_offset[2],
-        ];
+        let (spawn_offset, velocity) = if geometry_absolute {
+            (spawn_offset, velocity)
+        } else {
+            (
+                transform_particle_direction(skinner.as_ref(), emitter.bone_index, spawn_offset),
+                transform_particle_direction(skinner.as_ref(), emitter.bone_index, velocity),
+            )
+        };
+        let position = if geometry_absolute {
+            spawn_offset
+        } else {
+            [
+                base_position[0] + spawn_offset[0],
+                base_position[1] + spawn_offset[1],
+                base_position[2] + spawn_offset[2],
+            ]
+        };
         let independent_scale_variation = emitter.flags.bits() & 0x80000 != 0;
         let mut scale_mult = [1.0_f32, 1.0_f32];
         if emitter.scale_vary.x != 0.0 || emitter.scale_vary.y != 0.0 {
@@ -3226,6 +3452,108 @@ mod tests {
         assert_eq!(clamped[0], 100.0);
         let parallel = emitter_follow_vector([4.0, 0.0, 0.0], 1.0, 5.0, 0.5, 5.0, 0.5);
         assert!((parallel[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bone_geometry_entries_build_pinned_frames_and_parent_links() {
+        let mut model = M2Model::default();
+        let mut root = crate::chunks::bone::M2Bone::new(0, -1);
+        root.pivot = C3Vector {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut child = crate::chunks::bone::M2Bone::new(1, 0);
+        child.pivot = C3Vector {
+            x: 0.0,
+            y: 0.0,
+            z: 2.0,
+        };
+        let mut excluded = crate::chunks::bone::M2Bone::new(2, 0);
+        excluded.flags = crate::chunks::bone::M2BoneFlags::from_bits_retain(0x800);
+        model.bones = vec![root, child, excluded];
+        let entries = pinned_bone_geometry_entries(&model);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].bone_index, 0);
+        assert_eq!(entries[0].parent_index, None);
+        assert_eq!(entries[0].frame_a, [1.0, 0.0, 0.0]);
+        assert_eq!(entries[0].frame_b, [0.0, 0.0, 1.0]);
+        assert_eq!(entries[1].bone_index, 1);
+        assert_eq!(entries[1].parent_index, Some(0));
+        assert_eq!(entries[1].parent_pivot, Some([0.0, 0.0, 0.0]));
+        assert_eq!(entries[1].frame_a, [1.0, 0.0, 0.0]);
+        assert_eq!(entries[1].frame_b, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn bone_shape_spawn_samples_geometry_parent_blend_and_frame_offset() {
+        let entry = BoneGeometryEntry {
+            bone_index: 1,
+            parent_index: Some(0),
+            pivot: [0.0, 0.0, 2.0],
+            parent_pivot: Some([0.0, 0.0, 0.0]),
+            frame_a: [1.0, 0.0, 0.0],
+            frame_b: [0.0, 1.0, 0.0],
+        };
+        let geometry = [entry];
+        let mut rng = ParticleRng::new(7);
+        let (position, velocity) = pinned_shape_spawn(
+            M2ParticleEmitterType::Bone,
+            3.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            &[],
+            &geometry,
+            None,
+            &mut rng,
+        );
+        assert_eq!(position, [0.0, 0.0, 2.0]);
+        assert_eq!(velocity, [0.0, 0.0, 3.0]);
+
+        let mut rng = ParticleRng::new(7);
+        let (blended, _) = pinned_shape_spawn(
+            M2ParticleEmitterType::Bone,
+            3.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            M2_PARTICLE_BONE_PARENT_BLEND,
+            &[],
+            &geometry,
+            None,
+            &mut rng,
+        );
+        assert!(blended[2] >= 0.0 && blended[2] <= 2.0);
+        assert!((blended[2] - 2.0).abs() > 1e-4);
+
+        let mut rng = ParticleRng::new(9);
+        let (offset, _) = pinned_shape_spawn(
+            M2ParticleEmitterType::Bone,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0,
+            &[],
+            &geometry,
+            None,
+            &mut rng,
+        );
+        let dx = offset[0];
+        let dy = offset[1];
+        let dz = offset[2] - 2.0;
+        assert!((dx * dx + dy * dy + dz * dz - 1.0).abs() < 1e-4);
     }
 
     #[test]
