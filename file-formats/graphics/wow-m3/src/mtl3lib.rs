@@ -1605,6 +1605,382 @@ impl Mtl3EditableLibrary {
         self.commit()
     }
 
+    fn replace_outer_chunk(&mut self, tag: u32, new_chunk: Vec<u8>) -> Result<(), M3Error> {
+        let (offset, total_bytes, _) = self.chunk_header(tag, 0)?;
+        self.bytes.splice(offset..offset + total_bytes, new_chunk);
+        self.commit()
+    }
+
+    fn edit_material_list(
+        &mut self,
+        edit: impl FnOnce(&mut Mtl3MaterialList) -> Result<(), M3Error>,
+    ) -> Result<(), M3Error> {
+        let mut list = self
+            .library
+            .material_list()
+            .cloned()
+            .ok_or_else(|| M3Error::MissingChunk("m3LM".to_string()))?;
+        edit(&mut list)?;
+        let bytes = encode_material_list(&list)?;
+        self.replace_outer_chunk(MTL3_CHUNK_LIST, bytes)
+    }
+
+    fn edit_shader_library(
+        &mut self,
+        edit: impl FnOnce(&mut Mtl3ShaderLibrary) -> Result<(), M3Error>,
+    ) -> Result<(), M3Error> {
+        let mut library = self
+            .library
+            .shader_library()
+            .cloned()
+            .ok_or_else(|| M3Error::MissingChunk("m3SL".to_string()))?;
+        edit(&mut library)?;
+        let bytes = encode_shader_library(&library)?;
+        self.replace_outer_chunk(MTL3_CHUNK_SHADER_LIBRARY, bytes)
+    }
+
+    fn material_list_definition_mut(
+        list: &mut Mtl3MaterialList,
+        entry_index: usize,
+        definition_index: usize,
+    ) -> Result<&mut Mtl3MaterialDefinition, M3Error> {
+        let entry_count = list.entries.len();
+        let entry = list
+            .entries
+            .get_mut(entry_index)
+            .ok_or_else(|| M3Error::InvalidIndex {
+                index: entry_index,
+                kind: "mtl3lib m3LM entry".to_string(),
+                count: entry_count,
+            })?;
+        let count = entry.definitions.len();
+        entry
+            .definitions
+            .get_mut(definition_index)
+            .ok_or_else(|| M3Error::InvalidIndex {
+                index: definition_index,
+                kind: "mtl3lib m3MD definition".to_string(),
+                count,
+            })
+    }
+
+    fn shader_library_definition_mut(
+        library: &mut Mtl3ShaderLibrary,
+        shader_index: usize,
+        definition_index: usize,
+    ) -> Result<&mut Mtl3MaterialDefinition, M3Error> {
+        let shader_count = library.shaders.len();
+        let shader =
+            library
+                .shaders
+                .get_mut(shader_index)
+                .ok_or_else(|| M3Error::InvalidIndex {
+                    index: shader_index,
+                    kind: "mtl3lib m3SL shader".to_string(),
+                    count: shader_count,
+                })?;
+        let count = shader.definitions.len();
+        shader
+            .definitions
+            .get_mut(definition_index)
+            .ok_or_else(|| M3Error::InvalidIndex {
+                index: definition_index,
+                kind: "mtl3lib m3MD definition".to_string(),
+                count,
+            })
+    }
+
+    fn edit_definition(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        edit: impl FnOnce(&mut Mtl3MaterialDefinition) -> Result<(), M3Error>,
+    ) -> Result<(), M3Error> {
+        match target {
+            Mtl3DefinitionTarget::MaterialList {
+                entry_index,
+                definition_index,
+            } => self.edit_material_list(move |list| {
+                let definition =
+                    Self::material_list_definition_mut(list, entry_index, definition_index)?;
+                edit(definition)
+            }),
+            Mtl3DefinitionTarget::ShaderLibrary {
+                shader_index,
+                definition_index,
+            } => self.edit_shader_library(move |library| {
+                let definition =
+                    Self::shader_library_definition_mut(library, shader_index, definition_index)?;
+                edit(definition)
+            }),
+        }
+    }
+
+    /// Add one primary keyed `m3MD` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target, malformed library bytes, or
+    /// count overflow.
+    pub fn add_material_definition_primary_entry(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        key: u64,
+        value_u16: u16,
+        value_u32: u32,
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            definition.u64_keys_20.push(key);
+            definition.u16_values_20.push(value_u16);
+            definition.u32_values_20.push(value_u32);
+            definition.field_20 = u32::try_from(definition.u64_keys_20.len()).map_err(|_| {
+                M3Error::InvalidString("mtl3lib m3MD primary count overflow".to_string())
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Replace values for one primary keyed `m3MD` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target or entry index.
+    pub fn set_material_definition_primary_values(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        entry_index: usize,
+        value_u16: u16,
+        value_u32: u32,
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            let count = usize::try_from(definition.field_20).unwrap_or(usize::MAX);
+            if entry_index >= count
+                || entry_index >= definition.u16_values_20.len()
+                || entry_index >= definition.u32_values_20.len()
+            {
+                return Err(M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3MD primary entry".to_string(),
+                    count: count.min(definition.u16_values_20.len()),
+                });
+            }
+            definition.u16_values_20[entry_index] = value_u16;
+            definition.u32_values_20[entry_index] = value_u32;
+            Ok(())
+        })
+    }
+
+    /// Remove one primary keyed `m3MD` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target or entry index.
+    pub fn remove_material_definition_primary_entry(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        entry_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            let count = usize::try_from(definition.field_20).unwrap_or(usize::MAX);
+            if entry_index >= count
+                || entry_index >= definition.u64_keys_20.len()
+                || entry_index >= definition.u16_values_20.len()
+                || entry_index >= definition.u32_values_20.len()
+            {
+                return Err(M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3MD primary entry".to_string(),
+                    count: count.min(definition.u64_keys_20.len()),
+                });
+            }
+            definition.u64_keys_20.remove(entry_index);
+            definition.u16_values_20.remove(entry_index);
+            definition.u32_values_20.remove(entry_index);
+            definition.field_20 = u32::try_from(definition.u64_keys_20.len()).map_err(|_| {
+                M3Error::InvalidString("mtl3lib m3MD primary count overflow".to_string())
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Set an `m3MD` definition's flags/scalar word (`field_50`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target or malformed bytes.
+    pub fn set_material_definition_flags(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        flags: u32,
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            definition.field_50 = flags;
+            Ok(())
+        })
+    }
+
+    /// Append one secondary keyed `m3MD` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target or count overflow.
+    pub fn add_material_definition_secondary(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        key: u64,
+        value: u32,
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            definition.u64_keys_38.push(key);
+            definition.u32_values_38.push(value);
+            definition.field_38 = u32::try_from(definition.u64_keys_38.len()).map_err(|_| {
+                M3Error::InvalidString("mtl3lib m3MD secondary count overflow".to_string())
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Append one tertiary keyed `m3MD` parameter entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target or count overflow.
+    pub fn add_material_definition_tertiary(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        key: u64,
+        value: u32,
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            definition.u64_keys_44.push(key);
+            definition.u32_values_44.push(value);
+            definition.field_44 = u32::try_from(definition.u64_keys_44.len()).map_err(|_| {
+                M3Error::InvalidString("mtl3lib m3MD tertiary count overflow".to_string())
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Replace an `m3MD` definition's raw blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target, blob length overflow, or
+    /// malformed bytes.
+    pub fn set_material_definition_blob(
+        &mut self,
+        target: Mtl3DefinitionTarget,
+        blob: &[u8],
+    ) -> Result<(), M3Error> {
+        self.edit_definition(target, |definition| {
+            definition.field_24 = u32::try_from(blob.len())
+                .map_err(|_| M3Error::InvalidString("mtl3lib m3MD blob too large".to_string()))?;
+            definition.bytes_24 = blob.to_vec();
+            Ok(())
+        })
+    }
+
+    /// Duplicate one `m3LM` material-list entry, including nested `m3MD`
+    /// definitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range indices or malformed bytes.
+    pub fn duplicate_material_list_entry(
+        &mut self,
+        source_index: usize,
+        insert_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_material_list(|list| {
+            if source_index >= list.entries.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: source_index,
+                    kind: "mtl3lib m3LM entry".to_string(),
+                    count: list.entries.len(),
+                });
+            }
+            if insert_index > list.entries.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3LM insert".to_string(),
+                    count: list.entries.len() + 1,
+                });
+            }
+            let entry = list.entries[source_index].clone();
+            list.entries.insert(insert_index, entry);
+            Ok(())
+        })
+    }
+
+    /// Remove one `m3LM` material-list entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index or malformed bytes.
+    pub fn remove_material_list_entry(&mut self, entry_index: usize) -> Result<(), M3Error> {
+        self.edit_material_list(|list| {
+            if entry_index >= list.entries.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3LM entry".to_string(),
+                    count: list.entries.len(),
+                });
+            }
+            list.entries.remove(entry_index);
+            Ok(())
+        })
+    }
+
+    /// Duplicate one `m3SL` shader chunk, including nested `m3SP`/`m3SS`/
+    /// `m3ST`/`m3MD` chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for out-of-range indices or malformed bytes.
+    pub fn duplicate_shader_library_shader(
+        &mut self,
+        source_index: usize,
+        insert_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader_library(|library| {
+            if source_index >= library.shaders.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: source_index,
+                    kind: "mtl3lib m3SL shader".to_string(),
+                    count: library.shaders.len(),
+                });
+            }
+            if insert_index > library.shaders.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3SL insert".to_string(),
+                    count: library.shaders.len() + 1,
+                });
+            }
+            let shader = library.shaders[source_index].clone();
+            library.shaders.insert(insert_index, shader);
+            Ok(())
+        })
+    }
+
+    /// Remove one `m3SL` shader chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range index or malformed bytes.
+    pub fn remove_shader_library_shader(&mut self, shader_index: usize) -> Result<(), M3Error> {
+        self.edit_shader_library(|library| {
+            if shader_index >= library.shaders.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: shader_index,
+                    kind: "mtl3lib m3SL shader".to_string(),
+                    count: library.shaders.len(),
+                });
+            }
+            library.shaders.remove(shader_index);
+            Ok(())
+        })
+    }
+
     /// Set one `m3M2` material sampler resource file data ID.
     ///
     /// # Errors
@@ -2584,6 +2960,457 @@ fn parse_material_set(
     })
 }
 
+fn align_mtl3_payload(payload: &mut Vec<u8>) {
+    while payload.len() % 4 != 0 {
+        payload.push(0);
+    }
+}
+
+fn mtl3_payload_word_offset(payload: &[u8]) -> Result<u32, M3Error> {
+    u32::try_from(4 + payload.len() / 4)
+        .map_err(|_| M3Error::InvalidString("mtl3lib payload offset overflow".to_string()))
+}
+
+fn mtl3_write_u16(payload: &mut [u8], offset: usize, value: u16) {
+    if let Some(bytes) = payload.get_mut(offset..offset + 2) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn mtl3_write_u32(payload: &mut [u8], offset: usize, value: u32) {
+    if let Some(bytes) = payload.get_mut(offset..offset + 4) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn mtl3_write_u64(payload: &mut [u8], offset: usize, value: u64) {
+    if let Some(bytes) = payload.get_mut(offset..offset + 8) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn append_mtl3_u64_array(payload: &mut Vec<u8>, values: &[u64]) -> Result<u32, M3Error> {
+    if values.is_empty() {
+        return Ok(0);
+    }
+    align_mtl3_payload(payload);
+    let offset = mtl3_payload_word_offset(payload)?;
+    for value in values {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(offset)
+}
+
+fn append_mtl3_u32_array(payload: &mut Vec<u8>, values: &[u32]) -> Result<u32, M3Error> {
+    if values.is_empty() {
+        return Ok(0);
+    }
+    align_mtl3_payload(payload);
+    let offset = mtl3_payload_word_offset(payload)?;
+    for value in values {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(offset)
+}
+
+fn append_mtl3_u16_array(payload: &mut Vec<u8>, values: &[u16]) -> Result<u32, M3Error> {
+    if values.is_empty() {
+        return Ok(0);
+    }
+    align_mtl3_payload(payload);
+    let offset = mtl3_payload_word_offset(payload)?;
+    for value in values {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    align_mtl3_payload(payload);
+    Ok(offset)
+}
+
+fn append_mtl3_byte_array(payload: &mut Vec<u8>, values: &[u8]) -> Result<u32, M3Error> {
+    if values.is_empty() {
+        return Ok(0);
+    }
+    align_mtl3_payload(payload);
+    let offset = mtl3_payload_word_offset(payload)?;
+    payload.extend_from_slice(values);
+    align_mtl3_payload(payload);
+    Ok(offset)
+}
+
+fn wrap_mtl3_chunk(
+    tag: u32,
+    version: u32,
+    unknown: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, M3Error> {
+    if payload.len() % 4 != 0 {
+        return Err(M3Error::InvalidBufferLength {
+            field: "mtl3lib payload".to_string(),
+            format: "4-byte words".to_string(),
+            len: payload.len(),
+        });
+    }
+    let total_words = u32::try_from(4 + payload.len() / 4)
+        .map_err(|_| M3Error::InvalidString("mtl3lib chunk size overflow".to_string()))?;
+    let mut out = Vec::with_capacity(payload.len() + 16);
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&total_words.to_le_bytes());
+    out.extend_from_slice(&unknown.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn mtl3_extra_payload(
+    payload: &[u8],
+    fixed_bytes: usize,
+    old_offset_words: u32,
+    minimum_offset_words: u32,
+) -> Result<Vec<u8>, M3Error> {
+    if old_offset_words < minimum_offset_words {
+        return Ok(Vec::new());
+    }
+    let prefix_payload_bytes = usize::try_from(old_offset_words)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(4)
+        .saturating_mul(4);
+    if prefix_payload_bytes <= fixed_bytes || payload.len() < prefix_payload_bytes {
+        return Ok(Vec::new());
+    }
+    let extra = payload[fixed_bytes..prefix_payload_bytes].to_vec();
+    if extra.len() % 4 != 0 {
+        return Err(M3Error::InvalidBufferLength {
+            field: "mtl3lib extra payload".to_string(),
+            format: "4-byte words".to_string(),
+            len: extra.len(),
+        });
+    }
+    Ok(extra)
+}
+
+fn encode_material_definition(def: &Mtl3MaterialDefinition) -> Result<Vec<u8>, M3Error> {
+    let count_20 = usize::try_from(def.field_20).unwrap_or(usize::MAX);
+    if def.u64_keys_20.len() != count_20
+        || def.u16_values_20.len() != count_20
+        || def.u32_values_20.len() != count_20
+    {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3MD primary arrays".to_string(),
+            format: "field_20".to_string(),
+            len: def.u64_keys_20.len(),
+        });
+    }
+    let count_24 = usize::try_from(def.field_24).unwrap_or(usize::MAX);
+    if def.bytes_24.len() != count_24 {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3MD byte array".to_string(),
+            format: "field_24".to_string(),
+            len: def.bytes_24.len(),
+        });
+    }
+    let count_38 = usize::try_from(def.field_38).unwrap_or(usize::MAX);
+    if def.u64_keys_38.len() != count_38 || def.u32_values_38.len() != count_38 {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3MD secondary arrays".to_string(),
+            format: "field_38".to_string(),
+            len: def.u64_keys_38.len(),
+        });
+    }
+    let count_44 = usize::try_from(def.field_44).unwrap_or(usize::MAX);
+    if def.u64_keys_44.len() != count_44 || def.u32_values_44.len() != count_44 {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3MD tertiary arrays".to_string(),
+            format: "field_44".to_string(),
+            len: def.u64_keys_44.len(),
+        });
+    }
+    let first_offset = [
+        def.offset_28_words,
+        def.offset_2c_words,
+        def.offset_30_words,
+        def.offset_34_words,
+        def.offset_3c_words,
+        def.offset_40_words,
+        def.offset_48_words,
+        def.offset_4c_words,
+    ]
+    .into_iter()
+    .filter(|offset| *offset >= 4)
+    .min()
+    .unwrap_or(0);
+    let fixed = 68usize;
+    let extra = if first_offset == 0 {
+        def.payload
+            .get(fixed..)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    } else {
+        mtl3_extra_payload(&def.payload, fixed, first_offset, 4)?
+    };
+    let mut payload = vec![0u8; fixed];
+    mtl3_write_u64(&mut payload, 0, def.field_10);
+    mtl3_write_u64(&mut payload, 8, def.field_18);
+    mtl3_write_u32(&mut payload, 16, def.field_20);
+    mtl3_write_u32(&mut payload, 20, def.field_24);
+    mtl3_write_u32(&mut payload, 40, def.field_38);
+    mtl3_write_u32(&mut payload, 52, def.field_44);
+    mtl3_write_u32(&mut payload, 64, def.field_50);
+    payload.extend_from_slice(&extra);
+    let offset = append_mtl3_u64_array(&mut payload, &def.u64_keys_20)?;
+    mtl3_write_u32(&mut payload, 24, offset);
+    let offset = append_mtl3_u16_array(&mut payload, &def.u16_values_20)?;
+    mtl3_write_u32(&mut payload, 28, offset);
+    let offset = append_mtl3_u32_array(&mut payload, &def.u32_values_20)?;
+    mtl3_write_u32(&mut payload, 32, offset);
+    let offset = append_mtl3_byte_array(&mut payload, &def.bytes_24)?;
+    mtl3_write_u32(&mut payload, 36, offset);
+    let offset = append_mtl3_u64_array(&mut payload, &def.u64_keys_38)?;
+    mtl3_write_u32(&mut payload, 44, offset);
+    let offset = append_mtl3_u32_array(&mut payload, &def.u32_values_38)?;
+    mtl3_write_u32(&mut payload, 48, offset);
+    let offset = append_mtl3_u64_array(&mut payload, &def.u64_keys_44)?;
+    mtl3_write_u32(&mut payload, 56, offset);
+    let offset = append_mtl3_u32_array(&mut payload, &def.u32_values_44)?;
+    mtl3_write_u32(&mut payload, 60, offset);
+    wrap_mtl3_chunk(
+        MTL3_NESTED_MATERIAL_DEFINITION,
+        def.version,
+        def.unknown,
+        &payload,
+    )
+}
+
+fn encode_shader_param(param: &Mtl3ShaderParam) -> Result<Vec<u8>, M3Error> {
+    if usize::try_from(param.entry_count).unwrap_or(usize::MAX) != param.entries.len() {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3SP entries".to_string(),
+            format: "entry_count".to_string(),
+            len: param.entries.len(),
+        });
+    }
+    let fixed = 24usize;
+    let extra = if param.entries_offset_words == 0 {
+        Vec::new()
+    } else {
+        mtl3_extra_payload(&param.payload, fixed, param.entries_offset_words, 10)?
+    };
+    let mut payload = vec![0u8; fixed];
+    if param.payload.len() >= 12 {
+        payload[6..8].copy_from_slice(&param.payload[6..8]);
+        payload[10..12].copy_from_slice(&param.payload[10..12]);
+    }
+    mtl3_write_u32(&mut payload, 0, param.entry_count);
+    mtl3_write_u16(&mut payload, 4, param.field_14);
+    mtl3_write_u16(&mut payload, 8, param.field_18);
+    payload.extend_from_slice(&extra);
+    let entries_offset = mtl3_payload_word_offset(&payload)?;
+    mtl3_write_u32(&mut payload, 12, entries_offset);
+    let entries_byte_start = payload.len();
+    payload.resize(entries_byte_start + param.entries.len() * 24, 0);
+    for (index, entry) in param.entries.iter().enumerate() {
+        let base = entries_byte_start + index * 24;
+        let count = usize::try_from(entry.value0).unwrap_or(usize::MAX);
+        if entry.u64_values.len() != count
+            || entry.u16_values.len() != count
+            || entry.u32_values.len() != count
+        {
+            return Err(M3Error::InvalidBufferLength {
+                field: "m3SP entry arrays".to_string(),
+                format: "value0".to_string(),
+                len: entry.u64_values.len(),
+            });
+        }
+        mtl3_write_u32(&mut payload, base, entry.value0);
+        mtl3_write_u32(&mut payload, base + 4, entry.value1);
+        mtl3_write_u32(&mut payload, base + 20, entry.reserved);
+        let offset = append_mtl3_u64_array(&mut payload, &entry.u64_values)?;
+        mtl3_write_u32(&mut payload, base + 8, offset);
+        let offset = append_mtl3_u16_array(&mut payload, &entry.u16_values)?;
+        mtl3_write_u32(&mut payload, base + 12, offset);
+        let offset = append_mtl3_u32_array(&mut payload, &entry.u32_values)?;
+        mtl3_write_u32(&mut payload, base + 16, offset);
+    }
+    if param.aux0_values.len() != usize::from(param.field_14)
+        || param.aux1_values.len() != usize::from(param.field_18)
+    {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3SP aux arrays".to_string(),
+            format: "field_14/field_18".to_string(),
+            len: param.aux0_values.len(),
+        });
+    }
+    let offset = append_mtl3_u16_array(&mut payload, &param.aux0_values)?;
+    mtl3_write_u32(&mut payload, 16, offset);
+    let offset = append_mtl3_u16_array(&mut payload, &param.aux1_values)?;
+    mtl3_write_u32(&mut payload, 20, offset);
+    wrap_mtl3_chunk(
+        MTL3_NESTED_SHADER_PARAM,
+        param.version,
+        param.unknown,
+        &payload,
+    )
+}
+
+fn encode_shader_table(table: &Mtl3ShaderTable) -> Result<Vec<u8>, M3Error> {
+    if usize::try_from(table.field_10).unwrap_or(usize::MAX) != table.u64_values_14.len()
+        || usize::from(table.count_1c) != table.u16_values_24.len()
+        || usize::from(table.count_20) != table.u16_values_28.len()
+    {
+        return Err(M3Error::InvalidBufferLength {
+            field: "m3SS/m3ST arrays".to_string(),
+            format: "counts".to_string(),
+            len: table.u64_values_14.len(),
+        });
+    }
+    let fixed = 28usize;
+    let first_offset = [
+        table.offset_14_words,
+        table.offset_24_words,
+        table.offset_28_words,
+    ]
+    .into_iter()
+    .filter(|offset| *offset >= 4)
+    .min()
+    .unwrap_or(0);
+    let extra = if first_offset == 0 {
+        table
+            .payload
+            .get(fixed..)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    } else {
+        mtl3_extra_payload(&table.payload, fixed, first_offset, 4)?
+    };
+    let mut payload = vec![0u8; fixed];
+    if table.payload.len() >= 20 {
+        payload[14..16].copy_from_slice(&table.payload[14..16]);
+        payload[18..20].copy_from_slice(&table.payload[18..20]);
+    }
+    mtl3_write_u32(&mut payload, 0, table.field_10);
+    mtl3_write_u32(&mut payload, 8, table.field_18);
+    mtl3_write_u16(&mut payload, 12, table.count_1c);
+    mtl3_write_u16(&mut payload, 16, table.count_20);
+    payload.extend_from_slice(&extra);
+    let offset = append_mtl3_u64_array(&mut payload, &table.u64_values_14)?;
+    mtl3_write_u32(&mut payload, 4, offset);
+    let offset = append_mtl3_u16_array(&mut payload, &table.u16_values_24)?;
+    mtl3_write_u32(&mut payload, 20, offset);
+    let offset = append_mtl3_u16_array(&mut payload, &table.u16_values_28)?;
+    mtl3_write_u32(&mut payload, 24, offset);
+    wrap_mtl3_chunk(table.tag, table.version, table.unknown, &payload)
+}
+
+fn encode_shader(shader: &Mtl3Shader) -> Result<Vec<u8>, M3Error> {
+    let fixed = 20usize;
+    let extra = mtl3_extra_payload(&shader.payload, fixed, shader.nested_offset_words, 9)?;
+    let mut payload = vec![0u8; fixed];
+    mtl3_write_u32(&mut payload, 0, shader.field_10);
+    mtl3_write_u32(&mut payload, 4, shader.field_14);
+    mtl3_write_u64(&mut payload, 8, shader.field_18);
+    payload.extend_from_slice(&extra);
+    let nested_offset = mtl3_payload_word_offset(&payload)?;
+    mtl3_write_u32(&mut payload, 16, nested_offset);
+    for param in &shader.params {
+        payload.extend_from_slice(&encode_shader_param(param)?);
+    }
+    for table in &shader.tables {
+        payload.extend_from_slice(&encode_shader_table(table)?);
+    }
+    for definition in &shader.definitions {
+        payload.extend_from_slice(&encode_material_definition(definition)?);
+    }
+    for unknown in &shader.unknown_subchunks {
+        let mut sub_payload = unknown.payload.clone();
+        align_mtl3_payload(&mut sub_payload);
+        let mut bytes = Vec::with_capacity(16 + sub_payload.len());
+        let words = u32::try_from(4 + sub_payload.len() / 4).map_err(|_| {
+            M3Error::InvalidString("mtl3lib nested chunk size overflow".to_string())
+        })?;
+        bytes.extend_from_slice(&unknown.tag.to_le_bytes());
+        bytes.extend_from_slice(&unknown.version.to_le_bytes());
+        bytes.extend_from_slice(&words.to_le_bytes());
+        bytes.extend_from_slice(&unknown.unknown.to_le_bytes());
+        bytes.extend_from_slice(&sub_payload);
+        payload.extend_from_slice(&bytes);
+    }
+    wrap_mtl3_chunk(MTL3_NESTED_SHADER, shader.version, shader.unknown, &payload)
+}
+
+fn encode_material_entry(entry: &Mtl3MaterialEntry) -> Result<Vec<u8>, M3Error> {
+    let fixed = 8usize;
+    let extra = mtl3_extra_payload(&entry.payload, fixed, entry.nested_offset_words, 6)?;
+    let mut payload = vec![0u8; fixed];
+    mtl3_write_u32(&mut payload, 0, entry.value);
+    payload.extend_from_slice(&extra);
+    let nested_offset = mtl3_payload_word_offset(&payload)?;
+    mtl3_write_u32(&mut payload, 4, nested_offset);
+    for definition in &entry.definitions {
+        payload.extend_from_slice(&encode_material_definition(definition)?);
+    }
+    wrap_mtl3_chunk(
+        MTL3_NESTED_MATERIAL_ENTRY,
+        entry.version,
+        entry.unknown,
+        &payload,
+    )
+}
+
+fn encode_material_list(list: &Mtl3MaterialList) -> Result<Vec<u8>, M3Error> {
+    let fixed = 12usize;
+    let extra = mtl3_extra_payload(&list.payload, fixed, list.nested_offset_words, 7)?;
+    let mut payload = vec![0u8; fixed];
+    mtl3_write_u32(
+        &mut payload,
+        0,
+        u32::try_from(list.entries.len()).unwrap_or(u32::MAX),
+    );
+    mtl3_write_u32(&mut payload, 4, list.field1);
+    payload.extend_from_slice(&extra);
+    let nested_offset = mtl3_payload_word_offset(&payload)?;
+    mtl3_write_u32(&mut payload, 8, nested_offset);
+    for entry in &list.entries {
+        payload.extend_from_slice(&encode_material_entry(entry)?);
+    }
+    wrap_mtl3_chunk(MTL3_CHUNK_LIST, list.version, list.unknown, &payload)
+}
+
+fn encode_shader_library(library: &Mtl3ShaderLibrary) -> Result<Vec<u8>, M3Error> {
+    let fixed = 12usize;
+    let extra = mtl3_extra_payload(&library.payload, fixed, library.nested_offset_words, 7)?;
+    let mut payload = vec![0u8; fixed];
+    mtl3_write_u32(
+        &mut payload,
+        0,
+        u32::try_from(library.shaders.len()).unwrap_or(u32::MAX),
+    );
+    mtl3_write_u32(&mut payload, 4, library.field1);
+    payload.extend_from_slice(&extra);
+    let nested_offset = mtl3_payload_word_offset(&payload)?;
+    mtl3_write_u32(&mut payload, 8, nested_offset);
+    for shader in &library.shaders {
+        payload.extend_from_slice(&encode_shader(shader)?);
+    }
+    wrap_mtl3_chunk(
+        MTL3_CHUNK_SHADER_LIBRARY,
+        library.version,
+        library.unknown,
+        &payload,
+    )
+}
+
+/// Selector for an `m3MD` material definition in an `.mtl3lib`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mtl3DefinitionTarget {
+    /// Definition inside an `m3LM` material-list `m3Ml` entry.
+    MaterialList {
+        entry_index: usize,
+        definition_index: usize,
+    },
+    /// Definition inside an `m3SL` shader-library `m3SH` shader.
+    ShaderLibrary {
+        shader_index: usize,
+        definition_index: usize,
+    },
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -3271,5 +4098,111 @@ mod tests {
         let restored = editable.library().material_set().expect("restored set");
         assert_eq!(restored.records.len(), 1);
         assert_eq!(restored.records[0].raw_words[4], 31);
+    }
+
+    #[test]
+    fn typed_m3lm_m3sl_m3md_encoders_round_trip() {
+        let definition = Mtl3MaterialDefinition {
+            version: 2,
+            field_10: 0x1111_2222_3333_4444,
+            field_18: 0x5555_6666_7777_8888,
+            field_20: 2,
+            field_24: 3,
+            field_38: 1,
+            field_44: 1,
+            field_50: 0x0BAD_C0DE,
+            u64_keys_20: vec![0xAAAA_BBBB_CCCC_DDDD, 0x1234_5678_9ABC_DEF0],
+            u16_values_20: vec![0x1111, 0x2222],
+            u32_values_20: vec![0x3333_4444, 0x5555_6666],
+            bytes_24: vec![0xAA, 0xBB, 0xCC],
+            u64_keys_38: vec![0x9999_8888_7777_6666],
+            u32_values_38: vec![0xABCD_EF01],
+            u64_keys_44: vec![0xFEDC_BA98_7654_3210],
+            u32_values_44: vec![0x1020_3040],
+            ..Default::default()
+        };
+        let list = Mtl3MaterialList {
+            version: 2,
+            field1: 7,
+            count: 1,
+            entries: vec![Mtl3MaterialEntry {
+                version: 2,
+                value: 0xCAFE_BABE,
+                definitions: vec![definition.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let list_bytes = encode_material_list(&list).expect("encode m3LM");
+        let parsed_list = Mtl3Library::parse(&list_bytes).expect("parse m3LM");
+        let parsed_list = parsed_list.material_list().expect("m3LM");
+        assert_eq!(parsed_list.entries.len(), 1);
+        assert_eq!(parsed_list.entries[0].value, 0xCAFE_BABE);
+        assert_eq!(
+            parsed_list.entries[0].definitions[0].semantics(),
+            definition.semantics()
+        );
+
+        let shader = Mtl3Shader {
+            version: 2,
+            field_10: 5,
+            field_14: 6,
+            field_18: 0xAAAA_BBBB_CCCC_DDDD,
+            params: vec![Mtl3ShaderParam {
+                version: 2,
+                entry_count: 1,
+                field_14: 2,
+                field_18: 1,
+                entries: vec![Mtl3ShaderParamEntry {
+                    value0: 1,
+                    value1: 4,
+                    reserved: 9,
+                    u64_values: vec![0x1122_3344_5566_7788],
+                    u16_values: vec![0x99AA],
+                    u32_values: vec![0xBBCC_DDEE],
+                    ..Default::default()
+                }],
+                aux0_values: vec![0x1111, 0x2222],
+                aux1_values: vec![0x3333],
+                ..Default::default()
+            }],
+            tables: vec![Mtl3ShaderTable {
+                tag: MTL3_NESTED_SHADER_STREAM,
+                version: 2,
+                field_10: 1,
+                field_18: 2,
+                count_1c: 2,
+                count_20: 1,
+                u64_values_14: vec![0x0102_0304_0506_0708],
+                u16_values_24: vec![0x1111, 0x2222],
+                u16_values_28: vec![0x3333],
+                ..Default::default()
+            }],
+            definitions: vec![definition.clone()],
+            ..Default::default()
+        };
+        let library = Mtl3ShaderLibrary {
+            version: 2,
+            field1: 4,
+            shader_count: 1,
+            shaders: vec![shader],
+            ..Default::default()
+        };
+        let library_bytes = encode_shader_library(&library).expect("encode m3SL");
+        let parsed_library = Mtl3Library::parse(&library_bytes).expect("parse m3SL");
+        let parsed_library = parsed_library.shader_library().expect("m3SL");
+        assert_eq!(parsed_library.shaders.len(), 1);
+        let parsed_shader = &parsed_library.shaders[0];
+        assert_eq!(parsed_shader.params.len(), 1);
+        assert_eq!(
+            parsed_shader.params[0].entries[0].u32_values,
+            vec![0xBBCC_DDEE]
+        );
+        assert_eq!(parsed_shader.tables.len(), 1);
+        assert_eq!(parsed_shader.tables[0].u16_values_28, vec![0x3333]);
+        assert_eq!(
+            parsed_shader.definitions[0].semantics(),
+            definition.semantics()
+        );
     }
 }
