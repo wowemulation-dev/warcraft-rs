@@ -801,11 +801,22 @@ pub struct ParticleSample {
     pub texture_slot: usize,
     /// Blend mode.
     pub blend_mode: M2BlendMode,
+    /// Pinned particle spawn/render mode (`0` legacy sprite, `1` model/geometry
+    /// particle from `0x141a0ae80`, `2..=4` multi-texture particle from
+    /// `0x141a0b120`).
+    pub mode: u8,
     /// Per-particle orientation quaternion from spawn helper `0x141a0ae80`
-    /// (`[0, 0, 0, 1]` identity for legacy samples).
+    /// and updated by `0x141a12d00` (`[0, 0, 0, 1]` identity for other modes).
     pub orientation: [f32; 4],
-    /// Auxiliary spawn values from `0x141a0ae80`/`0x141a0b120`.
+    /// Mode-1 angular velocity from `0x141a0ae80`; mode-2..4 scroll velocity
+    /// from `0x141a0b120`; zero for legacy particles.
     pub aux: [f32; 4],
+    /// Mode-2..4 per-particle scroll phases at particle `+0x20..+0x2c`
+    /// (`[u0, v0, u1, v1]`) from `0x141a0b120`, updated by `0x141a12f30`.
+    pub scroll_phase: [f32; 4],
+    /// Mode-2..4 per-layer UV spans decoded from emitter `multi_tex_scale`
+    /// (`multi_tex_scale` bytes at `+0x2c/+0x2d`, runtime `+0x188/+0x18c`).
+    pub scroll_scale: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -1241,8 +1252,11 @@ fn sample_particles_impl(
                 alpha,
                 texture_slot,
                 blend_mode,
+                mode: 0,
                 orientation: [0.0, 0.0, 0.0, 1.0],
                 aux: [0.0; 4],
+                scroll_phase: [0.0; 4],
+                scroll_scale: [0.0; 2],
             });
         }
     }

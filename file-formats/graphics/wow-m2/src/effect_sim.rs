@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::animation::{AnimationManager, AnimationSkinner};
+use crate::animation::{AnimationManager, AnimationSkinner, Mat4};
 use crate::chunks::material::M2BlendMode;
 use crate::chunks::particle_emitter::M2ParticleEmitterType;
 use crate::effects::{
@@ -90,28 +90,56 @@ pub fn pinned_spawn_speed(base: f32, variation: f32, signed_roll: f32) -> f32 {
     (1.0 + signed_roll * variation) * base
 }
 
-/// Pinned mode-1 (`0x141a0ae80`) auxiliary random values.
+/// Pinned mode-1 (`0x141a0ae80`) auxiliary values.
+///
+/// `rolls` are the three `[0, 1)` draws in call order (`+0x30`, `+0x34`,
+/// `+0x38`). The client computes `x = tumble_min.x + roll0 * (max.x - min.x)`,
+/// `y = (1 + roll1) * (max.y - min.y)`, and
+/// `z = (1 + roll2) * (max.z - min.z)`. When runtime bit 16 (file flag
+/// `0x200`) is set, three additional random LSBs flip the sign of `z`, `y`,
+/// and `x` in that draw order.
 #[must_use]
 pub fn pinned_spawn_mode1_aux(
-    base: f32,
-    range: f32,
-    scale_y: f32,
-    scale_z: f32,
+    tumble_min: [f32; 3],
+    tumble_max: [f32; 3],
     rolls: [f32; 3],
     sign_rolls: [bool; 3],
     randomize_sign: bool,
 ) -> [f32; 3] {
     let mut values = [
-        base + rolls[0] * range,
-        (1.0 + rolls[1]) * scale_y,
-        (1.0 + rolls[2]) * scale_z,
+        tumble_min[0] + rolls[0] * (tumble_max[0] - tumble_min[0]),
+        (1.0 + rolls[1]) * (tumble_max[1] - tumble_min[1]),
+        (1.0 + rolls[2]) * (tumble_max[2] - tumble_min[2]),
     ];
     if randomize_sign {
-        for (value, positive) in values.iter_mut().zip(sign_rolls) {
-            *value *= if positive { 1.0 } else { -1.0 };
+        let signs = [
+            if sign_rolls[2] { 1.0 } else { -1.0 },
+            if sign_rolls[1] { 1.0 } else { -1.0 },
+            if sign_rolls[0] { 1.0 } else { -1.0 },
+        ];
+        for (value, sign) in values.iter_mut().zip(signs) {
+            *value *= sign;
         }
     }
     values
+}
+
+/// Convert the packed sign-magnitude fixed `6.9` value used by
+/// `0x141956af0` for `multi_tex_scroll_mid/range` fields.
+#[must_use]
+pub fn pinned_fixed_6_9_to_f32(value: u16) -> f32 {
+    let negative = value & 0x8000 != 0;
+    let magnitude = value & 0x7fff;
+    let decoded = f32::from(magnitude >> 9) + f32::from(magnitude & 0x1ff) * (1.0 / 512.0);
+    if negative { -decoded } else { decoded }
+}
+
+/// Decode the packed `3.5` fixed value in emitter `multi_tex_scale` bytes
+/// (`0x14195b551`/`0x14195b5ec`): `hi3 + lo5 / 32`.
+#[must_use]
+pub fn pinned_decode_multi_tex_scale(value: i8) -> f32 {
+    let byte = value as u8;
+    f32::from(byte >> 5) + f32::from(byte & 0x1f) * (1.0 / 32.0)
 }
 
 /// Pinned mode-2 (`0x141a0b120`) auxiliary random values.
@@ -136,20 +164,162 @@ pub fn pinned_spawn_mode2_aux(
     (uniforms, values)
 }
 
+/// Pinned inverse-matrix scene wind rotation performed by `0x141a0e3d0`
+/// through `0x143a3d100` when runtime bit 9 (file flag `0x10`) is set.
+///
+/// The client inverts the emitter transform matrix (`0x143a3d100`, identity
+/// fallback below `1e-6` determinant) and dots the callback vector with each
+/// result chunk (`[x, y, z, 1]`). For affine emitter matrices this is the
+/// inverse-transpose of the linear basis.
+#[must_use]
+pub fn pinned_scene_wind_matrix_transform(matrix: &[f32; 16], vector: [f32; 3]) -> [f32; 3] {
+    let inverse = invert_4x4_or_identity(matrix);
+    let point = [vector[0], vector[1], vector[2], 1.0];
+    [
+        inverse[0] * point[0]
+            + inverse[1] * point[1]
+            + inverse[2] * point[2]
+            + inverse[3] * point[3],
+        inverse[4] * point[0]
+            + inverse[5] * point[1]
+            + inverse[6] * point[2]
+            + inverse[7] * point[3],
+        inverse[8] * point[0]
+            + inverse[9] * point[1]
+            + inverse[10] * point[2]
+            + inverse[11] * point[3],
+    ]
+}
+
+fn invert_4x4_or_identity(matrix: &[f32; 16]) -> [f32; 16] {
+    let mut augmented = [[0.0_f64; 8]; 4];
+    for row in 0..4 {
+        for col in 0..4 {
+            augmented[row][col] = f64::from(matrix[row * 4 + col]);
+        }
+        augmented[row][4 + row] = 1.0;
+    }
+    let mut determinant = 1.0_f64;
+    for col in 0..4 {
+        let mut pivot = col;
+        for row in col + 1..4 {
+            if augmented[row][col].abs() > augmented[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if augmented[pivot][col].abs() < 1.0e-12 {
+            return IDENTITY_4X4;
+        }
+        if pivot != col {
+            augmented.swap(pivot, col);
+            determinant = -determinant;
+        }
+        let pivot_value = augmented[col][col];
+        determinant *= pivot_value;
+        for value in &mut augmented[col] {
+            *value /= pivot_value;
+        }
+        for row in 0..4 {
+            if row == col {
+                continue;
+            }
+            let factor = augmented[row][col];
+            for index in 0..8 {
+                augmented[row][index] -= factor * augmented[col][index];
+            }
+        }
+    }
+    if !determinant.is_finite() || determinant.abs() < 1.0e-6 {
+        return IDENTITY_4X4;
+    }
+    let mut output = [0.0_f32; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            output[row * 4 + col] = augmented[row][4 + col] as f32;
+        }
+    }
+    output
+}
+
+const IDENTITY_4X4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
 /// Pinned velocity delta for runtime flags bit 30 with a scene wind callback.
 ///
 /// `0x141a0e3d0` multiplies the callback vector by its scalar and
-/// `dt * 0.5`; without a callback the branch leaves the vector zero.
+/// `dt * 0.5`; runtime bit 9 additionally applies the pinned emitter-matrix
+/// transform (`0x143a3d100`) before scaling. Without a callback the branch
+/// leaves the vector zero.
 #[must_use]
 pub fn scene_wind_velocity_delta(flags: u64, sample: SceneWindSample, dt: f32) -> [f32; 3] {
+    scene_wind_velocity_delta_with_matrix(flags, sample, dt, &IDENTITY_4X4)
+}
+
+/// Matrix-aware variant of [`scene_wind_velocity_delta`] for runtime flag
+/// bit 9. `emitter_matrix` uses the client's column-major memory layout.
+#[must_use]
+pub fn scene_wind_velocity_delta_with_matrix(
+    flags: u64,
+    sample: SceneWindSample,
+    dt: f32,
+    emitter_matrix: &[f32; 16],
+) -> [f32; 3] {
     if flags & (1 << 30) == 0 {
         return [0.0; 3];
     }
+    let vector = if flags & (1 << 9) != 0 {
+        pinned_scene_wind_matrix_transform(emitter_matrix, sample.vector)
+    } else {
+        sample.vector
+    };
     let scale = sample.scalar * dt * 0.5;
+    [vector[0] * scale, vector[1] * scale, vector[2] * scale]
+}
+
+/// Pinned `0x143a3db80` matrix-to-quaternion conversion used by spawn helper
+/// `0x141a0ae80`. The normalized first column `v0` and the remaining two
+/// columns `v1`/`v2` are packed as three contiguous rows before conversion;
+/// the result is conjugated to match the client's quaternion convention.
+#[must_use]
+pub fn pinned_basis_quaternion(matrix: &[f32; 16]) -> [f32; 4] {
+    let mut v0 = [matrix[0], matrix[1], matrix[2]];
+    let length_squared = v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2];
+    if length_squared > 2.384_185_8e-7 {
+        let inverse = length_squared.sqrt().recip();
+        v0 = [v0[0] * inverse, v0[1] * inverse, v0[2] * inverse];
+    }
+    let m = [
+        v0[0], v0[1], v0[2], matrix[4], matrix[5], matrix[6], matrix[8], matrix[9], matrix[10],
+    ];
+    let (m00, m01, m02) = (m[0], m[1], m[2]);
+    let (m10, m11, m12) = (m[3], m[4], m[5]);
+    let (m20, m21, m22) = (m[6], m[7], m[8]);
+    let trace = m00 + m11 + m22;
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    };
+    normalize_quaternion([-x, -y, -z, w])
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+    let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
     [
-        sample.vector[0] * scale,
-        sample.vector[1] * scale,
-        sample.vector[2] * scale,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
     ]
 }
 
@@ -599,8 +769,11 @@ struct SimParticle {
     cols: u16,
     texture_slot: usize,
     blend_mode: M2BlendMode,
+    mode: u8,
     orientation: [f32; 4],
     aux: [f32; 4],
+    scroll_phase: [f32; 4],
+    scroll_scale: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -760,8 +933,11 @@ impl M2EffectSimulator {
                 alpha,
                 texture_slot: particle.texture_slot,
                 blend_mode: particle.blend_mode,
+                mode: particle.mode,
                 orientation: particle.orientation,
                 aux: particle.aux,
+                scroll_phase: particle.scroll_phase,
+                scroll_scale: particle.scroll_scale,
             });
         }
         out
@@ -836,6 +1012,11 @@ impl M2EffectSimulator {
         let remainder = dt_seconds - substeps as f32 * PINNED_EFFECT_SUBSTEP_SECONDS;
         // Match `0x141a0e1c0`: bulk call at 0.1 s then remainder call.
         let emitter_origins = emitter_origins(model, skinner);
+        let emitter_matrices: Vec<[f32; 16]> = model
+            .particle_emitters
+            .iter()
+            .map(|emitter| emitter_matrix_for(skinner, emitter.bone_index))
+            .collect();
         if substeps > 0 {
             for emitter_index in 0..model.particle_emitters.len() {
                 self.spawn_emitter(
@@ -864,6 +1045,7 @@ impl M2EffectSimulator {
                 self.update_particles(
                     model,
                     &emitter_origins,
+                    &emitter_matrices,
                     &follow_steps,
                     PINNED_EFFECT_SUBSTEP_SECONDS,
                 );
@@ -880,7 +1062,13 @@ impl M2EffectSimulator {
                         mt_density,
                     );
                 }
-                self.update_particles(model, &emitter_origins, &follow_steps, remainder);
+                self.update_particles(
+                    model,
+                    &emitter_origins,
+                    &emitter_matrices,
+                    &follow_steps,
+                    remainder,
+                );
             }
         } else if remainder > 0.0 {
             for emitter_index in 0..model.particle_emitters.len() {
@@ -899,7 +1087,13 @@ impl M2EffectSimulator {
                 .iter()
                 .map(|emitter| emitter.follow_vector)
                 .collect();
-            self.update_particles(model, &emitter_origins, &follow_steps, remainder);
+            self.update_particles(
+                model,
+                &emitter_origins,
+                &emitter_matrices,
+                &follow_steps,
+                remainder,
+            );
         }
     }
 
@@ -1122,45 +1316,86 @@ impl M2EffectSimulator {
                 .fallback_model_filename
                 .as_ref()
                 .is_some_and(|array| array.count > 1);
-        let (orientation, aux) = if emitter.flags.bits() & 0x1010_0000 != 0 {
-            let ranges = [
-                [emitter.tumble_min[0], emitter.tumble_max[0]],
-                [emitter.tumble_min[1], emitter.tumble_max[1]],
-                [emitter.tumble_min[2], emitter.tumble_max[2]],
-                [emitter.spin_speed, emitter.spin_speed_variation],
-            ];
-            let uniforms = [
-                state.rng.unit(),
-                state.rng.unit(),
-                state.rng.unit(),
-                state.rng.unit(),
-            ];
-            let signed_rolls = [state.rng.signed(), state.rng.signed()];
-            let (uniforms, range_values) = pinned_spawn_mode2_aux(ranges, uniforms, signed_rolls);
-            let q = normalize_quaternion([
-                uniforms[0] * 2.0 - 1.0,
-                uniforms[1] * 2.0 - 1.0,
-                uniforms[2] * 2.0 - 1.0,
-                uniforms[3] * 2.0 - 1.0,
-            ]);
-            (q, range_values)
+        // `0x14195aa89` runtime spawn mode: model geometry selects mode 1;
+        // multi-texture flags select modes 2/3/4, all using spawn helper
+        // `0x141a0b120`.
+        let mode = if emitter.flags.bits() & 0x1010_0000 != 0 {
+            if emitter.flags.bits() & 0x1000_0000 != 0 {
+                2
+            } else {
+                3
+            }
         } else if model_geometry {
-            let aux = pinned_spawn_mode1_aux(
-                emitter.base_spin,
-                emitter.base_spin_variation,
-                emitter.spin_speed,
-                emitter.spin_speed_variation,
-                [state.rng.unit(), state.rng.unit(), state.rng.unit()],
-                [
-                    state.rng.unit() >= 0.5,
-                    state.rng.unit() >= 0.5,
-                    state.rng.unit() >= 0.5,
-                ],
-                emitter.flags.bits() & 0x200 != 0,
-            );
-            ([0.0, 0.0, 0.0, 1.0], [aux[0], aux[1], aux[2], 0.0])
+            1
         } else {
-            ([0.0, 0.0, 0.0, 1.0], [0.0; 4])
+            0
+        };
+        let runtime_flags = state.flags;
+        let (orientation, aux, scroll_phase, scroll_scale) = match mode {
+            1 => {
+                let orientation = if runtime_flags & (1 << 9) == 0 {
+                    pinned_basis_quaternion(&emitter_matrix_for(skinner, emitter.bone_index))
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+                let aux = pinned_spawn_mode1_aux(
+                    emitter.tumble_min,
+                    emitter.tumble_max,
+                    [state.rng.unit(), state.rng.unit(), state.rng.unit()],
+                    [
+                        state.rng.unit() >= 0.5,
+                        state.rng.unit() >= 0.5,
+                        state.rng.unit() >= 0.5,
+                    ],
+                    runtime_flags & (1 << 16) != 0,
+                );
+                (
+                    orientation,
+                    [aux[0], aux[1], aux[2], 0.0],
+                    [0.0; 4],
+                    [0.0; 2],
+                )
+            }
+            2..=4 => {
+                let scroll_phase = [
+                    state.rng.unit(),
+                    state.rng.unit(),
+                    state.rng.unit(),
+                    state.rng.unit(),
+                ];
+                let signed_rolls = [state.rng.signed(), state.rng.signed()];
+                let convert = pinned_fixed_6_9_to_f32;
+                let ranges = [
+                    [
+                        convert(emitter.multi_tex_scroll_mid[0][0]),
+                        convert(emitter.multi_tex_scroll_range[0][0]),
+                    ],
+                    [
+                        convert(emitter.multi_tex_scroll_mid[0][1]),
+                        convert(emitter.multi_tex_scroll_range[0][1]),
+                    ],
+                    [
+                        convert(emitter.multi_tex_scroll_mid[1][0]),
+                        convert(emitter.multi_tex_scroll_range[1][0]),
+                    ],
+                    [
+                        convert(emitter.multi_tex_scroll_mid[1][1]),
+                        convert(emitter.multi_tex_scroll_range[1][1]),
+                    ],
+                ];
+                let (phases, range_values) =
+                    pinned_spawn_mode2_aux(ranges, scroll_phase, signed_rolls);
+                (
+                    [0.0, 0.0, 0.0, 1.0],
+                    range_values,
+                    phases,
+                    [
+                        pinned_decode_multi_tex_scale(emitter.multi_tex_scale[0]),
+                        pinned_decode_multi_tex_scale(emitter.multi_tex_scale[1]),
+                    ],
+                )
+            }
+            _ => ([0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 2]),
         };
         let spawn_offset =
             transform_particle_direction(skinner.as_ref(), emitter.bone_index, spawn_offset);
@@ -1217,8 +1452,11 @@ impl M2EffectSimulator {
             cols,
             texture_slot,
             blend_mode: M2BlendMode::from_bits_retain(u16::from(emitter.blending_type)),
+            mode,
             orientation,
             aux,
+            scroll_phase,
+            scroll_scale,
         });
     }
 
@@ -1226,6 +1464,7 @@ impl M2EffectSimulator {
         &mut self,
         model: &M2Model,
         origins: &[[f32; 3]],
+        emitter_matrices: &[[f32; 16]],
         follow_steps: &[[f32; 3]],
         dt: f32,
     ) {
@@ -1252,14 +1491,21 @@ impl M2EffectSimulator {
                 self.particles.swap_remove(index);
                 continue;
             }
+            update_particle_mode(particle, dt);
             if flags & (1 << 19) != 0 && 2.0 * dt < particle.age {
                 particle.position[0] += follow[0];
                 particle.position[1] += follow[1];
                 particle.position[2] += follow[2];
             }
+            let emitter_matrix = emitter_matrices.get(emitter_index).unwrap_or(&IDENTITY_4X4);
             let wind_delta = if flags & (1 << 30) != 0 {
                 if let Some(hook) = &scene_wind_hook {
-                    scene_wind_velocity_delta(flags, hook.sample(origin, scene_wind_phase), dt)
+                    scene_wind_velocity_delta_with_matrix(
+                        flags,
+                        hook.sample(origin, scene_wind_phase),
+                        dt,
+                        emitter_matrix,
+                    )
                 } else {
                     [0.0; 3]
                 }
@@ -1487,6 +1733,43 @@ fn ribbon_visual(
     })
 }
 
+fn emitter_matrix_for(skinner: &Option<AnimationSkinner>, bone_index: u16) -> [f32; 16] {
+    skinner
+        .as_ref()
+        .and_then(|skinner| skinner.bone_transforms().get(bone_index as usize))
+        .map_or(Mat4::IDENTITY.data, |matrix| *matrix.as_array())
+}
+
+fn update_particle_mode(particle: &mut SimParticle, dt: f32) {
+    match particle.mode {
+        1 => {
+            let angular = [particle.aux[0], particle.aux[1], particle.aux[2]];
+            let magnitude_squared =
+                angular[0] * angular[0] + angular[1] * angular[1] + angular[2] * angular[2];
+            let magnitude = magnitude_squared.sqrt();
+            if magnitude > 1.0e-4 {
+                let angle = magnitude * dt * 0.5;
+                let (sin_angle, cos_angle) = angle.sin_cos();
+                let scale = sin_angle / magnitude;
+                let delta = [
+                    angular[0] * scale,
+                    angular[1] * scale,
+                    angular[2] * scale,
+                    cos_angle,
+                ];
+                particle.orientation = normalize_quaternion(quat_mul(particle.orientation, delta));
+            }
+        }
+        2..=4 => {
+            for index in 0..4 {
+                let value = particle.scroll_phase[index] + particle.aux[index] * dt;
+                particle.scroll_phase[index] = value - value.floor();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn integrate_particle(particle: &mut SimParticle, dt: f32) {
     // Pinned `0x141a0b2c0`: integrate velocity/position, then drag and clamp
     // components below 1e-8 to zero.
@@ -1655,17 +1938,20 @@ mod tests {
         assert!(y[0].abs() < 1e-6 && (y[1] - 1.0).abs() < 1e-6 && y[2].abs() < 1e-6);
         assert!((pinned_spawn_speed(2.0, 0.5, 0.5) - 2.5).abs() < 1e-6);
         let mode1 = pinned_spawn_mode1_aux(
-            1.0,
-            2.0,
-            3.0,
-            4.0,
-            [0.25, 0.5, 0.75],
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 7.0],
+            [0.5, 0.25, 0.75],
             [true, false, true],
             true,
         );
-        assert!((mode1[0] - 1.5).abs() < 1e-6);
-        assert!((mode1[1] + 4.5).abs() < 1e-6);
+        assert!((mode1[0] - 2.5).abs() < 1e-6);
+        assert!((mode1[1] + 3.75).abs() < 1e-6);
         assert!((mode1[2] - 7.0).abs() < 1e-6);
+        assert!((pinned_fixed_6_9_to_f32(0x0200) - 1.0).abs() < 1e-6);
+        assert!((pinned_fixed_6_9_to_f32(0x8200) + 1.0).abs() < 1e-6);
+        assert!((pinned_fixed_6_9_to_f32(0x0010) - 0.03125).abs() < 1e-6);
+        assert!((pinned_decode_multi_tex_scale(0x20) - 1.0).abs() < 1e-6);
+        assert!((pinned_decode_multi_tex_scale(0x01) - 0.03125).abs() < 1e-6);
         let (uniforms, values) = pinned_spawn_mode2_aux(
             [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]],
             [0.1, 0.2, 0.3, 0.4],
@@ -1701,8 +1987,106 @@ mod tests {
         let samples = sim.particle_samples();
         assert!(!samples.is_empty());
         assert!(samples.iter().any(|sample| {
-            sample.orientation != [0.0, 0.0, 0.0, 1.0]
-                || sample.aux.iter().any(|value| *value != 0.0)
+            sample.mode == 2
+                && sample.orientation == [0.0, 0.0, 0.0, 1.0]
+                && sample.scroll_phase.iter().any(|value| *value != 0.0)
+        }));
+    }
+
+    #[test]
+    fn mode1_orientation_and_tumble_aux_are_integrated() {
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        model
+            .particle_emitters
+            .push(crate::chunks::particle_emitter::M2ParticleEmitter {
+                texture_index: 0,
+                emitter_type: M2ParticleEmitterType::Point,
+                model_filename: crate::common::M2Array::new(2, 0),
+                lifetime: 1.0,
+                emission_rate: 10.0,
+                tumble_min: [0.0, 0.0, 0.0],
+                tumble_max: [1.0, 1.0, 1.0],
+                ..Default::default()
+            });
+        let mut sim = M2EffectSimulator::new(&model, 19);
+        for _ in 0..4 {
+            sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        }
+        let samples = sim.particle_samples();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| sample.mode == 1));
+        assert!(samples.iter().any(|sample| {
+            sample.aux[0] >= 0.0
+                && sample.aux[0] <= 1.0
+                && sample.aux[1] >= 1.0
+                && sample.aux[1] <= 2.0
+                && sample.aux[2] >= 1.0
+                && sample.aux[2] <= 2.0
+        }));
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.orientation != [0.0, 0.0, 0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn mode2_scroll_phases_and_velocities_follow_pinned_aux_ranges() {
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        model
+            .particle_emitters
+            .push(crate::chunks::particle_emitter::M2ParticleEmitter {
+                texture_index: 0,
+                flags: crate::chunks::particle_emitter::M2ParticleFlags::from_bits_retain(
+                    0x1000_0000,
+                ),
+                emitter_type: M2ParticleEmitterType::Point,
+                lifetime: 1.0,
+                emission_rate: 10.0,
+                multi_tex_scroll_mid: [[0x0400, 0x0200], [0x0100, 0x0300]],
+                multi_tex_scroll_range: [[0x0100, 0x0080], [0x0040, 0x0200]],
+                multi_tex_scale: [0x21, 0x42],
+                ..Default::default()
+            });
+        let mut sim = M2EffectSimulator::new(&model, 23);
+        sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        let first = sim.particle_samples();
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|sample| sample.mode == 2));
+        assert!(first.iter().all(|sample| {
+            (sample.scroll_scale[0] - (1.0 + 1.0 / 32.0)).abs() < 1e-6
+                && (sample.scroll_scale[1] - (2.0 + 2.0 / 32.0)).abs() < 1e-6
+        }));
+        assert!(first.iter().all(|sample| sample.aux[0] >= 1.5
+            && sample.aux[0] <= 2.5
+            && sample.aux[1] >= 0.75
+            && sample.aux[1] <= 1.25
+            && sample.aux[2] >= 0.375
+            && sample.aux[2] <= 0.625
+            && sample.aux[3] >= 0.5
+            && sample.aux[3] <= 2.5));
+        let phases_before: Vec<_> = first.iter().map(|sample| sample.scroll_phase).collect();
+        sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        let second = sim.particle_samples();
+        assert!(
+            second
+                .iter()
+                .zip(phases_before.iter())
+                .any(|(sample, before)| sample.scroll_phase != *before)
+        );
+        assert!(second.iter().all(|sample| {
+            sample
+                .scroll_phase
+                .iter()
+                .all(|phase| (0.0..1.0).contains(phase))
         }));
     }
 
@@ -1728,6 +2112,21 @@ mod tests {
     }
 
     #[test]
+    fn basis_quaternion_matches_pinned_matrix_conversion() {
+        let angle = std::f32::consts::FRAC_PI_6;
+        let (sin, cos) = angle.sin_cos();
+        let matrix = [
+            cos, -sin, 0.0, 0.0, sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let q = pinned_basis_quaternion(&matrix);
+        let half = angle * 0.5;
+        assert!(q[0].abs() < 1e-5);
+        assert!(q[1].abs() < 1e-5);
+        assert!((q[2] + half.sin()).abs() < 1e-5);
+        assert!((q[3] - half.cos()).abs() < 1e-5);
+    }
+
+    #[test]
     fn scene_wind_bit30_branch_matches_pinned_scaling_and_hook() {
         let sample = SceneWindSample {
             vector: [2.0, -4.0, 6.0],
@@ -1738,6 +2137,26 @@ mod tests {
             [0.5, -1.0, 1.5]
         );
         assert_eq!(scene_wind_velocity_delta(0, sample, 1.0), [0.0; 3]);
+        let matrix = [
+            2.0_f32, 0.5, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 4.0, 0.0, 10.0, 20.0, 30.0, 1.0,
+        ];
+        let rotated = scene_wind_velocity_delta_with_matrix(
+            (1 << 30) | (1 << 9),
+            SceneWindSample {
+                vector: [0.0, 1.0, 0.0],
+                scalar: 2.0,
+            },
+            1.0,
+            &matrix,
+        );
+        assert!((rotated[0] + 0.083_333_3).abs() < 1e-5);
+        assert!((rotated[1] - 0.333_333_3).abs() < 1e-5);
+        assert!(rotated[2].abs() < 1e-6);
+        let singular = [0.0_f32; 16];
+        assert_eq!(
+            pinned_scene_wind_matrix_transform(&singular, [1.0, 2.0, 3.0]),
+            [1.0, 2.0, 3.0]
+        );
         assert_eq!(
             high_force_velocity_delta(1 << 30, [2.0, -4.0, 6.0], 1.0),
             [0.0; 3]

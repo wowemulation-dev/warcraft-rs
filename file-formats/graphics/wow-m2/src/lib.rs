@@ -189,10 +189,12 @@ pub use effect_sim::{
     M2EffectSimulator, PINNED_EFFECT_SUBSTEP_SECONDS, PINNED_RIBBON_EDGE_CAPACITY,
     PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON, SceneWindHook, SceneWindSample,
     emitter_follow_vector, high_force_velocity_delta, motion_kill_dot, particle_spawn_fade,
-    pinned_lifetime_seed, pinned_particle_lifetime, pinned_spawn_age, pinned_spawn_mode1_aux,
-    pinned_spawn_mode2_aux, pinned_spawn_speed, pinned_spherical_direction, pinned_spline_sample,
-    ribbon_edge_center, ribbon_edge_offset, ribbon_gravity_bounds_extension,
-    runtime_particle_flags, scene_wind_velocity_delta,
+    pinned_basis_quaternion, pinned_decode_multi_tex_scale, pinned_fixed_6_9_to_f32,
+    pinned_lifetime_seed, pinned_particle_lifetime, pinned_scene_wind_matrix_transform,
+    pinned_spawn_age, pinned_spawn_mode1_aux, pinned_spawn_mode2_aux, pinned_spawn_speed,
+    pinned_spherical_direction, pinned_spline_sample, ribbon_edge_center, ribbon_edge_offset,
+    ribbon_gravity_bounds_extension, runtime_particle_flags, scene_wind_velocity_delta,
+    scene_wind_velocity_delta_with_matrix,
 };
 pub use effects::{
     BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,
