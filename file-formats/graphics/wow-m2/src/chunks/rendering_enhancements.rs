@@ -851,7 +851,7 @@ impl LightingDetails {
             }
         } else if payload.len().is_multiple_of(DETL_RECORD_BYTES) {
             payload.len()
-        } else if payload.len() % 16 == 0
+        } else if payload.len().is_multiple_of(16)
             && payload
                 .len()
                 .checked_div(16)

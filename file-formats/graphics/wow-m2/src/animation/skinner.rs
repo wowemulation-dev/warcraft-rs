@@ -285,6 +285,59 @@ fn merge_node_flags(bones: &mut [ResolvedBone], node_flags: &[u32]) {
     }
 }
 
+/// Stateful per-bone pose cache matching client lazy bone updates across
+/// animation sequence changes.
+///
+/// A bone with a keyed track in the current animation state, bone zero, or a
+/// bone whose merged flags intersect [`BONE_POST_UPDATE_FLAGS`] updates from
+/// the manager. Other bones retain their previous translation/rotation/scale.
+#[derive(Debug, Clone, Default)]
+pub struct BonePoseRetention {
+    translations: Vec<Vec3>,
+    rotations: Vec<Quat>,
+    scales: Vec<Vec3>,
+    updated: Vec<bool>,
+}
+
+impl BonePoseRetention {
+    /// Create an empty pose cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of cached bones.
+    #[must_use]
+    pub fn bone_count(&self) -> usize {
+        self.translations.len()
+    }
+
+    /// Clear all cached poses.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Bone indices retained from the previous posed frame on the last step.
+    #[must_use]
+    pub fn retained_bones(&self) -> Vec<usize> {
+        self.updated
+            .iter()
+            .enumerate()
+            .filter_map(|(index, updated)| (!*updated).then_some(index))
+            .collect()
+    }
+
+    /// Bone indices updated from the current animation state on the last step.
+    #[must_use]
+    pub fn updated_bones(&self) -> Vec<usize> {
+        self.updated
+            .iter()
+            .enumerate()
+            .filter_map(|(index, updated)| updated.then_some(index))
+            .collect()
+    }
+}
+
 /// Skeletal skinning pose sampled from an [`AnimationManager`].
 #[derive(Debug, Clone)]
 pub struct AnimationSkinner {
@@ -324,6 +377,41 @@ impl AnimationSkinner {
             .map(|index| manager.get_bone_scale(index))
             .collect();
         Self::from_bone_values(&bones, &translations, &rotations, &scales)
+    }
+
+    /// Build a model-space skinning pose while updating a persistent lazy
+    /// bone pose cache, matching client retention across sequence changes.
+    #[must_use]
+    pub fn from_animation_with_retention(
+        manager: &AnimationManager,
+        node_flags: &[u32],
+        cache: &mut BonePoseRetention,
+    ) -> Self {
+        let source_bones = manager.bones();
+        let bone_count = source_bones.len();
+        if cache.translations.len() != bone_count {
+            cache.translations = vec![Vec3::ZERO; bone_count];
+            cache.rotations = vec![Quat::IDENTITY; bone_count];
+            cache.scales = vec![Vec3::ONE; bone_count];
+            cache.updated = vec![false; bone_count];
+        }
+        let mut bones = source_bones.to_vec();
+        merge_node_flags(&mut bones, node_flags);
+        for (index, bone) in bones.iter().enumerate() {
+            let runtime_flags = node_flags.get(index).copied().unwrap_or(0);
+            let active = manager.bone_has_active_track(index)
+                || index == 0
+                || ((bone.flags | runtime_flags) & BONE_POST_UPDATE_FLAGS) != 0;
+            if active {
+                cache.translations[index] = manager.get_bone_translation(index);
+                cache.rotations[index] = manager.get_bone_rotation(index);
+                cache.scales[index] = manager.get_bone_scale(index);
+                cache.updated[index] = true;
+            } else {
+                cache.updated[index] = false;
+            }
+        }
+        Self::from_bone_values(&bones, &cache.translations, &cache.rotations, &cache.scales)
     }
 
     /// Build a model-space skinning pose by blending two animation poses per
@@ -1401,6 +1489,105 @@ mod tests {
         assert!((point.position.x - (4.0 + 1.5 * 0.5_f32.sqrt())).abs() < 1e-4);
         assert!((point.position.y - 1.5 * 0.5_f32.sqrt()).abs() < 1e-4);
     }
+    #[test]
+    fn bone_pose_retention_keeps_unkeyed_bones_across_sequences() {
+        use crate::animation::types::{ResolvedTrack, Vec3};
+        let track = |slot: usize| {
+            let mut track = ResolvedTrack::<Vec3>::empty();
+            track.timestamps = vec![Vec::new(); 2];
+            track.values = vec![Vec::new(); 2];
+            track.timestamps[slot] = vec![0, 1000];
+            track.values[slot] = vec![
+                Vec3 {
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                };
+                2
+            ];
+            track
+        };
+        let bones = vec![
+            ResolvedBone {
+                bone_id: 0,
+                flags: 0,
+                parent_bone: -1,
+                translation: track(0),
+                rotation: ResolvedTrack::empty(),
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+            ResolvedBone {
+                bone_id: 1,
+                flags: 0,
+                parent_bone: -1,
+                translation: track(0),
+                rotation: ResolvedTrack::empty(),
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+            ResolvedBone {
+                bone_id: 2,
+                flags: 0,
+                parent_bone: -1,
+                translation: ResolvedTrack::empty(),
+                rotation: ResolvedTrack::empty(),
+                scale: ResolvedTrack::empty(),
+                pivot: Vec3::ZERO,
+            },
+        ];
+        let sequences = vec![
+            AnimSequence {
+                id: 0,
+                sub_id: 0,
+                duration: 1000,
+                movement_speed: 0.0,
+                flags: 0,
+                frequency: 0,
+                replay_min: 0,
+                replay_max: 0,
+                blend_time: 0,
+                variation_next: -1,
+                alias_next: 0,
+                timeline_offset: 0,
+            },
+            AnimSequence {
+                id: 1,
+                sub_id: 0,
+                duration: 1000,
+                movement_speed: 0.0,
+                flags: 0,
+                frequency: 0,
+                replay_min: 0,
+                replay_max: 0,
+                blend_time: 0,
+                variation_next: -1,
+                alias_next: 0,
+                timeline_offset: 0,
+            },
+        ];
+        let mut manager = AnimationManager::new(vec![], sequences, bones);
+        manager.set_animation_id(0);
+        manager.update(100.0);
+        let mut cache = BonePoseRetention::new();
+        let first = AnimationSkinner::from_animation_with_retention(&manager, &[], &mut cache);
+        assert_eq!(cache.updated_bones(), vec![0, 1]);
+        assert_eq!(cache.retained_bones(), vec![2]);
+        let first_bone1 = first.bone_transforms()[1];
+        let first_bone2 = first.bone_transforms()[2];
+
+        manager.set_animation_id(1);
+        manager.update(100.0);
+        let second = AnimationSkinner::from_animation_with_retention(&manager, &[], &mut cache);
+        // Bone 0 is always updated; bone 1 has no keyed track in sequence 1
+        // and keeps its sequence-0 pose; bone 2 stays at bind pose.
+        assert_eq!(cache.updated_bones(), vec![0]);
+        assert_eq!(cache.retained_bones(), vec![1, 2]);
+        assert_eq!(second.bone_transforms()[1], first_bone1);
+        assert_eq!(second.bone_transforms()[2], first_bone2);
+        assert_ne!(second.bone_transforms()[0], first.bone_transforms()[0]);
+    }
+
     #[test]
     fn set_bone_flags_applies_client_mask_and_replaces_runtime_flags() {
         let bone_ids = [10, 20, -1];
