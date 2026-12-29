@@ -1292,8 +1292,18 @@ pub struct RibbonCurve {
     pub bottom: [[f32; 3]; 4],
     /// Smoothed top/bottom control-polygon arc length (`entry + 0x100`).
     pub arc_length: f32,
-    /// Smoothed subdivision factor (`entry + 0x104`).
+    /// Per-entry smoothed subdivision factor (`entry + 0x104`).
     pub subdivision_factor: f32,
+    /// Emitter-wide maximum subdivision factor (`state + 0xcc`).
+    pub draw_subdivision_factor: f32,
+    /// Emitter-local ribbon group key used by the draw LOD.
+    pub ribbon_group: u32,
+    /// Entry remaining lifetime (`entry + 0x108`) used by draw packing.
+    pub remaining: f32,
+    /// Draw gravity displacement along `gravity_axis` (`header + 0x08`).
+    pub gravity_offset: f32,
+    /// Model-space axis of the gravity displacement.
+    pub gravity_axis: [f32; 3],
 }
 
 /// One sampled segment of an M2 ribbon emitter trail.

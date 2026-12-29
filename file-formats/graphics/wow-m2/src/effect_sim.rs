@@ -692,6 +692,90 @@ pub fn ribbon_tessellation_segments(subdivision_factor: f32, lod_scale: f32) -> 
     scaled.floor().clamp(2.0, 256.0) as usize
 }
 
+/// Pinned ribbon draw minimum strip length (`0x141a62b89`, `0.2`).
+pub const PINNED_RIBBON_DRAW_MIN_LENGTH: f32 = 0.2;
+/// Distance beyond the bounding radius before LOD reduction starts
+/// (`0x141a629bb`, `5.0`).
+pub const PINNED_RIBBON_DRAW_LOD_DISTANCE: f32 = 5.0;
+/// Distance per full LOD reduction (`0x141a629d9`, `1 / 65`).
+pub const PINNED_RIBBON_DRAW_LOD_PER_LEVEL: f32 = 1.0 / 65.0;
+/// Far LOD scale floor (`0x141a629ea`, `0.1`).
+pub const PINNED_RIBBON_DRAW_LOD_FAR_SCALE: f32 = 0.1;
+/// Gravity epsilon for both age bounds and draw packing (`9.536743e-7`).
+pub const PINNED_RIBBON_GRAVITY_EPSILON: f32 = 9.536_743e-7;
+/// Draw gravity time squared scale (`0x141a62c16`, `1.5`).
+pub const PINNED_RIBBON_GRAVITY_TIME_SCALE: f32 = 1.5;
+/// Terminal boundary scale epsilon (`0x141a62c06`, `1.0001`).
+pub const PINNED_RIBBON_DRAW_TERMINAL_EPSILON: f32 = 1.0001;
+
+/// Pinned cumulative ribbon UV parameters from `0x141a62b89..0x141a62bd6`.
+///
+/// Returns `(start_u, inverse_length)` for the active strip total length.
+/// The draw routine clamps the normalizing length to `0.2`.
+#[must_use]
+pub fn ribbon_draw_u_parameters(total_length: f32) -> (f32, f32) {
+    let denominator = total_length.max(PINNED_RIBBON_DRAW_MIN_LENGTH);
+    let inverse_length = 1.0 / denominator;
+    let clamped = total_length.min(PINNED_RIBBON_DRAW_MIN_LENGTH);
+    let start = (PINNED_RIBBON_DRAW_MIN_LENGTH - clamped) * inverse_length;
+    (start, inverse_length)
+}
+
+/// Pinned distance LOD scale from `0x141a62947..0x141a62a02`.
+#[must_use]
+pub fn ribbon_draw_lod_scale(distance: f32, bounding_radius: f32) -> f32 {
+    let beyond = if distance > bounding_radius {
+        distance - bounding_radius
+    } else {
+        0.0
+    };
+    if beyond <= PINNED_RIBBON_DRAW_LOD_DISTANCE {
+        return 1.0;
+    }
+    let t =
+        ((beyond - PINNED_RIBBON_DRAW_LOD_DISTANCE) * PINNED_RIBBON_DRAW_LOD_PER_LEVEL).min(1.0);
+    (1.0 - t) + t * PINNED_RIBBON_DRAW_LOD_FAR_SCALE
+}
+
+/// Pinned ribbon tessellation count from `0x141a629c6..0x141a62a54`.
+#[must_use]
+pub fn ribbon_draw_segments(
+    max_subdivision_factor: f32,
+    distance: f32,
+    bounding_radius: f32,
+) -> usize {
+    ribbon_tessellation_segments(
+        max_subdivision_factor,
+        ribbon_draw_lod_scale(distance, bounding_radius),
+    )
+}
+
+/// Pinned per-entry draw gravity displacement from `0x141a62ccb..0x141a62cff`.
+///
+/// The draw routine skips gravity below `9.536743e-7` and otherwise returns
+/// `(lifetime - remaining - time_offset)^2 * gravity * 1.5`.
+#[must_use]
+pub fn ribbon_draw_gravity_offset(
+    lifetime: f32,
+    remaining: f32,
+    time_offset: f32,
+    gravity: f32,
+) -> f32 {
+    if gravity.abs() < PINNED_RIBBON_GRAVITY_EPSILON {
+        return 0.0;
+    }
+    let age = lifetime - remaining - time_offset;
+    age * age * (gravity * PINNED_RIBBON_GRAVITY_TIME_SCALE)
+}
+
+/// Pinned terminal boundary scale packed by draw (`0x141a62dc7..0x141a62ded`).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn ribbon_draw_terminal_scale(visibility: f32, segments: usize) -> f32 {
+    let denominator = segments.saturating_sub(1).max(1) as f32;
+    visibility * (PINNED_RIBBON_DRAW_TERMINAL_EPSILON + 1.0 / denominator)
+}
+
 fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let length_squared = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
     if length_squared > 2.384_185_8e-7 {
@@ -993,6 +1077,7 @@ struct RibbonSimState {
     points: VecDeque<SimRibbonPoint>,
     entries: VecDeque<SimRibbonEntry>,
     gravity_bounds_extension: f32,
+    time_offset: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1035,6 +1120,7 @@ impl M2EffectSimulator {
                 points: VecDeque::new(),
                 entries: VecDeque::new(),
                 gravity_bounds_extension: 0.0,
+                time_offset: 0.0,
             })
             .collect();
         Self {
@@ -1190,12 +1276,14 @@ impl M2EffectSimulator {
                 continue;
             }
             let total_length: f32 = state.entries.iter().map(|entry| entry.arc_length).sum();
-            let inverse_length = 1.0 / total_length.max(0.2);
-            let mut u_cursor = if total_length >= 0.2 {
-                0.0
-            } else {
-                (0.2 - total_length) * inverse_length
-            };
+            let (mut u_cursor, inverse_length) = ribbon_draw_u_parameters(total_length);
+            let max_subdivision_factor = state
+                .entries
+                .iter()
+                .map(|entry| entry.subdivision_factor)
+                .fold(1.0_f32, f32::max);
+            let lifetime = ribbon.edge_lifetime.max(PINNED_RIBBON_MIN_LIFETIME);
+            let ribbon_group = u32::try_from(index).unwrap_or(u32::MAX);
             let cell_u = visual.uv_end[0] - visual.uv_start[0];
             let half_width = (visual.height_above + visual.height_below).max(0.01) * 0.5;
             for entry in state.entries.iter().rev() {
@@ -1238,6 +1326,16 @@ impl M2EffectSimulator {
                         bottom: entry.bottom_controls,
                         arc_length: entry.arc_length,
                         subdivision_factor: entry.subdivision_factor,
+                        draw_subdivision_factor: max_subdivision_factor,
+                        ribbon_group,
+                        remaining: entry.remaining,
+                        gravity_offset: ribbon_draw_gravity_offset(
+                            lifetime,
+                            entry.remaining,
+                            state.time_offset,
+                            ribbon.gravity,
+                        ),
+                        gravity_axis: [0.0, 0.0, 1.0],
                     }),
                 });
                 u_cursor = u_end;
@@ -2618,6 +2716,24 @@ mod tests {
         assert_eq!(ribbon_tessellation_segments(0.5, 1.0), 2);
         assert_eq!(ribbon_tessellation_segments(5.9, 1.0), 5);
         assert_eq!(ribbon_tessellation_segments(1000.0, 1.0), 256);
+
+        let (u_start, inverse) = ribbon_draw_u_parameters(1.0);
+        assert!(u_start.abs() < 1e-6);
+        assert!((inverse - 1.0).abs() < 1e-6);
+        let (u_start, inverse) = ribbon_draw_u_parameters(0.1);
+        assert!((u_start - 0.5).abs() < 1e-6);
+        assert!((inverse - 5.0).abs() < 1e-6);
+        assert!((ribbon_draw_lod_scale(5.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((ribbon_draw_lod_scale(38.5, 1.0) - 0.55).abs() < 1e-5);
+        assert!((ribbon_draw_lod_scale(1000.0, 1.0) - 0.1).abs() < 1e-6);
+        assert_eq!(ribbon_draw_segments(10.0, 1.0, 1.0), 10);
+        assert_eq!(ribbon_draw_segments(5.0, 1000.0, 1.0), 2);
+        assert_eq!(ribbon_draw_gravity_offset(1.0, 0.5, 0.0, 1e-8), 0.0);
+        assert!((ribbon_draw_gravity_offset(1.0, 0.5, 0.0, 4.0) - 1.5).abs() < 1e-6);
+        assert!((ribbon_draw_gravity_offset(1.0, 0.5, 0.25, 4.0) - 0.375).abs() < 1e-6);
+        assert!((ribbon_draw_gravity_offset(1.0, 0.5, 0.0, -4.0) + 1.5).abs() < 1e-6);
+        assert!((ribbon_draw_terminal_scale(1.0, 2) - 2.0001).abs() < 1e-4);
+        assert!((ribbon_draw_terminal_scale(0.5, 2) - 1.00005).abs() < 1e-4);
     }
 
     #[test]
@@ -2629,6 +2745,7 @@ mod tests {
         ));
         let mut emitter = crate::chunks::ribbon_emitter::M2RibbonEmitter::new();
         emitter.edge_lifetime = 1.0;
+        emitter.gravity = 4.0;
         emitter.texture_rows = 1;
         emitter.texture_cols = 1;
         model.ribbon_emitters.push(emitter);
@@ -2645,10 +2762,22 @@ mod tests {
         for pair in samples.windows(2) {
             assert!((pair[0].uv_end[0] - pair[1].uv_start[0]).abs() < 1e-5);
         }
+        let max_factor = samples
+            .iter()
+            .map(|sample| sample.curve.unwrap().subdivision_factor)
+            .fold(1.0_f32, f32::max);
+        for sample in &samples {
+            let curve = sample.curve.unwrap();
+            assert!(curve.arc_length > 0.0);
+            assert!(curve.draw_subdivision_factor >= max_factor);
+            assert_eq!(curve.ribbon_group, 0);
+            assert_eq!(curve.gravity_axis, [0.0, 0.0, 1.0]);
+            assert!(curve.remaining > 0.0);
+        }
         assert!(
             samples
                 .iter()
-                .all(|sample| sample.curve.unwrap().arc_length > 0.0)
+                .any(|sample| sample.curve.unwrap().gravity_offset > 0.0)
         );
     }
 
