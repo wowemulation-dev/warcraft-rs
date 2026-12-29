@@ -797,6 +797,9 @@ impl ModelAlphaData {
     }
 }
 
+/// Real `DETL` record size observed in 1.60.1/9.x payloads.
+pub const DETL_RECORD_BYTES: usize = 16;
+
 /// One `DETL` per-light record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DetlRecord {
@@ -810,6 +813,8 @@ pub struct DetlRecord {
     pub unknown0: u16,
     /// Unknown field at offset 0x08
     pub unknown1: u32,
+    /// Unknown trailing field at offset 0x0c (real 16-byte records)
+    pub unknown2: u32,
 }
 
 /// `DETL` chunk: one lighting detail record per M2 light.
@@ -822,56 +827,52 @@ pub struct LightingDetails {
 impl LightingDetails {
     fn parse_payload(payload: &[u8], expected_count: Option<usize>) -> Result<Self> {
         let record_bytes = if let Some(count) = expected_count {
-            let expected = count.checked_mul(12).ok_or_else(|| {
+            let expected = count.checked_mul(DETL_RECORD_BYTES).ok_or_else(|| {
                 M2Error::ParseError("DETL record count overflows byte length".to_string())
             })?;
-            if payload.len() < expected {
+            if count == 0 && !payload.is_empty() && payload.len().is_multiple_of(DETL_RECORD_BYTES)
+            {
+                payload.len()
+            } else if payload.len() != expected {
                 return Err(M2Error::ParseError(format!(
-                    "DETL chunk size {} is smaller than {} records ({} bytes)",
+                    "DETL chunk size {} does not match {} records ({} bytes)",
                     payload.len(),
                     count,
                     expected
                 )));
+            } else {
+                expected
             }
-            let padding = &payload[expected..];
-            if padding.len() >= 16 || padding.iter().any(|byte| *byte != 0) {
-                return Err(M2Error::ParseError(format!(
-                    "DETL chunk size {} has invalid trailing data for {} records",
-                    payload.len(),
-                    count
-                )));
-            }
-            expected
         } else {
-            if !payload.len().is_multiple_of(12) {
+            if !payload.len().is_multiple_of(DETL_RECORD_BYTES) {
                 return Err(M2Error::ParseError(format!(
-                    "DETL chunk size {} is not a multiple of 12",
+                    "DETL chunk size {} is not a multiple of {DETL_RECORD_BYTES}",
                     payload.len()
                 )));
             }
             payload.len()
         };
-        let mut records = Vec::with_capacity(record_bytes / 12);
-        for record in payload[..record_bytes].as_chunks::<12>().0 {
+        let mut records = Vec::with_capacity(record_bytes / DETL_RECORD_BYTES);
+        for record in payload[..record_bytes].as_chunks::<DETL_RECORD_BYTES>().0 {
             records.push(DetlRecord {
                 flags: u16::from_le_bytes(record[0..2].try_into().unwrap()),
                 scale_half: u16::from_le_bytes(record[2..4].try_into().unwrap()),
                 diffuse_color_multiplier_half: u16::from_le_bytes(record[4..6].try_into().unwrap()),
                 unknown0: u16::from_le_bytes(record[6..8].try_into().unwrap()),
                 unknown1: u32::from_le_bytes(record[8..12].try_into().unwrap()),
+                unknown2: u32::from_le_bytes(record[12..16].try_into().unwrap()),
             });
         }
         Ok(Self { records })
     }
 
-    /// Parse `DETL` chunk payload as 12-byte records.
+    /// Parse `DETL` chunk payload as 16-byte real-client records.
     pub fn parse<R: Read + Seek>(reader: &mut ChunkReader<R>) -> Result<Self> {
         let payload = read_chunk_payload(reader)?;
         Self::parse_payload(&payload, None)
     }
 
-    /// Parse `DETL` chunk payload using the header light count so trailing
-    /// 16-byte chunk alignment padding is not mistaken for another record.
+    /// Parse `DETL` chunk payload padded to the header light count.
     pub fn parse_with_count<R: Read + Seek>(
         reader: &mut ChunkReader<R>,
         count: usize,
@@ -880,7 +881,7 @@ impl LightingDetails {
         Self::parse_payload(&payload, Some(count))
     }
 
-    /// Write `DETL` chunk payload.
+    /// Write `DETL` chunk payload as 16-byte real-client records.
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         for record in &self.records {
             writer.write_u16_le(record.flags)?;
@@ -888,6 +889,7 @@ impl LightingDetails {
             writer.write_u16_le(record.diffuse_color_multiplier_half)?;
             writer.write_u16_le(record.unknown0)?;
             writer.write_u32_le(record.unknown1)?;
+            writer.write_u32_le(record.unknown2)?;
         }
         Ok(())
     }
@@ -1421,25 +1423,27 @@ mod tests {
                 diffuse_color_multiplier_half: 0x3800,
                 unknown0: 0,
                 unknown1: 0xDEADBEEF,
+                unknown2: 0xCAFEBABE,
             }],
         };
         let mut data = Vec::new();
         detl.write(&mut data).unwrap();
-        assert_eq!(data.len(), 12);
+        assert_eq!(data.len(), DETL_RECORD_BYTES);
         assert_eq!(
             LightingDetails::parse(&mut reader(&data, *b"DETL")).unwrap(),
             detl
         );
-
-        // Real client chunk payloads pad the 12-byte record to 16 bytes; the
-        // header light count disambiguates padding from a second record.
-        let mut padded = data.clone();
-        padded.extend_from_slice(&[0u8; 4]);
-        assert_eq!(
-            LightingDetails::parse_with_count(&mut reader(&padded, *b"DETL"), 1).unwrap(),
-            detl
-        );
-        assert!(LightingDetails::parse(&mut reader(&padded, *b"DETL")).is_err());
+        // Real payloads are 16-byte records, including all-zero trailing field.
+        let client_payload = [
+            0x00, 0x00, 0x1c, 0x23, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let parsed =
+            LightingDetails::parse_with_count(&mut reader(&client_payload, *b"DETL"), 1).unwrap();
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0].scale_half, 0x231c);
+        assert_eq!(parsed.records[0].diffuse_color_multiplier_half, 0x3c00);
+        assert!(LightingDetails::parse(&mut reader(&data[..12], *b"DETL")).is_err());
     }
 
     #[test]

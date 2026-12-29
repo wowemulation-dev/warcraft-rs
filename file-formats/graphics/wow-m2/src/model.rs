@@ -8803,6 +8803,7 @@ mod tests {
                     diffuse_color_multiplier_half: 0x3800,
                     unknown0: 0,
                     unknown1: 0,
+                    unknown2: 0,
                 }],
             }),
             recursive_particle_ids: Some(RecursiveParticleIds {
