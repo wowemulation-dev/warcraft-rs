@@ -10,7 +10,9 @@ use crate::animation::{AnimationManager, AnimationSkinner};
 use crate::chunks::animation::M2AnimationBlock;
 use crate::chunks::color_animation::M2Color;
 use crate::chunks::material::{M2BlendMode, M2RenderFlags};
-use crate::chunks::particle_emitter::M2ParticleEmitterType;
+use crate::chunks::particle_emitter::{
+    M2_PARTICLE_MULTI_TEXTURE, M2ParticleEmitterType, particle_texture_slots,
+};
 use crate::common::{C3Vector, M2Array};
 use crate::model::{M2Model, ParticleAnimationRaw, ParticleTrackType};
 use crate::skin::SkinBatch;
@@ -797,8 +799,14 @@ pub struct ParticleSample {
     pub color: [f32; 3],
     /// Opacity in the 0..1 range.
     pub alpha: f32,
-    /// Index into [`M2Model::textures`].
+    /// Primary texture slot (slot 0) into [`M2Model::textures`].
     pub texture_slot: usize,
+    /// Up to three texture slots selected by the emitter. Multi-texture
+    /// emitters (`M2_PARTICLE_MULTI_TEXTURE`) unpack three 5-bit texture
+    /// indices from `texture_index` (`0x14195b8e6..0x14195b96e`).
+    pub texture_slots: [Option<usize>; 3],
+    /// Whether the emitter routes through the multi-texture particle path.
+    pub multi_texture: bool,
     /// Blend mode.
     pub blend_mode: M2BlendMode,
     /// Pinned particle spawn/render mode (`0` legacy sprite, `1` model/geometry
@@ -983,10 +991,15 @@ fn sample_particles_impl(
         if emission_rate <= 0.0 {
             continue;
         }
-        let texture_slot = emitter.texture_index as usize;
-        if texture_slot >= model.textures.len() {
+        let texture_slots = particle_texture_slots(
+            emitter.flags.bits(),
+            emitter.texture_index,
+            model.textures.len(),
+        );
+        let Some(texture_slot) = texture_slots[0] else {
             continue;
-        }
+        };
+        let multi_texture = emitter.flags.bits() & M2_PARTICLE_MULTI_TEXTURE != 0;
         let speed = track_scalar(ParticleTrackType::EmissionSpeed)
             .or_else(|| animation_first_f32(&emitter.emission_speed_animation))
             .unwrap_or(emitter.emission_velocity);
@@ -1251,6 +1264,8 @@ fn sample_particles_impl(
                 color: color_rgb,
                 alpha,
                 texture_slot,
+                texture_slots,
+                multi_texture,
                 blend_mode,
                 mode: 0,
                 orientation: [0.0, 0.0, 0.0, 1.0],

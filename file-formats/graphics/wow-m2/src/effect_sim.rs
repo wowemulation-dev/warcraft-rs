@@ -22,6 +22,7 @@ use crate::effects::{
     curve_color, particle_ramp_array, particle_track_f32, particle_uv_cell, read_u16_array,
     scale_particle_spawn_rate, transform_particle_direction, transform_particle_point,
 };
+use crate::chunks::particle_emitter::{M2_PARTICLE_MULTI_TEXTURE, particle_texture_slots};
 use crate::model::{M2Model, ParticleTrackType};
 
 /// Maximum sub-step length from the pinned `0x141a0e1c0` scheduler.
@@ -1140,6 +1141,8 @@ struct SimParticle {
     rows: u16,
     cols: u16,
     texture_slot: usize,
+    texture_slots: [Option<usize>; 3],
+    multi_texture: bool,
     blend_mode: M2BlendMode,
     mode: u8,
     orientation: [f32; 4],
@@ -1351,6 +1354,8 @@ impl M2EffectSimulator {
                 color: rgb,
                 alpha,
                 texture_slot: particle.texture_slot,
+                texture_slots: particle.texture_slots,
+                multi_texture: particle.multi_texture,
                 blend_mode: particle.blend_mode,
                 mode: particle.mode,
                 orientation: particle.orientation,
@@ -1714,10 +1719,15 @@ impl M2EffectSimulator {
         let Some(state) = emitters.get_mut(emitter_index) else {
             return;
         };
-        let texture_slot = emitter.texture_index as usize;
-        if texture_slot >= model.textures.len() {
+        let texture_slots = particle_texture_slots(
+            emitter.flags.bits(),
+            emitter.texture_index,
+            model.textures.len(),
+        );
+        let Some(texture_slot) = texture_slots[0] else {
             return;
-        }
+        };
+        let multi_texture = emitter.flags.bits() & M2_PARTICLE_MULTI_TEXTURE != 0;
         let speed = particle_track_f32(model, emitter_index, ParticleTrackType::EmissionSpeed)
             .or_else(|| animation_first_f32(&emitter.emission_speed_animation))
             .unwrap_or(emitter.emission_velocity);
@@ -1916,6 +1926,8 @@ impl M2EffectSimulator {
             rows,
             cols,
             texture_slot,
+            texture_slots,
+            multi_texture,
             blend_mode: M2BlendMode::from_bits_retain(u16::from(emitter.blending_type)),
             mode,
             orientation,
@@ -2792,6 +2804,60 @@ mod tests {
                 .scroll_phase
                 .iter()
                 .all(|phase| (0.0..1.0).contains(phase))
+                && (sample.scroll_scale[0] - (1.0 + 1.0 / 32.0)).abs() < 1e-6
+                && (sample.scroll_scale[1] - (2.0 + 2.0 / 32.0)).abs() < 1e-6
+        }));
+    }
+
+    #[test]
+    fn particle_texture_slots_unpack_multi_texture_indices() {
+        assert_eq!(particle_texture_slots(0, 3, 8), [Some(3), None, None]);
+        assert_eq!(particle_texture_slots(0, 9, 8), [None, None, None]);
+        let packed = 3 | (1 << 5) | (2 << 10);
+        assert_eq!(
+            particle_texture_slots(M2_PARTICLE_MULTI_TEXTURE, packed, 4),
+            [Some(3), Some(1), Some(2)]
+        );
+        let invalid = 3 | (9 << 5);
+        assert_eq!(
+            particle_texture_slots(M2_PARTICLE_MULTI_TEXTURE, invalid, 4),
+            [Some(3), None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn multi_texture_emitter_samples_packed_slots_and_scroll_layers() {
+        let mut model = M2Model::default();
+        for _ in 0..4 {
+            model.textures.push(crate::chunks::texture::M2Texture::new(
+                crate::chunks::texture::M2TextureType::Hardcoded,
+                crate::common::M2ArrayString::default(),
+            ));
+        }
+        model
+            .particle_emitters
+            .push(crate::chunks::particle_emitter::M2ParticleEmitter {
+                texture_index: 3 | (1 << 5) | (2 << 10),
+                flags: crate::chunks::particle_emitter::M2ParticleFlags::from_bits_retain(
+                    M2_PARTICLE_MULTI_TEXTURE,
+                ),
+                emitter_type: M2ParticleEmitterType::Point,
+                lifetime: 1.0,
+                emission_rate: 10.0,
+                multi_tex_scale: [0x21, 0x42],
+                multi_tex_scroll_mid: [[0x0400, 0x0200], [0x0100, 0x0300]],
+                multi_tex_scroll_range: [[0x0100, 0x0080], [0x0040, 0x0200]],
+                ..Default::default()
+            });
+        let mut sim = M2EffectSimulator::new(&model, 31);
+        sim.step(&model, None, 0.1, 1.0, 1.0, 32);
+        let samples = sim.particle_samples();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| {
+            sample.mode == 2
+                && sample.multi_texture
+                && sample.texture_slot == 3
+                && sample.texture_slots == [Some(3), Some(1), Some(2)]
                 && (sample.scroll_scale[0] - (1.0 + 1.0 / 32.0)).abs() < 1e-6
                 && (sample.scroll_scale[1] - (2.0 + 2.0 / 32.0)).abs() < 1e-6
         }));
