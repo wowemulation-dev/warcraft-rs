@@ -11,6 +11,9 @@ use std::fmt;
 
 use thiserror::Error;
 
+pub mod mtl3lib;
+pub use mtl3lib::*;
+
 /// `M3DT` outer header chunk tag.
 pub const M3_CHUNK_HEADER: u32 = u32::from_le_bytes(*b"M3DT");
 /// `MES3` mesh chunk tag.
@@ -174,7 +177,7 @@ pub enum M3Error {
     },
 }
 
-fn tag_string(tag: u32) -> String {
+pub(crate) fn tag_string(tag: u32) -> String {
     tag.to_le_bytes()
         .iter()
         .map(|byte| {
@@ -201,21 +204,21 @@ fn parse_fourcc(text: &str) -> Result<u32, M3Error> {
 }
 
 /// Cursor for bounds-checked little-endian reads.
-struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], M3Error> {
+    pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], M3Error> {
         let end = self
             .pos
             .checked_add(len)
