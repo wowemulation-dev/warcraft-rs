@@ -852,6 +852,33 @@ pub fn sample_particles(
     sample_particles_animated(model, None, seed, time_ms, max_particles)
 }
 
+/// Apply the pinned `0x141a0dac0` particle spawn-rate density scaling.
+///
+/// Dormant/hidden emitters (`flags & 0x1000_0000`) skip scaling. Sphere
+/// emitters (`type == 2`) and bone emitters (`type == 4`) carrying a
+/// multi-texture pointer use `mt_density` (global `0x144846b10`); all other
+/// emitters use `density` (global `0x144846b14`).
+#[must_use]
+pub fn scale_particle_spawn_rate(
+    emitter_type: M2ParticleEmitterType,
+    has_multitexture: bool,
+    flags: u32,
+    rate: f32,
+    density: f32,
+    mt_density: f32,
+) -> f32 {
+    if flags & 0x1000_0000 != 0 {
+        return rate;
+    }
+    let multitexture_type = emitter_type == M2ParticleEmitterType::Sphere
+        || (emitter_type == M2ParticleEmitterType::Bone && has_multitexture);
+    if multitexture_type {
+        rate * mt_density
+    } else {
+        rate * density
+    }
+}
+
 /// Deterministically sample M2 particle emitters with an animation pose.
 ///
 /// Emitter positions, spawn offsets, and velocities are transformed by the
@@ -864,6 +891,40 @@ pub fn sample_particles_animated(
     time_ms: f64,
     max_particles: usize,
 ) -> Vec<ParticleSample> {
+    sample_particles_impl(model, animation, seed, time_ms, max_particles, None)
+}
+
+/// Sample particles using the pinned continuous spawn accumulator and
+/// per-type density globals (`density` for normal, `mt_density` for
+/// multi-texture emitters). Birth times follow `floor(t * rate)` and alive
+/// particles are the integer births inside the lifetime window.
+pub fn sample_particles_animated_with_rate_driver(
+    model: &M2Model,
+    animation: Option<&AnimationManager>,
+    seed: u64,
+    time_ms: f64,
+    max_particles: usize,
+    density: f32,
+    mt_density: f32,
+) -> Vec<ParticleSample> {
+    sample_particles_impl(
+        model,
+        animation,
+        seed,
+        time_ms,
+        max_particles,
+        Some((density, mt_density)),
+    )
+}
+
+fn sample_particles_impl(
+    model: &M2Model,
+    animation: Option<&AnimationManager>,
+    seed: u64,
+    time_ms: f64,
+    max_particles: usize,
+    rate_density: Option<(f32, f32)>,
+) -> Vec<ParticleSample> {
     let mut particles = Vec::new();
     let time_sec = time_ms / 1000.0;
     let cap = max_particles.max(1);
@@ -875,10 +936,25 @@ pub fn sample_particles_animated(
             .or_else(|| animation_first_f32(&emitter.lifespan_animation))
             .unwrap_or(emitter.lifetime)
             .max(0.05);
-        let emission_rate = track_scalar(ParticleTrackType::EmissionRate)
+        let mut emission_rate = track_scalar(ParticleTrackType::EmissionRate)
             .or_else(|| animation_first_f32(&emitter.emission_rate_animation))
             .unwrap_or(emitter.emission_rate)
             .max(0.0);
+        if let Some((density, mt_density)) = rate_density {
+            let multi_texture = emitter
+                .texture_file_data_ids
+                .as_ref()
+                .is_some_and(|ids| ids.count > 0);
+            emission_rate = scale_particle_spawn_rate(
+                emitter.emitter_type,
+                multi_texture,
+                emitter.flags.bits(),
+                emission_rate,
+                density,
+                mt_density,
+            )
+            .max(0.0);
+        }
         if emission_rate <= 0.0 {
             continue;
         }
@@ -970,14 +1046,27 @@ pub fn sample_particles_animated(
                 || legacy_uv_decay.iter().any(|&cell| cell != 0));
         let independent_scale_variation = emitter.flags.bits() & 0x80000 != 0;
         let blend_mode = M2BlendMode::from_bits_retain(u16::from(emitter.blending_type));
-        let alive = emission_rate * lifespan;
-        let count = (alive.round() as usize).clamp(1, cap);
         let emitter_seed = seed ^ ((emitter_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (count, birth_start, rate_scaled) = if rate_density.is_some() {
+            let rate_scaled = f64::from(emission_rate);
+            let n_end = (time_sec * rate_scaled).floor() as i64;
+            let n_start = ((time_sec - f64::from(lifespan)).max(0.0) * rate_scaled).floor() as i64;
+            let count = (n_end - n_start).max(0) as usize;
+            (count, n_start, rate_scaled)
+        } else {
+            let alive = emission_rate * lifespan;
+            ((alive.round() as usize).clamp(1, cap), 0i64, 0.0)
+        };
+        let count = count.min(cap);
         let mut rng = ParticleRng::new(emitter_seed);
-        for _ in 0..count {
-            let phase = rng.unit();
-            let age = (time_sec + f64::from(phase) * f64::from(lifespan)) % f64::from(lifespan);
-            let age = age as f32;
+        for particle_index in 0..count {
+            let age = if rate_density.is_some() {
+                let birth = birth_start + particle_index as i64;
+                (time_sec - birth as f64 / rate_scaled).clamp(0.0, f64::from(lifespan)) as f32
+            } else {
+                let phase = rng.unit();
+                ((time_sec + f64::from(phase) * f64::from(lifespan)) % f64::from(lifespan)) as f32
+            };
             let life_t = (age / lifespan).clamp(0.0, 1.0);
             let r0 = rng.unit();
             let r1 = rng.unit();
@@ -1431,5 +1520,36 @@ mod tests {
         );
         assert!((uv[0] - 0.5).abs() < 1e-6);
         assert!((uv[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn particle_spawn_rate_scaling_matches_pinned_density_branch() {
+        assert_eq!(
+            scale_particle_spawn_rate(M2ParticleEmitterType::Plane, false, 0, 10.0, 0.25, 0.5),
+            2.5
+        );
+        assert_eq!(
+            scale_particle_spawn_rate(M2ParticleEmitterType::Sphere, false, 0, 10.0, 0.25, 0.5),
+            5.0
+        );
+        assert_eq!(
+            scale_particle_spawn_rate(M2ParticleEmitterType::Bone, true, 0, 10.0, 0.25, 0.5),
+            5.0
+        );
+        assert_eq!(
+            scale_particle_spawn_rate(M2ParticleEmitterType::Bone, false, 0, 10.0, 0.25, 0.5),
+            2.5
+        );
+        assert_eq!(
+            scale_particle_spawn_rate(
+                M2ParticleEmitterType::Plane,
+                false,
+                0x1000_0000,
+                10.0,
+                0.25,
+                0.5
+            ),
+            10.0
+        );
     }
 }
