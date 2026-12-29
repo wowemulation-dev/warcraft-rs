@@ -18,8 +18,8 @@ use crate::animation::{AnimationManager, AnimationSkinner, Mat4};
 use crate::chunks::material::M2BlendMode;
 use crate::chunks::particle_emitter::M2ParticleEmitterType;
 use crate::effects::{
-    ParticleRng, ParticleSample, RibbonSample, animation_first_f32, curve3, curve_color,
-    particle_ramp_array, particle_track_f32, particle_uv_cell, read_u16_array,
+    ParticleRng, ParticleSample, RibbonCurve, RibbonSample, animation_first_f32, curve3,
+    curve_color, particle_ramp_array, particle_track_f32, particle_uv_cell, read_u16_array,
     scale_particle_spawn_rate, transform_particle_direction, transform_particle_point,
 };
 use crate::model::{M2Model, ParticleTrackType};
@@ -480,6 +480,218 @@ pub fn ribbon_edge_offset(up: [f32; 3], height_above: f32, height_below: f32) ->
     [up[0] * half, up[1] * half, up[2] * half]
 }
 
+/// Squared-distance cutoff used by the ribbon arc helper `0x141a5e610`
+/// (`comiss xmm3, 2.3841858e-7`).
+pub const PINNED_RIBBON_ARC_SQRT_EPSILON: f32 = 2.384_185_8e-7;
+
+fn ribbon_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn ribbon_scale(value: [f32; 3], factor: f32) -> [f32; 3] {
+    [value[0] * factor, value[1] * factor, value[2] * factor]
+}
+
+fn ribbon_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn ribbon_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let delta = ribbon_sub(a, b);
+    let squared = ribbon_dot(delta, delta);
+    if squared > PINNED_RIBBON_ARC_SQRT_EPSILON {
+        squared.sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Pinned ribbon control-polygon arc estimate from `0x141a5e610`.
+///
+/// Returns the mean of the endpoint chord and the three-segment control
+/// polygon: `0.5 * (d(p3, p0) + d(p3, p2) + d(p2, p1) + d(p1, p0))`.
+#[must_use]
+pub fn ribbon_curve_arc_length(controls: [[f32; 3]; 4]) -> f32 {
+    0.5 * (ribbon_distance(controls[3], controls[0])
+        + ribbon_distance(controls[3], controls[2])
+        + ribbon_distance(controls[2], controls[1])
+        + ribbon_distance(controls[1], controls[0]))
+}
+
+/// Mean arc length of the top and bottom Bézier control polygons.
+#[must_use]
+pub fn ribbon_curve_length(top: [[f32; 3]; 4], bottom: [[f32; 3]; 4]) -> f32 {
+    0.5 * (ribbon_curve_arc_length(top) + ribbon_curve_arc_length(bottom))
+}
+
+fn normalize_ribbon_vector(value: [f32; 3]) -> [f32; 3] {
+    let squared = ribbon_dot(value, value);
+    if squared > 0.0 {
+        let inverse = squared.sqrt().recip();
+        ribbon_scale(value, inverse)
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn ribbon_blend_weight(dot: f32, high_on_positive: bool) -> f32 {
+    let sign = if high_on_positive {
+        if dot >= 0.0 { 1.0 } else { 0.0 }
+    } else if dot > 0.0 {
+        0.0
+    } else {
+        1.0
+    };
+    0.75 + (sign - 0.75) * dot * dot
+}
+
+/// Pinned ribbon subdivision smoothing factor from `0x141a615b0`.
+///
+/// The helper normalizes `p1-p0`, `p2-p3`, and `p3-p0` and the current and
+/// adjacent edge width axes, derives four orientation weights using `0.75`,
+/// and blends the length ratio with its `2.0`-clamped value.
+#[must_use]
+pub fn ribbon_smoothing_factor(
+    centerline: [[f32; 3]; 4],
+    current_pair: ([f32; 3], [f32; 3]),
+    adjacent_pair: ([f32; 3], [f32; 3]),
+    arc_length: f32,
+    scale: f32,
+) -> f32 {
+    let v01 = normalize_ribbon_vector(ribbon_sub(centerline[1], centerline[0]));
+    let v23 = normalize_ribbon_vector(ribbon_sub(centerline[2], centerline[3]));
+    let v03 = normalize_ribbon_vector(ribbon_sub(centerline[3], centerline[0]));
+    let dot_a = ribbon_dot(v01, v23);
+    let dot_b = ribbon_dot(v23, v03);
+    let dot_chord = ribbon_dot(v01, v03);
+    let weight1 = ribbon_blend_weight(dot_a, true);
+    let weight2 = ribbon_blend_weight(dot_b, true);
+    let weight3 = ribbon_blend_weight(dot_chord, false);
+    let current_width = normalize_ribbon_vector(ribbon_sub(current_pair.0, current_pair.1));
+    let adjacent_width = normalize_ribbon_vector(ribbon_sub(adjacent_pair.0, adjacent_pair.1));
+    let dot_width = ribbon_dot(current_width, adjacent_width);
+    let weight4 = ribbon_blend_weight(dot_width, false);
+    let max_weight = weight1.max(weight2).max(weight3).max(weight4);
+    let ratio = arc_length / scale;
+    ratio * max_weight + ratio.min(2.0) * (1.0 - max_weight)
+}
+
+/// Control points emitted by the pinned ribbon generator `0x141a5f790`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonControlPoints {
+    /// Newest edge segment: `p_new` to the midpoint toward `p_prev`.
+    pub newest_top: [[f32; 3]; 4],
+    /// Bottom side of the newest edge segment.
+    pub newest_bottom: [[f32; 3]; 4],
+    /// Previous edge segment: midpoint toward `p_new` to midpoint toward `p_old`.
+    pub previous_top: [[f32; 3]; 4],
+    /// Bottom side of the previous edge segment.
+    pub previous_bottom: [[f32; 3]; 4],
+}
+
+fn ribbon_side_controls(
+    newest: [f32; 3],
+    previous: [f32; 3],
+    older: [f32; 3],
+) -> ([[f32; 3]; 4], [[f32; 3]; 4]) {
+    let delta = ribbon_sub(newest, previous);
+    let half = ribbon_scale(delta, 0.5);
+    let newest_controls = [
+        newest,
+        ribbon_sub(newest, ribbon_scale(half, 1.0 / 3.0)),
+        ribbon_sub(newest, ribbon_scale(half, 2.0 / 3.0)),
+        ribbon_sub(newest, half),
+    ];
+    let previous_delta = ribbon_sub(previous, older);
+    let previous_half = ribbon_scale(previous_delta, 0.5);
+    let previous_controls = [
+        newest_controls[3],
+        ribbon_sub(newest_controls[3], ribbon_scale(half, 0.65)),
+        ribbon_sub(previous, ribbon_scale(previous_half, 0.35)),
+        ribbon_sub(previous, previous_half),
+    ];
+    (newest_controls, previous_controls)
+}
+
+/// Build the pinned top/bottom cubic Bézier control polygons for the newest
+/// and previous output edges from the primary edge ring endpoints.
+#[must_use]
+pub fn ribbon_control_points(
+    newest_top: [f32; 3],
+    newest_bottom: [f32; 3],
+    previous_top: [f32; 3],
+    previous_bottom: [f32; 3],
+    older_top: [f32; 3],
+    older_bottom: [f32; 3],
+) -> RibbonControlPoints {
+    let (newest_top, previous_top) = ribbon_side_controls(newest_top, previous_top, older_top);
+    let (newest_bottom, previous_bottom) =
+        ribbon_side_controls(newest_bottom, previous_bottom, older_bottom);
+    RibbonControlPoints {
+        newest_top,
+        newest_bottom,
+        previous_top,
+        previous_bottom,
+    }
+}
+
+/// Convert four cubic Bézier control points into power-basis coefficients,
+/// matching the ribbon transform helper `0x141a61b3c`:
+/// `c0 = p0`, `c1 = 3(p1-p0)`, `c2 = 3(p0+p2) - 6p1`,
+/// `c3 = p3 - 3p2 + 3p1 - p0`.
+#[must_use]
+pub fn ribbon_bezier_coefficients(controls: [[f32; 3]; 4]) -> [[f32; 3]; 4] {
+    let p0 = controls[0];
+    let p1 = controls[1];
+    let p2 = controls[2];
+    let p3 = controls[3];
+    let c1 = [
+        3.0 * (p1[0] - p0[0]),
+        3.0 * (p1[1] - p0[1]),
+        3.0 * (p1[2] - p0[2]),
+    ];
+    let c2 = [
+        3.0 * (p0[0] + p2[0]) - 6.0 * p1[0],
+        3.0 * (p0[1] + p2[1]) - 6.0 * p1[1],
+        3.0 * (p0[2] + p2[2]) - 6.0 * p1[2],
+    ];
+    let c3 = [
+        p3[0] - 3.0 * p2[0] + 3.0 * p1[0] - p0[0],
+        p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1],
+        p3[2] - 3.0 * p2[2] + 3.0 * p1[2] - p0[2],
+    ];
+    [p0, c1, c2, c3]
+}
+
+/// Evaluate a pinned ribbon cubic Bézier at `t` in `[0, 1]`.
+#[must_use]
+pub fn ribbon_bezier_point(controls: [[f32; 3]; 4], t: f32) -> [f32; 3] {
+    let coefficients = ribbon_bezier_coefficients(controls);
+    let c0 = coefficients[0];
+    let c1 = coefficients[1];
+    let c2 = coefficients[2];
+    let c3 = coefficients[3];
+    [
+        c0[0] + t * (c1[0] + t * (c2[0] + t * c3[0])),
+        c0[1] + t * (c1[1] + t * (c2[1] + t * c3[1])),
+        c0[2] + t * (c1[2] + t * (c2[2] + t * c3[2])),
+    ]
+}
+
+/// Pinned ribbon draw subdivision count from `0x141a61f60`.
+///
+/// The draw routine scales the maximum entry subdivision factor by an LOD
+/// factor, floors it, and clamps it to `2..=256`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn ribbon_tessellation_segments(subdivision_factor: f32, lod_scale: f32) -> usize {
+    let scaled = (subdivision_factor * lod_scale).max(1.0);
+    if !scaled.is_finite() {
+        return 2;
+    }
+    scaled.floor().clamp(2.0, 256.0) as usize
+}
+
 fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let length_squared = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
     if length_squared > 2.384_185_8e-7 {
@@ -778,15 +990,24 @@ struct SimParticle {
 
 #[derive(Debug, Clone)]
 struct RibbonSimState {
-    edges: VecDeque<SimRibbonEdge>,
+    points: VecDeque<SimRibbonPoint>,
+    entries: VecDeque<SimRibbonEntry>,
     gravity_bounds_extension: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SimRibbonEdge {
-    center: [f32; 3],
-    offset: [f32; 3],
-    half_width: f32,
+struct SimRibbonPoint {
+    top: [f32; 3],
+    bottom: [f32; 3],
+    remaining: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SimRibbonEntry {
+    top_controls: [[f32; 3]; 4],
+    bottom_controls: [[f32; 3]; 4],
+    arc_length: f32,
+    subdivision_factor: f32,
     remaining: f32,
 }
 
@@ -811,7 +1032,8 @@ impl M2EffectSimulator {
             .collect();
         let ribbons = (0..model.ribbon_emitters.len())
             .map(|_| RibbonSimState {
-                edges: VecDeque::new(),
+                points: VecDeque::new(),
+                entries: VecDeque::new(),
                 gravity_bounds_extension: 0.0,
             })
             .collect();
@@ -870,7 +1092,7 @@ impl M2EffectSimulator {
     /// Number of live ribbon edges across all emitters.
     #[must_use]
     pub fn ribbon_edge_count(&self) -> usize {
-        self.ribbons.iter().map(|state| state.edges.len()).sum()
+        self.ribbons.iter().map(|state| state.entries.len()).sum()
     }
 
     /// Continuous spawn accumulators for all particle emitters.
@@ -957,7 +1179,7 @@ impl M2EffectSimulator {
             let Some(state) = self.ribbons.get(index) else {
                 continue;
             };
-            if state.edges.len() < 2 {
+            if state.entries.len() < 2 {
                 continue;
             }
             let Some(visual) = ribbon_visual(model, data, ribbon, index, base_animation, animation)
@@ -967,34 +1189,58 @@ impl M2EffectSimulator {
             if visual.alpha <= 0.001 {
                 continue;
             }
-            let mut edges = Vec::with_capacity(state.edges.len());
-            for edge in state.edges.iter().rev() {
-                edges.push((edge.center, edge.offset, edge.half_width));
-            }
-            for pair in edges.windows(2) {
-                let (start, start_offset, start_half_width) = pair[0];
-                let (end, end_offset, end_half_width) = pair[1];
-                let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
-                let length_squared =
-                    delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
-                if length_squared.sqrt() < 1e-4 {
-                    continue;
-                }
+            let total_length: f32 = state.entries.iter().map(|entry| entry.arc_length).sum();
+            let inverse_length = 1.0 / total_length.max(0.2);
+            let mut u_cursor = if total_length >= 0.2 {
+                0.0
+            } else {
+                (0.2 - total_length) * inverse_length
+            };
+            let cell_u = visual.uv_end[0] - visual.uv_start[0];
+            let half_width = (visual.height_above + visual.height_below).max(0.01) * 0.5;
+            for entry in state.entries.iter().rev() {
+                let u_start = u_cursor;
+                let u_end = u_start + entry.arc_length * inverse_length;
+                let top_start = entry.top_controls[0];
+                let bottom_start = entry.bottom_controls[0];
+                let top_end = entry.top_controls[3];
+                let bottom_end = entry.bottom_controls[3];
                 segments.push(RibbonSample {
-                    start,
-                    end,
-                    start_offset,
-                    end_offset,
-                    half_width: (start_half_width + end_half_width) * 0.5,
+                    start: ribbon_scale(
+                        [
+                            top_start[0] + bottom_start[0],
+                            top_start[1] + bottom_start[1],
+                            top_start[2] + bottom_start[2],
+                        ],
+                        0.5,
+                    ),
+                    end: ribbon_scale(
+                        [
+                            top_end[0] + bottom_end[0],
+                            top_end[1] + bottom_end[1],
+                            top_end[2] + bottom_end[2],
+                        ],
+                        0.5,
+                    ),
+                    start_offset: ribbon_scale(ribbon_sub(top_start, bottom_start), 0.5),
+                    end_offset: ribbon_scale(ribbon_sub(top_end, bottom_end), 0.5),
+                    half_width,
                     height_above: visual.height_above,
                     height_below: visual.height_below,
-                    uv_start: visual.uv_start,
-                    uv_end: visual.uv_end,
+                    uv_start: [visual.uv_start[0] + u_start * cell_u, visual.uv_start[1]],
+                    uv_end: [visual.uv_start[0] + u_end * cell_u, visual.uv_end[1]],
                     color: visual.color,
                     alpha: visual.alpha,
                     texture_slot: visual.texture_slot,
                     blend_mode: visual.blend_mode,
+                    curve: Some(RibbonCurve {
+                        top: entry.top_controls,
+                        bottom: entry.bottom_controls,
+                        arc_length: entry.arc_length,
+                        subdivision_factor: entry.subdivision_factor,
+                    }),
                 });
+                u_cursor = u_end;
             }
         }
         segments
@@ -1539,10 +1785,14 @@ impl M2EffectSimulator {
             let Some(state) = self.ribbons.get_mut(index) else {
                 continue;
             };
-            for edge in &mut state.edges {
-                edge.remaining -= dt;
+            for point in &mut state.points {
+                point.remaining -= dt;
             }
-            state.edges.retain(|edge| edge.remaining > 0.0);
+            state.points.retain(|point| point.remaining > 0.0);
+            for entry in &mut state.entries {
+                entry.remaining -= dt;
+            }
+            state.entries.retain(|entry| entry.remaining > 0.0);
             let Some(visual) = ribbon_visual(model, &[], ribbon, index, animation, animation)
             else {
                 continue;
@@ -1588,13 +1838,27 @@ impl M2EffectSimulator {
             let center =
                 ribbon_edge_center(base_position, up, visual.height_above, visual.height_below);
             let offset = ribbon_edge_offset(up, visual.height_above, visual.height_below);
-            let duplicate = state.edges.back().is_some_and(|last| {
-                let delta = [
-                    center[0] - last.center[0],
-                    center[1] - last.center[1],
-                    center[2] - last.center[2],
-                ];
-                delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] < 1e-8
+            let top = [
+                center[0] + offset[0],
+                center[1] + offset[1],
+                center[2] + offset[2],
+            ];
+            let bottom = [
+                center[0] - offset[0],
+                center[1] - offset[1],
+                center[2] - offset[2],
+            ];
+            let duplicate = state.points.back().is_some_and(|last| {
+                let last_center = ribbon_scale(
+                    [
+                        last.top[0] + last.bottom[0],
+                        last.top[1] + last.bottom[1],
+                        last.top[2] + last.bottom[2],
+                    ],
+                    0.5,
+                );
+                let delta = ribbon_sub(center, last_center);
+                ribbon_dot(delta, delta) < 1e-8
             });
             if duplicate {
                 continue;
@@ -1602,14 +1866,90 @@ impl M2EffectSimulator {
             let lifetime = ribbon.edge_lifetime.max(PINNED_RIBBON_MIN_LIFETIME);
             state.gravity_bounds_extension =
                 ribbon_gravity_bounds_extension(lifetime, ribbon.gravity);
-            state.edges.push_back(SimRibbonEdge {
-                center,
-                offset,
-                half_width: ((visual.height_above + visual.height_below).max(0.01)) * 0.5,
+            state.points.push_back(SimRibbonPoint {
+                top,
+                bottom,
                 remaining: lifetime,
             });
-            while state.edges.len() > PINNED_RIBBON_EDGE_CAPACITY {
-                state.edges.pop_front();
+            state.entries.push_back(SimRibbonEntry {
+                top_controls: [[0.0; 3]; 4],
+                bottom_controls: [[0.0; 3]; 4],
+                arc_length: 0.0,
+                subdivision_factor: 1.0,
+                remaining: lifetime,
+            });
+            while state.points.len() > PINNED_RIBBON_EDGE_CAPACITY {
+                state.points.pop_front();
+            }
+            while state.entries.len() > PINNED_RIBBON_EDGE_CAPACITY {
+                state.entries.pop_front();
+            }
+            let point_count = state.points.len();
+            if point_count >= 2 && state.entries.len() >= 2 {
+                let newest = state.points[point_count - 1];
+                let previous = state.points[point_count - 2];
+                let older = if point_count > 2 {
+                    state.points[point_count - 3]
+                } else {
+                    previous
+                };
+                let controls = ribbon_control_points(
+                    newest.top,
+                    newest.bottom,
+                    previous.top,
+                    previous.bottom,
+                    older.top,
+                    older.bottom,
+                );
+                let newest_centerline = std::array::from_fn::<_, 4, _>(|index| {
+                    ribbon_scale(
+                        [
+                            controls.newest_top[index][0] + controls.newest_bottom[index][0],
+                            controls.newest_top[index][1] + controls.newest_bottom[index][1],
+                            controls.newest_top[index][2] + controls.newest_bottom[index][2],
+                        ],
+                        0.5,
+                    )
+                });
+                let previous_centerline = std::array::from_fn::<_, 4, _>(|index| {
+                    ribbon_scale(
+                        [
+                            controls.previous_top[index][0] + controls.previous_bottom[index][0],
+                            controls.previous_top[index][1] + controls.previous_bottom[index][1],
+                            controls.previous_top[index][2] + controls.previous_bottom[index][2],
+                        ],
+                        0.5,
+                    )
+                });
+                let newest_length =
+                    ribbon_curve_length(controls.newest_top, controls.newest_bottom);
+                let previous_length =
+                    ribbon_curve_length(controls.previous_top, controls.previous_bottom);
+                let newest_factor = ribbon_smoothing_factor(
+                    newest_centerline,
+                    (newest.top, newest.bottom),
+                    (previous.top, previous.bottom),
+                    newest_length,
+                    1.0,
+                );
+                let previous_factor = ribbon_smoothing_factor(
+                    previous_centerline,
+                    (previous.top, previous.bottom),
+                    (older.top, older.bottom),
+                    previous_length,
+                    1.0,
+                );
+                let entry_count = state.entries.len();
+                let newest_entry = &mut state.entries[entry_count - 1];
+                newest_entry.top_controls = controls.newest_top;
+                newest_entry.bottom_controls = controls.newest_bottom;
+                newest_entry.arc_length = newest_length;
+                newest_entry.subdivision_factor = newest_factor;
+                let previous_entry = &mut state.entries[entry_count - 2];
+                previous_entry.top_controls = controls.previous_top;
+                previous_entry.bottom_controls = controls.previous_bottom;
+                previous_entry.arc_length = previous_length;
+                previous_entry.subdivision_factor = previous_factor;
             }
         }
     }
@@ -2218,6 +2558,98 @@ mod tests {
         assert_eq!(center, [1.0, 2.0, 3.25]);
         let offset = ribbon_edge_offset([0.0, 0.0, 1.0], 0.75, 0.25);
         assert_eq!(offset, [0.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn ribbon_generator_helpers_match_pinned_math() {
+        let linear = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ];
+        assert!((ribbon_curve_arc_length(linear) - 3.0).abs() < 1e-6);
+        assert!(ribbon_curve_arc_length([[0.0; 3]; 4]).abs() < 1e-6);
+
+        let controls = ribbon_control_points(
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, -1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+        );
+        let newest_x: Vec<f32> = controls.newest_top.iter().map(|point| point[0]).collect();
+        for (actual, expected) in newest_x.iter().zip([2.0, 1.833_333_4, 1.666_666_7, 1.5]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        let previous_x: Vec<f32> = controls.previous_top.iter().map(|point| point[0]).collect();
+        for (actual, expected) in previous_x.iter().zip([1.5, 1.175, 0.825, 0.5]) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        let newest_length = ribbon_curve_length(controls.newest_top, controls.newest_bottom);
+        let previous_length = ribbon_curve_length(controls.previous_top, controls.previous_bottom);
+        assert!((newest_length - 0.5).abs() < 1e-5);
+        assert!((previous_length - 1.0).abs() < 1e-5);
+
+        let centerline = [
+            [2.0, 0.0, 0.0],
+            [1.833_333_4, 0.0, 0.0],
+            [1.666_666_7, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+        ];
+        let factor = ribbon_smoothing_factor(
+            centerline,
+            ([2.0, 0.0, 0.0], [2.0, 0.0, -1.0]),
+            ([1.0, 0.0, 0.0], [1.0, 0.0, -1.0]),
+            5.0,
+            1.0,
+        );
+        assert!((factor - 2.0).abs() < 1e-6);
+
+        let coefficients = ribbon_bezier_coefficients(controls.newest_top);
+        assert!((coefficients[0][0] - 2.0).abs() < 1e-6);
+        assert!((coefficients[1][0] + 0.5).abs() < 1e-5);
+        assert!(coefficients[2][0].abs() < 1e-5);
+        assert!(coefficients[3][0].abs() < 1e-5);
+        let midpoint = ribbon_bezier_point(controls.newest_top, 0.5);
+        assert!((midpoint[0] - 1.75).abs() < 1e-5);
+
+        assert_eq!(ribbon_tessellation_segments(0.5, 1.0), 2);
+        assert_eq!(ribbon_tessellation_segments(5.9, 1.0), 5);
+        assert_eq!(ribbon_tessellation_segments(1000.0, 1.0), 256);
+    }
+
+    #[test]
+    fn ribbon_simulator_generates_curves_and_cumulative_uv() {
+        let mut model = M2Model::default();
+        model.textures.push(crate::chunks::texture::M2Texture::new(
+            crate::chunks::texture::M2TextureType::Hardcoded,
+            crate::common::M2ArrayString::default(),
+        ));
+        let mut emitter = crate::chunks::ribbon_emitter::M2RibbonEmitter::new();
+        emitter.edge_lifetime = 1.0;
+        emitter.texture_rows = 1;
+        emitter.texture_cols = 1;
+        model.ribbon_emitters.push(emitter);
+        let mut simulator = M2EffectSimulator::new(&model, 7);
+        for step in 0..4 {
+            model.ribbon_emitters[0].position.x = step as f32;
+            simulator.step(&model, None, 0.1, 1.0, 1.0, 1);
+        }
+        let samples = simulator.ribbon_samples(&model, &[], None, None);
+        assert_eq!(samples.len(), 4);
+        assert!(samples.iter().all(|sample| sample.curve.is_some()));
+        assert!(samples[0].uv_start[0].abs() < 1e-5);
+        assert!((samples[3].uv_end[0] - 1.0).abs() < 1e-5);
+        for pair in samples.windows(2) {
+            assert!((pair[0].uv_end[0] - pair[1].uv_start[0]).abs() < 1e-5);
+        }
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.curve.unwrap().arc_length > 0.0)
+        );
     }
 
     #[test]

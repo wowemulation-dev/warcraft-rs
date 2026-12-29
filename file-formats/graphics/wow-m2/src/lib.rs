@@ -187,18 +187,20 @@ pub use coordinate::{
 };
 pub use effect_sim::{
     M2EffectSimulator, PINNED_EFFECT_SUBSTEP_SECONDS, PINNED_RIBBON_EDGE_CAPACITY,
-    PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON, SceneWindHook, SceneWindSample,
-    emitter_follow_vector, high_force_velocity_delta, motion_kill_dot, particle_spawn_fade,
-    pinned_basis_quaternion, pinned_decode_multi_tex_scale, pinned_fixed_6_9_to_f32,
-    pinned_lifetime_seed, pinned_particle_lifetime, pinned_scene_wind_matrix_transform,
-    pinned_spawn_age, pinned_spawn_mode1_aux, pinned_spawn_mode2_aux, pinned_spawn_speed,
-    pinned_spherical_direction, pinned_spline_sample, ribbon_edge_center, ribbon_edge_offset,
-    ribbon_gravity_bounds_extension, runtime_particle_flags, scene_wind_velocity_delta,
-    scene_wind_velocity_delta_with_matrix,
+    PINNED_RIBBON_ARC_SQRT_EPSILON, PINNED_RIBBON_MIN_LIFETIME, PINNED_SPAWN_RATE_EPSILON,
+    RibbonControlPoints, SceneWindHook, SceneWindSample, emitter_follow_vector,
+    high_force_velocity_delta, motion_kill_dot, particle_spawn_fade, pinned_basis_quaternion,
+    pinned_decode_multi_tex_scale, pinned_fixed_6_9_to_f32, pinned_lifetime_seed,
+    pinned_particle_lifetime, pinned_scene_wind_matrix_transform, pinned_spawn_age,
+    pinned_spawn_mode1_aux, pinned_spawn_mode2_aux, pinned_spawn_speed, pinned_spherical_direction,
+    pinned_spline_sample, ribbon_bezier_coefficients, ribbon_bezier_point, ribbon_control_points,
+    ribbon_curve_arc_length, ribbon_curve_length, ribbon_edge_center, ribbon_edge_offset,
+    ribbon_gravity_bounds_extension, ribbon_smoothing_factor, ribbon_tessellation_segments,
+    runtime_particle_flags, scene_wind_velocity_delta, scene_wind_velocity_delta_with_matrix,
 };
 pub use effects::{
-    BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,
-    TextureMapping, UvTransform, combine_samples, lookup_uv_transform, resolve_batch,
+    BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonCurve,
+    RibbonSample, TextureMapping, UvTransform, combine_samples, lookup_uv_transform, resolve_batch,
     sample_particles, sample_particles_animated, sample_particles_animated_with_rate_driver,
     sample_ribbons, scale_particle_spawn_rate, sphere_map_uv,
 };

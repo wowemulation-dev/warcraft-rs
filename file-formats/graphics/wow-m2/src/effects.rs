@@ -1277,6 +1277,25 @@ pub(crate) fn read_u16_array(data: &[u8], array: &M2Array<u16>) -> Vec<u16> {
         .collect()
 }
 
+/// Pinned ribbon strip generator output for one trail segment.
+///
+/// The generator (`0x141a5f790`) emits a cubic Bézier top and bottom curve for
+/// each trail edge. The arc length (`entry + 0x100`) is the smoothed mean of
+/// both control polygons and drives cumulative strip `U`. The subdivision
+/// factor (`entry + 0x104`) is the smoothed length ratio consumed by the
+/// ribbon draw LOD (`0x141a61f60`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonCurve {
+    /// Four cubic Bézier control points for the top edge.
+    pub top: [[f32; 3]; 4],
+    /// Four cubic Bézier control points for the bottom edge.
+    pub bottom: [[f32; 3]; 4],
+    /// Smoothed top/bottom control-polygon arc length (`entry + 0x100`).
+    pub arc_length: f32,
+    /// Smoothed subdivision factor (`entry + 0x104`).
+    pub subdivision_factor: f32,
+}
+
 /// One sampled segment of an M2 ribbon emitter trail.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RibbonSample {
@@ -1308,6 +1327,8 @@ pub struct RibbonSample {
     pub texture_slot: usize,
     /// Blend mode.
     pub blend_mode: M2BlendMode,
+    /// Pinned cubic strip curve when produced by the frame-stepped generator.
+    pub curve: Option<RibbonCurve>,
 }
 
 /// Deterministically sample ribbon emitter trails at `time_ms`.
@@ -1452,6 +1473,7 @@ pub fn sample_ribbons(
                 alpha,
                 texture_slot,
                 blend_mode,
+                curve: None,
             });
         }
     }
