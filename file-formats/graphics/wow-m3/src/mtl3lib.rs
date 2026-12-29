@@ -238,6 +238,8 @@ pub struct Mtl3MaterialEntry {
     pub nested_offset_words: u32,
     /// Nested `m3MD` material-definition chunks.
     pub definitions: Vec<Mtl3MaterialDefinition>,
+    /// Unrecognized nested chunks preserved in stream order.
+    pub unknown_subchunks: Vec<Mtl3NestedChunk>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
 }
@@ -775,6 +777,8 @@ pub struct Mtl3MaterialList {
     pub nested_offset_words: u32,
     /// Nested typed `m3Ml` entry chunks.
     pub entries: Vec<Mtl3MaterialEntry>,
+    /// Unrecognized nested chunks preserved in stream order.
+    pub unknown_subchunks: Vec<Mtl3NestedChunk>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
 }
@@ -1879,6 +1883,284 @@ impl Mtl3EditableLibrary {
         })
     }
 
+    fn validate_nested_chunk(chunk: &Mtl3NestedChunk) -> Result<(), M3Error> {
+        if chunk.tag == 0 {
+            return Err(M3Error::InvalidString(
+                "mtl3lib nested chunk tag must be non-zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Insert one arbitrary nested chunk into an `m3SH` shader's unknown
+    /// subchunk list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid shader/insert index or zero tag.
+    pub fn insert_shader_unknown_subchunk(
+        &mut self,
+        shader_index: usize,
+        insert_index: usize,
+        chunk: Mtl3NestedChunk,
+    ) -> Result<(), M3Error> {
+        Self::validate_nested_chunk(&chunk)?;
+        self.edit_shader(shader_index, move |shader| {
+            if insert_index > shader.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3SH unknown subchunk insert".to_string(),
+                    count: shader.unknown_subchunks.len() + 1,
+                });
+            }
+            shader.unknown_subchunks.insert(insert_index, chunk);
+            Ok(())
+        })
+    }
+
+    /// Remove one unknown subchunk from an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range shader/subchunk index.
+    pub fn remove_shader_unknown_subchunk(
+        &mut self,
+        shader_index: usize,
+        subchunk_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            if subchunk_index >= shader.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: subchunk_index,
+                    kind: "mtl3lib m3SH unknown subchunk".to_string(),
+                    count: shader.unknown_subchunks.len(),
+                });
+            }
+            shader.unknown_subchunks.remove(subchunk_index);
+            Ok(())
+        })
+    }
+
+    /// Insert one arbitrary nested chunk into an `m3LM` material list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid insert index or zero tag.
+    pub fn insert_material_list_unknown_subchunk(
+        &mut self,
+        insert_index: usize,
+        chunk: Mtl3NestedChunk,
+    ) -> Result<(), M3Error> {
+        Self::validate_nested_chunk(&chunk)?;
+        self.edit_material_list(move |list| {
+            if insert_index > list.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3LM unknown subchunk insert".to_string(),
+                    count: list.unknown_subchunks.len() + 1,
+                });
+            }
+            list.unknown_subchunks.insert(insert_index, chunk);
+            Ok(())
+        })
+    }
+
+    /// Remove one unknown nested chunk from an `m3LM` material list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range subchunk index.
+    pub fn remove_material_list_unknown_subchunk(
+        &mut self,
+        subchunk_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_material_list(move |list| {
+            if subchunk_index >= list.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: subchunk_index,
+                    kind: "mtl3lib m3LM unknown subchunk".to_string(),
+                    count: list.unknown_subchunks.len(),
+                });
+            }
+            list.unknown_subchunks.remove(subchunk_index);
+            Ok(())
+        })
+    }
+
+    /// Insert one arbitrary nested chunk into an `m3Ml` material entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid entry/insert index or zero tag.
+    pub fn insert_material_entry_unknown_subchunk(
+        &mut self,
+        entry_index: usize,
+        insert_index: usize,
+        chunk: Mtl3NestedChunk,
+    ) -> Result<(), M3Error> {
+        Self::validate_nested_chunk(&chunk)?;
+        self.edit_material_list(move |list| {
+            let entry_count = list.entries.len();
+            let entry = list
+                .entries
+                .get_mut(entry_index)
+                .ok_or_else(|| M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3Ml entry".to_string(),
+                    count: entry_count,
+                })?;
+            if insert_index > entry.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3Ml unknown subchunk insert".to_string(),
+                    count: entry.unknown_subchunks.len() + 1,
+                });
+            }
+            entry.unknown_subchunks.insert(insert_index, chunk);
+            Ok(())
+        })
+    }
+
+    /// Remove one unknown nested chunk from an `m3Ml` material entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range entry/subchunk index.
+    pub fn remove_material_entry_unknown_subchunk(
+        &mut self,
+        entry_index: usize,
+        subchunk_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_material_list(move |list| {
+            let entry_count = list.entries.len();
+            let entry = list
+                .entries
+                .get_mut(entry_index)
+                .ok_or_else(|| M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3Ml entry".to_string(),
+                    count: entry_count,
+                })?;
+            if subchunk_index >= entry.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: subchunk_index,
+                    kind: "mtl3lib m3Ml unknown subchunk".to_string(),
+                    count: entry.unknown_subchunks.len(),
+                });
+            }
+            entry.unknown_subchunks.remove(subchunk_index);
+            Ok(())
+        })
+    }
+
+    fn raw_chunk_bytes(
+        tag: u32,
+        version: u32,
+        unknown: u32,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, M3Error> {
+        if tag == 0 {
+            return Err(M3Error::InvalidString(
+                "mtl3lib chunk tag must be non-zero".to_string(),
+            ));
+        }
+        let mut payload = payload.to_vec();
+        align_mtl3_payload(&mut payload);
+        wrap_mtl3_chunk(tag, version, unknown, &payload)
+    }
+
+    /// Append one arbitrary raw outer chunk to the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero tag, chunk-size overflow, or malformed
+    /// resulting library bytes.
+    pub fn append_raw_chunk(
+        &mut self,
+        tag: u32,
+        version: u32,
+        unknown: u32,
+        payload: &[u8],
+    ) -> Result<(), M3Error> {
+        let chunk = Self::raw_chunk_bytes(tag, version, unknown, payload)?;
+        self.bytes.extend_from_slice(&chunk);
+        self.commit()
+    }
+
+    /// Insert one arbitrary raw outer chunk at a chunk boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range chunk index, zero tag, or malformed
+    /// resulting library bytes.
+    pub fn insert_raw_chunk(
+        &mut self,
+        chunk_index: usize,
+        tag: u32,
+        version: u32,
+        unknown: u32,
+        payload: &[u8],
+    ) -> Result<(), M3Error> {
+        let chunk = Self::raw_chunk_bytes(tag, version, unknown, payload)?;
+        let mut offset = 0usize;
+        let mut current = 0usize;
+        while offset.saturating_add(16) <= self.bytes.len() {
+            if current == chunk_index {
+                break;
+            }
+            let size_words = u32::from_le_bytes(
+                self.bytes
+                    .get(offset + 8..offset + 12)
+                    .ok_or_else(|| M3Error::Truncated {
+                        offset,
+                        needed: 16,
+                        available: self.bytes.len().saturating_sub(offset),
+                    })?
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            ) as usize;
+            let total_bytes = size_words.checked_mul(4).ok_or_else(|| {
+                let tag_word =
+                    u32::from_le_bytes(self.bytes[offset..offset + 4].try_into().unwrap_or([0; 4]));
+                M3Error::InvalidChunkSize {
+                    tag: tag_string(tag_word),
+                    size: size_words,
+                    offset,
+                }
+            })?;
+            if total_bytes < 16 || offset.saturating_add(total_bytes) > self.bytes.len() {
+                return Err(M3Error::InvalidChunkSize {
+                    tag: "chunk".to_string(),
+                    size: total_bytes,
+                    offset,
+                });
+            }
+            offset = offset.saturating_add(total_bytes);
+            current = current.saturating_add(1);
+        }
+        if current != chunk_index {
+            return Err(M3Error::InvalidIndex {
+                index: chunk_index,
+                kind: "mtl3lib chunk insert".to_string(),
+                count: current + 1,
+            });
+        }
+        self.bytes.splice(offset..offset, chunk);
+        self.commit()
+    }
+
+    /// Remove one outer chunk identified by tag and ordinal among matching
+    /// chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no matching chunk exists or malformed bytes remain.
+    pub fn remove_raw_chunk(&mut self, tag: u32, ordinal: usize) -> Result<(), M3Error> {
+        let (offset, total_bytes, _) = self.chunk_header(tag, ordinal)?;
+        self.bytes.splice(offset..offset + total_bytes, []);
+        self.commit()
+    }
+
     /// Duplicate one `m3LM` material-list entry, including nested `m3MD`
     /// definitions.
     ///
@@ -2833,12 +3115,15 @@ fn parse_material_entry(sub: &[u8]) -> Result<Mtl3MaterialEntry, M3Error> {
     let nested_offset_words = payload_word(payload, 1);
     let total_words = sub.len() / 4;
     let mut definitions = Vec::new();
+    let mut unknown_subchunks = Vec::new();
     if nested_offset_words >= 4 {
         let start_word = usize::try_from(nested_offset_words).unwrap_or(usize::MAX);
         if start_word < total_words {
             for (nested, nested_sub) in split_nested_chunks(sub, start_word, total_words)? {
                 if nested.tag == MTL3_NESTED_MATERIAL_DEFINITION {
                     definitions.push(parse_material_definition(nested_sub)?);
+                } else {
+                    unknown_subchunks.push(raw_nested_chunk(nested, nested_sub));
                 }
             }
         }
@@ -2850,6 +3135,7 @@ fn parse_material_entry(sub: &[u8]) -> Result<Mtl3MaterialEntry, M3Error> {
         value,
         nested_offset_words,
         definitions,
+        unknown_subchunks,
         payload: payload.to_vec(),
     })
 }
@@ -3104,10 +3390,13 @@ fn parse_material_list(
     let total_words = chunk_bytes.len() / 4;
     let nested_start = nested_offset_words as usize;
     let mut entries = Vec::new();
+    let mut unknown_subchunks = Vec::new();
     if nested_start >= 4 && nested_start < total_words {
         for (nested, nested_sub) in split_nested_chunks(chunk_bytes, nested_start, total_words)? {
             if nested.tag == MTL3_NESTED_MATERIAL_ENTRY {
                 entries.push(parse_material_entry(nested_sub)?);
+            } else {
+                unknown_subchunks.push(raw_nested_chunk(nested, nested_sub));
             }
         }
     }
@@ -3118,6 +3407,7 @@ fn parse_material_list(
         field1,
         nested_offset_words,
         entries,
+        unknown_subchunks,
         payload: payload.to_vec(),
     })
 }
@@ -3439,6 +3729,25 @@ fn mtl3_extra_payload(
     Ok(extra)
 }
 
+fn encode_nested_subchunk(unknown: &Mtl3NestedChunk) -> Result<Vec<u8>, M3Error> {
+    if unknown.tag == 0 {
+        return Err(M3Error::InvalidString(
+            "mtl3lib nested chunk tag must be non-zero".to_string(),
+        ));
+    }
+    let mut sub_payload = unknown.payload.clone();
+    align_mtl3_payload(&mut sub_payload);
+    let words = u32::try_from(4 + sub_payload.len() / 4)
+        .map_err(|_| M3Error::InvalidString("mtl3lib nested chunk size overflow".to_string()))?;
+    let mut bytes = Vec::with_capacity(16 + sub_payload.len());
+    bytes.extend_from_slice(&unknown.tag.to_le_bytes());
+    bytes.extend_from_slice(&unknown.version.to_le_bytes());
+    bytes.extend_from_slice(&words.to_le_bytes());
+    bytes.extend_from_slice(&unknown.unknown.to_le_bytes());
+    bytes.extend_from_slice(&sub_payload);
+    Ok(bytes)
+}
+
 fn encode_material_definition(def: &Mtl3MaterialDefinition) -> Result<Vec<u8>, M3Error> {
     let count_20 = usize::try_from(def.field_20).unwrap_or(usize::MAX);
     if def.u64_keys_20.len() != count_20
@@ -3669,18 +3978,7 @@ fn encode_shader(shader: &Mtl3Shader) -> Result<Vec<u8>, M3Error> {
         payload.extend_from_slice(&encode_material_definition(definition)?);
     }
     for unknown in &shader.unknown_subchunks {
-        let mut sub_payload = unknown.payload.clone();
-        align_mtl3_payload(&mut sub_payload);
-        let mut bytes = Vec::with_capacity(16 + sub_payload.len());
-        let words = u32::try_from(4 + sub_payload.len() / 4).map_err(|_| {
-            M3Error::InvalidString("mtl3lib nested chunk size overflow".to_string())
-        })?;
-        bytes.extend_from_slice(&unknown.tag.to_le_bytes());
-        bytes.extend_from_slice(&unknown.version.to_le_bytes());
-        bytes.extend_from_slice(&words.to_le_bytes());
-        bytes.extend_from_slice(&unknown.unknown.to_le_bytes());
-        bytes.extend_from_slice(&sub_payload);
-        payload.extend_from_slice(&bytes);
+        payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
     }
     wrap_mtl3_chunk(MTL3_NESTED_SHADER, shader.version, shader.unknown, &payload)
 }
@@ -3695,6 +3993,9 @@ fn encode_material_entry(entry: &Mtl3MaterialEntry) -> Result<Vec<u8>, M3Error> 
     mtl3_write_u32(&mut payload, 4, nested_offset);
     for definition in &entry.definitions {
         payload.extend_from_slice(&encode_material_definition(definition)?);
+    }
+    for unknown in &entry.unknown_subchunks {
+        payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
     }
     wrap_mtl3_chunk(
         MTL3_NESTED_MATERIAL_ENTRY,
@@ -3719,6 +4020,9 @@ fn encode_material_list(list: &Mtl3MaterialList) -> Result<Vec<u8>, M3Error> {
     mtl3_write_u32(&mut payload, 8, nested_offset);
     for entry in &list.entries {
         payload.extend_from_slice(&encode_material_entry(entry)?);
+    }
+    for unknown in &list.unknown_subchunks {
+        payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
     }
     wrap_mtl3_chunk(MTL3_CHUNK_LIST, list.version, list.unknown, &payload)
 }
