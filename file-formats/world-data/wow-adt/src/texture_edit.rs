@@ -1071,11 +1071,8 @@ mod tests {
         let layers = root.mcnk_chunks[4].layers.as_ref().expect("layers");
         assert_eq!(layers.layers.len(), 8);
         assert_eq!(root.mcnk_chunks[4].header.n_layers, 8);
-        for index in 1..8 {
-            assert_eq!(
-                layers.layers[index].offset_in_mcal as usize,
-                (index - 1) * 4096
-            );
+        for (index, layer) in layers.layers.iter().enumerate().take(8).skip(1) {
+            assert_eq!(layer.offset_in_mcal as usize, (index - 1) * 4096);
         }
         let too_many: Vec<RawTextureLayer> = (0..9)
             .map(|texture_id| RawTextureLayer {
