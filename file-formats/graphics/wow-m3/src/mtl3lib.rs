@@ -142,6 +142,10 @@ pub struct Mtl3ShaderSet {
     pub records_offset_words: u32,
     /// Parsed shader records.
     pub records: Vec<Mtl3ShaderRecord>,
+    /// Unknown words between the two-word record header and record array.
+    pub extra_header_words: Vec<u32>,
+    /// Unknown tail words after the record array.
+    pub tail_words: Vec<u32>,
 }
 
 /// One `m3M2` per-instance material record.
@@ -180,6 +184,10 @@ pub struct Mtl3MaterialSet {
     pub records_offset_words: u32,
     /// Parsed material records.
     pub records: Vec<Mtl3MaterialRecord>,
+    /// Unknown words between the two-word record header and record array.
+    pub extra_header_words: Vec<u32>,
+    /// Unknown tail words after the record array.
+    pub tail_words: Vec<u32>,
 }
 
 impl Mtl3MaterialSet {
@@ -242,6 +250,8 @@ pub struct Mtl3MaterialEntry {
     pub unknown_subchunks: Vec<Mtl3NestedChunk>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the last nested chunk.
+    pub tail_bytes: Vec<u8>,
 }
 
 /// One `m3MD` material-definition chunk inside `m3Ml` or `m3SH`.
@@ -307,6 +317,8 @@ pub struct Mtl3MaterialDefinition {
     pub u32_values_44: Vec<u32>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the referenced arrays.
+    pub tail_bytes: Vec<u8>,
 }
 
 /// Semantic view of one `m3MD` definition using the `0x1438e8770`
@@ -425,6 +437,8 @@ pub struct Mtl3ShaderParam {
     pub aux1_values: Vec<u16>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the parameter and auxiliary arrays.
+    pub tail_bytes: Vec<u8>,
 }
 
 /// One 0x18-byte `m3SP` parameter entry.
@@ -483,6 +497,8 @@ pub struct Mtl3ShaderTable {
     pub u16_values_28: Vec<u16>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the table arrays.
+    pub tail_bytes: Vec<u8>,
 }
 
 /// Runtime upload-layout summary derived from an `m3SH`/`m3S2` shader record.
@@ -583,6 +599,8 @@ pub struct Mtl3Shader {
     pub unknown_subchunks: Vec<Mtl3NestedChunk>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the last nested chunk.
+    pub tail_bytes: Vec<u8>,
 }
 
 impl Mtl3Shader {
@@ -781,6 +799,8 @@ pub struct Mtl3MaterialList {
     pub unknown_subchunks: Vec<Mtl3NestedChunk>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the last nested chunk.
+    pub tail_bytes: Vec<u8>,
 }
 
 /// `m3SL` shader library chunk.
@@ -798,8 +818,12 @@ pub struct Mtl3ShaderLibrary {
     pub nested_offset_words: u32,
     /// Parsed typed `m3SH` chunks with their nested records.
     pub shaders: Vec<Mtl3Shader>,
+    /// Unrecognized nested chunks preserved in stream order.
+    pub unknown_subchunks: Vec<Mtl3NestedChunk>,
     /// Raw payload bytes after the 16-byte header.
     pub payload: Vec<u8>,
+    /// Unknown bytes after the last nested chunk.
+    pub tail_bytes: Vec<u8>,
 }
 
 impl Mtl3Library {
@@ -936,6 +960,42 @@ impl Mtl3Library {
                 .map(|record| record.texture_file_data_id)
                 .collect()
         })
+    }
+
+    /// Serialize the full typed container back into `.mtl3lib` bytes.
+    ///
+    /// All known chunks are rewritten from their typed structures with
+    /// recomputed offsets/sizes, unknown outer/nested chunks are preserved,
+    /// and record/tail pointers are relocated for variable-size record arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a chunk field is inconsistent or a payload is not
+    /// word-aligned.
+    pub fn encode(&self) -> Result<Vec<u8>, M3Error> {
+        let mut out = Vec::new();
+        for chunk in &self.chunks {
+            match chunk {
+                Mtl3Chunk::Shaders(set) => out.extend_from_slice(&encode_shader_set(set)?),
+                Mtl3Chunk::Materials(set) => out.extend_from_slice(&encode_material_set(set)?),
+                Mtl3Chunk::Database(database) => {
+                    out.extend_from_slice(&encode_database(database)?);
+                }
+                Mtl3Chunk::List(list) => out.extend_from_slice(&encode_material_list(list)?),
+                Mtl3Chunk::ShaderLibrary(library) => {
+                    out.extend_from_slice(&encode_shader_library(library)?);
+                }
+                Mtl3Chunk::Unknown(raw) => {
+                    out.extend_from_slice(&wrap_mtl3_chunk(
+                        raw.tag,
+                        raw.version,
+                        raw.unknown,
+                        &raw.payload,
+                    )?);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2053,6 +2113,279 @@ impl Mtl3EditableLibrary {
         })
     }
 
+    /// Rewrite the entire container from the typed library view and
+    /// revalidate the resulting bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any typed chunk cannot be encoded or reparsed.
+    pub fn rewrite_full(&mut self) -> Result<(), M3Error> {
+        let bytes = self.library.encode()?;
+        let library = Mtl3Library::parse(&bytes)?;
+        self.bytes = bytes;
+        self.library = library;
+        Ok(())
+    }
+
+    /// Insert one arbitrary nested chunk into an `m3SL` shader library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid insert index or zero tag.
+    pub fn insert_shader_library_unknown_subchunk(
+        &mut self,
+        insert_index: usize,
+        chunk: Mtl3NestedChunk,
+    ) -> Result<(), M3Error> {
+        Self::validate_nested_chunk(&chunk)?;
+        self.edit_shader_library(move |library| {
+            if insert_index > library.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3SL unknown subchunk insert".to_string(),
+                    count: library.unknown_subchunks.len() + 1,
+                });
+            }
+            library.unknown_subchunks.insert(insert_index, chunk);
+            Ok(())
+        })
+    }
+
+    /// Remove one unknown nested chunk from an `m3SL` shader library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range subchunk index.
+    pub fn remove_shader_library_unknown_subchunk(
+        &mut self,
+        subchunk_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader_library(move |library| {
+            if subchunk_index >= library.unknown_subchunks.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: subchunk_index,
+                    kind: "mtl3lib m3SL unknown subchunk".to_string(),
+                    count: library.unknown_subchunks.len(),
+                });
+            }
+            library.unknown_subchunks.remove(subchunk_index);
+            Ok(())
+        })
+    }
+
+    /// Insert one typed `m3SP` parameter chunk into an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid shader/insert index.
+    pub fn insert_shader_param(
+        &mut self,
+        shader_index: usize,
+        insert_index: usize,
+        param: Mtl3ShaderParam,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            if insert_index > shader.params.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3SH param insert".to_string(),
+                    count: shader.params.len() + 1,
+                });
+            }
+            shader.params.insert(insert_index, param);
+            Ok(())
+        })
+    }
+
+    /// Remove one typed `m3SP` parameter chunk from an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range shader/param index.
+    pub fn remove_shader_param(
+        &mut self,
+        shader_index: usize,
+        param_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            if param_index >= shader.params.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: param_index,
+                    kind: "mtl3lib m3SP parameter".to_string(),
+                    count: shader.params.len(),
+                });
+            }
+            shader.params.remove(param_index);
+            Ok(())
+        })
+    }
+
+    /// Insert one typed `m3SS`/`m3ST` table chunk into an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid shader/insert index or table tag.
+    pub fn insert_shader_table(
+        &mut self,
+        shader_index: usize,
+        insert_index: usize,
+        table: Mtl3ShaderTable,
+    ) -> Result<(), M3Error> {
+        if table.tag != MTL3_NESTED_SHADER_STREAM && table.tag != MTL3_NESTED_SHADER_TABLE {
+            return Err(M3Error::InvalidString(
+                "mtl3lib table tag must be m3SS or m3ST".to_string(),
+            ));
+        }
+        self.edit_shader(shader_index, move |shader| {
+            if insert_index > shader.tables.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3SH table insert".to_string(),
+                    count: shader.tables.len() + 1,
+                });
+            }
+            shader.tables.insert(insert_index, table);
+            Ok(())
+        })
+    }
+
+    /// Remove one typed `m3SS`/`m3ST` table chunk from an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range shader/table index.
+    pub fn remove_shader_table(
+        &mut self,
+        shader_index: usize,
+        table_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            if table_index >= shader.tables.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: table_index,
+                    kind: "mtl3lib m3SS/m3ST table".to_string(),
+                    count: shader.tables.len(),
+                });
+            }
+            shader.tables.remove(table_index);
+            Ok(())
+        })
+    }
+
+    /// Insert one typed `m3MD` definition chunk into an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid shader/insert index.
+    pub fn insert_shader_definition(
+        &mut self,
+        shader_index: usize,
+        insert_index: usize,
+        definition: Mtl3MaterialDefinition,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            if insert_index > shader.definitions.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3SH definition insert".to_string(),
+                    count: shader.definitions.len() + 1,
+                });
+            }
+            shader.definitions.insert(insert_index, definition);
+            Ok(())
+        })
+    }
+
+    /// Remove one typed `m3MD` definition chunk from an `m3SH` shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range shader/definition index.
+    pub fn remove_shader_definition(
+        &mut self,
+        shader_index: usize,
+        definition_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_shader(shader_index, move |shader| {
+            if definition_index >= shader.definitions.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: definition_index,
+                    kind: "mtl3lib m3SH definition".to_string(),
+                    count: shader.definitions.len(),
+                });
+            }
+            shader.definitions.remove(definition_index);
+            Ok(())
+        })
+    }
+
+    /// Insert one typed `m3MD` definition chunk into an `m3LM` material
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid entry/insert index.
+    pub fn insert_material_entry_definition(
+        &mut self,
+        entry_index: usize,
+        insert_index: usize,
+        definition: Mtl3MaterialDefinition,
+    ) -> Result<(), M3Error> {
+        self.edit_material_list(move |list| {
+            let entry_count = list.entries.len();
+            let entry = list
+                .entries
+                .get_mut(entry_index)
+                .ok_or_else(|| M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3LM entry".to_string(),
+                    count: entry_count,
+                })?;
+            if insert_index > entry.definitions.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: insert_index,
+                    kind: "mtl3lib m3Ml definition insert".to_string(),
+                    count: entry.definitions.len() + 1,
+                });
+            }
+            entry.definitions.insert(insert_index, definition);
+            Ok(())
+        })
+    }
+
+    /// Remove one typed `m3MD` definition chunk from an `m3LM` material
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range entry/definition index.
+    pub fn remove_material_entry_definition(
+        &mut self,
+        entry_index: usize,
+        definition_index: usize,
+    ) -> Result<(), M3Error> {
+        self.edit_material_list(move |list| {
+            let entry_count = list.entries.len();
+            let entry = list
+                .entries
+                .get_mut(entry_index)
+                .ok_or_else(|| M3Error::InvalidIndex {
+                    index: entry_index,
+                    kind: "mtl3lib m3LM entry".to_string(),
+                    count: entry_count,
+                })?;
+            if definition_index >= entry.definitions.len() {
+                return Err(M3Error::InvalidIndex {
+                    index: definition_index,
+                    kind: "mtl3lib m3Ml definition".to_string(),
+                    count: entry.definitions.len(),
+                });
+            }
+            entry.definitions.remove(definition_index);
+            Ok(())
+        })
+    }
+
     fn raw_chunk_bytes(
         tag: u32,
         version: u32,
@@ -2809,7 +3142,7 @@ fn split_nested_chunks(
     chunk_bytes: &[u8],
     start_word: usize,
     end_word: usize,
-) -> Result<Vec<(NestedChunkHeader, &[u8])>, M3Error> {
+) -> Result<(Vec<(NestedChunkHeader, &[u8])>, usize), M3Error> {
     let total_words = chunk_bytes.len() / 4;
     let limit = end_word.min(total_words);
     let mut chunks = Vec::new();
@@ -2874,7 +3207,7 @@ fn split_nested_chunks(
         ));
         word = next_word;
     }
-    Ok(chunks)
+    Ok((chunks, word))
 }
 
 fn raw_nested_chunk(header: NestedChunkHeader, sub: &[u8]) -> Mtl3NestedChunk {
@@ -3008,6 +3341,25 @@ fn read_chunk_u8_array(
     Ok(sub[start..end].to_vec())
 }
 
+fn mtl3_array_end_payload(offset_words: u32, byte_len: usize) -> Option<usize> {
+    if offset_words < 4 || byte_len == 0 {
+        return None;
+    }
+    let start = usize::try_from(offset_words)
+        .ok()?
+        .checked_mul(4)?
+        .checked_sub(16)?;
+    Some(start.saturating_add(byte_len).saturating_add(3) & !3)
+}
+
+fn mtl3_tail_bytes(payload: &[u8], fixed: usize, ends: &[Option<usize>]) -> Vec<u8> {
+    let Some(end) = ends.iter().flatten().copied().max() else {
+        return Vec::new();
+    };
+    let start = fixed.max(end);
+    payload.get(start..).map_or_else(Vec::new, <[u8]>::to_vec)
+}
+
 fn parse_material_definition(sub: &[u8]) -> Result<Mtl3MaterialDefinition, M3Error> {
     let header = sub.get(0..16).ok_or(M3Error::Truncated {
         offset: 0,
@@ -3035,6 +3387,23 @@ fn parse_material_definition(sub: &[u8]) -> Result<Mtl3MaterialDefinition, M3Err
     let field_38 = payload_u32(payload, 40);
     let field_44 = payload_u32(payload, 52);
     let field_50 = payload_u32(payload, 64);
+    let count_20 = usize::try_from(field_20).unwrap_or(usize::MAX);
+    let count_38 = usize::try_from(field_38).unwrap_or(usize::MAX);
+    let count_44 = usize::try_from(field_44).unwrap_or(usize::MAX);
+    let tail_bytes = mtl3_tail_bytes(
+        payload,
+        68,
+        &[
+            mtl3_array_end_payload(offsets[0], count_20.saturating_mul(8)),
+            mtl3_array_end_payload(offsets[1], count_20.saturating_mul(2)),
+            mtl3_array_end_payload(offsets[2], count_20.saturating_mul(4)),
+            mtl3_array_end_payload(offsets[3], usize::try_from(field_24).unwrap_or(usize::MAX)),
+            mtl3_array_end_payload(offsets[4], count_38.saturating_mul(8)),
+            mtl3_array_end_payload(offsets[5], count_38.saturating_mul(4)),
+            mtl3_array_end_payload(offsets[6], count_44.saturating_mul(8)),
+            mtl3_array_end_payload(offsets[7], count_44.saturating_mul(4)),
+        ],
+    );
     Ok(Mtl3MaterialDefinition {
         version,
         size_words,
@@ -3098,6 +3467,7 @@ fn parse_material_definition(sub: &[u8]) -> Result<Mtl3MaterialDefinition, M3Err
             "mtl3lib m3MD u32 values 44 array",
         )?,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3116,16 +3486,21 @@ fn parse_material_entry(sub: &[u8]) -> Result<Mtl3MaterialEntry, M3Error> {
     let total_words = sub.len() / 4;
     let mut definitions = Vec::new();
     let mut unknown_subchunks = Vec::new();
+    let mut tail_bytes = Vec::new();
     if nested_offset_words >= 4 {
         let start_word = usize::try_from(nested_offset_words).unwrap_or(usize::MAX);
         if start_word < total_words {
-            for (nested, nested_sub) in split_nested_chunks(sub, start_word, total_words)? {
+            let (nested_chunks, end_word) = split_nested_chunks(sub, start_word, total_words)?;
+            for (nested, nested_sub) in nested_chunks {
                 if nested.tag == MTL3_NESTED_MATERIAL_DEFINITION {
                     definitions.push(parse_material_definition(nested_sub)?);
                 } else {
                     unknown_subchunks.push(raw_nested_chunk(nested, nested_sub));
                 }
             }
+            tail_bytes = sub
+                .get(end_word.saturating_mul(4)..)
+                .map_or_else(Vec::new, <[u8]>::to_vec);
         }
     }
     Ok(Mtl3MaterialEntry {
@@ -3137,6 +3512,7 @@ fn parse_material_entry(sub: &[u8]) -> Result<Mtl3MaterialEntry, M3Error> {
         definitions,
         unknown_subchunks,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3260,6 +3636,27 @@ fn parse_shader_param(sub: &[u8]) -> Result<Mtl3ShaderParam, M3Error> {
         u32::from(field_18),
         "mtl3lib m3SP aux1 array",
     )?;
+    let mut ends = vec![
+        mtl3_array_end_payload(entries_offset_words, entries.len().saturating_mul(24)),
+        mtl3_array_end_payload(aux0_offset_words, usize::from(field_14).saturating_mul(2)),
+        mtl3_array_end_payload(aux1_offset_words, usize::from(field_18).saturating_mul(2)),
+    ];
+    for entry in &entries {
+        let count = usize::try_from(entry.value0).unwrap_or(usize::MAX);
+        ends.push(mtl3_array_end_payload(
+            entry.offset_08_words,
+            count.saturating_mul(8),
+        ));
+        ends.push(mtl3_array_end_payload(
+            entry.offset_0c_words,
+            count.saturating_mul(2),
+        ));
+        ends.push(mtl3_array_end_payload(
+            entry.offset_10_words,
+            count.saturating_mul(4),
+        ));
+    }
+    let tail_bytes = mtl3_tail_bytes(payload, 24, &ends);
     Ok(Mtl3ShaderParam {
         version,
         size_words,
@@ -3274,6 +3671,7 @@ fn parse_shader_param(sub: &[u8]) -> Result<Mtl3ShaderParam, M3Error> {
         aux0_values,
         aux1_values,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3292,6 +3690,20 @@ fn parse_shader_table(sub: &[u8], tag: u32) -> Result<Mtl3ShaderTable, M3Error> 
     let field_18 = payload_u32(payload, 8);
     let counts = [payload_u16(payload, 12), payload_u16(payload, 16)];
     let offsets = [payload_u32(payload, 20), payload_u32(payload, 24)];
+    let tail_bytes = mtl3_tail_bytes(
+        payload,
+        28,
+        &[
+            mtl3_array_end_payload(
+                offset_14_words,
+                usize::try_from(field_10)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(8),
+            ),
+            mtl3_array_end_payload(offsets[0], usize::from(counts[0]).saturating_mul(2)),
+            mtl3_array_end_payload(offsets[1], usize::from(counts[1]).saturating_mul(2)),
+        ],
+    );
     Ok(Mtl3ShaderTable {
         tag,
         version,
@@ -3323,6 +3735,7 @@ fn parse_shader_table(sub: &[u8], tag: u32) -> Result<Mtl3ShaderTable, M3Error> 
             "mtl3lib table u16 count2 array",
         )?,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3345,10 +3758,12 @@ fn parse_shader(sub: &[u8]) -> Result<Mtl3Shader, M3Error> {
     let mut tables = Vec::new();
     let mut definitions = Vec::new();
     let mut unknown_subchunks = Vec::new();
+    let mut tail_bytes = Vec::new();
     if nested_offset_words >= 4 {
         let start_word = usize::try_from(nested_offset_words).unwrap_or(usize::MAX);
         if start_word < total_words {
-            for (nested, nested_sub) in split_nested_chunks(sub, start_word, total_words)? {
+            let (nested_chunks, end_word) = split_nested_chunks(sub, start_word, total_words)?;
+            for (nested, nested_sub) in nested_chunks {
                 match nested.tag {
                     MTL3_NESTED_SHADER_PARAM => params.push(parse_shader_param(nested_sub)?),
                     MTL3_NESTED_SHADER_STREAM | MTL3_NESTED_SHADER_TABLE => {
@@ -3360,6 +3775,9 @@ fn parse_shader(sub: &[u8]) -> Result<Mtl3Shader, M3Error> {
                     _ => unknown_subchunks.push(raw_nested_chunk(nested, nested_sub)),
                 }
             }
+            tail_bytes = sub
+                .get(end_word.saturating_mul(4)..)
+                .map_or_else(Vec::new, <[u8]>::to_vec);
         }
     }
     Ok(Mtl3Shader {
@@ -3375,6 +3793,7 @@ fn parse_shader(sub: &[u8]) -> Result<Mtl3Shader, M3Error> {
         definitions,
         unknown_subchunks,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3391,15 +3810,22 @@ fn parse_material_list(
     let nested_start = nested_offset_words as usize;
     let mut entries = Vec::new();
     let mut unknown_subchunks = Vec::new();
-    if nested_start >= 4 && nested_start < total_words {
-        for (nested, nested_sub) in split_nested_chunks(chunk_bytes, nested_start, total_words)? {
+    let tail_bytes = if nested_start >= 4 && nested_start < total_words {
+        let (nested_chunks, end_word) =
+            split_nested_chunks(chunk_bytes, nested_start, total_words)?;
+        for (nested, nested_sub) in nested_chunks {
             if nested.tag == MTL3_NESTED_MATERIAL_ENTRY {
                 entries.push(parse_material_entry(nested_sub)?);
             } else {
                 unknown_subchunks.push(raw_nested_chunk(nested, nested_sub));
             }
         }
-    }
+        chunk_bytes
+            .get(end_word.saturating_mul(4)..)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    } else {
+        Vec::new()
+    };
     Ok(Mtl3MaterialList {
         version,
         unknown,
@@ -3409,6 +3835,7 @@ fn parse_material_list(
         entries,
         unknown_subchunks,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3424,13 +3851,23 @@ fn parse_shader_library(
     let total_words = chunk_bytes.len() / 4;
     let nested_start = nested_offset_words as usize;
     let mut shaders = Vec::new();
-    if nested_start >= 4 && nested_start < total_words {
-        for (nested, nested_sub) in split_nested_chunks(chunk_bytes, nested_start, total_words)? {
+    let mut unknown_subchunks = Vec::new();
+    let tail_bytes = if nested_start >= 4 && nested_start < total_words {
+        let (nested_chunks, end_word) =
+            split_nested_chunks(chunk_bytes, nested_start, total_words)?;
+        for (nested, nested_sub) in nested_chunks {
             if nested.tag == MTL3_NESTED_SHADER {
                 shaders.push(parse_shader(nested_sub)?);
+            } else {
+                unknown_subchunks.push(raw_nested_chunk(nested, nested_sub));
             }
         }
-    }
+        chunk_bytes
+            .get(end_word.saturating_mul(4)..)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    } else {
+        Vec::new()
+    };
     Ok(Mtl3ShaderLibrary {
         version,
         unknown,
@@ -3438,7 +3875,9 @@ fn parse_shader_library(
         field1,
         nested_offset_words,
         shaders,
+        unknown_subchunks,
         payload: payload.to_vec(),
+        tail_bytes,
     })
 }
 
@@ -3517,12 +3956,24 @@ fn parse_shader_set(
             expanded_float,
         });
     }
+    let records_start_word = usize::try_from(records_offset_words).unwrap_or(usize::MAX);
+    let extra_header_words = if records_start_word >= 6 && records_start_word <= words.len() {
+        words[6..records_start_word].to_vec()
+    } else {
+        Vec::new()
+    };
+    let old_tail_start = records_start_word.saturating_add(count.saturating_mul(record_words));
+    let tail_words = words
+        .get(old_tail_start..)
+        .map_or_else(Vec::new, <[u32]>::to_vec);
     Ok(Mtl3ShaderSet {
         version,
         unknown,
         record_count,
         records_offset_words,
         records,
+        extra_header_words,
+        tail_words,
     })
 }
 
@@ -3592,12 +4043,24 @@ fn parse_material_set(
                 .map_or_else(Vec::new, <[u32]>::to_vec),
         });
     }
+    let records_start_word = usize::try_from(records_offset_words).unwrap_or(usize::MAX);
+    let extra_header_words = if records_start_word >= 6 && records_start_word <= words.len() {
+        words[6..records_start_word].to_vec()
+    } else {
+        Vec::new()
+    };
+    let old_tail_start = records_start_word.saturating_add(count.saturating_mul(record_words));
+    let tail_words = words
+        .get(old_tail_start..)
+        .map_or_else(Vec::new, <[u32]>::to_vec);
     Ok(Mtl3MaterialSet {
         version,
         unknown,
         record_count,
         records_offset_words,
         records,
+        extra_header_words,
+        tail_words,
     })
 }
 
@@ -3676,6 +4139,18 @@ fn append_mtl3_byte_array(payload: &mut Vec<u8>, values: &[u8]) -> Result<u32, M
     payload.extend_from_slice(values);
     align_mtl3_payload(payload);
     Ok(offset)
+}
+
+fn append_mtl3_tail(payload: &mut Vec<u8>, tail: &[u8], field: &str) -> Result<(), M3Error> {
+    if tail.len() % 4 != 0 {
+        return Err(M3Error::InvalidBufferLength {
+            field: field.to_string(),
+            format: "4-byte words".to_string(),
+            len: tail.len(),
+        });
+    }
+    payload.extend_from_slice(tail);
+    Ok(())
 }
 
 fn wrap_mtl3_chunk(
@@ -3831,6 +4306,7 @@ fn encode_material_definition(def: &Mtl3MaterialDefinition) -> Result<Vec<u8>, M
     mtl3_write_u32(&mut payload, 56, offset);
     let offset = append_mtl3_u32_array(&mut payload, &def.u32_values_44)?;
     mtl3_write_u32(&mut payload, 60, offset);
+    append_mtl3_tail(&mut payload, &def.tail_bytes, "m3MD tail")?;
     wrap_mtl3_chunk(
         MTL3_NESTED_MATERIAL_DEFINITION,
         def.version,
@@ -3902,6 +4378,7 @@ fn encode_shader_param(param: &Mtl3ShaderParam) -> Result<Vec<u8>, M3Error> {
     mtl3_write_u32(&mut payload, 16, offset);
     let offset = append_mtl3_u16_array(&mut payload, &param.aux1_values)?;
     mtl3_write_u32(&mut payload, 20, offset);
+    append_mtl3_tail(&mut payload, &param.tail_bytes, "m3SP tail")?;
     wrap_mtl3_chunk(
         MTL3_NESTED_SHADER_PARAM,
         param.version,
@@ -3955,6 +4432,7 @@ fn encode_shader_table(table: &Mtl3ShaderTable) -> Result<Vec<u8>, M3Error> {
     mtl3_write_u32(&mut payload, 20, offset);
     let offset = append_mtl3_u16_array(&mut payload, &table.u16_values_28)?;
     mtl3_write_u32(&mut payload, 24, offset);
+    append_mtl3_tail(&mut payload, &table.tail_bytes, "m3SS/m3ST tail")?;
     wrap_mtl3_chunk(table.tag, table.version, table.unknown, &payload)
 }
 
@@ -3980,6 +4458,7 @@ fn encode_shader(shader: &Mtl3Shader) -> Result<Vec<u8>, M3Error> {
     for unknown in &shader.unknown_subchunks {
         payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
     }
+    append_mtl3_tail(&mut payload, &shader.tail_bytes, "m3SH tail")?;
     wrap_mtl3_chunk(MTL3_NESTED_SHADER, shader.version, shader.unknown, &payload)
 }
 
@@ -3997,6 +4476,7 @@ fn encode_material_entry(entry: &Mtl3MaterialEntry) -> Result<Vec<u8>, M3Error> 
     for unknown in &entry.unknown_subchunks {
         payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
     }
+    append_mtl3_tail(&mut payload, &entry.tail_bytes, "m3Ml tail")?;
     wrap_mtl3_chunk(
         MTL3_NESTED_MATERIAL_ENTRY,
         entry.version,
@@ -4024,6 +4504,7 @@ fn encode_material_list(list: &Mtl3MaterialList) -> Result<Vec<u8>, M3Error> {
     for unknown in &list.unknown_subchunks {
         payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
     }
+    append_mtl3_tail(&mut payload, &list.tail_bytes, "m3LM tail")?;
     wrap_mtl3_chunk(MTL3_CHUNK_LIST, list.version, list.unknown, &payload)
 }
 
@@ -4043,10 +4524,152 @@ fn encode_shader_library(library: &Mtl3ShaderLibrary) -> Result<Vec<u8>, M3Error
     for shader in &library.shaders {
         payload.extend_from_slice(&encode_shader(shader)?);
     }
+    for unknown in &library.unknown_subchunks {
+        payload.extend_from_slice(&encode_nested_subchunk(unknown)?);
+    }
+    append_mtl3_tail(&mut payload, &library.tail_bytes, "m3SL tail")?;
     wrap_mtl3_chunk(
         MTL3_CHUNK_SHADER_LIBRARY,
         library.version,
         library.unknown,
+        &payload,
+    )
+}
+
+fn encode_shader_set(set: &Mtl3ShaderSet) -> Result<Vec<u8>, M3Error> {
+    let record_words = if set.version <= 3 {
+        M3S2_COMPACT_RECORD_WORDS
+    } else {
+        M3S2_EXPANDED_RECORD_WORDS
+    };
+    let records_offset = usize::try_from(set.records_offset_words)
+        .unwrap_or(6)
+        .max(6);
+    let old_count = usize::try_from(set.record_count).unwrap_or(usize::MAX);
+    let old_tail_start = records_offset.saturating_add(old_count.saturating_mul(record_words));
+    let old_chunk_words = old_tail_start.saturating_add(set.tail_words.len());
+    let new_tail_start =
+        records_offset.saturating_add(set.records.len().saturating_mul(record_words));
+    let delta = i64::try_from(new_tail_start)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(old_tail_start).unwrap_or(0));
+    let tail_words: Vec<u32> = set
+        .tail_words
+        .iter()
+        .map(|word| {
+            Mtl3EditableLibrary::relocate_word(*word, old_tail_start, old_chunk_words, delta)
+        })
+        .collect();
+    let mut record_words_out = Vec::with_capacity(set.records.len());
+    for record in &set.records {
+        let mut words = vec![0u32; record_words];
+        for (index, chunk) in record.prefix.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_le_bytes(*chunk);
+        }
+        for (index, word) in record
+            .raw_words
+            .iter()
+            .take(record_words.saturating_sub(4))
+            .enumerate()
+        {
+            words[4 + index] = *word;
+        }
+        words[4] = record.shader_file_data_id;
+        words[5] = record.secondary_file_data_id;
+        words[6] = record.flags;
+        words[7] = record.unknown0;
+        if record_words > M3S2_COMPACT_RECORD_WORDS
+            && let Some(value) = record.expanded_float
+        {
+            words[M3S2_COMPACT_RECORD_WORDS] = value.to_bits();
+        }
+        for word in &mut words {
+            *word =
+                Mtl3EditableLibrary::relocate_word(*word, old_tail_start, old_chunk_words, delta);
+        }
+        record_words_out.push(words);
+    }
+    let records_offset_u32 = u32::try_from(records_offset)
+        .map_err(|_| M3Error::InvalidString("mtl3lib records offset overflow".to_string()))?;
+    Mtl3EditableLibrary::rebuilt_record_bytes(
+        MTL3_CHUNK_SHADERS,
+        set.version,
+        set.unknown,
+        &record_words_out,
+        records_offset_u32 as usize,
+        &set.extra_header_words,
+        &tail_words,
+    )
+}
+
+fn encode_material_set(set: &Mtl3MaterialSet) -> Result<Vec<u8>, M3Error> {
+    let record_words = if set.version <= 3 {
+        M3M2_COMPACT_RECORD_WORDS
+    } else {
+        M3M2_EXPANDED_RECORD_WORDS
+    };
+    let records_offset = usize::try_from(set.records_offset_words)
+        .unwrap_or(6)
+        .max(6);
+    let old_count = usize::try_from(set.record_count).unwrap_or(usize::MAX);
+    let old_tail_start = records_offset.saturating_add(old_count.saturating_mul(record_words));
+    let old_chunk_words = old_tail_start.saturating_add(set.tail_words.len());
+    let new_tail_start =
+        records_offset.saturating_add(set.records.len().saturating_mul(record_words));
+    let delta = i64::try_from(new_tail_start)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(old_tail_start).unwrap_or(0));
+    let tail_words: Vec<u32> = set
+        .tail_words
+        .iter()
+        .map(|word| {
+            Mtl3EditableLibrary::relocate_word(*word, old_tail_start, old_chunk_words, delta)
+        })
+        .collect();
+    let mut record_words_out = Vec::with_capacity(set.records.len());
+    for record in &set.records {
+        let mut words = vec![0u32; record_words];
+        for (index, chunk) in record.guid.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_le_bytes(*chunk);
+        }
+        for (index, word) in record
+            .raw_words
+            .iter()
+            .take(record_words.saturating_sub(4))
+            .enumerate()
+        {
+            words[4 + index] = *word;
+        }
+        for word in &mut words {
+            *word =
+                Mtl3EditableLibrary::relocate_word(*word, old_tail_start, old_chunk_words, delta);
+        }
+        record_words_out.push(words);
+    }
+    Mtl3EditableLibrary::rebuilt_record_bytes(
+        MTL3_CHUNK_MATERIALS,
+        set.version,
+        set.unknown,
+        &record_words_out,
+        records_offset,
+        &set.extra_header_words,
+        &tail_words,
+    )
+}
+
+fn encode_database(database: &Mtl3Database) -> Result<Vec<u8>, M3Error> {
+    let mut payload = database.payload.clone();
+    if payload.len() < 16 {
+        payload.resize(16, 0);
+    }
+    mtl3_write_u32(&mut payload, 0, database.count);
+    for (index, offset) in database.array_offsets_words.iter().enumerate() {
+        mtl3_write_u32(&mut payload, 4 + index * 4, *offset);
+    }
+    wrap_mtl3_chunk(
+        MTL3_CHUNK_DATABASE,
+        database.version,
+        database.unknown,
         &payload,
     )
 }
@@ -4704,6 +5327,11 @@ mod tests {
             assert_eq!(record.vertex_sampler_hashes, vec![0xBBBB_0000_AAAAu64]);
             assert_eq!(record.raw_words[4], 94);
         }
+        let duplicated_shader_bytes = editable.bytes().to_vec();
+        editable
+            .rewrite_full()
+            .expect("full rewrite after shader duplicate");
+        assert_eq!(editable.bytes(), duplicated_shader_bytes.as_slice());
         assert!(editable.duplicate_shader_record(2, 0).is_err());
         assert!(editable.duplicate_shader_record(0, 9).is_err());
         assert!(editable.remove_shader_record(9).is_err());
@@ -4746,6 +5374,11 @@ mod tests {
             assert_eq!(record.sampler_resource_ids, vec![5_479_732]);
             assert_eq!(record.raw_words[4], 55);
         }
+        let duplicated_material_bytes = editable.bytes().to_vec();
+        editable
+            .rewrite_full()
+            .expect("full rewrite after material duplicate");
+        assert_eq!(editable.bytes(), duplicated_material_bytes.as_slice());
         assert!(editable.duplicate_material_record(2, 0).is_err());
         assert!(editable.remove_material_record(9).is_err());
         editable.remove_material_record(0).expect("remove material");
@@ -4858,6 +5491,317 @@ mod tests {
         assert_eq!(
             parsed_shader.definitions[0].semantics(),
             definition.semantics()
+        );
+    }
+
+    fn definition_chunk_with_arrays_and_tail() -> Vec<u8> {
+        let mut words = vec![0u32; 23];
+        // Fixed m3MD fields: field_20 = 1 primary entry, field_24 = 0 bytes,
+        // field_38 = 0, field_44 = 0, field_50 = flags.
+        words[4] = 1;
+        words[6] = 21; // offset_28_words -> u64[1]
+        words[7] = 23; // offset_2c_words -> u16[1]
+        words[8] = 24; // offset_30_words -> u32[1]
+        words[16] = 0x0BAD_C0DE;
+        words[17] = 0x5566_7788;
+        words[18] = 0x1122_3344;
+        words[19] = 0x0000_1234;
+        words[20] = 0x9ABC_DEF0;
+        words[21] = 0xCAFE_BABE; // unknown tail word 0
+        words[22] = 0xDEAD_BEEF; // unknown tail word 1
+        chunk_words(b"m3MD", 2, 0, &words)
+    }
+
+    fn comprehensive_mtl3_library_bytes() -> Vec<u8> {
+        // m3S2 with one extra header word and two unknown tail words.
+        let mut s2_payload = vec![0u32; 47];
+        s2_payload[0] = 1;
+        s2_payload[1] = 7;
+        s2_payload[2] = 0x1122_3344;
+        let s2_record = 3;
+        s2_payload[s2_record + 4] = 5_446_714;
+        s2_payload[s2_record + 5] = 6_684_718;
+        s2_payload[s2_record + 6] = 0x1000;
+        s2_payload[s2_record + 7] = 0x77;
+        s2_payload[3 + 42] = 0xAAAA_BBBB;
+        s2_payload[3 + 43] = 0xCCCC_DDDD;
+        let s2 = chunk_words(b"m3S2", 2, 4, &s2_payload);
+
+        // m3M2 with one extra header word and two unknown tail words.
+        let mut m2_payload = vec![0u32; 29];
+        m2_payload[0] = 1;
+        m2_payload[1] = 7;
+        m2_payload[2] = 0x5566_7788;
+        let m2_record = 3;
+        for index in 0..4 {
+            m2_payload[m2_record + index] = 0x1111_1111;
+        }
+        m2_payload[3 + 24] = 0x1234_5678;
+        m2_payload[3 + 25] = 0x9ABC_DEF0;
+        let m2 = chunk_words(b"m3M2", 2, 5, &m2_payload);
+
+        let database = chunk_words(b"m3BD", 2, 7, &[3, 5, 6, 7, 0xAAAA, 0xBBBB]);
+
+        let definition = definition_chunk_with_arrays_and_tail();
+        let unknown_entry = chunk_words(b"MENT", 2, 11, &[0x1111_2222]);
+        let entry_payload = [0x1234_5678u32, 8, 0, 0];
+        let mut entry_nested = Vec::new();
+        entry_nested.extend_from_slice(&definition);
+        entry_nested.extend_from_slice(&unknown_entry);
+        entry_nested.extend_from_slice(&[0u32; 4].map(u32::to_le_bytes).concat());
+        let entry = chunk_with_nested(b"m3Ml", &entry_payload, &entry_nested);
+        let unknown_list = chunk_words(b"NLST", 2, 12, &[0x3333_4444]);
+        let mut list_nested = Vec::new();
+        list_nested.extend_from_slice(&entry);
+        list_nested.extend_from_slice(&unknown_list);
+        list_nested.extend_from_slice(&[0u32; 4].map(u32::to_le_bytes).concat());
+        let list = chunk_with_nested(b"m3LM", &[1, 2, 8, 0], &list_nested);
+
+        // m3SP with one inline entry, aux arrays, and two unknown tail words.
+        let mut param_words = vec![0u32; 23];
+        param_words[0] = 1;
+        param_words[1] = 1;
+        param_words[2] = 2;
+        param_words[3] = 10;
+        param_words[4] = 23;
+        param_words[5] = 24;
+        param_words[6] = 2;
+        param_words[7] = 4;
+        param_words[8] = 16;
+        param_words[9] = 20;
+        param_words[10] = 21;
+        param_words[12] = 0x5566_7788;
+        param_words[13] = 0x1122_3344;
+        param_words[14] = 0xDDEE_FF00;
+        param_words[15] = 0x99AA_BBCC;
+        param_words[16] = 0xBBBB_AAAA;
+        param_words[17] = 0x1234_5678;
+        param_words[18] = 0x9ABC_DEF0;
+        param_words[19] = 0x0000_7777;
+        param_words[20] = 0x9999_8888;
+        param_words[21] = 0xCAFE_BABE;
+        param_words[22] = 0xDEAD_BEEF;
+        let param = chunk_words(b"m3SP", 2, 13, &param_words);
+
+        let mut stream_words = vec![0u32; 16];
+        stream_words[0] = 3;
+        stream_words[1] = 11;
+        stream_words[3] = 3;
+        stream_words[4] = 1;
+        stream_words[5] = 17;
+        stream_words[6] = 19;
+        stream_words[7] = 0x0506_0708;
+        stream_words[8] = 0x0102_0304;
+        stream_words[9] = 0x1516_1718;
+        stream_words[10] = 0x1112_1314;
+        stream_words[11] = 0x2526_2728;
+        stream_words[12] = 0x2122_2324;
+        stream_words[13] = 0xBBBB_AAAA;
+        stream_words[14] = 0x0000_CCCC;
+        stream_words[15] = 0x0000_DDDD;
+        let stream = chunk_words(b"m3SS", 2, 14, &stream_words);
+
+        let mut table_words = vec![0u32; 13];
+        table_words[0] = 2;
+        table_words[1] = 11;
+        table_words[3] = 2;
+        table_words[4] = 1;
+        table_words[5] = 15;
+        table_words[6] = 16;
+        table_words[7] = 0x3536_3738;
+        table_words[8] = 0x3132_3334;
+        table_words[9] = 0x4546_4748;
+        table_words[10] = 0x4142_4344;
+        table_words[11] = 0xE2E2_E1E1;
+        table_words[12] = 0x0000_E3E3;
+        let table = chunk_words(b"m3ST", 2, 15, &table_words);
+
+        let unknown_shader = chunk_words(b"NSHD", 2, 16, &[0x0102_0304]);
+        let mut shader_nested = Vec::new();
+        shader_nested.extend_from_slice(&param);
+        shader_nested.extend_from_slice(&stream);
+        shader_nested.extend_from_slice(&table);
+        shader_nested.extend_from_slice(&definition);
+        shader_nested.extend_from_slice(&unknown_shader);
+        shader_nested.extend_from_slice(&[0u32; 4].map(u32::to_le_bytes).concat());
+        let shader = chunk_with_nested(b"m3SH", &[7, 8, 9, 10, 9], &shader_nested);
+        let unknown_shader_library = chunk_words(b"NSLB", 2, 17, &[0x0506_0708]);
+        let mut library_nested = Vec::new();
+        library_nested.extend_from_slice(&shader);
+        library_nested.extend_from_slice(&unknown_shader_library);
+        library_nested.extend_from_slice(&[0u32; 4].map(u32::to_le_bytes).concat());
+        let shader_library = chunk_with_nested(b"m3SL", &[1, 4, 8, 0], &library_nested);
+
+        let mut out = Vec::new();
+        for chunk in [
+            s2,
+            m2,
+            database,
+            list,
+            shader_library,
+            chunk_words(b"NRAW", 2, 18, &[0x9988_7766, 0x5544_3322]),
+        ] {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn full_typed_library_encode_preserves_unknowns_tails_and_nested_chunks() {
+        let bytes = comprehensive_mtl3_library_bytes();
+        let library = Mtl3Library::parse(&bytes).expect("parse comprehensive library");
+        let encoded = library.encode().expect("full encode");
+        assert_eq!(encoded, bytes);
+        let reparsed = Mtl3Library::parse(&encoded).expect("reparse encoded");
+        assert_eq!(reparsed, library);
+
+        let shader_set = library.shader_set().expect("m3S2");
+        assert_eq!(shader_set.extra_header_words, vec![0x1122_3344]);
+        assert_eq!(shader_set.tail_words, vec![0xAAAA_BBBB, 0xCCCC_DDDD]);
+        let material_set = library.material_set().expect("m3M2");
+        assert_eq!(material_set.extra_header_words, vec![0x5566_7788]);
+        assert_eq!(material_set.tail_words, vec![0x1234_5678, 0x9ABC_DEF0]);
+        let list = library.material_list().expect("m3LM");
+        assert_eq!(list.unknown_subchunks.len(), 1);
+        assert_eq!(list.unknown_subchunks[0].tag, u32::from_le_bytes(*b"NLST"));
+        assert_eq!(list.tail_bytes, vec![0u8; 16]);
+        let entry = &list.entries[0];
+        assert_eq!(entry.unknown_subchunks[0].tag, u32::from_le_bytes(*b"MENT"));
+        assert_eq!(entry.tail_bytes, vec![0u8; 16]);
+        assert_eq!(entry.definitions[0].tail_bytes.len(), 8);
+        assert_eq!(
+            &entry.definitions[0].tail_bytes[..4],
+            &0xCAFE_BABEu32.to_le_bytes()
+        );
+        let shader_library = library.shader_library().expect("m3SL");
+        assert_eq!(shader_library.unknown_subchunks.len(), 1);
+        assert_eq!(
+            shader_library.unknown_subchunks[0].tag,
+            u32::from_le_bytes(*b"NSLB")
+        );
+        assert_eq!(shader_library.tail_bytes, vec![0u8; 16]);
+        let shader = &shader_library.shaders[0];
+        assert_eq!(shader.unknown_subchunks.len(), 1);
+        assert_eq!(
+            shader.unknown_subchunks[0].tag,
+            u32::from_le_bytes(*b"NSHD")
+        );
+        assert_eq!(shader.tail_bytes, vec![0u8; 16]);
+        assert_eq!(shader.params[0].tail_bytes.len(), 8);
+        assert_eq!(shader.tables[0].tag, MTL3_NESTED_SHADER_STREAM);
+        assert_eq!(shader.tables[1].tag, MTL3_NESTED_SHADER_TABLE);
+        assert_eq!(shader.definitions[0].tail_bytes.len(), 8);
+
+        let mut editable = Mtl3EditableLibrary::parse(&bytes).expect("editable");
+        editable.rewrite_full().expect("full rewrite");
+        assert_eq!(editable.bytes(), bytes.as_slice());
+        assert_eq!(editable.library(), &library);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn editable_library_inserts_and_removes_all_nested_chunk_kinds() {
+        let bytes = comprehensive_mtl3_library_bytes();
+        let mut editable = Mtl3EditableLibrary::parse(&bytes).expect("editable");
+        let unknown = Mtl3NestedChunk {
+            tag: u32::from_le_bytes(*b"NEST"),
+            version: 2,
+            size_words: 0,
+            unknown: 9,
+            payload: vec![1, 2, 3, 4],
+            subchunks: Vec::new(),
+        };
+        editable
+            .insert_shader_library_unknown_subchunk(1, unknown.clone())
+            .expect("insert m3SL unknown");
+        editable.rewrite_full().expect("rewrite after m3SL insert");
+        assert_eq!(
+            editable
+                .library()
+                .shader_library()
+                .expect("m3SL")
+                .unknown_subchunks
+                .len(),
+            2
+        );
+        editable
+            .remove_shader_library_unknown_subchunk(1)
+            .expect("remove m3SL unknown");
+        editable.rewrite_full().expect("rewrite after m3SL remove");
+        assert_eq!(editable.bytes(), bytes.as_slice());
+
+        let param = Mtl3ShaderParam {
+            version: 2,
+            ..Default::default()
+        };
+        editable
+            .insert_shader_param(0, 1, param)
+            .expect("insert param");
+        editable
+            .insert_shader_table(
+                0,
+                0,
+                Mtl3ShaderTable {
+                    tag: MTL3_NESTED_SHADER_STREAM,
+                    version: 2,
+                    ..Default::default()
+                },
+            )
+            .expect("insert table");
+        editable
+            .insert_shader_definition(0, 1, Mtl3MaterialDefinition::default())
+            .expect("insert shader definition");
+        editable
+            .insert_material_entry_definition(0, 1, Mtl3MaterialDefinition::default())
+            .expect("insert entry definition");
+        editable
+            .rewrite_full()
+            .expect("rewrite with typed insertions");
+        let reparsed = Mtl3Library::parse(editable.bytes()).expect("reparse inserted");
+        let shader = &reparsed.shader_library().expect("m3SL").shaders[0];
+        assert_eq!(shader.params.len(), 2);
+        assert_eq!(shader.tables.len(), 3);
+        assert_eq!(shader.definitions.len(), 2);
+        let entry = &reparsed.material_list().expect("m3LM").entries[0];
+        assert_eq!(entry.definitions.len(), 2);
+        editable.remove_shader_param(0, 1).expect("remove param");
+        editable.remove_shader_table(0, 0).expect("remove table");
+        editable
+            .remove_shader_definition(0, 1)
+            .expect("remove shader definition");
+        editable
+            .remove_material_entry_definition(0, 1)
+            .expect("remove entry definition");
+        editable.rewrite_full().expect("rewrite restored");
+        assert_eq!(editable.bytes(), bytes.as_slice());
+
+        assert!(
+            editable
+                .insert_shader_table(
+                    0,
+                    0,
+                    Mtl3ShaderTable {
+                        tag: u32::from_le_bytes(*b"NOPE"),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            editable
+                .insert_shader_param(9, 0, Mtl3ShaderParam::default())
+                .is_err()
+        );
+        assert!(editable.remove_shader_param(0, 9).is_err());
+        assert!(editable.remove_shader_table(0, 9).is_err());
+        assert!(editable.remove_shader_definition(0, 9).is_err());
+        assert!(editable.remove_material_entry_definition(0, 9).is_err());
+        assert!(editable.remove_shader_library_unknown_subchunk(9).is_err());
+        assert!(
+            editable
+                .insert_shader_library_unknown_subchunk(9, unknown)
+                .is_err()
         );
     }
 }
