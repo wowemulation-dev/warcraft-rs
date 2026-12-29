@@ -1,5 +1,6 @@
 //! Shared M2 scene construction for the standalone model and WMO renderers.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 
@@ -277,10 +278,70 @@ pub fn build_m2_template(
     debug_markers: bool,
     animation_id: u16,
 ) -> Option<M2Template> {
+    build_m2_template_with_bind_pose(
+        name,
+        bytes,
+        model,
+        skin,
+        source,
+        time_ms,
+        debug_markers,
+        animation_id,
+        false,
+        None,
+    )
+}
+
+/// Build an M2 template in raw bind pose with neutral vertex colors for the
+/// baseline geometry/albedo contract.
+#[allow(clippy::too_many_arguments)]
+pub fn build_m2_template_bind_pose(
+    name: &str,
+    bytes: &[u8],
+    model: &M2Model,
+    skin: &SkinFile,
+    source: &mut TextureSource,
+    time_ms: f64,
+    debug_markers: bool,
+    animation_id: u16,
+    texture_overrides: Option<&HashMap<usize, String>>,
+) -> Option<M2Template> {
+    build_m2_template_with_bind_pose(
+        name,
+        bytes,
+        model,
+        skin,
+        source,
+        time_ms,
+        debug_markers,
+        animation_id,
+        true,
+        texture_overrides,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_m2_template_with_bind_pose(
+    name: &str,
+    bytes: &[u8],
+    model: &M2Model,
+    skin: &SkinFile,
+    source: &mut TextureSource,
+    time_ms: f64,
+    debug_markers: bool,
+    animation_id: u16,
+    bind_pose_only: bool,
+    texture_overrides: Option<&HashMap<usize, String>>,
+) -> Option<M2Template> {
     let texture_names: Vec<String> = model
         .textures
         .iter()
-        .map(|texture| texture.filename.string.to_string_lossy().to_string())
+        .enumerate()
+        .map(|(index, texture)| {
+            texture_overrides
+                .and_then(|overrides| overrides.get(&index).cloned())
+                .unwrap_or_else(|| texture.filename.string.to_string_lossy().to_string())
+        })
         .collect();
     let mut animation = AnimationManagerBuilder::from_model(model, bytes).ok();
     if let Some(manager) = animation.as_mut() {
@@ -301,7 +362,11 @@ pub fn build_m2_template(
             normal,
             uv: [vertex.tex_coords.x, vertex.tex_coords.y],
             uv2: vertex.tex_coords2.map(|uv| [uv.x, uv.y]),
-            color: [0.0, 0.0, 0.0, 1.0],
+            color: if bind_pose_only {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            },
             billboard: None,
         });
     }
@@ -314,7 +379,9 @@ pub fn build_m2_template(
         point: bool,
     }
     let mut sampled_lights: Vec<SampledLight> = Vec::new();
-    if let (Some(manager), Some(skinner)) = (animation.as_ref(), skinner.as_ref()) {
+    if !bind_pose_only
+        && let (Some(manager), Some(skinner)) = (animation.as_ref(), skinner.as_ref())
+    {
         for (slot, source_vertex) in model.vertices.iter().enumerate() {
             let skinned = skinner.skin_vertex_detailed(source_vertex);
             let base_position = [

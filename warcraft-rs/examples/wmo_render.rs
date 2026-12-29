@@ -26,8 +26,8 @@ use std::rc::Rc;
 use common::m2_scene::{ModelTransform, append_m2_instance, load_m2_template};
 use common::textured::{
     DebugMarker, DebugSegment, LiquidKind, MeshBatch, MeshLayer, MeshLiquid, MeshVertex,
-    TexturedMesh, Texture, TextureSource, WmoFogLighting, WmoLighting, load_texture,
-    render_textured_two_views, render_textured_view, texture_source,
+    RenderMode, TexturedMesh, Texture, TextureSource, WmoFogLighting, WmoLighting, load_texture,
+    render_textured_two_views, render_textured_view_with_mode, texture_source,
 };
 use wow_cdbc::{LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES};
 use wow_m2::effects::{BlendOp, TextureMapping, UvTransform};
@@ -38,12 +38,15 @@ struct Options {
     out_dir: PathBuf,
     mpqs: Vec<PathBuf>,
     assets_root: Option<PathBuf>,
+    texture_file_data_ids: HashMap<u32, String>,
     time: f32,
     size: u32,
     doodad_set: u16,
     no_doodads: bool,
     debug_markers: bool,
     top_only: bool,
+    mesh_only: bool,
+    albedo_only: bool,
     inputs: Vec<PathBuf>,
 }
 
@@ -52,12 +55,15 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         out_dir: PathBuf::from("."),
         mpqs: Vec::new(),
         assets_root: None,
+        texture_file_data_ids: HashMap::new(),
         time: 0.0,
         size: 512,
         doodad_set: 0,
         no_doodads: false,
         debug_markers: false,
         top_only: false,
+        mesh_only: false,
+        albedo_only: false,
         inputs: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -76,6 +82,17 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
                     args.next().ok_or("--assets-root requires a path")?,
                 ));
             }
+            "--texture-fdid" => {
+                let raw = args.next().ok_or("--texture-fdid requires FDID=PATH")?;
+                let (fdid, path) = raw
+                    .split_once('=')
+                    .ok_or("--texture-fdid expects FDID=PATH")?;
+                options.texture_file_data_ids.insert(
+                    fdid.parse()
+                        .map_err(|_| "--texture-fdid FDID must be a u32")?,
+                    path.to_string(),
+                );
+            }
             "--time" => {
                 options.time = args.next().ok_or("--time requires a value")?.parse()?;
             }
@@ -91,6 +108,8 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
             "--no-doodads" => options.no_doodads = true,
             "--debug-markers" => options.debug_markers = true,
             "--top-only" => options.top_only = true,
+            "--mesh-only" => options.mesh_only = true,
+            "--albedo-only" => options.albedo_only = true,
             other => options.inputs.push(PathBuf::from(other)),
         }
     }
@@ -98,12 +117,19 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         return Err(
             "usage: wmo_render [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] \
              [--time SECONDS] [--size N] [--doodad-set N] [--no-doodads] \
-             [--debug-markers] [--top-only] <root-or-group.wmo> [group.wmo...]"
+             [--debug-markers] [--top-only] [--mesh-only] [--albedo-only] \
+             [--texture-fdid FDID=PATH]... <root-or-group.wmo> [group.wmo...]"
                 .into(),
         );
     }
     if options.size == 0 {
         return Err("--size must be nonzero".into());
+    }
+    if options.mesh_only && options.albedo_only {
+        return Err("--mesh-only cannot be combined with --albedo-only".into());
+    }
+    if (options.mesh_only || options.albedo_only) && !options.top_only {
+        return Err("--mesh-only and --albedo-only require --top-only".into());
     }
     Ok(options)
 }
@@ -184,9 +210,13 @@ fn layer_for(
     mapping: TextureMapping,
     uv_transform: UvTransform,
     flags: u32,
+    white_fallback: bool,
 ) -> Option<MeshLayer> {
     let name = name?;
-    let (texture, fallback) = load_texture(source, name, index);
+    let (texture, mut fallback) = load_texture(source, name, index);
+    if white_fallback && texture.is_none() {
+        fallback = [255, 255, 255];
+    }
     let mut layer = MeshLayer::new(texture, fallback, mapping, uv_transform);
     layer.clamp_s = flags & 0x20 != 0;
     layer.clamp_t = flags & 0x40 != 0;
@@ -239,6 +269,8 @@ fn build_material_batch(
     triangles: Vec<[u32; 3]>,
     material_id: usize,
     time_ms: f64,
+    texture_file_data_ids: &HashMap<u32, String>,
+    white_fallback: bool,
 ) -> Option<MeshBatch> {
     if triangles.is_empty() {
         return None;
@@ -251,7 +283,16 @@ fn build_material_batch(
     let shader = material.map_or(0, |material| material.shader);
     let texture_count = wmo_shader_textures(shader);
     let mut layers = Vec::new();
-    let texture_name = material.and_then(|m| m.texture_name.as_deref());
+    let resolve_fdid = |id: u32| texture_file_data_ids.get(&id).cloned();
+    let first_name = material.and_then(|m| {
+        m.texture_name.clone().or_else(|| {
+            m.layers
+                .first()
+                .and_then(|layer| layer.texture_file_data_id)
+                .and_then(resolve_fdid)
+        })
+    });
+    let texture_name = first_name.as_deref();
     if shader == 8 && texture_name.is_some() {
         // Shader 8's second texture is the terrain specular map.
     }
@@ -265,22 +306,30 @@ fn build_material_batch(
             ..UvTransform::identity()
         },
         material.map_or(0, |m| m.flags),
+        white_fallback,
     ) {
         layers.push(layer);
     }
     if texture_count >= 2 {
-        let second_name = material.and_then(|m| m.texture2_name.as_deref());
+        let second_name = material.and_then(|m| {
+            m.texture2_name.clone().or_else(|| {
+                m.layers
+                    .get(1)
+                    .and_then(|layer| layer.texture_file_data_id)
+                    .and_then(resolve_fdid)
+            })
+        });
         let second_name = if shader == 8 {
             second_name.map(|name| {
-                let specular = specular_suffix(name);
+                let specular = specular_suffix(&name);
                 if source.has_file(&specular) {
                     specular
                 } else {
-                    name.to_string()
+                    name
                 }
             })
         } else {
-            second_name.map(str::to_string)
+            second_name
         };
         let mapping = if matches!(shader, 3 | 5 | 11 | 12 | 17) {
             TextureMapping::EnvironmentMap
@@ -297,12 +346,21 @@ fn build_material_batch(
                 ..UvTransform::identity()
             },
             material.map_or(0, |m| m.flags),
+            white_fallback,
         ) {
             layers.push(layer);
         }
     }
     if texture_count >= 3 {
-        let third_name = material.and_then(|m| m.texture3_name.as_deref());
+        let third_name = material.and_then(|m| {
+            m.texture3_name.clone().or_else(|| {
+                m.layers
+                    .get(2)
+                    .and_then(|layer| layer.texture_file_data_id)
+                    .and_then(resolve_fdid)
+            })
+        });
+        let third_name = third_name.as_deref();
         let mapping = if shader == 7 {
             TextureMapping::EnvironmentMap
         } else {
@@ -315,6 +373,7 @@ fn build_material_batch(
             mapping,
             UvTransform::identity(),
             material.map_or(0, |m| m.flags),
+            white_fallback,
         ) {
             layers.push(layer);
         }
@@ -635,7 +694,7 @@ fn build_group_mesh(
         let mut color = group
             .vertex_colors
             .get(index)
-            .map_or([0.0, 0.0, 0.0, 1.0], |color| {
+            .map_or([1.0, 1.0, 1.0, 1.0], |color| {
                 [
                     f32::from(color.r) / 255.0,
                     f32::from(color.g) / 255.0,
@@ -736,6 +795,8 @@ fn build_group_mesh(
             triangles,
             material_id,
             time_ms,
+            &options.texture_file_data_ids,
+            options.albedo_only,
         )
     };
 
@@ -883,7 +944,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("WMO contains no renderable batches".into());
     }
     let image = if options.top_only {
-        render_textured_view(
+        let mode = if options.mesh_only {
+            RenderMode::MeshOnly
+        } else if options.albedo_only {
+            RenderMode::AlbedoOnly
+        } else {
+            RenderMode::Textured
+        };
+        render_textured_view_with_mode(
             &mesh,
             common::View {
                 horizontal: (0, 1.0),
@@ -892,6 +960,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
             options.size,
             options.size,
+            mode,
         )
     } else {
         render_textured_two_views(&mesh, options.size, options.size)

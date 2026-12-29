@@ -17,13 +17,16 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use common::m2_scene::build_m2_template;
-use common::textured::{render_textured_model_views, texture_source};
+use common::m2_scene::{build_m2_template, build_m2_template_bind_pose};
+use common::textured::{
+    RenderMode, render_textured_model_views, render_textured_view_with_mode, texture_source,
+};
 use wow_m2::{M2Model, SkinFile, parse_m2, parse_skin, skin_path_for_model};
 
 struct Options {
@@ -36,6 +39,10 @@ struct Options {
     skin_index: usize,
     animation_id: u16,
     debug_markers: bool,
+    front_only: bool,
+    mesh_only: bool,
+    albedo_only: bool,
+    texture_overrides: HashMap<usize, String>,
     inputs: Vec<PathBuf>,
 }
 
@@ -50,6 +57,10 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         skin_index: 0,
         animation_id: 0,
         debug_markers: false,
+        front_only: false,
+        mesh_only: false,
+        albedo_only: false,
+        texture_overrides: HashMap::new(),
         inputs: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -87,6 +98,20 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
                     .parse()?;
             }
             "--debug-markers" => options.debug_markers = true,
+            "--front-only" => options.front_only = true,
+            "--mesh-only" => options.mesh_only = true,
+            "--albedo-only" => options.albedo_only = true,
+            "--texture-slot" => {
+                let raw = args.next().ok_or("--texture-slot requires SLOT=PATH")?;
+                let (slot, path) = raw
+                    .split_once('=')
+                    .ok_or("--texture-slot expects SLOT=PATH")?;
+                options.texture_overrides.insert(
+                    slot.parse()
+                        .map_err(|_| "--texture-slot SLOT must be a usize")?,
+                    path.to_string(),
+                );
+            }
             other => options.inputs.push(PathBuf::from(other)),
         }
     }
@@ -94,12 +119,19 @@ fn parse_args() -> Result<Options, Box<dyn Error>> {
         return Err(
             "usage: m2_render [--out DIR] [--mpq ARCHIVE]... [--assets-root DIR] \
              [--time SECONDS] [--width N] [--height N] [--skin N] [--animation ID] \
-             [--debug-markers] <model.m2>..."
+             [--debug-markers] [--front-only] [--mesh-only] [--albedo-only] \
+             [--texture-slot SLOT=PATH]... <model.m2>..."
                 .into(),
         );
     }
     if options.width == 0 || options.height == 0 {
         return Err("width and height must be nonzero".into());
+    }
+    if options.mesh_only && options.albedo_only {
+        return Err("--mesh-only cannot be combined with --albedo-only".into());
+    }
+    if (options.mesh_only || options.albedo_only) && !options.front_only {
+        return Err("--mesh-only and --albedo-only require --front-only".into());
     }
     Ok(options)
 }
@@ -160,16 +192,31 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("skipping {}: no usable skin", path.display());
             continue;
         };
-        let Some(template) = build_m2_template(
-            &path.to_string_lossy(),
-            &data,
-            model,
-            &skin,
-            &mut textures,
-            time_ms,
-            options.debug_markers,
-            options.animation_id,
-        ) else {
+        let template = if options.mesh_only || options.albedo_only {
+            build_m2_template_bind_pose(
+                &path.to_string_lossy(),
+                &data,
+                model,
+                &skin,
+                &mut textures,
+                time_ms,
+                options.debug_markers,
+                options.animation_id,
+                Some(&options.texture_overrides),
+            )
+        } else {
+            build_m2_template(
+                &path.to_string_lossy(),
+                &data,
+                model,
+                &skin,
+                &mut textures,
+                time_ms,
+                options.debug_markers,
+                options.animation_id,
+            )
+        };
+        let Some(template) = template else {
             eprintln!(
                 "skipping {}: no renderable geometry or emitters",
                 path.display()
@@ -177,7 +224,28 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         };
         let mesh = template.mesh;
-        let image = render_textured_model_views(&mesh, options.width, options.height);
+        let image = if options.front_only {
+            let mode = if options.mesh_only {
+                RenderMode::MeshOnly
+            } else if options.albedo_only {
+                RenderMode::AlbedoOnly
+            } else {
+                RenderMode::Textured
+            };
+            render_textured_view_with_mode(
+                &mesh,
+                common::View {
+                    horizontal: (0, 1.0),
+                    vertical: (2, 1.0),
+                    depth: (1, 1.0),
+                },
+                options.width,
+                options.height,
+                mode,
+            )
+        } else {
+            render_textured_model_views(&mesh, options.width, options.height)
+        };
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
