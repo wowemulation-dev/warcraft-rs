@@ -2,6 +2,17 @@ use std::collections::HashMap;
 
 use binrw::BinRead;
 
+/// Number of texture reference dwords in a 1.60.1 `MOMT` entry.
+///
+/// The pinned client material loader `0x141b343e0` copies dwords at
+/// `+0x0c`, `+0x18`, `+0x24`, `+0x28`, `+0x2c`, `+0x30`, `+0x34`, `+0x38`,
+/// and `+0x3c`, then resolves the first `shader_texture_count` entries.
+pub const WMO_MOMT_TEXTURE_SLOT_COUNT: usize = 9;
+
+/// Byte offsets of the nine `MOMT` texture reference dwords.
+pub const WMO_MOMT_TEXTURE_SLOT_OFFSETS: [usize; WMO_MOMT_TEXTURE_SLOT_COUNT] =
+    [0x0c, 0x18, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c];
+
 /// MOMT - Materials chunk
 #[derive(Debug, Clone, BinRead)]
 #[br(little)]
@@ -82,6 +93,62 @@ impl MomtEntry {
             .get(&self.texture_3)
             .copied()
             .unwrap()
+    }
+
+    /// Return the raw texture reference dword for one of the nine pinned
+    /// `MOMT` texture slots (`0..=8`).
+    ///
+    /// Slots 3..=8 overlap the legacy `color_2`, `flags_2`, and
+    /// `runtime_data` fields; the 1.60.1 client consumes those dwords as
+    /// additional texture references when the material shader selects more
+    /// than three textures.
+    #[must_use]
+    pub fn texture_reference(&self, slot: usize) -> Option<u32> {
+        match slot {
+            0 => Some(self.texture_1),
+            1 => Some(self.texture_2),
+            2 => Some(self.texture_3),
+            3 => Some(self.color_2),
+            4 => Some(self.flags_2),
+            5..=8 => {
+                let start = (slot - 5) * 4;
+                let bytes = self.runtime_data.get(start..start + 4)?;
+                Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Return all nine pinned `MOMT` texture reference dwords in client order.
+    #[must_use]
+    pub fn texture_references(&self) -> [u32; WMO_MOMT_TEXTURE_SLOT_COUNT] {
+        let mut references = [0u32; WMO_MOMT_TEXTURE_SLOT_COUNT];
+        for (slot, reference) in references.iter_mut().enumerate() {
+            *reference = self.texture_reference(slot).unwrap_or(0);
+        }
+        references
+    }
+
+    /// Set one of the nine pinned `MOMT` texture reference dwords.
+    ///
+    /// Returns `false` when `slot` is out of range.
+    pub fn set_texture_reference(&mut self, slot: usize, value: u32) -> bool {
+        match slot {
+            0 => self.texture_1 = value,
+            1 => self.texture_2 = value,
+            2 => self.texture_3 = value,
+            3 => self.color_2 = value,
+            4 => self.flags_2 = value,
+            5..=8 => {
+                if self.runtime_data.len() < 16 {
+                    self.runtime_data.resize(16, 0);
+                }
+                let start = (slot - 5) * 4;
+                self.runtime_data[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            _ => return false,
+        }
+        true
     }
 }
 

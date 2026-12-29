@@ -351,6 +351,58 @@ impl WmoMaterial {
             .copied()
             .unwrap()
     }
+
+    /// Return the raw texture reference dword for one of the nine pinned
+    /// `MOMT` texture slots (`0..=8`).
+    ///
+    /// Slots 3..=8 overlap `color2`, `flags2`, and `runtime_data`; the pinned
+    /// 1.60.1 client reads those dwords as texture references for shaders
+    /// whose texture count exceeds three.
+    #[must_use]
+    pub fn texture_reference(&self, slot: usize) -> Option<u32> {
+        match slot {
+            0 => Some(self.texture1),
+            1 => Some(self.texture2),
+            2 => Some(self.texture3),
+            3 => Some(self.color2),
+            4 => Some(self.flags2),
+            5..=8 => {
+                let start = (slot - 5) * 4;
+                let bytes = self.runtime_data.get(start..start + 4)?;
+                Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Return all nine pinned `MOMT` texture reference dwords in client order.
+    #[must_use]
+    pub fn texture_references(&self) -> [u32; crate::chunks::WMO_MOMT_TEXTURE_SLOT_COUNT] {
+        let mut references = [0u32; crate::chunks::WMO_MOMT_TEXTURE_SLOT_COUNT];
+        for (slot, reference) in references.iter_mut().enumerate() {
+            *reference = self.texture_reference(slot).unwrap_or(0);
+        }
+        references
+    }
+
+    /// Set one of the nine pinned `MOMT` texture reference dwords.
+    ///
+    /// Returns `false` when `slot` is out of range.
+    pub fn set_texture_reference(&mut self, slot: usize, value: u32) -> bool {
+        match slot {
+            0 => self.texture1 = value,
+            1 => self.texture2 = value,
+            2 => self.texture3 = value,
+            3 => self.color2 = value,
+            4 => self.flags2 = value,
+            5..=8 => {
+                let start = (slot - 5) * 4;
+                self.runtime_data[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 /// Represents information about a WMO group

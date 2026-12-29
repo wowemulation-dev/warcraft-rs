@@ -441,4 +441,103 @@ mod tests {
         assert!(!changed_diff.fog_volumes_equal);
         assert!(!changed_diff.content_fields_preserved());
     }
+
+    #[test]
+    fn resolves_nine_momt_texture_slots_from_pinned_shader_table() {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+        write(&mut cursor, b"MOHD", &[0u8; 64]);
+
+        let slots = [101u32, 202, 303, 404, 505, 606, 707, 808, 909];
+        let mut momt = vec![0u8; 64];
+        momt[4..8].copy_from_slice(&18u32.to_le_bytes());
+        for (slot, offset) in crate::chunks::WMO_MOMT_TEXTURE_SLOT_OFFSETS
+            .iter()
+            .enumerate()
+        {
+            momt[*offset..*offset + 4].copy_from_slice(&slots[slot].to_le_bytes());
+        }
+        write(&mut cursor, b"MOMT", &momt);
+
+        let mut read_cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut read_cursor).unwrap();
+        read_cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let root = parse_root_file(&mut read_cursor, discovery).unwrap();
+        let material = root.resolve_material(0, 0.0).expect("resolved material");
+        assert!(root.uses_texture_file_data_ids());
+        assert_eq!(material.shader_texture_count, 3);
+        assert_eq!(material.shader_combination, Some([3, 3, 2]));
+        assert_eq!(material.texture_references, slots);
+        assert_eq!(
+            material
+                .layers
+                .iter()
+                .map(|layer| layer.texture_file_data_id)
+                .collect::<Vec<_>>(),
+            vec![Some(101), Some(202), Some(303)]
+        );
+        assert_eq!(crate::wmo_shader_combination(23), Some([9, 5, 2]));
+        assert_eq!(crate::wmo_shader_texture_count(18), 3);
+        assert_eq!(crate::wmo_shader_texture_count(20), 3);
+        assert_eq!(crate::wmo_shader_texture_count(21), 3);
+        assert_eq!(crate::wmo_shader_texture_count(22), 6);
+        assert_eq!(crate::wmo_shader_texture_count(23), 9);
+        assert_eq!(crate::wmo_shader_texture_count(24), 3);
+        assert_eq!(crate::wmo_shader_texture_count(99), 1);
+    }
+
+    #[test]
+    fn momt_texture_slot_accessors_preserve_legacy_fields() {
+        let mut entry = crate::chunks::MomtEntry {
+            flags: 0,
+            shader: 23,
+            blend_mode: 0,
+            texture_1: 11,
+            emissive_color: [0; 4],
+            frame_emissive_color: [0; 4],
+            texture_2: 22,
+            diff_color: [0; 4],
+            ground_type: 0,
+            texture_3: 33,
+            color_2: 44,
+            flags_2: 55,
+            runtime_data: vec![0; 16],
+        };
+        assert!(entry.set_texture_reference(5, 66));
+        assert!(entry.set_texture_reference(8, 99));
+        assert_eq!(
+            entry.texture_references(),
+            [11, 22, 33, 44, 55, 66, 0, 0, 99]
+        );
+        assert!(!entry.set_texture_reference(9, 1));
+        let material = crate::wmo_types::WmoMaterial {
+            flags: crate::wmo_types::WmoMaterialFlags::empty(),
+            shader: 23,
+            blend_mode: 0,
+            texture1: 1,
+            emissive_color: Default::default(),
+            sidn_color: Default::default(),
+            framebuffer_blend: Default::default(),
+            texture2: 2,
+            diffuse_color: Default::default(),
+            ground_type: 0,
+            texture3: 3,
+            color2: 4,
+            flags2: 5,
+            runtime_data: [0; 16],
+        };
+        let mut material = material;
+        assert!(material.set_texture_reference(6, 700));
+        assert_eq!(material.texture_reference(6), Some(700));
+        assert_eq!(material.texture_references()[..5], [1, 2, 3, 4, 5]);
+    }
 }

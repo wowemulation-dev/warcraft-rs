@@ -96,6 +96,14 @@ pub struct ResolvedWmoMaterial {
     pub texture2_name: Option<String>,
     /// Third texture filename for multi-layer shaders.
     pub texture3_name: Option<String>,
+    /// All nine pinned 1.60.1 `MOMT` texture reference dwords.
+    pub texture_references: [u32; crate::chunks::WMO_MOMT_TEXTURE_SLOT_COUNT],
+    /// Raw three-dword shader-table row from `0x1448dc4d0` (`None` for
+    /// shader ids outside `0..=25`).
+    pub shader_combination: Option<[u32; 3]>,
+    /// Number of texture references consumed by the shader (pinned table
+    /// dword 0; `1` for unknown shader ids).
+    pub shader_texture_count: usize,
     /// Material blend mode.
     pub blend_mode: crate::wmo_types::WmoBlendMode,
     /// Lighting is disabled.
@@ -237,93 +245,54 @@ impl WmoRoot {
     ) -> Option<ResolvedWmoMaterial> {
         let material = self.materials.get(material_id)?;
         let uses_file_data_ids = self.uses_texture_file_data_ids();
-        let texture_file_data_ids = [material.texture_1, material.texture_2, material.texture_3];
-        let texture_name = self.material_texture_name(material.texture_1);
-        let texture2_name = self.material_texture_name(material.texture_2);
-        let texture3_name = self.material_texture_name(material.texture_3);
+        let texture_references = material.texture_references();
+        let texture_file_data_ids = [
+            texture_references[0],
+            texture_references[1],
+            texture_references[2],
+        ];
+        let texture_name = self.material_texture_name(texture_references[0]);
+        let texture2_name = self.material_texture_name(texture_references[1]);
+        let texture3_name = self.material_texture_name(texture_references[2]);
         let uv_offsets = self.material_uv_offsets(material_id, time_ms);
         let clamp_s = material.flags & 0x20 != 0;
         let clamp_t = material.flags & 0x40 != 0;
         let layer_count = wmo_shader_texture_count(material.shader);
         let mut layers = Vec::with_capacity(layer_count);
-        if uses_file_data_ids {
-            if material.texture_1 != 0 {
+        for (slot, reference) in texture_references
+            .iter()
+            .copied()
+            .enumerate()
+            .take(layer_count.min(crate::chunks::WMO_MOMT_TEXTURE_SLOT_COUNT))
+        {
+            if uses_file_data_ids && reference == 0 {
+                continue;
+            }
+            let mapping = match (slot, material.shader) {
+                (1, 3 | 5 | 11 | 12 | 17) => WmoTextureMapping::EnvironmentMap,
+                (2, 7) => WmoTextureMapping::EnvironmentMap,
+                _ => WmoTextureMapping::Uv0,
+            };
+            let uv_offset = match slot {
+                0 => uv_offsets[0],
+                1 => uv_offsets[1],
+                _ => [0.0, 0.0],
+            };
+            if uses_file_data_ids {
                 layers.push(ResolvedWmoMaterialLayer {
                     texture_name: None,
-                    texture_file_data_id: Some(material.texture_1),
-                    mapping: WmoTextureMapping::Uv0,
-                    uv_offset: uv_offsets[0],
+                    texture_file_data_id: Some(reference),
+                    mapping,
+                    uv_offset,
                     clamp_s,
                     clamp_t,
                 });
-            }
-            if layer_count >= 2 && material.texture_2 != 0 {
-                layers.push(ResolvedWmoMaterialLayer {
-                    texture_name: None,
-                    texture_file_data_id: Some(material.texture_2),
-                    mapping: if matches!(material.shader, 3 | 5 | 11 | 12 | 17) {
-                        WmoTextureMapping::EnvironmentMap
-                    } else {
-                        WmoTextureMapping::Uv0
-                    },
-                    uv_offset: uv_offsets[1],
-                    clamp_s,
-                    clamp_t,
-                });
-            }
-            if layer_count >= 3 && material.texture_3 != 0 {
-                layers.push(ResolvedWmoMaterialLayer {
-                    texture_name: None,
-                    texture_file_data_id: Some(material.texture_3),
-                    mapping: if material.shader == 7 {
-                        WmoTextureMapping::EnvironmentMap
-                    } else {
-                        WmoTextureMapping::Uv0
-                    },
-                    uv_offset: [0.0, 0.0],
-                    clamp_s,
-                    clamp_t,
-                });
-            }
-        } else {
-            if let Some(texture_name) = texture_name.clone() {
+            } else if let Some(texture_name) = self.material_texture_name(reference) {
                 layers.push(ResolvedWmoMaterialLayer {
                     texture_name: Some(texture_name),
                     texture_file_data_id: None,
-                    mapping: WmoTextureMapping::Uv0,
-                    uv_offset: uv_offsets[0],
-                    clamp_s,
-                    clamp_t,
-                });
-            }
-            if layer_count >= 2
-                && let Some(texture_name) = texture2_name.clone()
-            {
-                layers.push(ResolvedWmoMaterialLayer {
-                    texture_name: Some(texture_name),
-                    texture_file_data_id: None,
-                    mapping: if matches!(material.shader, 3 | 5 | 11 | 12 | 17) {
-                        WmoTextureMapping::EnvironmentMap
-                    } else {
-                        WmoTextureMapping::Uv0
-                    },
-                    uv_offset: uv_offsets[1],
-                    clamp_s,
-                    clamp_t,
-                });
-            }
-            if layer_count >= 3
-                && let Some(texture_name) = texture3_name.clone()
-            {
-                layers.push(ResolvedWmoMaterialLayer {
-                    texture_name: Some(texture_name),
-                    texture_file_data_id: None,
-                    mapping: if material.shader == 7 {
-                        WmoTextureMapping::EnvironmentMap
-                    } else {
-                        WmoTextureMapping::Uv0
-                    },
-                    uv_offset: [0.0, 0.0],
+                    mapping,
+                    uv_offset,
                     clamp_s,
                     clamp_t,
                 });
@@ -334,6 +303,9 @@ impl WmoRoot {
             texture_file_data_ids,
             texture2_name,
             texture3_name,
+            texture_references,
+            shader_combination: wmo_shader_combination(material.shader),
+            shader_texture_count: layer_count,
             blend_mode: material.blend_mode_kind(),
             unlit: material.is_unlit(),
             two_sided: material.is_two_sided(),
@@ -348,14 +320,52 @@ impl WmoRoot {
     }
 }
 
+/// Pinned 1.60.1 WMO shader combination table at `0x1448dc4d0`.
+///
+/// Each shader id `0..=25` has three little-endian dwords. The client
+/// material loader `0x141b343e0` reads dword 0 as the number of `MOMT`
+/// texture references to resolve; dwords 1 and 2 are preserved verbatim.
+pub const WMO_SHADER_COMBINATION_TABLE: [[u32; 3]; 26] = [
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [2, 1, 1],
+    [1, 1, 1],
+    [2, 1, 1],
+    [2, 2, 2],
+    [3, 2, 2],
+    [2, 1, 2],
+    [2, 2, 2],
+    [1, 1, 1],
+    [3, 2, 2],
+    [3, 2, 2],
+    [2, 2, 2],
+    [1, 1, 1],
+    [2, 2, 2],
+    [1, 1, 1],
+    [3, 2, 2],
+    [3, 3, 2],
+    [2, 2, 2],
+    [3, 3, 2],
+    [3, 1, 1],
+    [6, 3, 2],
+    [9, 5, 2],
+    [3, 1, 1],
+    [1, 1, 1],
+];
+
+/// Raw three-dword shader-table row for a WMO material shader id.
+#[must_use]
+pub fn wmo_shader_combination(shader: u32) -> Option<[u32; 3]> {
+    usize::try_from(shader)
+        .ok()
+        .and_then(|index| WMO_SHADER_COMBINATION_TABLE.get(index).copied())
+}
+
 /// Number of texture layers selected by a WMO material shader id.
 #[must_use]
 pub fn wmo_shader_texture_count(shader: u32) -> usize {
-    match shader {
-        3 | 5 | 6 | 8 | 9 | 13 | 15 | 18 | 19 | 20 => 2,
-        7 | 11 | 12 | 17 => 3,
-        _ => 1,
-    }
+    wmo_shader_combination(shader).map_or(1, |row| usize::try_from(row[0]).unwrap_or(1))
 }
 
 fn normalize_bgra(raw: [u8; 4]) -> [f32; 4] {
@@ -848,6 +858,9 @@ mod resolved_material_flag_tests {
             texture_file_data_ids: [0; 3],
             texture2_name: None,
             texture3_name: None,
+            texture_references: [0; crate::chunks::WMO_MOMT_TEXTURE_SLOT_COUNT],
+            shader_combination: None,
+            shader_texture_count: 1,
             blend_mode: crate::wmo_types::WmoBlendMode::Opaque,
             unlit: false,
             two_sided: false,

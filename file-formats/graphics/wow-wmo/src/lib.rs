@@ -209,8 +209,10 @@ pub use chunk_id::ChunkId;
 /// Re-export API types from our binrw implementation
 pub use api::{ParseResult, ParsedWmo, discover_wmo_chunks, parse_wmo, parse_wmo_with_metadata};
 pub use root_parser::{
-    ResolvedWmoMaterial, ResolvedWmoMaterialLayer, WmoTextureMapping, wmo_shader_texture_count,
+    ResolvedWmoMaterial, ResolvedWmoMaterialLayer, WMO_SHADER_COMBINATION_TABLE, WmoTextureMapping,
+    wmo_shader_combination, wmo_shader_texture_count,
 };
+pub use chunks::{WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS};
 
 // Internal parsers are accessed via the ParsedWmo enum from api module
 

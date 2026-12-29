@@ -371,24 +371,35 @@ impl ParsedWmoRoot {
                         ))
                     })
                 };
-                let old_texture_1 = material.texture_1;
-                let old_texture_2 = material.texture_2;
-                let old_texture_3 = material.texture_3;
-                // Resolve legacy fields before overwriting them.
-                let texture_1 = resolve(old_texture_1, "texture_1")?;
-                let texture_2 = if layer_count >= 2 {
-                    resolve(old_texture_2, "texture_2")?
-                } else {
-                    0
-                };
-                let texture_3 = if layer_count >= 3 {
-                    resolve(old_texture_3, "texture_3")?
-                } else {
-                    0
-                };
-                material.texture_1 = texture_1;
-                material.texture_2 = texture_2;
-                material.texture_3 = texture_3;
+                let old_references = material.texture_references();
+                let slot_fields = [
+                    "texture_1",
+                    "texture_2",
+                    "texture_3",
+                    "texture_4",
+                    "texture_5",
+                    "texture_6",
+                    "texture_7",
+                    "texture_8",
+                    "texture_9",
+                ];
+                // Resolve every legacy reference before overwriting any field:
+                // slots 3..9 share storage with color_2, flags_2, and runtime_data.
+                let mut resolved = old_references;
+                for (slot, old_reference) in old_references.iter().copied().enumerate() {
+                    if slot == 0 || slot < layer_count {
+                        resolved[slot] = resolve(old_reference, slot_fields[slot])?;
+                    }
+                }
+                for (slot, value) in resolved.into_iter().enumerate() {
+                    let unused_legacy =
+                        (slot == 1 && layer_count < 2) || (slot == 2 && layer_count < 3);
+                    if slot == 0 || slot < layer_count {
+                        material.set_texture_reference(slot, value);
+                    } else if unused_legacy {
+                        material.set_texture_reference(slot, 0);
+                    }
+                }
             }
             self.textures.clear();
             self.texture_offsets.clear();

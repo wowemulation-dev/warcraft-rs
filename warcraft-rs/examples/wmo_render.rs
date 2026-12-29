@@ -180,11 +180,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 fn wmo_shader_textures(shader: u32) -> usize {
-    match shader {
-        3 | 5 | 6 | 8 | 9 | 13 | 15 | 18 | 19 | 20 => 2,
-        7 | 11 | 12 | 17 => 3,
-        _ => 1,
-    }
+    wow_wmo::wmo_shader_texture_count(shader)
 }
 
 fn specular_suffix(name: &str) -> String {
