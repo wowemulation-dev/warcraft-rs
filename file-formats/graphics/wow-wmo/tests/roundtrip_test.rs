@@ -125,6 +125,7 @@ fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
         &a.additional_render_batches,
         &b.additional_render_batches,
     );
+    assert_eq!(a.mota_first_indices, b.mota_first_indices);
     debug_eq("tangent_arrays", &a.tangent_arrays, &b.tangent_arrays);
     debug_eq("shadow_batches", &a.shadow_batches, &b.shadow_batches);
     assert_eq!(a.present_chunks, b.present_chunks);
@@ -864,8 +865,8 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     assert_eq!(mobs.len(), 24);
     push_chunk(&mut nested, b"MOBS", &mobs);
     let mut mota = Vec::new();
-    for v in [1i16, 2, 3, 4] {
-        push_i16(&mut mota, v);
+    for v in [1.0f32, 2.0, 3.0, 4.0] {
+        push_f32(&mut mota, v);
     }
     mota.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     push_chunk(&mut nested, b"MOTA", &mota);
@@ -904,6 +905,8 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     assert_eq!(group.secondary_vertex_colors[0].a, 255);
     assert_eq!(group.shadow_batches.len(), 1);
     assert_eq!(group.shadow_batches[0].count, 6);
+    assert_eq!(group.tangent_arrays.len(), 1);
+    assert_eq!(group.tangent_arrays[0].tangent, [1.0, 2.0, 3.0, 4.0]);
     assert_eq!(group.mota_trailing_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
     assert_eq!(group.raw_extra_chunks.len(), 1);
     assert_eq!(

@@ -758,11 +758,20 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         }
         nested_chunks.push(("MORB".to_string(), data));
     }
-    if !group.tangent_arrays.is_empty() || has_present(&group.present_chunks, "MOTA") {
-        let mut data = Vec::with_capacity(group.tangent_arrays.len() * 8);
+    if !group.mota_first_indices.is_empty()
+        || !group.tangent_arrays.is_empty()
+        || !group.mota_trailing_bytes.is_empty()
+        || has_present(&group.present_chunks, "MOTA")
+    {
+        let mut data = Vec::with_capacity(
+            group.mota_first_indices.len() * 2 + group.tangent_arrays.len() * 16,
+        );
+        for index in &group.mota_first_indices {
+            push_u16(&mut data, *index);
+        }
         for tangent in &group.tangent_arrays {
             for value in tangent.tangent {
-                push_i16(&mut data, value);
+                push_f32(&mut data, value);
             }
         }
         data.extend_from_slice(&group.mota_trailing_bytes);

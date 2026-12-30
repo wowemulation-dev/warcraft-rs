@@ -1050,6 +1050,54 @@ mod tests {
     }
 
     #[test]
+    fn parses_pinned_mota_first_indices_and_c4_tangents() {
+        let batches = [
+            moba_record(1, 0, 3, 0, 2, 0, 0, 0),
+            moba_record(2, 3, 2, 0, 2, 0, 0, 0),
+        ];
+        let mut moba = Vec::new();
+        for record in &batches {
+            moba.extend_from_slice(record);
+        }
+        let mut mota = Vec::new();
+        mota.extend_from_slice(&1u16.to_le_bytes());
+        mota.extend_from_slice(&0xffffu16.to_le_bytes());
+        for tangent in [
+            [0.25f32, 0.5, 0.75, 1.0],
+            [1.25f32, 1.5, 1.75, -1.0],
+            [2.25f32, 2.5, 2.75, 1.0],
+            [3.25f32, 3.5, 3.75, -1.0],
+        ] {
+            for value in tangent {
+                mota.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        mota.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let data = synth_group_with_nested(&[(b"MOBA", moba), (b"MOTA", mota)]);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert!(group.has_pinned_mota());
+        assert_eq!(group.mota_first_indices, vec![1, 0xffff]);
+        assert_eq!(group.tangent_arrays.len(), 4);
+        assert_eq!(group.tangent_arrays[0].tangent, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(group.tangent_arrays[3].tangent, [3.25, 3.5, 3.75, -1.0]);
+        assert_eq!(group.mota_trailing_bytes, vec![0xAA, 0xBB, 0xCC]);
+        assert_eq!(group.pinned_mota_batch_span(0), Some((1, 4)));
+        assert_eq!(group.pinned_mota_batch_tangents(0).unwrap().len(), 3);
+        assert_eq!(
+            group.pinned_mota_batch_tangents(0).unwrap()[0].tangent,
+            [1.25, 1.5, 1.75, -1.0]
+        );
+        assert_eq!(group.pinned_mota_batch_span(1), None);
+        assert!(group.pinned_mota_batch_tangents(1).is_none());
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+    }
+
+    #[test]
     fn routes_duplicate_mocv_and_moc2_chunks_with_last_secondary_winner() {
         let mocv1 = vec![1u8, 2, 3, 255];
         let mocv2 = vec![4u8, 5, 6, 254];

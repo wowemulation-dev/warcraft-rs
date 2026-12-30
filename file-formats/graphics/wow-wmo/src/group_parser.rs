@@ -179,7 +179,9 @@ pub struct WmoGroup {
     pub triangle_strip_indices: Vec<u16>,
     /// Additional render batches (MORB)
     pub additional_render_batches: Vec<MorbEntry>,
-    /// Tangent arrays (MOTA)
+    /// Pinned MOTA first-index array (`+0x2f8`, `MOBA` count `u16`s).
+    pub mota_first_indices: Vec<u16>,
+    /// MOTA `C4Vector` tangent entries (`+0x300`, 16 bytes each).
     pub tangent_arrays: Vec<MotaEntry>,
     /// Shadow batches (MOBS)
     pub shadow_batches: Vec<MobsEntry>,
@@ -225,7 +227,7 @@ pub struct WmoGroup {
     pub present_chunks: Vec<String>,
     /// Additional duplicate nested chunk payloads in original encounter order.
     pub raw_extra_chunks: Vec<(String, Vec<u8>)>,
-    /// Trailing bytes after complete 8-byte MOTA tangent entries.
+    /// Trailing bytes after the pinned MOTA first-index/tangent split.
     pub mota_trailing_bytes: Vec<u8>,
 }
 
@@ -461,6 +463,7 @@ pub fn parse_group_file<R: Read + Seek>(
         query_faces: Vec::new(),
         triangle_strip_indices: Vec::new(),
         additional_render_batches: Vec::new(),
+        mota_first_indices: Vec::new(),
         tangent_arrays: Vec::new(),
         shadow_batches: Vec::new(),
         mnlr_refs: Vec::new(),
@@ -678,17 +681,8 @@ pub fn parse_group_file<R: Read + Seek>(
                 }
             }
             "MOTA" => {
-                // Read tangent arrays
-                let count = chunk_info.size / 8; // Each tangent is 8 bytes (4 i16)
-                for _ in 0..count {
-                    group.tangent_arrays.push(MotaEntry::read(reader)?);
-                }
-                let trailing = chunk_info.size - count * 8;
-                if trailing > 0 {
-                    let mut tail = vec![0u8; trailing as usize];
-                    reader.read_exact(&mut tail)?;
-                    group.mota_trailing_bytes = tail;
-                }
+                let data = read_chunk_data(reader, chunk_info.size)?;
+                parse_mota_payload(&data, group.render_batches.len(), &mut group);
             }
             "MOBS" => {
                 // Read shadow batches
@@ -821,6 +815,42 @@ impl WmoGroup {
     #[must_use]
     pub fn texture_coord_stream(&self, index: usize) -> Option<&[MotvEntry]> {
         self.texture_coord_streams.get(index).map(Vec::as_slice)
+    }
+
+    /// Whether a `MOTA` chunk was present in the source group.
+    #[must_use]
+    pub fn has_pinned_mota(&self) -> bool {
+        self.present_chunks.iter().any(|chunk| chunk == "MOTA")
+            || !self.mota_first_indices.is_empty()
+            || !self.tangent_arrays.is_empty()
+            || !self.mota_trailing_bytes.is_empty()
+    }
+
+    /// Resolve the pinned `MOTA` first-index range for a `MOBA` batch.
+    ///
+    /// `first_index == 0xffff` marks no tangent assignment. The pinned
+    /// client treats the value as the starting offset into the 16-byte
+    /// `C4Vector` tangent array for `batch.count` indices.
+    #[must_use]
+    pub fn pinned_mota_batch_span(&self, batch_index: usize) -> Option<(usize, usize)> {
+        let first = *self.mota_first_indices.get(batch_index)?;
+        if first == 0xFFFF {
+            return None;
+        }
+        let batch = self.render_batches.get(batch_index)?;
+        let start = usize::from(first);
+        let end = start.checked_add(usize::from(batch.count))?;
+        if end > self.tangent_arrays.len() {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    /// Resolve the pinned `MOTA` tangent slice for a `MOBA` batch.
+    #[must_use]
+    pub fn pinned_mota_batch_tangents(&self, batch_index: usize) -> Option<&[MotaEntry]> {
+        let (start, end) = self.pinned_mota_batch_span(batch_index)?;
+        self.tangent_arrays.get(start..end)
     }
 
     /// Whether a secondary MOCV color stream is present (`+0x2e8`).
@@ -1364,6 +1394,50 @@ fn read_fixed_records<R: Read, const N: usize>(
     Ok(records)
 }
 
+fn parse_mota_payload(data: &[u8], moba_count: usize, group: &mut WmoGroup) {
+    group.mota_first_indices.clear();
+    group.tangent_arrays.clear();
+    group.mota_trailing_bytes.clear();
+
+    let header_len = moba_count.saturating_mul(2);
+    if data.len() < header_len {
+        // Preserve an undersized payload; the pinned client would still
+        // advance +0x300 past the chunk, yielding no readable tangents.
+        let count = data.len() / 2;
+        for index in 0..count {
+            let offset = index * 2;
+            group
+                .mota_first_indices
+                .push(u16::from_le_bytes([data[offset], data[offset + 1]]));
+        }
+        group
+            .mota_trailing_bytes
+            .extend_from_slice(&data[count * 2..]);
+        return;
+    }
+
+    for index in 0..moba_count {
+        let offset = index * 2;
+        group
+            .mota_first_indices
+            .push(u16::from_le_bytes([data[offset], data[offset + 1]]));
+    }
+    let rest = &data[header_len..];
+    let tangent_count = rest.len() / 16;
+    for index in 0..tangent_count {
+        let offset = index * 16;
+        let mut tangent = [0.0f32; 4];
+        for (component, value) in tangent.iter_mut().enumerate() {
+            let at = offset + component * 4;
+            *value = f32::from_le_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]);
+        }
+        group.tangent_arrays.push(MotaEntry { tangent });
+    }
+    group
+        .mota_trailing_bytes
+        .extend_from_slice(&rest[tangent_count * 16..]);
+}
+
 fn parse_pinned_bvh(data: &[u8]) -> Option<WmoGroupBvh> {
     if data.len() < 0x28 {
         return None;
@@ -1615,17 +1689,8 @@ fn parse_nested_chunks<R: Read + Seek>(
                 }
             }
             "MOTA" => {
-                // Read tangent arrays
-                let count = chunk_size / 8; // Each tangent is 8 bytes (4 i16)
-                for _ in 0..count {
-                    group.tangent_arrays.push(MotaEntry::read(reader)?);
-                }
-                let trailing = chunk_size - count * 8;
-                if trailing > 0 {
-                    let mut tail = vec![0u8; trailing as usize];
-                    reader.read_exact(&mut tail)?;
-                    group.mota_trailing_bytes = tail;
-                }
+                let data = read_chunk_data(reader, chunk_size)?;
+                parse_mota_payload(&data, group.render_batches.len(), group);
             }
             "MOBS" => {
                 // Read shadow batches

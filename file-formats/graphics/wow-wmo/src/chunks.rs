@@ -686,22 +686,22 @@ pub struct MorbEntry {
     pub material_id: u8,
 }
 
-/// MOTA - Tangent array (normal mapping)
-#[derive(Debug, Clone, BinRead)]
+/// MOTA - `C4Vector` tangent entry (four little-endian `f32` values).
+///
+/// The pinned dispatcher (`0x141b37541`) splits the payload into
+/// `moba_count` `u16` first-index values at `+0x2f8` and the 16-byte
+/// tangent array at `+0x300`.
+#[derive(Debug, Clone, BinRead, PartialEq)]
 #[br(little)]
 pub struct MotaEntry {
-    pub tangent: [i16; 4], // Packed tangent vector (x, y, z, w)
+    pub tangent: [f32; 4],
 }
 
 impl MotaEntry {
-    /// Convert packed tangent to normalized float vector
-    pub fn to_float_tangent(&self) -> [f32; 4] {
-        [
-            self.tangent[0] as f32 / 32767.0,
-            self.tangent[1] as f32 / 32767.0,
-            self.tangent[2] as f32 / 32767.0,
-            self.tangent[3] as f32 / 32767.0,
-        ]
+    /// Return the tangent as a four-component float vector.
+    #[must_use]
+    pub const fn to_float_tangent(&self) -> [f32; 4] {
+        self.tangent
     }
 }
 
