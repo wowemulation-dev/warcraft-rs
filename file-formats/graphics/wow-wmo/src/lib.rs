@@ -214,7 +214,10 @@ pub use root_parser::{
     apply_wmo_mocv_color_adjustment, wmo_shader_combination, wmo_shader_texture_count,
     wmo_specular_texture_name,
 };
-pub use chunks::{WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS};
+pub use chunks::{
+    WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS, WmoBvhBlockDescriptor,
+    ray_aabb_interval, ray_intersects_aabb,
+};
 
 // Internal parsers are accessed via the ParsedWmo enum from api module
 

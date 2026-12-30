@@ -813,6 +813,108 @@ impl WmoGroupBvh {
             point[axis] >= self.bounds_min[axis] && point[axis] <= self.bounds_max[axis]
         })
     }
+
+    /// Concatenated 32-byte hierarchy nodes in on-disk order.
+    #[must_use]
+    pub fn node_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.nodes.len() * 32);
+        for node in &self.nodes {
+            bytes.extend_from_slice(node);
+        }
+        bytes
+    }
+
+    /// Pinned `0x60`-byte MapMem block descriptor values derived from the
+    /// `MBVH` payload (`+0x28 = 1`, `+0x2c = count`, bounds at `+0x40`/
+    /// `+0x50`, node byte length `count * 0x20`).
+    #[must_use]
+    pub fn pinned_block_descriptor(&self) -> WmoBvhBlockDescriptor {
+        WmoBvhBlockDescriptor {
+            flags: 1,
+            node_count: self.count,
+            bounds_min: self.bounds_min,
+            bounds_max: self.bounds_max,
+            node_bytes_len: self.nodes.len() * 32,
+        }
+    }
+
+    /// Slab ray/AABB interval against the pinned `MBVH` header bounds.
+    #[must_use]
+    pub fn ray_interval(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<(f32, f32)> {
+        ray_aabb_interval(origin, direction, self.bounds_min, self.bounds_max)
+    }
+
+    /// Whether a ray intersects the pinned `MBVH` header bounds.
+    #[must_use]
+    pub fn intersects_ray(&self, origin: [f32; 3], direction: [f32; 3]) -> bool {
+        self.ray_interval(origin, direction).is_some()
+    }
+}
+
+/// MapMem/Gx block descriptor values derived from a pinned `MBVH` payload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoBvhBlockDescriptor {
+    /// Client block flag word at `+0x28` (always `1` from the dispatcher).
+    pub flags: u32,
+    /// Node count at `+0x2c`.
+    pub node_count: u32,
+    /// Header bounds minimum at `+0x40`.
+    pub bounds_min: [f32; 3],
+    /// Header bounds maximum at `+0x50`.
+    pub bounds_max: [f32; 3],
+    /// Uploaded node byte length (`node_count * 0x20`).
+    pub node_bytes_len: usize,
+}
+
+/// Slab ray/AABB intersection interval over inclusive bounds.
+///
+/// Returns `(t_enter, t_exit)` when the ray intersects the box; parallel
+/// axes miss when the origin lies outside the corresponding slab.
+#[must_use]
+pub fn ray_aabb_interval(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+) -> Option<(f32, f32)> {
+    let mut t_enter = f32::NEG_INFINITY;
+    let mut t_exit = f32::INFINITY;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = direction[axis];
+        if d.abs() <= f32::EPSILON {
+            if o < min[axis] || o > max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (min[axis] - o) * inv;
+        let mut t2 = (max[axis] - o) * inv;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+        }
+        t_enter = t_enter.max(t1);
+        t_exit = t_exit.min(t2);
+        if t_enter > t_exit {
+            return None;
+        }
+    }
+    if t_exit < 0.0 {
+        return None;
+    }
+    Some((t_enter, t_exit))
+}
+
+/// Whether a ray intersects inclusive bounds using the slab interval.
+#[must_use]
+pub fn ray_intersects_aabb(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+) -> bool {
+    ray_aabb_interval(origin, direction, min, max).is_some()
 }
 
 impl Modn {

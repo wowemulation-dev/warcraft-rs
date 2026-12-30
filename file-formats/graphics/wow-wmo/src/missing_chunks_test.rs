@@ -1391,5 +1391,20 @@ mod tests {
         );
         assert!(parsed_bvh.contains_point([0.0, 0.0, 0.0]));
         assert!(!parsed_bvh.contains_point([11.0, 0.0, 0.0]));
+        let descriptor = parsed_bvh.pinned_block_descriptor();
+        assert_eq!(descriptor.flags, 1);
+        assert_eq!(descriptor.node_count, 1);
+        assert_eq!(descriptor.node_bytes_len, 32);
+        assert_eq!(descriptor.bounds_min, [-10.0, -20.0, -30.0]);
+        assert_eq!(descriptor.bounds_max, [10.0, 20.0, 30.0]);
+        assert_eq!(parsed_bvh.node_bytes(), vec![0x33u8; 32]);
+        let hit = parsed_bvh
+            .ray_interval([-20.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+            .expect("ray hit");
+        assert!((hit.0 - 10.0).abs() < 1e-6);
+        assert!((hit.1 - 30.0).abs() < 1e-6);
+        assert!(parsed_bvh.intersects_ray([-20.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(!parsed_bvh.intersects_ray([-20.0, 50.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(!parsed_bvh.intersects_ray([20.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
     }
 }
