@@ -132,6 +132,7 @@ pub mod version;
 pub mod version_detection;
 pub mod wmo_group_types;
 pub mod wmo_types;
+pub mod worldmem_lighting;
 pub mod writer;
 
 // Additional modules
@@ -182,6 +183,13 @@ pub use wmo_types::{
     WmoBlendMode, WmoConvexVolumePlane, WmoConvexVolumePlanes, WmoDoodadDef, WmoDoodadSet,
     WmoFlags, WmoGroupInfo, WmoHeader, WmoLight, WmoLightProperties, WmoLightType, WmoMaterial,
     WmoMaterialFlags, WmoPortal, WmoPortalReference, WmoRoot,
+};
+pub use worldmem_lighting::{
+    WORLDMEM_DEFAULT_DIRECTION, WORLDMEM_DIRECTION_EPSILON_SQ, WORLDMEM_FLAG_BASE_VECTOR,
+    WORLDMEM_FLAG_FINAL_DIRECTION, WORLDMEM_FLAG_LIGHT_SAMPLE, WORLDMEM_FLAGS2_BASE_SAMPLE,
+    WORLDMEM_FLAGS2_CACHED, WORLDMEM_FLAGS2_MDAL, WORLDMEM_FLAGS2_PROMOTE_SAMPLE,
+    WORLDMEM_GAMMA_EXPONENT, WORLDMEM_HSV_VALUE_FLOOR, WORLDMEM_ONE_OVER_255,
+    WorldMemLightingInput, WorldMemLightingState, apply_pinned_worldmem_group_lighting,
 };
 
 // Re-export all types from wmo_group_types (except WmoGroupFlags which conflicts)
