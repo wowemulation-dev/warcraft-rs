@@ -880,6 +880,28 @@ impl WmoGroup {
         self.pinned_triangle_materials.get(index).copied()
     }
 
+    /// Whether the pinned render prep selects the `MOVX` 32-bit index stream
+    /// (`+0x2a8` non-null) instead of `MOVI` (`+0x2a0`).
+    #[must_use]
+    pub fn pinned_index_stream_is_extended(&self) -> bool {
+        self.present_chunks.iter().any(|chunk| chunk == "MOVX")
+            || !self.extended_vertex_indices.is_empty()
+    }
+
+    /// Return the render index stream selected by pinned prep (`MOVX` when
+    /// present, otherwise widened `MOVI` `u16` indices).
+    #[must_use]
+    pub fn pinned_render_indices(&self) -> Vec<u32> {
+        if self.pinned_index_stream_is_extended() {
+            self.extended_vertex_indices.clone()
+        } else {
+            self.vertex_indices
+                .iter()
+                .map(|&index| u32::from(index))
+                .collect()
+        }
+    }
+
     /// Whether a `MOTA` chunk was present in the source group.
     #[must_use]
     pub fn has_pinned_mota(&self) -> bool {
@@ -1438,6 +1460,119 @@ impl WmoGroup {
             material_ids: collision_materials,
         })
     }
+
+    /// Pinned collision mesh using the shared `MOPY`/`MPY2` table, the
+    /// caller-derived filter mask (`0x141b3ccb0`) plus group `flags2` bit
+    /// `0x04`, and the material-shader `0x10` exclusion at
+    /// `0x141bd07b1`.
+    #[must_use]
+    pub fn collision_mesh_with_root(
+        &self,
+        root: &crate::root_parser::WmoRoot,
+        caller_flags: u64,
+    ) -> Option<WmoCollisionMesh> {
+        if self.flags & 0x80 != 0 || self.flags & 0x0400_0000 != 0 {
+            return None;
+        }
+        if self.vertex_positions.is_empty() || self.vertex_indices.len() < 3 {
+            return None;
+        }
+        let (material_flags, material_ids) = if !self.pinned_triangle_materials.is_empty() {
+            (
+                self.pinned_triangle_materials
+                    .iter()
+                    .map(|material| material.flags)
+                    .collect::<Vec<_>>(),
+                self.pinned_triangle_materials
+                    .iter()
+                    .map(|material| material.material_id)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (
+                self.material_info
+                    .iter()
+                    .map(|material| u16::from(material.flags))
+                    .collect::<Vec<_>>(),
+                self.material_info
+                    .iter()
+                    .map(|material| {
+                        if material.material_id == 0xff {
+                            0xffff
+                        } else {
+                            u16::from(material.material_id)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut filter_mask = pinned_collision_filter_mask(caller_flags) & 0xffff;
+        if self.flags2 & 0x04 != 0 {
+            filter_mask |= 0x04;
+        }
+        let triangles_in_group = self.vertex_indices.len() / 3;
+        let mut records = Vec::new();
+        for triangle_index in 0..triangles_in_group {
+            let Some(&flags) = material_flags.get(triangle_index) else {
+                break;
+            };
+            if ((flags & filter_mask as u16) & 0xff7f) != 0 {
+                continue;
+            }
+            let material_id = material_ids.get(triangle_index).copied().unwrap_or(0xffff);
+            if material_id != 0xffff
+                && root
+                    .materials
+                    .get(usize::from(material_id))
+                    .is_some_and(|material| material.shader == 0x10)
+            {
+                continue;
+            }
+            let base = triangle_index * 3;
+            let Some(&a) = self.vertex_indices.get(base) else {
+                break;
+            };
+            let Some(&b) = self.vertex_indices.get(base + 1) else {
+                break;
+            };
+            let Some(&c) = self.vertex_indices.get(base + 2) else {
+                break;
+            };
+            let vertex_count = self.vertex_positions.len();
+            if usize::from(a) >= vertex_count
+                || usize::from(b) >= vertex_count
+                || usize::from(c) >= vertex_count
+            {
+                continue;
+            }
+            records.push((
+                triangle_index,
+                [u32::from(a), u32::from(b), u32::from(c)],
+                material_id,
+            ));
+        }
+        if records.is_empty() {
+            return None;
+        }
+        let mut triangles = Vec::with_capacity(records.len());
+        let mut triangle_indices = Vec::with_capacity(records.len());
+        let mut material_ids = Vec::with_capacity(records.len());
+        for (triangle_index, triangle, material_id) in records {
+            triangles.push(triangle);
+            triangle_indices.push(triangle_index);
+            material_ids.push(material_id);
+        }
+        Some(WmoCollisionMesh {
+            vertices: self
+                .vertex_positions
+                .iter()
+                .map(|position| [position.x, position.y, position.z])
+                .collect(),
+            triangles,
+            triangle_indices,
+            material_ids,
+        })
+    }
 }
 
 /// Legacy parser for compatibility
@@ -1541,6 +1676,45 @@ fn read_fixed_records<R: Read, const N: usize>(
         records.push(record);
     }
     Ok(records)
+}
+
+/// Pinned collision query caller filter mask (`0x141b3ccb0`, rdx/r8 zero
+/// path, followed by `bts bit 7` in the MapMem caller `0x141b78576`).
+#[must_use]
+pub fn pinned_collision_filter_mask(caller_flags: u64) -> u32 {
+    let mut r9 = (((caller_flags << 3) & 0x40_0000) as u32) | 0x80016e;
+    if (caller_flags as u8 & 0x80) != 0 {
+        r9 &= 0xffff_ffdb;
+        r9 |= 1 << 0x15;
+        return r9 | 0x80;
+    }
+    let mut ecx = r9 & 0xffff_ffd7;
+    if (caller_flags & 0x8000_0010) == 0 {
+        ecx = r9;
+    }
+    let mut r8d = ecx & 0xffff_ffdb;
+    if (caller_flags as u8 & 0x20) == 0 {
+        r8d = ecx;
+    }
+    let mut ecx2 = r8d & 0xffff_fffd;
+    if (caller_flags as u8 & 0x40) != 0 {
+        ecx2 = r8d;
+    }
+    let mut r8d2 = ecx2 & 0xffff_ffbf;
+    if (caller_flags & 0x4000) != 0 {
+        r8d2 = ecx2;
+    }
+    if (caller_flags & 0x1000) != 0 {
+        r8d2 |= 1 << 0x14;
+        if (caller_flags & (1 << 0x1a)) != 0 {
+            r8d2 = 0xff4fffdb;
+        }
+    }
+    let mut ecx3 = r8d2 & !(1 << 0x17);
+    if (caller_flags & 0x800) == 0 {
+        ecx3 = r8d2;
+    }
+    ecx3 | 0x80
 }
 
 fn parse_mopy_entries(data: &[u8]) -> Vec<MopyEntry> {

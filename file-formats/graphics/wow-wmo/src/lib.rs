@@ -160,6 +160,7 @@ pub use group_parser::{
     PinnedGroupPackedData, PinnedMnlrPreload, PinnedPackedSpan, WMO_ANTIPORTAL_GROUP_FLAGS,
     WmoCollisionMesh, WmoGroupBspMetadata, WmoGroupHeaderInfo, WmoGroupParser,
     apply_wmo_antiportal_group_path, parse_wmo_group_bsp_metadata, parse_wmo_group_header,
+    pinned_collision_filter_mask,
 };
 pub use liquid::{
     MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,

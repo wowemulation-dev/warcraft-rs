@@ -1050,6 +1050,21 @@ mod tests {
     }
 
     #[test]
+    fn derives_pinned_collision_filter_mask() {
+        assert_eq!(crate::pinned_collision_filter_mask(0), 0x8001ac);
+        assert_eq!(crate::pinned_collision_filter_mask(0x20), 0x800188);
+        assert_eq!(crate::pinned_collision_filter_mask(0xff), 0xa001ca);
+        assert_eq!(
+            crate::pinned_collision_filter_mask(0x1e2feb89414c343c) & 0xff7f,
+            0x100
+        );
+        assert_eq!(
+            crate::pinned_collision_filter_mask(0xe8e5b4617589a82b) & 0xff7f,
+            0x108
+        );
+    }
+
+    #[test]
     fn expands_mopy_and_overrides_with_mpy2_shared_material_table() {
         let mopy: Vec<u8> = vec![
             0x20, 0xff, // render, sentinel material
