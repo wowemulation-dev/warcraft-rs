@@ -2464,6 +2464,14 @@ fn load_wmo_template(
                 }
             })
         };
+        let mut adjusted_vertex_colors = group.vertex_colors.clone();
+        wow_wmo::apply_wmo_mocv_color_adjustment(
+            &mut adjusted_vertex_colors,
+            root.flags,
+            root.ambient_color,
+            group.flags,
+            0,
+        );
         let base = vertices.len() as u32;
         for (index, position) in group.vertex_positions.iter().enumerate() {
             let normal = group
@@ -2474,17 +2482,17 @@ fn load_wmo_template(
                 .texture_coords
                 .get(index)
                 .map_or([0.0, 0.0], |t| [t.u, t.v]);
-            let mut color = group
-                .vertex_colors
-                .get(index)
-                .map_or([0.0, 0.0, 0.0, 1.0], |color| {
-                    [
-                        f32::from(color.r) / 255.0,
-                        f32::from(color.g) / 255.0,
-                        f32::from(color.b) / 255.0,
-                        f32::from(color.a) / 255.0,
-                    ]
-                });
+            let mut color =
+                adjusted_vertex_colors
+                    .get(index)
+                    .map_or([0.0, 0.0, 0.0, 1.0], |color| {
+                        [
+                            f32::from(color.r) / 255.0,
+                            f32::from(color.g) / 255.0,
+                            f32::from(color.b) / 255.0,
+                            f32::from(color.a) / 255.0,
+                        ]
+                    });
             let vertex_position = [position.x, position.y, position.z];
             for &light_index in &group.light_refs {
                 let Some(light) = root.lights.get(light_index as usize) else {

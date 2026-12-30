@@ -449,6 +449,79 @@ pub fn wmo_specular_texture_name(name: &str) -> String {
     result
 }
 
+/// Apply the pinned 1.60.1 primary-MOCV color adjustment
+/// (`0x141b37780`) in place.
+///
+/// `mohd_flags` is the `MOHD` flags word at `+0x3c`, `ambient_color` is the
+/// `MOHD` BGRA ambient color at `+0x1c`, `group_flags` is the `MOGP` flags
+/// word at `+0x48`, and `split_count` is the optional first-segment vertex
+/// count from the client `+0x19c` path (`0` when not selected).
+///
+/// The client applies this only to the primary `MOCV` stream (`+0x2e0`);
+/// secondary MOCV and MOC2 streams are not modified.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+pub fn apply_wmo_mocv_color_adjustment(
+    colors: &mut [crate::chunks::MocvEntry],
+    mohd_flags: u16,
+    ambient_color: [u8; 4],
+    group_flags: u32,
+    split_count: usize,
+) {
+    if colors.is_empty() {
+        return;
+    }
+    if (mohd_flags & 0x08) != 0 {
+        let alpha = if (group_flags & 0x08) != 0 {
+            0xFF
+        } else {
+            0x00
+        };
+        for color in colors {
+            color.a = alpha;
+        }
+        return;
+    }
+    let ambient = if (mohd_flags & 0x02) != 0 {
+        [0u8, 0, 0]
+    } else {
+        [ambient_color[0], ambient_color[1], ambient_color[2]]
+    };
+    let split = split_count.min(colors.len());
+    let one_over_255 = f32::from_bits(0x3B80_8081);
+    for color in &mut colors[..split] {
+        let factor = 1.0f32 - f32::from(color.a) * one_over_255;
+        let adjust = |channel: u8, offset: u8| -> u8 {
+            let diff = i32::from(channel) - i32::from(offset);
+            if diff <= 0 {
+                return 0;
+            }
+            let scaled = (diff as f32 * factor).round_ties_even() as i32;
+            (scaled >> 1) as u8
+        };
+        color.b = adjust(color.b, ambient[0]);
+        color.g = adjust(color.g, ambient[1]);
+        color.r = adjust(color.r, ambient[2]);
+    }
+    let alpha_out = if (group_flags & 0x08) != 0 {
+        0xFF
+    } else {
+        0x00
+    };
+    for color in &mut colors[split..] {
+        let source_a = i32::from(color.a);
+        let adjust = |channel: u8, offset: u8| -> u8 {
+            let raw =
+                ((i32::from(channel) * source_a) >> 6) - i32::from(offset) + i32::from(channel);
+            let clamped = (raw.max(0) >> 1).min(255);
+            clamped as u8
+        };
+        color.b = adjust(color.b, ambient[0]);
+        color.g = adjust(color.g, ambient[1]);
+        color.r = adjust(color.r, ambient[2]);
+        color.a = alpha_out;
+    }
+}
+
 fn normalize_bgra(raw: [u8; 4]) -> [f32; 4] {
     [
         f32::from(raw[2]) / 255.0,
@@ -925,6 +998,72 @@ mod tests {
         assert!((color[1] - 77.0 / 255.0).abs() < 1e-6);
         assert_eq!(color[2], 0.0);
         assert_eq!(color[3], 1.0);
+    }
+}
+
+#[cfg(test)]
+mod mocv_adjustment_tests {
+    use super::apply_wmo_mocv_color_adjustment;
+    use crate::chunks::MocvEntry;
+
+    #[test]
+    fn applies_pinned_part2_color_and_alpha_adjustment() {
+        let mut colors = [MocvEntry {
+            b: 0xAD,
+            g: 0xAA,
+            r: 0xAC,
+            a: 0x99,
+        }];
+        apply_wmo_mocv_color_adjustment(&mut colors, 0x01, [0x2B, 0x20, 0x20, 0xFF], 0, 0);
+        assert_eq!(colors[0].b, 255);
+        assert_eq!(colors[0].g, 255);
+        assert_eq!(colors[0].r, 255);
+        assert_eq!(colors[0].a, 0);
+    }
+
+    #[test]
+    fn applies_pinned_part1_split_and_ambient_flag() {
+        let mut colors = [MocvEntry {
+            b: 173,
+            g: 170,
+            r: 172,
+            a: 0,
+        }];
+        apply_wmo_mocv_color_adjustment(&mut colors, 0x01, [43, 32, 32, 255], 0, 1);
+        assert_eq!(colors[0].b, 65);
+        assert_eq!(colors[0].g, 69);
+        assert_eq!(colors[0].r, 70);
+        assert_eq!(colors[0].a, 0);
+
+        let mut zero_ambient = [MocvEntry {
+            b: 200,
+            g: 160,
+            r: 120,
+            a: 0,
+        }];
+        apply_wmo_mocv_color_adjustment(&mut zero_ambient, 0x03, [255, 255, 255, 255], 0, 1);
+        assert_eq!(zero_ambient[0].b, 100);
+        assert_eq!(zero_ambient[0].g, 80);
+        assert_eq!(zero_ambient[0].r, 60);
+    }
+
+    #[test]
+    fn applies_pinned_alpha_only_exterior_branch() {
+        let mut colors = [MocvEntry {
+            b: 10,
+            g: 20,
+            r: 30,
+            a: 40,
+        }];
+        apply_wmo_mocv_color_adjustment(&mut colors, 0x08, [1, 2, 3, 4], 0x08, 0);
+        assert_eq!(
+            [colors[0].b, colors[0].g, colors[0].r, colors[0].a],
+            [10, 20, 30, 255]
+        );
+        let mut interior = colors;
+        apply_wmo_mocv_color_adjustment(&mut interior, 0x08, [1, 2, 3, 4], 0, 0);
+        assert_eq!(interior[0].a, 0);
+        assert_eq!([interior[0].b, interior[0].g, interior[0].r], [10, 20, 30]);
     }
 }
 

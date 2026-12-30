@@ -665,6 +665,14 @@ fn build_group_mesh(
         [root_ambient[0], root_ambient[1], root_ambient[2]]
     };
     let group_fog = build_group_fog(root, group);
+    let mut adjusted_vertex_colors = group.vertex_colors.clone();
+    wow_wmo::apply_wmo_mocv_color_adjustment(
+        &mut adjusted_vertex_colors,
+        root.flags,
+        root.ambient_color,
+        group.flags,
+        0,
+    );
     let base = mesh.vertices.len() as u32;
     for (index, position) in group.vertex_positions.iter().enumerate() {
         let normal = group
@@ -675,8 +683,7 @@ fn build_group_mesh(
             .texture_coords
             .get(index)
             .map_or([0.0, 0.0], |t| [t.u, t.v]);
-        let mut color = group
-            .vertex_colors
+        let mut color = adjusted_vertex_colors
             .get(index)
             .map_or([1.0, 1.0, 1.0, 1.0], |color| {
                 [
