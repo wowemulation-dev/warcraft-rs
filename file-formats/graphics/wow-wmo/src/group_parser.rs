@@ -3,8 +3,8 @@ use crate::chunk_header::ChunkHeader;
 use crate::chunks::{
     MliqHeader, MobaEntry, MobnEntry, MobsEntry, MocvEntry, MonrEntry, MopyEntry, MopbEntry,
     MorbEntry, MotaEntry, MotvEntry, MovtEntry, Mpy2Entry, WmoGroupBvh, WmoGroupBvhNode,
-    WmoGroupMolpRecord, WmoGroupMolsRecord, WmoGroupMop2Record, WmoGroupMoplRecord,
-    WmoGroupMos2Record, WmoGroupPairRecord,
+    WmoTriangleMaterial, WmoTriangleMaterialSource, WmoGroupMolpRecord, WmoGroupMolsRecord,
+    WmoGroupMop2Record, WmoGroupMoplRecord, WmoGroupMos2Record, WmoGroupPairRecord,
 };
 use crate::error::{Result, WmoError};
 use crate::wmo_group_types::WmoGroup as LegacyWmoGroup;
@@ -127,6 +127,13 @@ pub struct WmoGroup {
     // Extended chunk data
     /// Material info per triangle (MOPY)
     pub material_info: Vec<MopyEntry>,
+    /// Pinned shared triangle-material table (`+0x298` / `+0x330`,
+    /// expanded from `MOPY` or supplied directly by `MPY2`, last chunk wins).
+    pub pinned_triangle_materials: Vec<WmoTriangleMaterial>,
+    /// Last chunk kind that populated the shared triangle-material table.
+    pub pinned_triangle_material_source: Option<WmoTriangleMaterialSource>,
+    /// Pinned `MOPY` expansion marker (`+0x368`), set only by `MOPY`.
+    pub mopy_expansion_marker: bool,
     /// Vertex indices (MOVI)
     pub vertex_indices: Vec<u16>,
     /// Vertex positions (MOVT)
@@ -440,6 +447,9 @@ pub fn parse_group_file<R: Read + Seek>(
         n_triangles: 0,
         n_vertices: 0,
         material_info: Vec::new(),
+        pinned_triangle_materials: Vec::new(),
+        pinned_triangle_material_source: None,
+        mopy_expansion_marker: false,
         vertex_indices: Vec::new(),
         vertex_positions: Vec::new(),
         vertex_normals: Vec::new(),
@@ -537,11 +547,14 @@ pub fn parse_group_file<R: Read + Seek>(
                 parse_nested_chunks(&mut data_reader, &mut group)?;
             }
             "MOPY" => {
-                // Read material info
+                // Read material info and expand the pinned shared table.
                 let count = chunk_info.size / 2; // Each entry is 2 bytes
+                let mut entries = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    group.material_info.push(MopyEntry::read(reader)?);
+                    entries.push(MopyEntry::read(reader)?);
                 }
+                apply_pinned_mopy(&entries, &mut group);
+                group.material_info.extend(entries);
             }
             "MOVI" => {
                 // Read vertex indices
@@ -640,11 +653,15 @@ pub fn parse_group_file<R: Read + Seek>(
                 }
             }
             "MPY2" => {
-                // Read extended material info (Dragonflight+)
+                // Read extended material info (Dragonflight+) and replace
+                // the pinned shared triangle-material table.
                 let count = chunk_info.size / 4; // Each entry is 4 bytes (2 u16s)
+                let mut entries = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    group.extended_materials.push(Mpy2Entry::read(reader)?);
+                    entries.push(Mpy2Entry::read(reader)?);
                 }
+                apply_pinned_mpy2(&entries, &mut group);
+                group.extended_materials.extend(entries);
             }
             "MOVX" => {
                 // Read extended vertex indices (Shadowlands+)
@@ -711,13 +728,18 @@ pub struct WmoCollisionMesh {
     pub vertices: Vec<[f32; 3]>,
     /// Triangle vertex indices, three per triangle.
     pub triangles: Vec<[u32; 3]>,
+    /// Source `MOPY`/shared-table triangle index for each collision triangle.
+    pub triangle_indices: Vec<usize>,
+    /// High-16-bit shared-table material id for each collision triangle.
+    pub material_ids: Vec<u16>,
 }
 
-fn collision_triangle_indices(
-    material_flags: &[u8],
+fn collision_triangle_records(
+    material_flags: &[u16],
+    material_ids: &[u16],
     vertex_indices: &[u16],
     vertex_count: usize,
-) -> Vec<[u32; 3]> {
+) -> Vec<(usize, [u32; 3], u16)> {
     let triangles_in_group = vertex_indices.len() / 3;
     let mut triangles = Vec::new();
     for triangle_index in 0..triangles_in_group {
@@ -745,9 +767,27 @@ fn collision_triangle_indices(
         {
             continue;
         }
-        triangles.push([u32::from(a), u32::from(b), u32::from(c)]);
+        let material_id = material_ids.get(triangle_index).copied().unwrap_or(0xffff);
+        triangles.push((
+            triangle_index,
+            [u32::from(a), u32::from(b), u32::from(c)],
+            material_id,
+        ));
     }
     triangles
+}
+
+#[cfg(test)]
+fn collision_triangle_indices(
+    material_flags: &[u16],
+    vertex_indices: &[u16],
+    vertex_count: usize,
+) -> Vec<[u32; 3]> {
+    let material_ids = vec![0xffffu16; material_flags.len()];
+    collision_triangle_records(material_flags, &material_ids, vertex_indices, vertex_count)
+        .into_iter()
+        .map(|(_, triangle, _)| triangle)
+        .collect()
 }
 
 impl WmoGroup {
@@ -815,6 +855,20 @@ impl WmoGroup {
     #[must_use]
     pub fn texture_coord_stream(&self, index: usize) -> Option<&[MotvEntry]> {
         self.texture_coord_streams.get(index).map(Vec::as_slice)
+    }
+
+    /// Number of entries in the current pinned shared triangle-material
+    /// table (`+0x330`).
+    #[must_use]
+    pub fn pinned_triangle_material_count(&self) -> usize {
+        self.pinned_triangle_materials.len()
+    }
+
+    /// Return one entry from the current pinned shared triangle-material
+    /// table.
+    #[must_use]
+    pub fn pinned_triangle_material(&self, index: usize) -> Option<WmoTriangleMaterial> {
+        self.pinned_triangle_materials.get(index).copied()
     }
 
     /// Whether a `MOTA` chunk was present in the source group.
@@ -1261,24 +1315,54 @@ impl WmoGroup {
         if self.flags & 0x80 != 0 || self.flags & 0x0400_0000 != 0 {
             return None;
         }
-        if self.vertex_positions.is_empty()
-            || self.material_info.is_empty()
-            || self.vertex_indices.len() < 3
-        {
+        if self.vertex_positions.is_empty() || self.vertex_indices.len() < 3 {
             return None;
         }
-        let material_flags: Vec<u8> = self
-            .material_info
-            .iter()
-            .map(|material| material.flags)
-            .collect();
-        let triangles = collision_triangle_indices(
+        let (material_flags, material_ids) = if !self.pinned_triangle_materials.is_empty() {
+            (
+                self.pinned_triangle_materials
+                    .iter()
+                    .map(|material| material.flags)
+                    .collect::<Vec<_>>(),
+                self.pinned_triangle_materials
+                    .iter()
+                    .map(|material| material.material_id)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (
+                self.material_info
+                    .iter()
+                    .map(|material| u16::from(material.flags))
+                    .collect::<Vec<_>>(),
+                self.material_info
+                    .iter()
+                    .map(|material| {
+                        if material.material_id == 0xff {
+                            0xffff
+                        } else {
+                            u16::from(material.material_id)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let records = collision_triangle_records(
             &material_flags,
+            &material_ids,
             &self.vertex_indices,
             self.vertex_positions.len(),
         );
-        if triangles.is_empty() {
+        if records.is_empty() {
             return None;
+        }
+        let mut triangles = Vec::with_capacity(records.len());
+        let mut triangle_indices = Vec::with_capacity(records.len());
+        let mut collision_materials = Vec::with_capacity(records.len());
+        for (triangle_index, triangle, material_id) in records {
+            triangles.push(triangle);
+            triangle_indices.push(triangle_index);
+            collision_materials.push(material_id);
         }
         Some(WmoCollisionMesh {
             vertices: self
@@ -1287,6 +1371,8 @@ impl WmoGroup {
                 .map(|position| [position.x, position.y, position.z])
                 .collect(),
             triangles,
+            triangle_indices,
+            material_ids: collision_materials,
         })
     }
 }
@@ -1392,6 +1478,45 @@ fn read_fixed_records<R: Read, const N: usize>(
         records.push(record);
     }
     Ok(records)
+}
+
+fn parse_mopy_entries(data: &[u8]) -> Vec<MopyEntry> {
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|record| MopyEntry {
+            flags: record[0],
+            material_id: record[1],
+        })
+        .collect()
+}
+
+fn parse_mpy2_entries(data: &[u8]) -> Vec<Mpy2Entry> {
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|record| Mpy2Entry {
+            flags: u16::from_le_bytes([record[0], record[1]]),
+            material_id: u16::from_le_bytes([record[2], record[3]]),
+        })
+        .collect()
+}
+
+fn apply_pinned_mopy(entries: &[MopyEntry], group: &mut WmoGroup) {
+    group.pinned_triangle_materials = entries
+        .iter()
+        .map(|entry| WmoTriangleMaterial::from_mopy(entry.flags, entry.material_id))
+        .collect();
+    group.pinned_triangle_material_source = Some(WmoTriangleMaterialSource::Mopy);
+    group.mopy_expansion_marker = true;
+}
+
+fn apply_pinned_mpy2(entries: &[Mpy2Entry], group: &mut WmoGroup) {
+    group.pinned_triangle_materials = entries
+        .iter()
+        .map(|entry| WmoTriangleMaterial::from_mpy2(entry.flags, entry.material_id))
+        .collect();
+    group.pinned_triangle_material_source = Some(WmoTriangleMaterialSource::Mpy2);
 }
 
 fn parse_mota_payload(data: &[u8], moba_count: usize, group: &mut WmoGroup) {
@@ -1519,6 +1644,13 @@ fn parse_nested_chunks<R: Read + Seek>(
             && !matches!(chunk_id, "MOCV" | "MOC2" | "MOTV")
         {
             let data = read_chunk_data(reader, chunk_size)?;
+            if chunk_id == "MOPY" {
+                let entries = parse_mopy_entries(&data);
+                apply_pinned_mopy(&entries, group);
+            } else if chunk_id == "MPY2" {
+                let entries = parse_mpy2_entries(&data);
+                apply_pinned_mpy2(&entries, group);
+            }
             group.raw_extra_chunks.push((chunk_id.to_string(), data));
             reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
             continue;
@@ -1533,11 +1665,14 @@ fn parse_nested_chunks<R: Read + Seek>(
         }
         match chunk_id {
             "MOPY" => {
-                // Read material info
+                // Read material info and expand the pinned shared table.
                 let count = chunk_size / 2; // Each entry is 2 bytes
+                let mut entries = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    group.material_info.push(MopyEntry::read(reader)?);
+                    entries.push(MopyEntry::read(reader)?);
                 }
+                apply_pinned_mopy(&entries, group);
+                group.material_info.extend(entries);
             }
             "MOVI" => {
                 // Read vertex indices
@@ -1648,11 +1783,15 @@ fn parse_nested_chunks<R: Read + Seek>(
                 }
             }
             "MPY2" => {
-                // Read extended material info (Dragonflight+)
+                // Read extended material info (Dragonflight+) and replace
+                // the pinned shared triangle-material table.
                 let count = chunk_size / 4; // Each entry is 4 bytes (2 u16s)
+                let mut entries = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    group.extended_materials.push(Mpy2Entry::read(reader)?);
+                    entries.push(Mpy2Entry::read(reader)?);
                 }
+                apply_pinned_mpy2(&entries, group);
+                group.extended_materials.extend(entries);
             }
             "MOVX" => {
                 // Read extended vertex indices (Shadowlands+)

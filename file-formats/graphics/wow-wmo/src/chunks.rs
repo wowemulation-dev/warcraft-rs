@@ -313,6 +313,71 @@ pub struct MopyEntry {
     pub material_id: u8,
 }
 
+/// Shared pinned triangle-material table entry (`+0x298`).
+///
+/// The client expands each 2-byte `MOPY` record into `(material_or_ffff
+/// << 16) | flags`, and accepts 4-byte `MPY2` records directly as
+/// `{flags: u16, material_id: u16}`. The low 16 bits are flags and the
+/// high 16 bits are the material index (or `0xffff` sentinel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoTriangleMaterial {
+    pub flags: u16,
+    pub material_id: u16,
+}
+
+impl WmoTriangleMaterial {
+    /// Sentinel material id for collision-only/unspecified triangles.
+    pub const NO_MATERIAL: u16 = 0xffff;
+
+    /// Expand a 2-byte `MOPY` record using the pinned `0x141b373f0`
+    /// transformation.
+    #[must_use]
+    pub const fn from_mopy(flags: u8, material_id: u8) -> Self {
+        Self {
+            flags: flags as u16,
+            material_id: if material_id == 0xff {
+                Self::NO_MATERIAL
+            } else {
+                material_id as u16
+            },
+        }
+    }
+
+    /// Expand a 4-byte `MPY2` record directly.
+    #[must_use]
+    pub const fn from_mpy2(flags: u16, material_id: u16) -> Self {
+        Self { flags, material_id }
+    }
+
+    /// Material index, or `None` for the `0xffff` sentinel.
+    #[must_use]
+    pub const fn material_index(self) -> Option<usize> {
+        if self.material_id == Self::NO_MATERIAL {
+            None
+        } else {
+            Some(self.material_id as usize)
+        }
+    }
+}
+
+/// Source of the current pinned shared triangle-material table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoTriangleMaterialSource {
+    Mopy,
+    Mpy2,
+}
+
+impl WmoTriangleMaterialSource {
+    /// Stable lowercase label for reports and tests.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mopy => "mopy",
+            Self::Mpy2 => "mpy2",
+        }
+    }
+}
+
 /// MOVI - Vertex indices for triangles
 pub type MoviEntry = u16; // Each index is a u16
 

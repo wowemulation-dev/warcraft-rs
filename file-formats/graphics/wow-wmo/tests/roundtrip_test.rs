@@ -99,6 +99,16 @@ fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
     assert_eq!(a.n_triangles, b.n_triangles);
     assert_eq!(a.n_vertices, b.n_vertices);
     debug_eq("material_info", &a.material_info, &b.material_info);
+    debug_eq(
+        "pinned_triangle_materials",
+        &a.pinned_triangle_materials,
+        &b.pinned_triangle_materials,
+    );
+    assert_eq!(
+        a.pinned_triangle_material_source,
+        b.pinned_triangle_material_source
+    );
+    assert_eq!(a.mopy_expansion_marker, b.mopy_expansion_marker);
     assert_eq!(a.vertex_indices, b.vertex_indices);
     debug_eq("vertex_positions", &a.vertex_positions, &b.vertex_positions);
     debug_eq("vertex_normals", &a.vertex_normals, &b.vertex_normals);

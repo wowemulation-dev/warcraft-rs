@@ -247,6 +247,7 @@ fn load_wmo_collision_uncached(
         let WmoCollisionMesh {
             vertices: group_vertices,
             triangles: group_triangles,
+            ..
         } = mesh;
         let base = vertices.len() as u32;
         vertices.extend(group_vertices);

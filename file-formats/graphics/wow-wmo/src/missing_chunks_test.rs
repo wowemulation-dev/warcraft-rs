@@ -1050,6 +1050,188 @@ mod tests {
     }
 
     #[test]
+    fn expands_mopy_and_overrides_with_mpy2_shared_material_table() {
+        let mopy: Vec<u8> = vec![
+            0x20, 0xff, // render, sentinel material
+            0x08, 5, // collision, material 5
+            0x04, 7, // detail, material 7
+            0x81, 0, // collide-hit/unk + material 0
+        ];
+        let mut mpy2 = Vec::new();
+        for (flags, material) in [
+            (0x0008u16, 0x0002u16),
+            (0x0020u16, 0xffffu16),
+            (0x1234u16, 0xabcd_u16),
+            (0x0004u16, 0x0000u16),
+        ] {
+            mpy2.extend_from_slice(&flags.to_le_bytes());
+            mpy2.extend_from_slice(&material.to_le_bytes());
+        }
+        let data = synth_group_with_nested(&[(b"MOPY", mopy), (b"MPY2", mpy2)]);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.material_info.len(), 4);
+        assert_eq!(group.material_info[0].flags, 0x20);
+        assert_eq!(group.material_info[0].material_id, 0xff);
+        assert_eq!(group.material_info[1].flags, 0x08);
+        assert_eq!(group.material_info[1].material_id, 5);
+        assert_eq!(
+            crate::chunks::WmoTriangleMaterial::from_mopy(0x20, 0xff),
+            crate::chunks::WmoTriangleMaterial {
+                flags: 0x20,
+                material_id: 0xffff
+            }
+        );
+        assert_eq!(
+            crate::chunks::WmoTriangleMaterial::from_mopy(0x08, 5).material_index(),
+            Some(5)
+        );
+        assert_eq!(group.pinned_triangle_material_count(), 4);
+        assert_eq!(
+            group.pinned_triangle_material(0),
+            Some(crate::chunks::WmoTriangleMaterial {
+                flags: 0x0008,
+                material_id: 0x0002
+            })
+        );
+        assert_eq!(
+            group.pinned_triangle_material(1).unwrap().material_index(),
+            None
+        );
+        // MPY2 appeared after MOPY, so it wins the shared table while the
+        // MOPY expansion marker remains set (pinned +0x368).
+        assert_eq!(
+            group.pinned_triangle_material_source,
+            Some(crate::chunks::WmoTriangleMaterialSource::Mpy2)
+        );
+        assert!(group.mopy_expansion_marker);
+        assert_eq!(
+            group.pinned_triangle_materials,
+            vec![
+                crate::chunks::WmoTriangleMaterial {
+                    flags: 0x0008,
+                    material_id: 0x0002
+                },
+                crate::chunks::WmoTriangleMaterial {
+                    flags: 0x0020,
+                    material_id: 0xffff
+                },
+                crate::chunks::WmoTriangleMaterial {
+                    flags: 0x1234,
+                    material_id: 0xabcd
+                },
+                crate::chunks::WmoTriangleMaterial {
+                    flags: 0x0004,
+                    material_id: 0x0000
+                },
+            ]
+        );
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+
+        // Reversed chunk order: MOPY after MPY2 must win the shared table.
+        let reversed = synth_group_with_nested(&[
+            (
+                b"MPY2",
+                [
+                    0x0008u16.to_le_bytes(),
+                    0x0002u16.to_le_bytes(),
+                    0x0020u16.to_le_bytes(),
+                    0xffffu16.to_le_bytes(),
+                    0x1234u16.to_le_bytes(),
+                    0xabcd_u16.to_le_bytes(),
+                    0x0004u16.to_le_bytes(),
+                    0x0000u16.to_le_bytes(),
+                ]
+                .concat(),
+            ),
+            (
+                b"MOPY",
+                vec![0x02, 0x03, 0x20, 0xff, 0x04, 0x07, 0x81, 0x00],
+            ),
+        ]);
+        let mut cursor = Cursor::new(reversed.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(
+            group.pinned_triangle_material_source,
+            Some(crate::chunks::WmoTriangleMaterialSource::Mopy)
+        );
+        assert!(group.mopy_expansion_marker);
+        assert_eq!(
+            group.pinned_triangle_material(0),
+            Some(crate::chunks::WmoTriangleMaterial {
+                flags: 0x02,
+                material_id: 3
+            })
+        );
+        assert_eq!(
+            group.pinned_triangle_material(1),
+            Some(crate::chunks::WmoTriangleMaterial {
+                flags: 0x20,
+                material_id: 0xffff
+            })
+        );
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), reversed);
+    }
+
+    #[test]
+    fn duplicate_mopy_and_mpy2_update_table_without_losing_roundtrip() {
+        let mopy1 = vec![0x20, 0xff, 0x08, 1];
+        let mopy2 = vec![0x04, 9, 0x02, 3];
+        let mut mpy2a = Vec::new();
+        for (flags, material) in [(0x0008u16, 0x0002u16), (0x0020u16, 0x0003u16)] {
+            mpy2a.extend_from_slice(&flags.to_le_bytes());
+            mpy2a.extend_from_slice(&material.to_le_bytes());
+        }
+        let mut mpy2b = Vec::new();
+        for (flags, material) in [(0x0002u16, 0x0004u16), (0x0000u16, 0x0005u16)] {
+            mpy2b.extend_from_slice(&flags.to_le_bytes());
+            mpy2b.extend_from_slice(&material.to_le_bytes());
+        }
+        let data = synth_group_with_nested(&[
+            (b"MOPY", mopy1),
+            (b"MPY2", mpy2a),
+            (b"MOPY", mopy2),
+            (b"MPY2", mpy2b),
+        ]);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.material_info.len(), 2);
+        assert_eq!(group.extended_materials.len(), 2);
+        assert_eq!(group.raw_extra_chunks.len(), 2);
+        assert_eq!(
+            group.pinned_triangle_material_source,
+            Some(crate::chunks::WmoTriangleMaterialSource::Mpy2)
+        );
+        assert!(group.mopy_expansion_marker);
+        assert_eq!(
+            group.pinned_triangle_materials,
+            vec![
+                crate::chunks::WmoTriangleMaterial {
+                    flags: 0x0002,
+                    material_id: 0x0004
+                },
+                crate::chunks::WmoTriangleMaterial {
+                    flags: 0x0000,
+                    material_id: 0x0005
+                },
+            ]
+        );
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+    }
+
+    #[test]
     fn parses_pinned_mota_first_indices_and_c4_tangents() {
         let batches = [
             moba_record(1, 0, 3, 0, 2, 0, 0, 0),
