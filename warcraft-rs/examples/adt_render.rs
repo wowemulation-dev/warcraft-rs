@@ -2470,7 +2470,7 @@ fn load_wmo_template(
             root.flags,
             root.ambient_color,
             group.flags,
-            0,
+            group.mocv_split_count(),
         );
         let base = vertices.len() as u32;
         for (index, position) in group.vertex_positions.iter().enumerate() {

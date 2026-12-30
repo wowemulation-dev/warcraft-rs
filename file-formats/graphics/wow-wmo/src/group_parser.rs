@@ -625,6 +625,34 @@ impl WmoGroup {
         self.flags & 0x04 != 0
     }
 
+    /// Compute the pinned primary-MOCV split count (`0x141b37700`).
+    ///
+    /// Normal groups store `MOGP.trans_batch_count` at `+0x19c`; groups
+    /// with flag `0x400` use all vertices, and otherwise the maximum
+    /// `MOBA.max_index + 1` over the first `trans_batch_count` batches is
+    /// used. A batch with flag `0x04` extends `max_index` with the high
+    /// byte at `MOBA + 0x01` (`bounding_box_min[0]` high byte).
+    #[must_use]
+    pub fn mocv_split_count(&self) -> usize {
+        if self.flags & 0x400 != 0 {
+            return self.vertex_positions.len();
+        }
+        let batch_count = usize::from(self.trans_batch_count);
+        if batch_count == 0 {
+            return 0;
+        }
+        let mut max_index = 0usize;
+        for batch in self.render_batches.iter().take(batch_count) {
+            let mut value = u32::from(batch.max_index);
+            if batch.flags & 0x04 != 0 {
+                let high = u32::from((batch.bounding_box_min[0] as u16) >> 8);
+                value |= high << 16;
+            }
+            max_index = max_index.max(value as usize);
+        }
+        max_index + 1
+    }
+
     /// Whether a secondary MOCV color stream is present (`+0x2e8`).
     #[must_use]
     pub fn has_secondary_vertex_colors(&self) -> bool {

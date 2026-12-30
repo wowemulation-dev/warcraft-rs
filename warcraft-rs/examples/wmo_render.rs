@@ -671,7 +671,7 @@ fn build_group_mesh(
         root.flags,
         root.ambient_color,
         group.flags,
-        0,
+        group.mocv_split_count(),
     );
     let base = mesh.vertices.len() as u32;
     for (index, position) in group.vertex_positions.iter().enumerate() {

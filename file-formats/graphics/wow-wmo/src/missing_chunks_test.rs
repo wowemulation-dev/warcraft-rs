@@ -702,4 +702,77 @@ mod tests {
         clear_flags.flags &= !0x04;
         assert!(!clear_flags.has_vertex_colors());
     }
+
+    #[test]
+    fn computes_pinned_mocv_split_count_from_batches_or_flag() {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+        let mut mogp = Vec::new();
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0x2a05u32.to_le_bytes());
+        for _ in 0..6 {
+            mogp.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        mogp.extend_from_slice(&0u16.to_le_bytes());
+        mogp.extend_from_slice(&0u16.to_le_bytes());
+        mogp.extend_from_slice(&1u16.to_le_bytes());
+        for _ in 0..3 {
+            mogp.extend_from_slice(&0u16.to_le_bytes());
+        }
+        mogp.extend_from_slice(&[0u8; 4]);
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0i16.to_le_bytes());
+        mogp.extend_from_slice(&0i16.to_le_bytes());
+        assert_eq!(mogp.len(), 68);
+        let mut movt = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                movt.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+        }
+        let mut nested = Vec::new();
+        let write_nested = |out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]| {
+            let mut magic = *id;
+            magic.reverse();
+            out.extend_from_slice(&magic);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        write_nested(&mut nested, b"MOVT", &movt);
+        let mut moba = Vec::new();
+        for (max_index, flags, high) in [(5u16, 0u8, 0u8), (3u16, 4u8, 1u8)] {
+            let mut rec = vec![0u8; 24];
+            rec[1] = high;
+            rec[0x10..0x12].copy_from_slice(&6u16.to_le_bytes());
+            rec[0x14..0x16].copy_from_slice(&max_index.to_le_bytes());
+            rec[0x16] = flags;
+            moba.extend_from_slice(&rec);
+        }
+        write_nested(&mut nested, b"MOBA", &moba);
+        mogp.extend_from_slice(&nested);
+        write(&mut cursor, b"MOGP", &mogp);
+
+        let mut read_cursor = Cursor::new(data);
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut read_cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mocv_split_count(), 6);
+        let mut extended = group;
+        extended.trans_batch_count = 2;
+        assert_eq!(extended.mocv_split_count(), 65_540);
+        extended.flags |= 0x400;
+        assert_eq!(extended.mocv_split_count(), 2);
+    }
 }
