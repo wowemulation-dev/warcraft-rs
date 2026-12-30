@@ -586,19 +586,27 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         }
         nested_chunks.push(("MOBA".to_string(), data));
     }
-    if !group.vertex_colors.is_empty()
+    let mocv_present = has_present(&group.present_chunks, "MOCV");
+    if !group.mocv_streams.is_empty()
+        || !group.vertex_colors.is_empty()
         || !group.secondary_vertex_colors.is_empty()
-        || has_present(&group.present_chunks, "MOCV")
+        || mocv_present
     {
         let mut streams: Vec<&[crate::chunks::MocvEntry]> = Vec::new();
-        if !group.vertex_colors.is_empty() {
-            streams.push(&group.vertex_colors);
-        }
-        if !group.secondary_vertex_colors.is_empty() {
-            streams.push(&group.secondary_vertex_colors);
-        }
-        if streams.is_empty() {
-            streams.push(&group.vertex_colors);
+        if !group.mocv_streams.is_empty() {
+            for stream in &group.mocv_streams {
+                streams.push(stream.as_slice());
+            }
+        } else {
+            if !group.vertex_colors.is_empty() {
+                streams.push(&group.vertex_colors);
+            }
+            if !group.secondary_vertex_colors.is_empty() {
+                streams.push(&group.secondary_vertex_colors);
+            }
+            if streams.is_empty() && mocv_present {
+                streams.push(&group.vertex_colors);
+            }
         }
         for stream in streams {
             let mut data = Vec::with_capacity(stream.len() * 4);
@@ -611,15 +619,26 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
             nested_chunks.push(("MOCV".to_string(), data));
         }
     }
-    if !group.moc2_colors.is_empty() || has_present(&group.present_chunks, "MOC2") {
-        let mut data = Vec::with_capacity(group.moc2_colors.len() * 4);
-        for color in &group.moc2_colors {
-            data.push(color.b);
-            data.push(color.g);
-            data.push(color.r);
-            data.push(color.a);
+    let moc2_present = has_present(&group.present_chunks, "MOC2");
+    if !group.moc2_chunks.is_empty() || !group.moc2_colors.is_empty() || moc2_present {
+        let mut streams: Vec<&[crate::chunks::MocvEntry]> = Vec::new();
+        if !group.moc2_chunks.is_empty() {
+            for stream in &group.moc2_chunks {
+                streams.push(stream.as_slice());
+            }
+        } else if !group.moc2_colors.is_empty() || moc2_present {
+            streams.push(&group.moc2_colors);
         }
-        nested_chunks.push(("MOC2".to_string(), data));
+        for stream in streams {
+            let mut data = Vec::with_capacity(stream.len() * 4);
+            for color in stream {
+                data.push(color.b);
+                data.push(color.g);
+                data.push(color.r);
+                data.push(color.a);
+            }
+            nested_chunks.push(("MOC2".to_string(), data));
+        }
     }
     if !group.light_refs.is_empty() || has_present(&group.present_chunks, "MOLR") {
         let mut data = Vec::with_capacity(group.light_refs.len() * 2);

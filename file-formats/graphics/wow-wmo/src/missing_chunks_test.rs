@@ -1008,4 +1008,82 @@ mod tests {
         crate::write_parsed_group(&mut written, &group).unwrap();
         assert_eq!(written.into_inner(), data);
     }
+
+    #[test]
+    fn routes_duplicate_mocv_and_moc2_chunks_with_last_secondary_winner() {
+        let mocv1 = vec![1u8, 2, 3, 255];
+        let mocv2 = vec![4u8, 5, 6, 254];
+        let mocv3 = vec![7u8, 8, 9, 253];
+        let moc2x = vec![10u8, 11, 12, 252];
+        let moc2y = vec![13u8, 14, 15, 251];
+        let nested = vec![
+            (b"MOCV", mocv1.clone()),
+            (b"MOCV", mocv2.clone()),
+            (b"MOCV", mocv3.clone()),
+            (b"MOC2", moc2x.clone()),
+            (b"MOC2", moc2y.clone()),
+        ];
+        let data = synth_group_with_nested(&nested);
+        assert_eq!(&data[12..16], b"PGOM");
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mocv_streams.len(), 3);
+        assert_eq!(group.moc2_chunks.len(), 2);
+        assert!(group.raw_extra_chunks.is_empty());
+        assert_eq!(group.vertex_colors.len(), 1);
+        assert_eq!(
+            [
+                group.vertex_colors[0].b,
+                group.vertex_colors[0].g,
+                group.vertex_colors[0].r,
+                group.vertex_colors[0].a
+            ],
+            [1, 2, 3, 255]
+        );
+        assert_eq!(
+            [
+                group.secondary_vertex_colors[0].b,
+                group.secondary_vertex_colors[0].g,
+                group.secondary_vertex_colors[0].r,
+                group.secondary_vertex_colors[0].a,
+            ],
+            [7, 8, 9, 253]
+        );
+        assert_eq!(
+            [
+                group.moc2_colors[0].b,
+                group.moc2_colors[0].g,
+                group.moc2_colors[0].r,
+                group.moc2_colors[0].a
+            ],
+            [13, 14, 15, 251]
+        );
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+
+        let mut cleared = data.clone();
+        let flags = u32::from_le_bytes(cleared[28..32].try_into().unwrap()) & !0x04;
+        cleared[28..32].copy_from_slice(&flags.to_le_bytes());
+        let mut cursor = Cursor::new(cleared.clone());
+        let crate::ParsedWmo::Group(cleared_group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert!(cleared_group.vertex_colors.is_empty());
+        assert_eq!(cleared_group.mocv_streams.len(), 3);
+        assert_eq!(
+            [
+                cleared_group.secondary_vertex_colors[0].b,
+                cleared_group.secondary_vertex_colors[0].g,
+                cleared_group.secondary_vertex_colors[0].r,
+                cleared_group.secondary_vertex_colors[0].a,
+            ],
+            [7, 8, 9, 253]
+        );
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &cleared_group).unwrap();
+        assert_eq!(written.into_inner(), cleared);
+    }
 }

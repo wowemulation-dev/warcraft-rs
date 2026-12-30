@@ -115,6 +115,11 @@ pub struct WmoGroup {
     pub secondary_vertex_colors: Vec<MocvEntry>,
     /// Third vertex color stream (`MOC2`, client `+0x2f0`).
     pub moc2_colors: Vec<MocvEntry>,
+    /// Every parsed `MOCV` stream in encounter order. The pinned client
+    /// dispatcher overwrites the secondary pointer for repeated chunks.
+    pub mocv_streams: Vec<Vec<MocvEntry>>,
+    /// Every parsed `MOC2` stream in encounter order (last chunk wins).
+    pub moc2_chunks: Vec<Vec<MocvEntry>>,
     /// Light references (MOLR)
     pub light_refs: Vec<u16>,
     /// Doodad references (MODR)
@@ -406,6 +411,8 @@ pub fn parse_group_file<R: Read + Seek>(
         vertex_colors: Vec::new(),
         secondary_vertex_colors: Vec::new(),
         moc2_colors: Vec::new(),
+        mocv_streams: Vec::new(),
+        moc2_chunks: Vec::new(),
         light_refs: Vec::new(),
         doodad_refs: Vec::new(),
         bsp_nodes: Vec::new(),
@@ -968,17 +975,11 @@ fn parse_nested_chunks<R: Read + Seek>(
         let chunk_id = chunk_id_owned.as_str();
         let chunk_size = header.size;
         group.present_chunks.push(chunk_id.to_string());
-        if !seen_chunks.insert(chunk_id.to_string()) {
-            let allow_secondary_mocv = chunk_id == "MOCV"
-                && (group.flags & 0x04) != 0
-                && !group.vertex_colors.is_empty()
-                && group.secondary_vertex_colors.is_empty();
-            if !allow_secondary_mocv {
-                let data = read_chunk_data(reader, chunk_size)?;
-                group.raw_extra_chunks.push((chunk_id.to_string(), data));
-                reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
-                continue;
-            }
+        if !seen_chunks.insert(chunk_id.to_string()) && !matches!(chunk_id, "MOCV" | "MOC2") {
+            let data = read_chunk_data(reader, chunk_size)?;
+            group.raw_extra_chunks.push((chunk_id.to_string(), data));
+            reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
+            continue;
         }
 
         // Check if we have enough remaining data for this chunk
@@ -1035,14 +1036,20 @@ fn parse_nested_chunks<R: Read + Seek>(
             }
             "MOCV" => {
                 let colors = read_vertex_color_stream(reader, chunk_size)?;
+                // Pinned dispatcher: the first MOCV becomes primary only when
+                // the 0x04 flag is set; every other MOCV overwrites secondary.
                 if group.vertex_colors.is_empty() && (group.flags & 0x04) != 0 {
-                    group.vertex_colors = colors;
+                    group.vertex_colors = colors.clone();
                 } else {
-                    group.secondary_vertex_colors = colors;
+                    group.secondary_vertex_colors = colors.clone();
                 }
+                group.mocv_streams.push(colors);
             }
             "MOC2" => {
-                group.moc2_colors = read_vertex_color_stream(reader, chunk_size)?;
+                let colors = read_vertex_color_stream(reader, chunk_size)?;
+                // Every MOC2 overwrites the third stream; the last chunk wins.
+                group.moc2_colors = colors.clone();
+                group.moc2_chunks.push(colors);
             }
             "MOLR" => {
                 // Read light references
