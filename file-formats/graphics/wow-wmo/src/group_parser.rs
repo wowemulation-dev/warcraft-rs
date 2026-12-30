@@ -190,6 +190,10 @@ pub struct WmoGroup {
     pub mota_first_indices: Vec<u16>,
     /// MOTA `C4Vector` tangent entries (`+0x300`, 16 bytes each).
     pub tangent_arrays: Vec<MotaEntry>,
+    /// Number of parsed `MOTA` chunks in encounter order.
+    pub mota_chunk_count: usize,
+    /// First parsed `MOTA` payload preserved for byte-exact duplicates.
+    pub mota_first_payload: Option<Vec<u8>>,
     /// Shadow batches (MOBS)
     pub shadow_batches: Vec<MobsEntry>,
     /// `MNLR` u16 references (`+0xf0`, count `+0x164`).
@@ -475,6 +479,8 @@ pub fn parse_group_file<R: Read + Seek>(
         additional_render_batches: Vec::new(),
         mota_first_indices: Vec::new(),
         tangent_arrays: Vec::new(),
+        mota_chunk_count: 0,
+        mota_first_payload: None,
         shadow_batches: Vec::new(),
         mnlr_refs: Vec::new(),
         mfbr_refs: Vec::new(),
@@ -699,6 +705,9 @@ pub fn parse_group_file<R: Read + Seek>(
             }
             "MOTA" => {
                 let data = read_chunk_data(reader, chunk_info.size)?;
+                if group.mota_first_payload.is_none() {
+                    group.mota_first_payload = Some(data.clone());
+                }
                 parse_mota_payload(&data, group.render_batches.len(), &mut group);
             }
             "MOBS" => {
@@ -905,6 +914,60 @@ impl WmoGroup {
     pub fn pinned_mota_batch_tangents(&self, batch_index: usize) -> Option<&[MotaEntry]> {
         let (start, end) = self.pinned_mota_batch_span(batch_index)?;
         self.tangent_arrays.get(start..end)
+    }
+
+    /// Resolve `MOTA` tangents for an arbitrary index range in the group
+    /// `MOVI` stream by overlaying the source `MOBA` batch spans.
+    ///
+    /// This lets `MOPB`/`MOBS` batches (including merged synthesized
+    /// batches) reuse the original per-`MOBA` tangent slots when their
+    /// index range is fully covered by tangent-bearing `MOBA` batches.
+    #[must_use]
+    pub fn pinned_mota_range_tangents(
+        &self,
+        start_index: u32,
+        count: u16,
+    ) -> Option<Vec<MotaEntry>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let query_start = start_index;
+        let query_end = query_start.checked_add(u32::from(count))?;
+        let mut segments = Vec::new();
+        for (batch_index, batch) in self.render_batches.iter().enumerate() {
+            if batch.count == 0 {
+                continue;
+            }
+            let batch_start = batch.start_index;
+            let batch_end = batch_start.checked_add(u32::from(batch.count))?;
+            let overlap_start = query_start.max(batch_start);
+            let overlap_end = query_end.min(batch_end);
+            if overlap_start < overlap_end {
+                segments.push((overlap_start, overlap_end, batch_index));
+            }
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        segments.sort_by_key(|(start, _, _)| *start);
+        let mut output = Vec::with_capacity(usize::from(count));
+        let mut cursor = query_start;
+        for (overlap_start, overlap_end, batch_index) in segments {
+            if overlap_start != cursor {
+                return None;
+            }
+            let batch = self.render_batches.get(batch_index)?;
+            let tangents = self.pinned_mota_batch_tangents(batch_index)?;
+            let local_start = usize::try_from(overlap_start - batch.start_index).ok()?;
+            let local_end = usize::try_from(overlap_end - batch.start_index).ok()?;
+            let slice = tangents.get(local_start..local_end)?;
+            output.extend_from_slice(slice);
+            cursor = overlap_end;
+        }
+        if cursor != query_end || output.len() != usize::from(count) {
+            return None;
+        }
+        Some(output)
     }
 
     /// Whether a secondary MOCV color stream is present (`+0x2e8`).
@@ -1520,6 +1583,7 @@ fn apply_pinned_mpy2(entries: &[Mpy2Entry], group: &mut WmoGroup) {
 }
 
 fn parse_mota_payload(data: &[u8], moba_count: usize, group: &mut WmoGroup) {
+    group.mota_chunk_count += 1;
     group.mota_first_indices.clear();
     group.tangent_arrays.clear();
     group.mota_trailing_bytes.clear();
@@ -1650,6 +1714,8 @@ fn parse_nested_chunks<R: Read + Seek>(
             } else if chunk_id == "MPY2" {
                 let entries = parse_mpy2_entries(&data);
                 apply_pinned_mpy2(&entries, group);
+            } else if chunk_id == "MOTA" {
+                parse_mota_payload(&data, group.render_batches.len(), group);
             }
             group.raw_extra_chunks.push((chunk_id.to_string(), data));
             reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
@@ -1829,6 +1895,9 @@ fn parse_nested_chunks<R: Read + Seek>(
             }
             "MOTA" => {
                 let data = read_chunk_data(reader, chunk_size)?;
+                if group.mota_first_payload.is_none() {
+                    group.mota_first_payload = Some(data.clone());
+                }
                 parse_mota_payload(&data, group.render_batches.len(), group);
             }
             "MOBS" => {

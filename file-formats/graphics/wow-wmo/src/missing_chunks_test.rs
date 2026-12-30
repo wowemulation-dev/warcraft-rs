@@ -1232,6 +1232,99 @@ mod tests {
     }
 
     #[test]
+    fn resolves_mota_ranges_for_merged_batches_and_duplicate_last_wins() {
+        let batches = [
+            moba_record(1, 0, 3, 0, 2, 0, 0, 0),
+            moba_record(2, 3, 2, 0, 4, 0, 0, 0),
+        ];
+        let mut moba = Vec::new();
+        for record in &batches {
+            moba.extend_from_slice(record);
+        }
+        let tangents = [
+            [0.0f32, 0.0, 0.0, 1.0],
+            [1.0f32, 0.0, 0.0, 1.0],
+            [2.0f32, 0.0, 0.0, 1.0],
+            [3.0f32, 0.0, 0.0, 1.0],
+            [4.0f32, 0.0, 0.0, 1.0],
+        ];
+        let mut mota = Vec::new();
+        mota.extend_from_slice(&0u16.to_le_bytes());
+        mota.extend_from_slice(&3u16.to_le_bytes());
+        for tangent in tangents {
+            for value in tangent {
+                mota.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let data = synth_group_with_nested(&[(b"MOBA", moba), (b"MOTA", mota.clone())]);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mota_chunk_count, 1);
+        assert_eq!(group.mota_first_payload.as_deref(), Some(mota.as_slice()));
+        assert_eq!(group.pinned_mota_batch_span(0), Some((0, 3)));
+        assert_eq!(group.pinned_mota_batch_span(1), Some((3, 5)));
+        let first = group.pinned_mota_range_tangents(0, 3).unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].tangent, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(first[2].tangent, [2.0, 0.0, 0.0, 1.0]);
+        let crossing = group.pinned_mota_range_tangents(2, 3).unwrap();
+        assert_eq!(crossing.len(), 3);
+        assert_eq!(crossing[0].tangent, [2.0, 0.0, 0.0, 1.0]);
+        assert_eq!(crossing[2].tangent, [4.0, 0.0, 0.0, 1.0]);
+        let merged = group.pinned_mota_range_tangents(0, 5).unwrap();
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[4].tangent, [4.0, 0.0, 0.0, 1.0]);
+        assert!(group.pinned_mota_range_tangents(4, 3).is_none());
+        assert!(group.pinned_mota_range_tangents(0, 6).is_none());
+
+        let mut mota2 = Vec::new();
+        mota2.extend_from_slice(&0u16.to_le_bytes());
+        mota2.extend_from_slice(&0xffffu16.to_le_bytes());
+        for tangent in [
+            [9.0f32, 8.0, 7.0, -1.0],
+            [6.0f32, 5.0, 4.0, -1.0],
+            [3.0f32, 2.0, 1.0, -1.0],
+        ] {
+            for value in tangent {
+                mota2.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let duplicate = synth_group_with_nested(&[
+            (
+                b"MOBA",
+                batches[0]
+                    .clone()
+                    .into_iter()
+                    .chain(batches[1].iter().copied())
+                    .collect(),
+            ),
+            (b"MOTA", mota.clone()),
+            (b"MOTA", mota2.clone()),
+        ]);
+        let mut cursor = Cursor::new(duplicate.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mota_chunk_count, 2);
+        assert_eq!(group.mota_first_payload.as_deref(), Some(mota.as_slice()));
+        assert_eq!(
+            group.raw_extra_chunks,
+            vec![("MOTA".to_string(), mota2.clone())]
+        );
+        assert_eq!(group.tangent_arrays.len(), 3);
+        assert_eq!(group.tangent_arrays[0].tangent, [9.0, 8.0, 7.0, -1.0]);
+        assert_eq!(group.tangent_arrays[1].tangent, [6.0, 5.0, 4.0, -1.0]);
+        assert_eq!(group.tangent_arrays[2].tangent, [3.0, 2.0, 1.0, -1.0]);
+        assert_eq!(group.pinned_mota_batch_span(0), Some((0, 3)));
+        assert_eq!(group.pinned_mota_batch_span(1), None);
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), duplicate);
+    }
+
+    #[test]
     fn parses_pinned_mota_first_indices_and_c4_tangents() {
         let batches = [
             moba_record(1, 0, 3, 0, 2, 0, 0, 0),

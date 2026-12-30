@@ -761,20 +761,27 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
     if !group.mota_first_indices.is_empty()
         || !group.tangent_arrays.is_empty()
         || !group.mota_trailing_bytes.is_empty()
+        || group.mota_first_payload.is_some()
+        || group.mota_chunk_count > 0
         || has_present(&group.present_chunks, "MOTA")
     {
-        let mut data = Vec::with_capacity(
-            group.mota_first_indices.len() * 2 + group.tangent_arrays.len() * 16,
-        );
-        for index in &group.mota_first_indices {
-            push_u16(&mut data, *index);
-        }
-        for tangent in &group.tangent_arrays {
-            for value in tangent.tangent {
-                push_f32(&mut data, value);
+        let data = if let Some(first_payload) = &group.mota_first_payload {
+            first_payload.clone()
+        } else {
+            let mut data = Vec::with_capacity(
+                group.mota_first_indices.len() * 2 + group.tangent_arrays.len() * 16,
+            );
+            for index in &group.mota_first_indices {
+                push_u16(&mut data, *index);
             }
-        }
-        data.extend_from_slice(&group.mota_trailing_bytes);
+            for tangent in &group.tangent_arrays {
+                for value in tangent.tangent {
+                    push_f32(&mut data, value);
+                }
+            }
+            data.extend_from_slice(&group.mota_trailing_bytes);
+            data
+        };
         nested_chunks.push(("MOTA".to_string(), data));
     }
     if !group.shadow_batches.is_empty() || has_present(&group.present_chunks, "MOBS") {
