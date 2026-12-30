@@ -895,6 +895,8 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
         panic!("expected group");
     };
     assert_eq!(group.texture_coords.len(), 3);
+    assert_eq!(group.texture_coord_streams.len(), 2);
+    assert_eq!(group.texture_coord_stream(1).unwrap().len(), 3);
     assert_eq!(group.vertex_colors.len(), 0);
     assert_eq!(group.secondary_vertex_colors.len(), 3);
     assert_eq!(group.mocv_streams.len(), 2);
@@ -903,7 +905,7 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     assert_eq!(group.shadow_batches.len(), 1);
     assert_eq!(group.shadow_batches[0].count, 6);
     assert_eq!(group.mota_trailing_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-    assert_eq!(group.raw_extra_chunks.len(), 2);
+    assert_eq!(group.raw_extra_chunks.len(), 1);
     assert_eq!(
         group.raw_extra_chunks[0],
         ("XYZW".to_string(), vec![0xCA, 0xFE, 0xBA, 0xBE])

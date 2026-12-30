@@ -1010,6 +1010,46 @@ mod tests {
     }
 
     #[test]
+    fn retains_every_motv_stream_and_round_trips() {
+        let stream0: Vec<u8> = [0.25f32, 0.5, 0.75, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let stream1: Vec<u8> = [1.25f32, 1.5, 1.75, 2.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let stream2: Vec<u8> = [2.25f32, 2.5, 2.75, 3.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let data =
+            synth_group_with_nested(&[(b"MOTV", stream0), (b"MOTV", stream1), (b"MOTV", stream2)]);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.texture_coord_streams.len(), 3);
+        assert_eq!(group.pinned_texture_coord_stream_count(), 3);
+        assert_eq!(group.texture_coords.len(), 2);
+        assert_eq!(
+            (group.texture_coords[0].u, group.texture_coords[0].v),
+            (0.25, 0.5)
+        );
+        assert_eq!(
+            (group.texture_coords[1].u, group.texture_coords[1].v),
+            (0.75, 1.0)
+        );
+        assert_eq!(group.texture_coord_stream(1).unwrap().len(), 2);
+        assert_eq!(group.texture_coord_stream(1).unwrap()[1].u, 1.75);
+        assert_eq!(group.texture_coord_stream(2).unwrap()[0].v, 2.5);
+        assert!(group.raw_extra_chunks.is_empty());
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+    }
+
+    #[test]
     fn routes_duplicate_mocv_and_moc2_chunks_with_last_secondary_winner() {
         let mocv1 = vec![1u8, 2, 3, 255];
         let mocv2 = vec![4u8, 5, 6, 254];

@@ -569,7 +569,17 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         }
         nested_chunks.push(("MONR".to_string(), data));
     }
-    if !group.texture_coords.is_empty() || has_present(&group.present_chunks, "MOTV") {
+    let motv_present = has_present(&group.present_chunks, "MOTV");
+    if !group.texture_coord_streams.is_empty() {
+        for stream in &group.texture_coord_streams {
+            let mut data = Vec::with_capacity(stream.len() * 8);
+            for coord in stream {
+                push_f32(&mut data, coord.u);
+                push_f32(&mut data, coord.v);
+            }
+            nested_chunks.push(("MOTV".to_string(), data));
+        }
+    } else if !group.texture_coords.is_empty() || motv_present {
         let mut data = Vec::with_capacity(group.texture_coords.len() * 8);
         for coord in &group.texture_coords {
             push_f32(&mut data, coord.u);

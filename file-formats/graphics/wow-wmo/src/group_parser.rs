@@ -133,8 +133,14 @@ pub struct WmoGroup {
     pub vertex_positions: Vec<MovtEntry>,
     /// Vertex normals (MONR)
     pub vertex_normals: Vec<MonrEntry>,
-    /// Texture coordinates (MOTV)
+    /// Primary texture coordinates (first `MOTV` chunk).
     pub texture_coords: Vec<MotvEntry>,
+    /// Every parsed `MOTV` stream in encounter order.
+    ///
+    /// The pinned dispatcher (`0x141b3751b`) appends each chunk pointer to
+    /// a four-entry array, so render preparation consumes at most four UV
+    /// sets while preserving all chunks for round-trip.
+    pub texture_coord_streams: Vec<Vec<MotvEntry>>,
     /// Render batches (MOBA)
     pub render_batches: Vec<MobaEntry>,
     /// Primary vertex color stream (MOCV routed to client `+0x2e0`).
@@ -436,6 +442,7 @@ pub fn parse_group_file<R: Read + Seek>(
         vertex_positions: Vec::new(),
         vertex_normals: Vec::new(),
         texture_coords: Vec::new(),
+        texture_coord_streams: Vec::new(),
         render_batches: Vec::new(),
         vertex_colors: Vec::new(),
         secondary_vertex_colors: Vec::new(),
@@ -557,11 +564,16 @@ pub fn parse_group_file<R: Read + Seek>(
                 }
             }
             "MOTV" => {
-                // Read texture coordinates
+                // Read each texture-coordinate stream separately.
                 let count = chunk_info.size / 8; // Each coord is 2 floats (8 bytes)
+                let mut stream = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    group.texture_coords.push(MotvEntry::read(reader)?);
+                    stream.push(MotvEntry::read(reader)?);
                 }
+                if group.texture_coords.is_empty() {
+                    group.texture_coords = stream.clone();
+                }
+                group.texture_coord_streams.push(stream);
             }
             "MOBA" => {
                 // Read render batches
@@ -796,6 +808,19 @@ impl WmoGroup {
             ((value >> 8) & 0xFF) as u8,
             (value & 0xFF) as u8,
         ])
+    }
+
+    /// Number of MOTV streams consumed by pinned render preparation
+    /// (`0x141b35a30` loops over at most four pointers at `+0x2c0`).
+    #[must_use]
+    pub fn pinned_texture_coord_stream_count(&self) -> usize {
+        self.texture_coord_streams.len().min(4)
+    }
+
+    /// Return one UV stream in encounter order.
+    #[must_use]
+    pub fn texture_coord_stream(&self, index: usize) -> Option<&[MotvEntry]> {
+        self.texture_coord_streams.get(index).map(Vec::as_slice)
     }
 
     /// Whether a secondary MOCV color stream is present (`+0x2e8`).
@@ -1416,7 +1441,9 @@ fn parse_nested_chunks<R: Read + Seek>(
         let chunk_id = chunk_id_owned.as_str();
         let chunk_size = header.size;
         group.present_chunks.push(chunk_id.to_string());
-        if !seen_chunks.insert(chunk_id.to_string()) && !matches!(chunk_id, "MOCV" | "MOC2") {
+        if !seen_chunks.insert(chunk_id.to_string())
+            && !matches!(chunk_id, "MOCV" | "MOC2" | "MOTV")
+        {
             let data = read_chunk_data(reader, chunk_size)?;
             group.raw_extra_chunks.push((chunk_id.to_string(), data));
             reader.seek(SeekFrom::Start(chunk_start + 8 + chunk_size as u64))?;
@@ -1462,11 +1489,17 @@ fn parse_nested_chunks<R: Read + Seek>(
                 }
             }
             "MOTV" => {
-                // Read texture coordinates
+                // Every MOTV is retained as a UV stream; the first one also
+                // populates the legacy texture_coords field.
                 let count = chunk_size / 8; // Each coord is 2 floats (8 bytes)
+                let mut stream = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    group.texture_coords.push(MotvEntry::read(reader)?);
+                    stream.push(MotvEntry::read(reader)?);
                 }
+                if group.texture_coords.is_empty() {
+                    group.texture_coords = stream.clone();
+                }
+                group.texture_coord_streams.push(stream);
             }
             "MOBA" => {
                 // Read render batches
