@@ -120,6 +120,7 @@ pub mod error;
 pub mod file_type;
 pub mod group_parser;
 pub mod liquid;
+pub mod mogx;
 pub mod parsed_writer;
 pub mod parser;
 pub mod paths;
@@ -165,6 +166,10 @@ pub use group_parser::{
 };
 pub use liquid::{
     MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,
+};
+pub use mogx::{
+    MOGX_FLAGS2_ATTRIBUTE, MOGX_TRIANGLE_AREA_SCALE, pinned_mogx_attribute,
+    pinned_mogx_batch_triangle_areas, pinned_mogx_triangle_area,
 };
 pub use paths::{group_file_name, group_index_from_file_name};
 pub use parsed_writer::{
