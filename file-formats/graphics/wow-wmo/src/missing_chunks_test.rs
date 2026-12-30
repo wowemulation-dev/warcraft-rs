@@ -1049,6 +1049,124 @@ mod tests {
         assert_eq!(written.into_inner(), data);
     }
 
+    fn mopl_test_vertices() -> [[f32; 3]; crate::MOPL_TERRAIN_VERTEX_COUNT] {
+        let mut vertices = Vec::with_capacity(crate::MOPL_TERRAIN_VERTEX_COUNT);
+        for row in 0..9usize {
+            for col in 0..9usize {
+                vertices.push([row as f32, col as f32, 0.0]);
+            }
+            if row < 8 {
+                for col in 0..8usize {
+                    vertices.push([row as f32 + 0.5, col as f32 + 0.5, 0.0]);
+                }
+            }
+        }
+        vertices.try_into().expect("145 MOPL test vertices")
+    }
+
+    fn mopl_plane(normal: [f32; 3], distance: f32) -> crate::WmoCutPlane {
+        crate::WmoCutPlane { normal, distance }
+    }
+
+    fn mopl_box_planes(min: [f32; 3], max: [f32; 3]) -> [crate::WmoCutPlane; 6] {
+        [
+            mopl_plane([1.0, 0.0, 0.0], -min[0]),
+            mopl_plane([-1.0, 0.0, 0.0], max[0]),
+            mopl_plane([0.0, 1.0, 0.0], -min[1]),
+            mopl_plane([0.0, -1.0, 0.0], max[1]),
+            mopl_plane([0.0, 0.0, 1.0], -min[2]),
+            mopl_plane([0.0, 0.0, -1.0], max[2]),
+        ]
+    }
+
+    #[test]
+    fn clips_pinned_mopl_terrain_hole_masks() {
+        let vertices = mopl_test_vertices();
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(
+            crate::pinned_mopl_terrain_hole_mask(&[], &vertices, &identity),
+            0
+        );
+        let single = mopl_box_planes([1.1, 2.1, -1.0], [1.9, 2.9, 1.0]);
+        assert_eq!(
+            crate::pinned_mopl_terrain_hole_mask(&single, &vertices, &identity),
+            1_u64 << 10
+        );
+        let all = mopl_box_planes([-1.0, -1.0, -1.0], [10.0, 10.0, 1.0]);
+        assert_eq!(
+            crate::pinned_mopl_terrain_hole_mask(&all, &vertices, &identity),
+            u64::MAX
+        );
+        let outside = mopl_box_planes([10.0, 10.0, -1.0], [11.0, 11.0, 1.0]);
+        assert_eq!(
+            crate::pinned_mopl_terrain_hole_mask(&outside, &vertices, &identity),
+            0
+        );
+        let translated = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 7.0, 0.0, 1.0],
+        ];
+        let shifted = mopl_box_planes([6.1, 9.1, -1.0], [6.9, 9.9, 1.0]);
+        assert_eq!(
+            crate::pinned_mopl_terrain_hole_mask(&shifted, &vertices, &translated),
+            1_u64 << 10
+        );
+        let record: [u8; 16] = [
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00,
+            0x80, 0x3f,
+        ];
+        let plane = crate::WmoCutPlane::from_record(&record);
+        assert_eq!(plane.normal, [1.0, 2.0, 3.0]);
+        assert_eq!(plane.distance, 1.0);
+        assert!((plane.signed_distance([1.0, 1.0, 1.0]) - 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decodes_mopl_records_and_group_mask() {
+        let planes = mopl_box_planes([1.1, 2.1, -1.0], [1.9, 2.9, 1.0]);
+        let mut payload = Vec::new();
+        for plane in planes {
+            let mut record = [0u8; 16];
+            for (index, value) in plane
+                .normal
+                .iter()
+                .chain(std::iter::once(&plane.distance))
+                .enumerate()
+            {
+                record[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            payload.extend_from_slice(&record);
+        }
+        let parsed = crate::parse_wmo(&mut Cursor::new(synth_group_with_nested(&[(
+            b"MOPL", payload,
+        )])))
+        .unwrap();
+        let crate::ParsedWmo::Group(group) = parsed else {
+            panic!("expected group");
+        };
+        let decoded = group.pinned_mopl_planes();
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(decoded[0].normal, [1.0, 0.0, 0.0]);
+        assert_eq!(decoded[0].distance, -1.1);
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(
+            group.pinned_mopl_terrain_hole_mask(&mopl_test_vertices(), &identity),
+            1_u64 << 10
+        );
+    }
+
     #[test]
     fn derives_pinned_collision_filter_mask() {
         assert_eq!(crate::pinned_collision_filter_mask(0), 0x8001ac);

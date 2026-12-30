@@ -902,6 +902,29 @@ impl WmoGroup {
         }
     }
 
+    /// Decode up to the pinned consumer limit of 32 `MOPL` cutting planes
+    /// (`+0x308` pointer, `+0x350` count clamped to `0x20`).
+    #[must_use]
+    pub fn pinned_mopl_planes(&self) -> Vec<crate::chunks::WmoCutPlane> {
+        self.mopl_records
+            .iter()
+            .take(32)
+            .map(crate::chunks::WmoCutPlane::from_record)
+            .collect()
+    }
+
+    /// Compute the pinned `MOPL` terrain hole mask (`0x143a4ee70`) for one
+    /// 145-vertex MCNK chunk in the group's placement space.
+    #[must_use]
+    pub fn pinned_mopl_terrain_hole_mask(
+        &self,
+        terrain_vertices: &[[f32; 3]; crate::chunks::MOPL_TERRAIN_VERTEX_COUNT],
+        transform: &[[f32; 4]; 4],
+    ) -> u64 {
+        let planes = self.pinned_mopl_planes();
+        crate::chunks::pinned_mopl_terrain_hole_mask(&planes, terrain_vertices, transform)
+    }
+
     /// Whether a `MOTA` chunk was present in the source group.
     #[must_use]
     pub fn has_pinned_mota(&self) -> bool {

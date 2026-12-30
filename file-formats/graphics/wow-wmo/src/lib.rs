@@ -216,8 +216,9 @@ pub use root_parser::{
     wmo_specular_texture_name,
 };
 pub use chunks::{
-    WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS, WmoBvhBlockDescriptor,
-    ray_aabb_interval, ray_intersects_aabb,
+    MOPL_TERRAIN_CLIP_EPSILON, MOPL_TERRAIN_CLIP_PLANE_COUNT, MOPL_TERRAIN_VERTEX_COUNT,
+    WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS, WmoBvhBlockDescriptor, WmoCutPlane,
+    pinned_mopl_terrain_hole_mask, ray_aabb_interval, ray_intersects_aabb,
 };
 
 // Internal parsers are accessed via the ParsedWmo enum from api module

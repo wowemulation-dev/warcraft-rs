@@ -835,6 +835,191 @@ pub type WmoGroupMop2Record = [u8; 96];
 /// MOPL - pinned 16-byte records (`size >> 4` entries).
 pub type WmoGroupMoplRecord = [u8; 16];
 
+/// Number of `MOPL` planes consumed by the pinned terrain clip loop
+/// (`0x143a4ee70`, six 16-byte plane records).
+pub const MOPL_TERRAIN_CLIP_PLANE_COUNT: usize = 6;
+
+/// Clone epsilon used when classifying terrain vertices against `MOPL`
+/// planes (`0x1443e1e74`, `0x358637bd` = `1.0e-6`).
+pub const MOPL_TERRAIN_CLIP_EPSILON: f32 = 1.0e-6;
+
+/// Number of vertices in a terrain MCNK chunk mesh (`0x141c04170`).
+pub const MOPL_TERRAIN_VERTEX_COUNT: usize = 145;
+
+/// Decoded `MOPL` `C4Plane` record (`normal.xyz`, `distance`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoCutPlane {
+    pub normal: [f32; 3],
+    pub distance: f32,
+}
+
+impl WmoCutPlane {
+    /// Decode one 16-byte pinned `MOPL` record (four little-endian `f32`).
+    #[must_use]
+    pub fn from_record(record: &WmoGroupMoplRecord) -> Self {
+        let value = |offset: usize| -> f32 {
+            f32::from_le_bytes([
+                record[offset],
+                record[offset + 1],
+                record[offset + 2],
+                record[offset + 3],
+            ])
+        };
+        Self {
+            normal: [value(0), value(4), value(8)],
+            distance: value(12),
+        }
+    }
+
+    /// Signed plane value (`normal . point + distance`).
+    #[must_use]
+    pub fn signed_distance(&self, point: [f32; 3]) -> f32 {
+        self.normal[0] * point[0]
+            + self.normal[1] * point[1]
+            + self.normal[2] * point[2]
+            + self.distance
+    }
+}
+
+/// Apply the pinned `0x143a4ee70` 4x4 transform convention
+/// (`x * row0 + y * row1 + z * row2 + row3`) to one point.
+#[must_use]
+fn transform_mopl_point(transform: &[[f32; 4]; 4], point: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0_f32; 3];
+    for (axis, value) in out.iter_mut().enumerate() {
+        *value = point[0] * transform[0][axis]
+            + point[1] * transform[1][axis]
+            + point[2] * transform[2][axis]
+            + transform[3][axis];
+    }
+    out
+}
+
+fn clip_polygon_against_plane(polygon: &[[f32; 3]], plane: &WmoCutPlane) -> Vec<[f32; 3]> {
+    let distances: Vec<f32> = polygon
+        .iter()
+        .map(|point| plane.signed_distance(*point))
+        .collect();
+    let mut positive = 0usize;
+    let mut negative = 0usize;
+    for distance in &distances {
+        if *distance > MOPL_TERRAIN_CLIP_EPSILON {
+            positive += 1;
+        } else if *distance < -MOPL_TERRAIN_CLIP_EPSILON {
+            negative += 1;
+        }
+    }
+    if negative == 0 {
+        return polygon.to_vec();
+    }
+    if positive == 0 {
+        return Vec::new();
+    }
+    let categories: Vec<u8> = distances
+        .iter()
+        .map(|distance| {
+            if *distance > MOPL_TERRAIN_CLIP_EPSILON {
+                1
+            } else if *distance < -MOPL_TERRAIN_CLIP_EPSILON {
+                2
+            } else {
+                0
+            }
+        })
+        .collect();
+    let mut output = Vec::with_capacity(polygon.len() + 2);
+    for index in 0..polygon.len() {
+        let next = (index + 1) % polygon.len();
+        let current_category = categories[index];
+        let next_category = categories[next];
+        if current_category == 0 || current_category == 1 {
+            output.push(polygon[index]);
+        }
+        if (current_category == 1 && next_category == 2)
+            || (current_category == 2 && next_category == 1)
+        {
+            let current_distance = distances[index];
+            let next_distance = distances[next];
+            let denominator = current_distance - next_distance;
+            let t = if denominator.abs() > 0.0 {
+                current_distance / denominator
+            } else {
+                0.0
+            };
+            let mut point = [0.0_f32; 3];
+            for axis in 0..3 {
+                point[axis] =
+                    polygon[index][axis] + (polygon[next][axis] - polygon[index][axis]) * t;
+            }
+            output.push(point);
+        }
+    }
+    output
+}
+
+/// Compute the pinned `MOPL` terrain hole mask (`0x143a4ee70`) for one
+/// 145-vertex MCNK chunk mesh.
+///
+/// The six-plane clip keeps the positive side of each plane, using the
+/// pinned `1.0e-6` classification epsilon, and sets bit
+/// `row * 8 + column` when either of the four terrain triangles around a
+/// cell center remains a non-degenerate polygon. The input vertices are
+/// transformed by `transform` before clamping, matching `0x143a4ef35`.
+#[must_use]
+pub fn pinned_mopl_terrain_hole_mask(
+    planes: &[WmoCutPlane],
+    terrain_vertices: &[[f32; 3]; MOPL_TERRAIN_VERTEX_COUNT],
+    transform: &[[f32; 4]; 4],
+) -> u64 {
+    if planes.is_empty() {
+        return 0;
+    }
+    let first_plane = planes[0];
+    let transformed: [[f32; 3]; MOPL_TERRAIN_VERTEX_COUNT] =
+        std::array::from_fn(|index| transform_mopl_point(transform, terrain_vertices[index]));
+    let plane_count = planes.len().min(MOPL_TERRAIN_CLIP_PLANE_COUNT);
+    let mut mask = 0_u64;
+    for row in 0..8usize {
+        for column in 0..8usize {
+            let base = row * 17 + column;
+            let center = base + 9;
+            let triangles = [
+                [base, base + 17, center],
+                [base + 1, base + 17, center],
+                [base + 17, base + 18, center],
+                [base + 18, base + 1, center],
+            ];
+            let mut clipped = false;
+            for triangle in triangles {
+                let first = transformed[triangle[0]];
+                let second = transformed[triangle[1]];
+                let third = transformed[triangle[2]];
+                if first_plane.signed_distance(first) < 0.0
+                    && first_plane.signed_distance(second) < 0.0
+                    && first_plane.signed_distance(third) < 0.0
+                {
+                    continue;
+                }
+                let mut polygon = vec![first, second, third];
+                for plane in planes.iter().take(plane_count) {
+                    polygon = clip_polygon_against_plane(&polygon, plane);
+                    if polygon.is_empty() {
+                        break;
+                    }
+                }
+                if polygon.len() >= 3 {
+                    clipped = true;
+                    break;
+                }
+            }
+            if clipped {
+                mask |= 1_u64 << (row * 8 + column);
+            }
+        }
+    }
+    mask
+}
+
 /// MOS2 - pinned 108-byte records (`size / 0x6c` entries).
 pub type WmoGroupMos2Record = [u8; 108];
 
