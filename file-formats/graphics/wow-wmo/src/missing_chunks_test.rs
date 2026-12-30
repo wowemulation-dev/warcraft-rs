@@ -1243,4 +1243,153 @@ mod tests {
         assert_eq!(preloads[1].file_data_id, 130081);
         assert_eq!(preloads[1].reference_count, 1);
     }
+
+    #[test]
+    fn synthesizes_pinned_mobs_batches_and_packs_chunks() {
+        let mut root_bytes = Vec::new();
+        let mut root_cursor = Cursor::new(&mut root_bytes);
+        let write_root = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write_root(&mut root_cursor, b"MVER", &17u32.to_le_bytes());
+        write_root(&mut root_cursor, b"MOHD", &[0u8; 64]);
+        let mut momt = Vec::new();
+        momt.extend_from_slice(&momt_entry(0, 0, 0));
+        momt.extend_from_slice(&momt_entry(4, 0, 0));
+        momt.extend_from_slice(&momt_entry(0, 0, 1));
+        momt.extend_from_slice(&momt_entry(0x100, 0, 0));
+        write_root(&mut root_cursor, b"MOMT", &momt);
+        let mut root_cursor = Cursor::new(root_bytes);
+        let crate::ParsedWmo::Root(root) = crate::parse_wmo(&mut root_cursor).unwrap() else {
+            panic!("expected root");
+        };
+
+        let mut moba = Vec::new();
+        moba.extend_from_slice(&moba_record(0, 0, 2, 0, 1, 0, 0, 0));
+        moba.extend_from_slice(&moba_record(0, 2, 3, 2, 4, 0, 0, 0));
+        moba.extend_from_slice(&moba_record(1, 5, 2, 5, 6, 0, 0, 0));
+        moba.extend_from_slice(&moba_record(2, 7, 1, 7, 7, 0, 0, 0));
+        moba.extend_from_slice(&moba_record(3, 8, 1, 8, 8, 0, 0, 0));
+        moba.extend_from_slice(&moba_record(0, 9, 1, 9, 9, 0, 0, 0));
+        let group_bytes = synth_group_with_nested(&[(b"MOBA", moba)]);
+        let mut group_cursor = Cursor::new(group_bytes);
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut group_cursor).unwrap() else {
+            panic!("expected group");
+        };
+        let mobs = group.pinned_mobs_batches(&root, 0);
+        assert_eq!(mobs.len(), 3);
+        assert_eq!(mobs[0].flags, 0x86);
+        assert_eq!(mobs[0].pinned_material_id(), 0);
+        assert_eq!(mobs[0].start_index, 0);
+        assert_eq!(mobs[0].count, 5);
+        assert_eq!(mobs[0].min_index, 0);
+        assert_eq!(mobs[0].max_index, 4);
+        assert_eq!(mobs[1].pinned_material_id(), 1);
+        assert_eq!(mobs[1].flags, 0x86);
+        assert_eq!(mobs[1].start_index, 5);
+        assert_eq!(mobs[2].pinned_material_id(), 2);
+        assert_eq!(mobs[2].flags, 0x06);
+        assert_eq!(mobs[2].start_index, 7);
+
+        let explicit_mobs = crate::parse_wmo(&mut Cursor::new(synth_group_with_nested(&[
+            (b"MOBA", Vec::new()),
+            (b"MOBS", moba_record(0, 0, 4, 0, 3, 0, 0, 0)),
+        ])))
+        .unwrap();
+        let crate::ParsedWmo::Group(explicit_group) = explicit_mobs else {
+            panic!("expected group");
+        };
+        // Enabled synthesis overwrites explicit MOBS (and empty MOBA yields 0).
+        assert!(explicit_group.pinned_mobs_batches(&root, 0).is_empty());
+        let mut disabled = explicit_group.clone();
+        disabled.flags2 = 0x20;
+        let explicit = disabled.pinned_mobs_batches(&root, 0);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].count, 4);
+        assert_eq!(explicit[0].pinned_material_id(), 0);
+        let mut disabled_by_root_and_flag = explicit_group.clone();
+        disabled_by_root_and_flag.flags |= 0x400;
+        disabled_by_root_and_flag.flags2 = 0;
+        assert!(!disabled_by_root_and_flag.pinned_mobs_synthesis_enabled(0x08));
+        assert_eq!(
+            disabled_by_root_and_flag
+                .pinned_mobs_batches(&root, 0x08)
+                .len(),
+            1
+        );
+        assert!(explicit_group.pinned_mobs_synthesis_enabled(0x08));
+
+        let mut mop2 = vec![0u8; 96];
+        mop2[0] = 7;
+        let mut mopl = vec![0u8; 16];
+        mopl[0] = 8;
+        let mut molp = vec![0u8; 44];
+        molp[0] = 9;
+        let mut mols = vec![0u8; 56];
+        mols[0] = 10;
+        let mut mos2 = vec![0u8; 108];
+        mos2[0] = 11;
+        let mut bvh = Vec::new();
+        bvh.extend_from_slice(&0x3148_4243u32.to_le_bytes());
+        bvh.extend_from_slice(&4u32.to_le_bytes());
+        bvh.extend_from_slice(&1u32.to_le_bytes());
+        bvh.extend_from_slice(&0u32.to_le_bytes());
+        for value in [-10.0f32, -20.0, -30.0, 10.0, 20.0, 30.0] {
+            bvh.extend_from_slice(&value.to_le_bytes());
+        }
+        bvh.extend(std::iter::repeat_n(0x33u8, 32));
+        let packed_group = crate::parse_wmo(&mut Cursor::new(synth_group_with_nested(&[
+            (b"MOLP", molp),
+            (b"MOP2", mop2),
+            (b"MOLS", mols),
+            (b"MOS2", mos2),
+            (
+                b"MNLR",
+                [1u16, 2].into_iter().flat_map(u16::to_le_bytes).collect(),
+            ),
+            (b"MOPL", mopl),
+            (b"MOBA", moba_record(0, 0, 2, 0, 1, 0, 0, 0)),
+            (b"MBVH", bvh),
+        ])))
+        .unwrap();
+        let crate::ParsedWmo::Group(packed_group) = packed_group else {
+            panic!("expected group");
+        };
+        assert!(packed_group.raw_extra_chunks.is_empty());
+        let packed = packed_group.pinned_packed_data();
+        assert_eq!(
+            packed
+                .spans
+                .iter()
+                .map(|span| (span.id, span.offset, span.length))
+                .collect::<Vec<_>>(),
+            vec![
+                ("MOLP", 0, 44),
+                ("MOP2", 44, 96),
+                ("MOLS", 140, 56),
+                ("MOS2", 196, 108),
+                ("MNLR", 304, 4),
+                ("MOPL", 308, 16),
+                ("MOBA", 324, 24),
+            ]
+        );
+        assert_eq!(packed.bytes.len(), 348);
+        assert_eq!(packed.bytes[0], 9);
+        assert_eq!(packed.bytes[44], 7);
+        assert_eq!(packed.bytes[140], 10);
+        assert_eq!(packed.bytes[196], 11);
+        let parsed_bvh = packed_group.bvh.as_ref().expect("valid MBVH");
+        assert_eq!(parsed_bvh.node_count(), 1);
+        assert_eq!(
+            parsed_bvh.bounds(),
+            ([-10.0, -20.0, -30.0], [10.0, 20.0, 30.0])
+        );
+        assert!(parsed_bvh.contains_point([0.0, 0.0, 0.0]));
+        assert!(!parsed_bvh.contains_point([11.0, 0.0, 0.0]));
+    }
 }

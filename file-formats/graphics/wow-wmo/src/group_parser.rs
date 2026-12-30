@@ -26,6 +26,23 @@ pub struct PinnedMnlrPreload {
     pub reference_count: usize,
 }
 
+/// One span inside a pinned packed WMO group data buffer
+/// (`0x141bd1bb0` copy order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPackedSpan {
+    pub id: &'static str,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// Pinned contiguous group-chunk pack produced in the order and record
+/// sizes used by `0x141bd1bb0`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PinnedGroupPackedData {
+    pub bytes: Vec<u8>,
+    pub spans: Vec<PinnedPackedSpan>,
+}
+
 /// Apply the pinned group-name `antiportal` special path.
 ///
 /// Returns `true` when the client skips normal batch rendering for the
@@ -865,6 +882,244 @@ impl WmoGroup {
         output
     }
 
+    /// Whether the pinned `MOBS` synthesis (`0x141b35ec0`) runs for this
+    /// group.
+    ///
+    /// `root_flags` is the client root state byte at `+0x430`: synthesis
+    /// is enabled when (`root_flags & 8 == 0` or group flag `0x400 == 0`)
+    /// and group `flags2 & 0x20 == 0`.
+    #[must_use]
+    pub fn pinned_mobs_synthesis_enabled(&self, root_flags: u8) -> bool {
+        ((root_flags & 0x08) == 0 || (self.flags & 0x0400) == 0) && (self.flags2 & 0x20) == 0
+    }
+
+    /// Effective `MOBS` shadow batches using the pinned group preparation
+    /// rule (`0x141b35ec0`).
+    ///
+    /// When synthesis is disabled, explicit `MOBS` batches are preserved.
+    /// When enabled, `MOBA` batches are merged with the pinned key and
+    /// omitted at the first material with flag `0x100` or blend mode `> 1`
+    /// (stopping the loop), producing synthetic flags `0x86` for blend
+    /// mode `0` and `0x06` for blend mode `1`, with the `u16` material at
+    /// `+0x0a` and extended min/max high bytes.
+    #[must_use]
+    pub fn pinned_mobs_batches(
+        &self,
+        root: &crate::root_parser::WmoRoot,
+        root_flags: u8,
+    ) -> Vec<MobaEntry> {
+        if !self.pinned_mobs_synthesis_enabled(root_flags) {
+            return self.shadow_batches.iter().map(mobs_to_moba).collect();
+        }
+        let mut output = Vec::new();
+        let mut current: Option<MobaEntry> = None;
+        let mut current_key: Option<u32> = None;
+        for (batch_index, batch) in self.render_batches.iter().enumerate() {
+            let material_index = batch.pinned_material_id() as usize;
+            let Some(material) = root.materials.get(material_index) else {
+                break;
+            };
+            let blend = material.blend_mode;
+            if (material.flags & 0x0100) != 0 || blend > 1 {
+                break;
+            }
+            let mut key = ((material.flags & 0x04) << 8) | (blend & 0xFF);
+            if blend == 1 {
+                key |= u32::try_from(batch_index).unwrap_or(u32::MAX) << 16;
+            }
+            if let Some(existing) = current.as_mut()
+                && current_key == Some(key)
+            {
+                let merged_count = u32::from(existing.count) + u32::from(batch.count);
+                if merged_count <= 0xFFFF {
+                    existing.count = merged_count as u16;
+                    let min_index = existing.pinned_min_index().min(batch.pinned_min_index());
+                    let max_index = existing.pinned_max_index().max(batch.pinned_max_index());
+                    existing.min_index = (min_index & 0xFFFF) as u16;
+                    existing.max_index = (max_index & 0xFFFF) as u16;
+                    let packed = ((min_index >> 16) & 0xFF) as u16
+                        | (((max_index >> 16) & 0xFF) as u16) << 8;
+                    existing.bounding_box_min[0] = packed as i16;
+                    continue;
+                }
+            }
+            if let Some(existing) = current.take()
+                && existing.count != 0
+            {
+                output.push(existing);
+            }
+            let min_index = batch.pinned_min_index();
+            let max_index = batch.pinned_max_index();
+            let packed =
+                ((min_index >> 16) & 0xFF) as u16 | (((max_index >> 16) & 0xFF) as u16) << 8;
+            current = Some(MobaEntry {
+                bounding_box_min: [packed as i16, 0, 0],
+                bounding_box_max: [0, 0, material_index as u16 as i16],
+                start_index: batch.start_index,
+                count: batch.count,
+                min_index: (min_index & 0xFFFF) as u16,
+                max_index: (max_index & 0xFFFF) as u16,
+                flags: if blend == 1 { 0x06 } else { 0x86 },
+                material_id: 0,
+            });
+            current_key = Some(key);
+        }
+        if let Some(existing) = current.take()
+            && existing.count != 0
+        {
+            output.push(existing);
+        }
+        output
+    }
+
+    /// Pack parsed group chunks into the contiguous layout produced by
+    /// `0x141bd1bb0`.
+    ///
+    /// Copies non-empty spans in the pinned order: `MOLP`, `MOP2`, `MOLS`,
+    /// `MOS2`, `MNLR`, `MLSP`, `MLSK`, `MLSS`, `MLSO`, `MOLR`, `MBVR`,
+    /// `MAVR`, `MPVR`, `MFVR`, `MFBR`, `MOPL`, `MOBA`, `MOBS`, `MOPB`.
+    /// `MBVH` is stored outside this packed block in the pinned group state.
+    #[must_use]
+    pub fn pinned_packed_data(&self) -> PinnedGroupPackedData {
+        let mut packed = PinnedGroupPackedData::default();
+        let mut push = |id: &'static str, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            let offset = packed.bytes.len();
+            packed.bytes.extend_from_slice(bytes);
+            packed.spans.push(PinnedPackedSpan {
+                id,
+                offset,
+                length: bytes.len(),
+            });
+        };
+        let fixed = |records: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for record in records {
+                out.extend_from_slice(record);
+            }
+            out
+        };
+        let u16_bytes = |values: &[u16]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(values.len() * 2);
+            for value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out
+        };
+        push(
+            "MOLP",
+            &fixed(
+                &self
+                    .molp_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push(
+            "MOP2",
+            &fixed(
+                &self
+                    .mop2_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push(
+            "MOLS",
+            &fixed(
+                &self
+                    .mols_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push(
+            "MOS2",
+            &fixed(
+                &self
+                    .mos2_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push("MNLR", &u16_bytes(&self.mnlr_refs));
+        push(
+            "MLSP",
+            &fixed(
+                &self
+                    .mlsp_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push(
+            "MLSK",
+            &fixed(
+                &self
+                    .mlsk_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push(
+            "MLSS",
+            &fixed(
+                &self
+                    .mlss_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push(
+            "MLSO",
+            &fixed(
+                &self
+                    .mlso_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push("MOLR", &u16_bytes(&self.light_refs));
+        push("MBVR", &u16_bytes(&self.mbvr_refs));
+        push("MAVR", &u16_bytes(&self.mavr_refs));
+        push("MPVR", &u16_bytes(&self.mpvr_refs));
+        push("MFVR", &u16_bytes(&self.mfvr_refs));
+        push("MFBR", &u16_bytes(&self.mfbr_refs));
+        push(
+            "MOPL",
+            &fixed(
+                &self
+                    .mopl_records
+                    .iter()
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push("MOBA", &encode_moba_batches(&self.render_batches));
+        push(
+            "MOBS",
+            &encode_moba_batches(
+                &self
+                    .shadow_batches
+                    .iter()
+                    .map(mobs_to_moba)
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        push("MOPB", &encode_moba_batches(&self.mopb_batches));
+        packed
+    }
+
     /// Resolve `MNLR` references through the root `MNLD` table using the
     /// pinned preload cache key (`0x141b35130`): each `MNLR` `u16` indexes
     /// `MNLD`; records with image FileDataID `!= 0` at `+0x64` load once
@@ -1003,6 +1258,38 @@ fn read_chunk_data<R: Read>(
 fn canonical_chunk_id(id: crate::chunk_id::ChunkId) -> String {
     let [b0, b1, b2, b3] = id.bytes;
     String::from_utf8_lossy(&[b3, b2, b1, b0]).into_owned()
+}
+
+fn mobs_to_moba(batch: &MobsEntry) -> MobaEntry {
+    MobaEntry {
+        bounding_box_min: batch.bounding_box_min,
+        bounding_box_max: batch.bounding_box_max,
+        start_index: batch.start_index,
+        count: batch.count,
+        min_index: batch.min_index,
+        max_index: batch.max_index,
+        flags: batch.flags,
+        material_id: batch.material_id,
+    }
+}
+
+fn encode_moba_batches(batches: &[MobaEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(batches.len() * 24);
+    for batch in batches {
+        for value in batch.bounding_box_min {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in batch.bounding_box_max {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&batch.start_index.to_le_bytes());
+        out.extend_from_slice(&batch.count.to_le_bytes());
+        out.extend_from_slice(&batch.min_index.to_le_bytes());
+        out.extend_from_slice(&batch.max_index.to_le_bytes());
+        out.push(batch.flags);
+        out.push(batch.material_id);
+    }
+    out
 }
 
 fn read_u16_list<R: Read>(

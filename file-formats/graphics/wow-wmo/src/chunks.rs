@@ -793,6 +793,28 @@ pub struct WmoGroupBvh {
     pub nodes: Vec<WmoGroupBvhNode>,
 }
 
+impl WmoGroupBvh {
+    /// Pinned `MBVH` header AABB (`+0x10` minimum, `+0x1c` maximum).
+    #[must_use]
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (self.bounds_min, self.bounds_max)
+    }
+
+    /// Number of 32-byte hierarchy nodes stored after the `0x28` header.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Inclusive point-in-bounds test using the pinned `MBVH` header AABB.
+    #[must_use]
+    pub fn contains_point(&self, point: [f32; 3]) -> bool {
+        (0..3).all(|axis| {
+            point[axis] >= self.bounds_min[axis] && point[axis] <= self.bounds_max[axis]
+        })
+    }
+}
+
 impl Modn {
     pub fn parse(data: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         let mut names = Vec::new();
