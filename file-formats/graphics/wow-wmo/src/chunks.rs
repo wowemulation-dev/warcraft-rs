@@ -365,6 +365,51 @@ pub struct MobaEntry {
     pub material_id: u8,
 }
 
+impl MobaEntry {
+    /// Material index selected by the pinned dispatcher/batch rule.
+    ///
+    /// Batch flag `0x02` stores the material index as a `u16` at offset
+    /// `+0x0a` (overlapping `bounding_box_max[2]`); otherwise byte `+0x17`
+    /// (`material_id`) is used. Synthesized `MOPB` batches use flag
+    /// `0x06` and the `u16` material slot.
+    #[must_use]
+    pub fn pinned_material_id(&self) -> u32 {
+        if self.flags & 0x02 != 0 {
+            u32::from(self.bounding_box_max[2] as u16)
+        } else {
+            u32::from(self.material_id)
+        }
+    }
+
+    /// Minimum vertex index with the pinned batch flag-`0x04` high byte.
+    ///
+    /// The high byte is stored at record byte `0x00` (low byte of
+    /// `bounding_box_min[0]`).
+    #[must_use]
+    pub fn pinned_min_index(&self) -> u32 {
+        let low = u32::from(self.min_index);
+        if self.flags & 0x04 != 0 {
+            low | (u32::from((self.bounding_box_min[0] as u16) & 0x00FF) << 16)
+        } else {
+            low
+        }
+    }
+
+    /// Maximum vertex index with the pinned batch flag-`0x04` high byte.
+    ///
+    /// The high byte is stored at record byte `0x01` (high byte of
+    /// `bounding_box_min[0]`).
+    #[must_use]
+    pub fn pinned_max_index(&self) -> u32 {
+        let low = u32::from(self.max_index);
+        if self.flags & 0x04 != 0 {
+            low | (u32::from((self.bounding_box_min[0] as u16) >> 8) << 16)
+        } else {
+            low
+        }
+    }
+}
+
 /// MOLR - Light references
 pub type MolrEntry = u16; // Light index reference
 
@@ -684,6 +729,31 @@ pub struct MobsEntry {
 
 /// MOPB - pinned batch list (24-byte layout matching `MOBA`).
 pub type MopbEntry = MobaEntry;
+
+/// Size of one `MNLD` root record in bytes (`size / 0xb8`).
+pub const WMO_MNLD_RECORD_SIZE: usize = 0xb8;
+
+/// `MNLD` root record (`0xb8` bytes), preserved verbatim.
+///
+/// The pinned group preload loop reads the image FileDataID at record
+/// offset `+0x64`; the rest of the record layout is not yet decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoNodeLayerRecord {
+    pub raw: [u8; WMO_MNLD_RECORD_SIZE],
+}
+
+impl WmoNodeLayerRecord {
+    /// Image FileDataID at `MNLD + 0x64`.
+    #[must_use]
+    pub fn image_file_data_id(&self) -> u32 {
+        u32::from_le_bytes([
+            self.raw[0x64],
+            self.raw[0x65],
+            self.raw[0x66],
+            self.raw[0x67],
+        ])
+    }
+}
 
 /// MLSP/MLSO/MLSS/MLSK - pinned 8-byte records (`size >> 3` entries).
 pub type WmoGroupPairRecord = [u8; 8];

@@ -2,7 +2,8 @@ use crate::chunk_discovery::ChunkDiscovery;
 use crate::chunks::{
     GfidEntry, McvpEntry, MfedEntry, MfobEntry, MfogEntry, ModdEntry, ModiEntry, ModsEntry,
     MogiEntry, MoltEntry, MolvEntry, Mom3Entry, MomtEntry, MopeEntry, MoprEntry, MoptEntry,
-    MopvEntry, Mosb, Motx, MouvEntry, MovbEntry, MovvEntry,
+    MopvEntry, Mosb, Motx, MouvEntry, MovbEntry, MovvEntry, WmoNodeLayerRecord,
+    WMO_MNLD_RECORD_SIZE,
 };
 use binrw::{BinRead, BinReaderExt};
 use std::collections::HashMap;
@@ -623,6 +624,8 @@ pub struct WmoRoot {
     pub doodad_ids: Vec<ModiEntry>,
     /// New materials (MOM3 - WarWithin+)
     pub new_materials: Vec<Mom3Entry>,
+    /// Node layer records (`MNLD`, pinned record size `0xb8`).
+    pub node_layers: Vec<WmoNodeLayerRecord>,
     /// Group file IDs (GFID - modern WoW versions)
     pub group_file_ids: Vec<GfidEntry>,
     /// Original string chunk payloads for lossless round-trip of legacy encodings.
@@ -739,6 +742,7 @@ pub fn parse_root_file<R: Read + Seek>(
         light_extensions: Vec::new(),
         doodad_ids: Vec::new(),
         new_materials: Vec::new(),
+        node_layers: Vec::new(),
         group_file_ids: Vec::new(),
         raw_string_chunks: Box::default(),
         raw_extra_chunks: Vec::new(),
@@ -972,6 +976,16 @@ pub fn parse_root_file<R: Read + Seek>(
                 let mut data = vec![0u8; chunk_info.size as usize];
                 reader.read_exact(&mut data)?;
                 root.raw_extra_chunks.push(("MOMO".to_string(), data));
+            }
+            "MNLD" => {
+                // Pinned count equals size / 0xb8; each record is opaque
+                // except the image FileDataID consumed at +0x64 by MNLR.
+                let count = chunk_info.size as usize / WMO_MNLD_RECORD_SIZE;
+                for _ in 0..count {
+                    let mut raw = [0u8; WMO_MNLD_RECORD_SIZE];
+                    reader.read_exact(&mut raw)?;
+                    root.node_layers.push(WmoNodeLayerRecord { raw });
+                }
             }
             "GFID" => {
                 // Read group file IDs (modern WoW versions)

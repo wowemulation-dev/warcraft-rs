@@ -1086,4 +1086,161 @@ mod tests {
         crate::write_parsed_group(&mut written, &cleared_group).unwrap();
         assert_eq!(written.into_inner(), cleared);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moba_record(
+        material_id: u8,
+        start_index: u32,
+        count: u16,
+        min_index: u16,
+        max_index: u16,
+        flags: u8,
+        min_high: u8,
+        max_high: u8,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(
+            &((min_high as u16 | ((max_high as u16) << 8)) as i16).to_le_bytes(),
+        );
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&[0u8; 6]);
+        bytes.extend_from_slice(&start_index.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&min_index.to_le_bytes());
+        bytes.extend_from_slice(&max_index.to_le_bytes());
+        bytes.push(flags);
+        bytes.push(material_id);
+        assert_eq!(bytes.len(), 24);
+        bytes
+    }
+
+    fn momt_entry(flags: u32, shader: u32, blend_mode: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&flags.to_le_bytes());
+        bytes[4..8].copy_from_slice(&shader.to_le_bytes());
+        bytes[8..12].copy_from_slice(&blend_mode.to_le_bytes());
+        bytes
+    }
+
+    fn mnld_record(file_data_id: u32) -> Vec<u8> {
+        let mut record = vec![0u8; crate::chunks::WMO_MNLD_RECORD_SIZE];
+        record[0x64..0x68].copy_from_slice(&file_data_id.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn synthesizes_pinned_mopb_batches_and_consumes_mnlr() {
+        let mut moba = Vec::new();
+        // Two mergeable batches for material 0 (flag 0x04 high bytes).
+        moba.extend_from_slice(&moba_record(0, 0, 3, 1, 5, 0x04, 1, 1));
+        moba.extend_from_slice(&moba_record(0, 3, 4, 2, 10, 0x04, 1, 2));
+        // Material 1 shader 10 is omitted and flushes the current batch.
+        moba.extend_from_slice(&moba_record(1, 7, 2, 0, 1, 0, 0, 0));
+        // Material 2 has flags bit 0x04, so its merge key differs.
+        moba.extend_from_slice(&moba_record(2, 10, 2, 0, 1, 0, 0, 0));
+        // Blend mode 1 forces a unique key per batch (no merge).
+        moba.extend_from_slice(&moba_record(3, 12, 1, 0, 0, 0, 0, 0));
+        moba.extend_from_slice(&moba_record(3, 13, 1, 0, 0, 0, 0, 0));
+        // Blend mode > 1 is omitted.
+        moba.extend_from_slice(&moba_record(4, 14, 1, 0, 0, 0, 0, 0));
+
+        let group_bytes = synth_group_with_nested(&[(b"MOBA", moba)]);
+        let mut group_cursor = Cursor::new(group_bytes);
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut group_cursor).unwrap() else {
+            panic!("expected group");
+        };
+
+        let mut root_bytes = Vec::new();
+        let mut root_cursor = Cursor::new(&mut root_bytes);
+        let write_root = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write_root(&mut root_cursor, b"MVER", &17u32.to_le_bytes());
+        write_root(&mut root_cursor, b"MOHD", &[0u8; 64]);
+        let mut momt = Vec::new();
+        momt.extend_from_slice(&momt_entry(0, 0, 0));
+        momt.extend_from_slice(&momt_entry(0, 10, 0));
+        momt.extend_from_slice(&momt_entry(4, 0, 0));
+        momt.extend_from_slice(&momt_entry(0, 0, 1));
+        momt.extend_from_slice(&momt_entry(0, 0, 2));
+        write_root(&mut root_cursor, b"MOMT", &momt);
+        let mut mnld = Vec::new();
+        mnld.extend_from_slice(&mnld_record(129268));
+        mnld.extend_from_slice(&mnld_record(0));
+        mnld.extend_from_slice(&mnld_record(130081));
+        write_root(&mut root_cursor, b"MNLD", &mnld);
+        let mut root_cursor = Cursor::new(root_bytes.clone());
+        let crate::ParsedWmo::Root(root) = crate::parse_wmo(&mut root_cursor).unwrap() else {
+            panic!("expected root");
+        };
+        assert_eq!(root.node_layers.len(), 3);
+        assert_eq!(root.node_layers[0].image_file_data_id(), 129268);
+        let mut written_root = Cursor::new(Vec::new());
+        crate::write_parsed_root(&mut written_root, &root).unwrap();
+        assert_eq!(written_root.into_inner(), root_bytes);
+
+        let batches = group.pinned_mopb_batches(&root);
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0].flags, 6);
+        assert_eq!(batches[0].pinned_material_id(), 0);
+        assert_eq!(batches[0].start_index, 0);
+        assert_eq!(batches[0].count, 7);
+        assert_eq!(batches[0].min_index, 1);
+        assert_eq!(batches[0].max_index, 10);
+        assert_eq!(batches[0].pinned_min_index(), 0x10001);
+        assert_eq!(batches[0].pinned_max_index(), 0x2000a);
+        assert_eq!(batches[1].pinned_material_id(), 2);
+        assert_eq!(batches[1].start_index, 10);
+        assert_eq!(batches[2].pinned_material_id(), 3);
+        assert_eq!(batches[2].start_index, 12);
+        assert_eq!(batches[3].pinned_material_id(), 3);
+        assert_eq!(batches[3].start_index, 13);
+
+        let mut explicit_mopb = Vec::new();
+        let mut merged = vec![0u8; 24];
+        merged[0x0a..0x0c].copy_from_slice(&300u16.to_le_bytes());
+        merged[0x14..0x16].copy_from_slice(&7u16.to_le_bytes());
+        merged[0x16] = 0x02;
+        explicit_mopb.extend_from_slice(&merged);
+        let explicit_bytes =
+            synth_group_with_nested(&[(b"MOBA", Vec::new()), (b"MOPB", explicit_mopb)]);
+        let mut explicit_cursor = Cursor::new(explicit_bytes);
+        let crate::ParsedWmo::Group(explicit_group) =
+            crate::parse_wmo(&mut explicit_cursor).unwrap()
+        else {
+            panic!("expected group");
+        };
+        let effective = explicit_group.pinned_mopb_batches(&root);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].pinned_material_id(), 300);
+        assert_eq!(effective[0].flags, 0x02);
+
+        let mnlr_payload: Vec<u8> = [0u16, 0, 2, 1, 99]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut moba_for_mnlr = Vec::new();
+        moba_for_mnlr.extend_from_slice(&moba_record(0, 0, 3, 1, 5, 0x04, 1, 1));
+        let mnlr_bytes =
+            synth_group_with_nested(&[(b"MOBA", moba_for_mnlr), (b"MNLR", mnlr_payload)]);
+        let mut mnlr_cursor = Cursor::new(mnlr_bytes);
+        let crate::ParsedWmo::Group(mnlr_group) = crate::parse_wmo(&mut mnlr_cursor).unwrap()
+        else {
+            panic!("expected group");
+        };
+        assert_eq!(mnlr_group.mnlr_refs, vec![0, 0, 2, 1, 99]);
+        let preloads = mnlr_group.pinned_mnlr_preloads(&root);
+        assert_eq!(preloads.len(), 2);
+        assert_eq!(preloads[0].index, 0);
+        assert_eq!(preloads[0].file_data_id, 129268);
+        assert_eq!(preloads[0].reference_count, 2);
+        assert_eq!(preloads[1].index, 2);
+        assert_eq!(preloads[1].file_data_id, 130081);
+        assert_eq!(preloads[1].reference_count, 1);
+    }
 }

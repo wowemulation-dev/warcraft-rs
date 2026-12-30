@@ -14,6 +14,18 @@ use std::io::{Read, Seek, SeekFrom};
 /// Group flags applied by the pinned antiportal group branch.
 pub const WMO_ANTIPORTAL_GROUP_FLAGS: u32 = 0x0400_0080;
 
+/// Resolved `MNLR` preload entry matching the pinned group setup/render
+/// cache semantics (`0x141b35130`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedMnlrPreload {
+    /// `MNLD` record index from the group `MNLR` list.
+    pub index: u16,
+    /// Image FileDataID read from `MNLD + 0x64` (non-zero only).
+    pub file_data_id: u32,
+    /// Number of times this index occurs in the group `MNLR` list.
+    pub reference_count: usize,
+}
+
 /// Apply the pinned group-name `antiportal` special path.
 ///
 /// Returns `true` when the client skips normal batch rendering for the
@@ -760,6 +772,129 @@ impl WmoGroup {
     #[must_use]
     pub fn has_moc2_colors(&self) -> bool {
         !self.moc2_colors.is_empty()
+    }
+
+    /// Effective `MOPB` batches using the pinned group preparation rule
+    /// (`0x141b36550`).
+    ///
+    /// An explicit `MOPB` chunk is used verbatim. When it is absent, the
+    /// client merges adjacent `MOBA` batches that share material state:
+    /// source materials with shader `10`, `14`, `16` or blend mode `> 1`
+    /// are omitted and flush the current merged batch; blend mode `1`
+    /// forces a unique key per batch; otherwise flag byte `0x04` and blend
+    /// mode form the merge key. Merged batches use flags `0x06`, store the
+    /// `u16` material index at `+0x0a`, preserve the first start index,
+    /// sum index counts while below `0x10000`, and union the extended
+    /// min/max vertex indices.
+    #[must_use]
+    pub fn pinned_mopb_batches(&self, root: &crate::root_parser::WmoRoot) -> Vec<MobaEntry> {
+        if !self.mopb_batches.is_empty() {
+            return self.mopb_batches.clone();
+        }
+        let mut output = Vec::new();
+        let mut current: Option<MobaEntry> = None;
+        let mut current_key: Option<u32> = None;
+        for (batch_index, batch) in self.render_batches.iter().enumerate() {
+            let material_index = batch.pinned_material_id() as usize;
+            let Some(material) = root.materials.get(material_index) else {
+                if let Some(existing) = current.take()
+                    && existing.count != 0
+                {
+                    output.push(existing);
+                }
+                current_key = None;
+                continue;
+            };
+            let shader = material.shader;
+            let blend = material.blend_mode;
+            if shader == 10 || shader == 14 || shader == 16 || blend > 1 {
+                if let Some(existing) = current.take()
+                    && existing.count != 0
+                {
+                    output.push(existing);
+                }
+                current_key = None;
+                continue;
+            }
+            let mut key = ((material.flags & 0x04) << 8) | (blend & 0xFF);
+            if blend == 1 {
+                key |= u32::try_from(batch_index).unwrap_or(u32::MAX) << 16;
+            }
+            if let Some(existing) = current.as_mut()
+                && current_key == Some(key)
+            {
+                let merged_count = u32::from(existing.count) + u32::from(batch.count);
+                if merged_count < 0x10000 {
+                    existing.count = merged_count as u16;
+                    let min_index = existing.pinned_min_index().min(batch.pinned_min_index());
+                    let max_index = existing.pinned_max_index().max(batch.pinned_max_index());
+                    existing.min_index = (min_index & 0xFFFF) as u16;
+                    existing.max_index = (max_index & 0xFFFF) as u16;
+                    let packed = ((min_index >> 16) & 0xFF) as u16
+                        | (((max_index >> 16) & 0xFF) as u16) << 8;
+                    existing.bounding_box_min[0] = packed as i16;
+                    continue;
+                }
+            }
+            if let Some(existing) = current.take()
+                && existing.count != 0
+            {
+                output.push(existing);
+            }
+            let min_index = batch.pinned_min_index();
+            let max_index = batch.pinned_max_index();
+            let packed =
+                ((min_index >> 16) & 0xFF) as u16 | (((max_index >> 16) & 0xFF) as u16) << 8;
+            current = Some(MobaEntry {
+                bounding_box_min: [packed as i16, 0, 0],
+                bounding_box_max: [0, 0, material_index as u16 as i16],
+                start_index: batch.start_index,
+                count: batch.count,
+                min_index: (min_index & 0xFFFF) as u16,
+                max_index: (max_index & 0xFFFF) as u16,
+                flags: 0x06,
+                material_id: 0,
+            });
+            current_key = Some(key);
+        }
+        if let Some(existing) = current.take()
+            && existing.count != 0
+        {
+            output.push(existing);
+        }
+        output
+    }
+
+    /// Resolve `MNLR` references through the root `MNLD` table using the
+    /// pinned preload cache key (`0x141b35130`): each `MNLR` `u16` indexes
+    /// `MNLD`; records with image FileDataID `!= 0` at `+0x64` load once
+    /// and increment the per-index reference count. Out-of-range or
+    /// zero-FileDataID references are skipped.
+    #[must_use]
+    pub fn pinned_mnlr_preloads(
+        &self,
+        root: &crate::root_parser::WmoRoot,
+    ) -> Vec<PinnedMnlrPreload> {
+        let mut result: Vec<PinnedMnlrPreload> = Vec::new();
+        for &index in &self.mnlr_refs {
+            let Some(record) = root.node_layers.get(usize::from(index)) else {
+                continue;
+            };
+            let file_data_id = record.image_file_data_id();
+            if file_data_id == 0 {
+                continue;
+            }
+            if let Some(entry) = result.iter_mut().find(|entry| entry.index == index) {
+                entry.reference_count += 1;
+            } else {
+                result.push(PinnedMnlrPreload {
+                    index,
+                    file_data_id,
+                    reference_count: 1,
+                });
+            }
+        }
+        result
     }
 
     /// Group flag `0x08`: exterior group.

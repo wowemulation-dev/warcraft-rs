@@ -501,6 +501,15 @@ fn write_root_canonical<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Resu
         write_chunk(writer, b"MOM3", &[])?;
     }
 
+    if !root.node_layers.is_empty() || has_present(&root.present_chunks, "MNLD") {
+        let mut data =
+            Vec::with_capacity(root.node_layers.len() * crate::chunks::WMO_MNLD_RECORD_SIZE);
+        for record in &root.node_layers {
+            data.extend_from_slice(&record.raw);
+        }
+        write_chunk(writer, b"MNLD", &data)?;
+    }
+
     if !root.group_file_ids.is_empty() || has_present(&root.present_chunks, "GFID") {
         let mut data = Vec::with_capacity(root.group_file_ids.len() * 4);
         for id in &root.group_file_ids {
