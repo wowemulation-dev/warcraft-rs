@@ -779,6 +779,25 @@ impl WmoGroup {
         max_index + 1
     }
 
+    /// Pinned `MDAL` replacement ambient color (`+0x1b0`).
+    ///
+    /// The client initializes `+0x1b0` to `0xffffffff` and treats that
+    /// value as absent; otherwise `0x141bbe95e` extracts red
+    /// `(value >> 16) & 0xff`, green `(value >> 8) & 0xff`, and blue
+    /// `value & 0xff` from the first `MDAL` dword.
+    #[must_use]
+    pub fn mdal_replacement_rgb(&self) -> Option<[u8; 3]> {
+        let value = self.mdal_value?;
+        if value == u32::MAX {
+            return None;
+        }
+        Some([
+            ((value >> 16) & 0xFF) as u8,
+            ((value >> 8) & 0xFF) as u8,
+            (value & 0xFF) as u8,
+        ])
+    }
+
     /// Whether a secondary MOCV color stream is present (`+0x2e8`).
     #[must_use]
     pub fn has_secondary_vertex_colors(&self) -> bool {

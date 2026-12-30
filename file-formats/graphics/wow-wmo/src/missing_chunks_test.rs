@@ -1407,4 +1407,22 @@ mod tests {
         assert!(!parsed_bvh.intersects_ray([-20.0, 50.0, 0.0], [1.0, 0.0, 0.0]));
         assert!(!parsed_bvh.intersects_ray([20.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
     }
+
+    #[test]
+    fn resolves_pinned_mdal_ambient_replacement_color() {
+        let bytes = synth_group_with_nested(&[(b"MDAL", vec![0x56, 0x34, 0x12, 0x80])]);
+        let mut cursor = Cursor::new(bytes);
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mdal_value, Some(0x8012_3456));
+        assert_eq!(group.mdal_replacement_rgb(), Some([0x12, 0x34, 0x56]));
+        let sentinel = synth_group_with_nested(&[(b"MDAL", vec![0xff; 4])]);
+        let mut cursor = Cursor::new(sentinel);
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mdal_value, Some(u32::MAX));
+        assert_eq!(group.mdal_replacement_rgb(), None);
+    }
 }
