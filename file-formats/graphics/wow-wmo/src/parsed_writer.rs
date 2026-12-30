@@ -671,7 +671,11 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         nested_chunks.push(("MLIQ".to_string(), Vec::new()));
     }
     if let Some(query_face_start) = group.query_face_start {
-        nested_chunks.push(("MOGX".to_string(), query_face_start.to_le_bytes().to_vec()));
+        let mut data = query_face_start.to_le_bytes().to_vec();
+        if let Some(second_word) = group.query_face_second_word {
+            data.extend_from_slice(&second_word.to_le_bytes());
+        }
+        nested_chunks.push(("MOGX".to_string(), data));
     } else if has_present(&group.present_chunks, "MOGX") {
         nested_chunks.push(("MOGX".to_string(), Vec::new()));
     }
@@ -743,6 +747,112 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
             data.push(batch.material_id);
         }
         nested_chunks.push(("MOBS".to_string(), data));
+    }
+
+    for (id, refs) in [
+        ("MNLR", &group.mnlr_refs),
+        ("MFBR", &group.mfbr_refs),
+        ("MFVR", &group.mfvr_refs),
+        ("MAVR", &group.mavr_refs),
+        ("MBVR", &group.mbvr_refs),
+        ("MPVR", &group.mpvr_refs),
+    ] {
+        if !refs.is_empty() || has_present(&group.present_chunks, id) {
+            let mut data = Vec::with_capacity(refs.len() * 2);
+            for value in refs {
+                push_u16(&mut data, *value);
+            }
+            nested_chunks.push((id.to_string(), data));
+        }
+    }
+    for (id, records) in [
+        ("MLSP", &group.mlsp_records),
+        ("MLSO", &group.mlso_records),
+        ("MLSS", &group.mlss_records),
+        ("MLSK", &group.mlsk_records),
+    ] {
+        if !records.is_empty() || has_present(&group.present_chunks, id) {
+            let mut data = Vec::with_capacity(records.len() * 8);
+            for record in records {
+                data.extend_from_slice(record);
+            }
+            nested_chunks.push((id.to_string(), data));
+        }
+    }
+    if !group.molp_records.is_empty() || has_present(&group.present_chunks, "MOLP") {
+        let mut data = Vec::new();
+        for record in &group.molp_records {
+            data.extend_from_slice(record);
+        }
+        nested_chunks.push(("MOLP".to_string(), data));
+    }
+    if !group.mols_records.is_empty() || has_present(&group.present_chunks, "MOLS") {
+        let mut data = Vec::new();
+        for record in &group.mols_records {
+            data.extend_from_slice(record);
+        }
+        nested_chunks.push(("MOLS".to_string(), data));
+    }
+    if !group.mop2_records.is_empty() || has_present(&group.present_chunks, "MOP2") {
+        let mut data = Vec::new();
+        for record in &group.mop2_records {
+            data.extend_from_slice(record);
+        }
+        nested_chunks.push(("MOP2".to_string(), data));
+    }
+    if !group.mopl_records.is_empty() || has_present(&group.present_chunks, "MOPL") {
+        let mut data = Vec::new();
+        for record in &group.mopl_records {
+            data.extend_from_slice(record);
+        }
+        nested_chunks.push(("MOPL".to_string(), data));
+    }
+    if !group.mos2_records.is_empty() || has_present(&group.present_chunks, "MOS2") {
+        let mut data = Vec::new();
+        for record in &group.mos2_records {
+            data.extend_from_slice(record);
+        }
+        nested_chunks.push(("MOS2".to_string(), data));
+    }
+    if !group.mopb_batches.is_empty() || has_present(&group.present_chunks, "MOPB") {
+        let mut data = Vec::with_capacity(group.mopb_batches.len() * 24);
+        for batch in &group.mopb_batches {
+            for value in batch.bounding_box_min {
+                push_i16(&mut data, value);
+            }
+            for value in batch.bounding_box_max {
+                push_i16(&mut data, value);
+            }
+            push_u32(&mut data, batch.start_index);
+            push_u16(&mut data, batch.count);
+            push_u16(&mut data, batch.min_index);
+            push_u16(&mut data, batch.max_index);
+            data.push(batch.flags);
+            data.push(batch.material_id);
+        }
+        nested_chunks.push(("MOPB".to_string(), data));
+    }
+    if let Some(mdal) = group.mdal_value {
+        nested_chunks.push(("MDAL".to_string(), mdal.to_le_bytes().to_vec()));
+    } else if has_present(&group.present_chunks, "MDAL") {
+        nested_chunks.push(("MDAL".to_string(), Vec::new()));
+    }
+    if let Some(bvh) = &group.bvh {
+        let mut data = Vec::with_capacity(0x28 + bvh.nodes.len() * 32);
+        push_u32(&mut data, bvh.magic);
+        push_u32(&mut data, bvh.version);
+        push_u32(&mut data, bvh.count);
+        push_u32(&mut data, bvh.reserved);
+        for value in bvh.bounds_min {
+            push_f32(&mut data, value);
+        }
+        for value in bvh.bounds_max {
+            push_f32(&mut data, value);
+        }
+        for node in &bvh.nodes {
+            data.extend_from_slice(node);
+        }
+        nested_chunks.push(("MBVH".to_string(), data));
     }
 
     // Preserve original nested chunk order (including duplicate chunks) when

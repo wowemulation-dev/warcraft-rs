@@ -1,13 +1,46 @@
 use crate::chunk_discovery::ChunkDiscovery;
 use crate::chunk_header::ChunkHeader;
 use crate::chunks::{
-    MliqHeader, MobaEntry, MobnEntry, MobsEntry, MocvEntry, MonrEntry, MopyEntry, MorbEntry,
-    MotaEntry, MotvEntry, MovtEntry, Mpy2Entry,
+    MliqHeader, MobaEntry, MobnEntry, MobsEntry, MocvEntry, MonrEntry, MopyEntry, MopbEntry,
+    MorbEntry, MotaEntry, MotvEntry, MovtEntry, Mpy2Entry, WmoGroupBvh, WmoGroupBvhNode,
+    WmoGroupMolpRecord, WmoGroupMolsRecord, WmoGroupMop2Record, WmoGroupMoplRecord,
+    WmoGroupMos2Record, WmoGroupPairRecord,
 };
 use crate::error::{Result, WmoError};
 use crate::wmo_group_types::WmoGroup as LegacyWmoGroup;
 use binrw::{BinRead, BinReaderExt};
 use std::io::{Read, Seek, SeekFrom};
+
+/// Group flags applied by the pinned antiportal group branch.
+pub const WMO_ANTIPORTAL_GROUP_FLAGS: u32 = 0x0400_0080;
+
+/// Apply the pinned group-name `antiportal` special path.
+///
+/// Returns `true` when the client skips normal batch rendering for the
+/// group. Groups with flags `0x0c00_0000` set or MOGP `flags2` bit `0x100`
+/// take the skip path directly. Otherwise, a group whose MOGP
+/// `group_name` offset resolves to the literal `antiportal` sets
+/// `0x0400_0080` on both the group flags and the matching root `MOGI`
+/// flags. Normal groups return `false`.
+pub fn apply_wmo_antiportal_group_path(
+    group_flags: &mut u32,
+    group_flags2: u32,
+    group_name_offset: u32,
+    root: &mut crate::root_parser::WmoRoot,
+    group_index: usize,
+) -> bool {
+    if *group_flags & 0x0C00_0000 != 0 || group_flags2 & 0x100 != 0 {
+        return true;
+    }
+    if root.group_name_at_offset(group_name_offset) != Some("antiportal") {
+        return false;
+    }
+    *group_flags |= WMO_ANTIPORTAL_GROUP_FLAGS;
+    if let Some(info) = root.group_info.get_mut(group_index) {
+        info.flags |= WMO_ANTIPORTAL_GROUP_FLAGS;
+    }
+    true
+}
 
 fn read_vertex_color_stream<R: Read + Seek>(
     reader: &mut R,
@@ -110,6 +143,44 @@ pub struct WmoGroup {
     pub tangent_arrays: Vec<MotaEntry>,
     /// Shadow batches (MOBS)
     pub shadow_batches: Vec<MobsEntry>,
+    /// `MNLR` u16 references (`+0xf0`, count `+0x164`).
+    pub mnlr_refs: Vec<u16>,
+    /// `MFBR` u16 references (`+0x128`, count `+0x194`).
+    pub mfbr_refs: Vec<u16>,
+    /// `MFVR` u16 references (`+0x120`, count `+0x190`).
+    pub mfvr_refs: Vec<u16>,
+    /// `MAVR` u16 references (`+0x110`, count `+0x188`).
+    pub mavr_refs: Vec<u16>,
+    /// `MBVR` u16 references (`+0x118`, count `+0x18c`).
+    pub mbvr_refs: Vec<u16>,
+    /// `MPVR` u16 references (`+0x108`, count `+0x180`).
+    pub mpvr_refs: Vec<u16>,
+    /// `MLSP` 8-byte records (`+0x130`, count `+0x168`).
+    pub mlsp_records: Vec<WmoGroupPairRecord>,
+    /// `MLSO` 8-byte records (`+0x148`, count `+0x178`).
+    pub mlso_records: Vec<WmoGroupPairRecord>,
+    /// `MLSS` 8-byte records (`+0x138`, count `+0x174`).
+    pub mlss_records: Vec<WmoGroupPairRecord>,
+    /// `MLSK` 8-byte records (`+0x140`, count `+0x170`).
+    pub mlsk_records: Vec<WmoGroupPairRecord>,
+    /// `MOLP` 44-byte records (`+0xd0`, count `+0x158`).
+    pub molp_records: Vec<WmoGroupMolpRecord>,
+    /// `MOLS` 56-byte records (`+0xe0`, count `+0x160`).
+    pub mols_records: Vec<WmoGroupMolsRecord>,
+    /// `MOP2` 96-byte records (`+0xd8`, count `+0x15c`).
+    pub mop2_records: Vec<WmoGroupMop2Record>,
+    /// `MOPB` 24-byte batches (`+0xc0`, count `+0x1a4`).
+    pub mopb_batches: Vec<MopbEntry>,
+    /// `MOPL` 16-byte records (`+0x308`, count `+0x350`).
+    pub mopl_records: Vec<WmoGroupMoplRecord>,
+    /// `MOS2` 108-byte records (`+0xe8`, count `+0x16c`).
+    pub mos2_records: Vec<WmoGroupMos2Record>,
+    /// `MDAL` first dword (`+0x1b0`).
+    pub mdal_value: Option<u32>,
+    /// Valid `MBVH` hierarchy payload, if present.
+    pub bvh: Option<WmoGroupBvh>,
+    /// Second `MOGX` payload dword; its low byte is stored at `+0x369`.
+    pub query_face_second_word: Option<u32>,
     /// Chunk identifiers present in the source file, including empty markers.
     pub present_chunks: Vec<String>,
     /// Additional duplicate nested chunk payloads in original encounter order.
@@ -349,6 +420,25 @@ pub fn parse_group_file<R: Read + Seek>(
         additional_render_batches: Vec::new(),
         tangent_arrays: Vec::new(),
         shadow_batches: Vec::new(),
+        mnlr_refs: Vec::new(),
+        mfbr_refs: Vec::new(),
+        mfvr_refs: Vec::new(),
+        mavr_refs: Vec::new(),
+        mbvr_refs: Vec::new(),
+        mpvr_refs: Vec::new(),
+        mlsp_records: Vec::new(),
+        mlso_records: Vec::new(),
+        mlss_records: Vec::new(),
+        mlsk_records: Vec::new(),
+        molp_records: Vec::new(),
+        mols_records: Vec::new(),
+        mop2_records: Vec::new(),
+        mopb_batches: Vec::new(),
+        mopl_records: Vec::new(),
+        mos2_records: Vec::new(),
+        mdal_value: None,
+        bvh: None,
+        query_face_second_word: None,
         present_chunks: discovery
             .chunks
             .iter()
@@ -773,6 +863,84 @@ fn canonical_chunk_id(id: crate::chunk_id::ChunkId) -> String {
     String::from_utf8_lossy(&[b3, b2, b1, b0]).into_owned()
 }
 
+fn read_u16_list<R: Read>(
+    reader: &mut R,
+    byte_size: u32,
+    target: &mut Vec<u16>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let count = byte_size as usize / 2;
+    for _ in 0..count {
+        let mut bytes = [0u8; 2];
+        reader.read_exact(&mut bytes)?;
+        target.push(u16::from_le_bytes(bytes));
+    }
+    Ok(())
+}
+
+fn read_fixed_records<R: Read, const N: usize>(
+    reader: &mut R,
+    byte_size: u32,
+) -> std::result::Result<Vec<[u8; N]>, Box<dyn std::error::Error>> {
+    let count = byte_size as usize / N;
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut record = [0u8; N];
+        reader.read_exact(&mut record)?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn parse_pinned_bvh(data: &[u8]) -> Option<WmoGroupBvh> {
+    if data.len() < 0x28 {
+        return None;
+    }
+    let word = |offset: usize| -> u32 {
+        u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ])
+    };
+    let float = |offset: usize| -> f32 {
+        f32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ])
+    };
+    let magic = word(0);
+    let version = word(4);
+    let count = word(8);
+    if magic != 0x3148_4243 || version != 4 {
+        return None;
+    }
+    let expected = usize::try_from(count)
+        .ok()?
+        .checked_mul(32)?
+        .checked_add(0x28)?;
+    if data.len() != expected {
+        return None;
+    }
+    let mut nodes: Vec<WmoGroupBvhNode> = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let start = 0x28 + index * 32;
+        let node: WmoGroupBvhNode = data[start..start + 32].try_into().ok()?;
+        nodes.push(node);
+    }
+    Some(WmoGroupBvh {
+        magic,
+        version,
+        count,
+        reserved: word(0x0c),
+        bounds_min: [float(0x10), float(0x14), float(0x18)],
+        bounds_max: [float(0x1c), float(0x20), float(0x24)],
+        nodes,
+    })
+}
+
 /// Parse nested chunks within MOGP data
 fn parse_nested_chunks<R: Read + Seek>(
     reader: &mut R,
@@ -914,9 +1082,14 @@ fn parse_nested_chunks<R: Read + Seek>(
                 group.liquid_data = Some(data);
             }
             "MOGX" => {
-                // Read query face start (Dragonflight+)
+                // Read query face start (Dragonflight+). The pinned dispatcher
+                // stores the first dword at `+0x320` and the low byte of the
+                // second dword at `+0x369`.
                 if chunk_size >= 4 {
                     group.query_face_start = Some(BinReaderExt::read_le(&mut *reader)?);
+                }
+                if chunk_size >= 8 {
+                    group.query_face_second_word = Some(BinReaderExt::read_le(&mut *reader)?);
                 }
             }
             "MPY2" => {
@@ -978,6 +1151,39 @@ fn parse_nested_chunks<R: Read + Seek>(
                 let count = chunk_size / 24;
                 for _ in 0..count {
                     group.shadow_batches.push(MobsEntry::read(reader)?);
+                }
+            }
+            "MNLR" => read_u16_list(reader, chunk_size, &mut group.mnlr_refs)?,
+            "MFBR" => read_u16_list(reader, chunk_size, &mut group.mfbr_refs)?,
+            "MFVR" => read_u16_list(reader, chunk_size, &mut group.mfvr_refs)?,
+            "MAVR" => read_u16_list(reader, chunk_size, &mut group.mavr_refs)?,
+            "MBVR" => read_u16_list(reader, chunk_size, &mut group.mbvr_refs)?,
+            "MPVR" => read_u16_list(reader, chunk_size, &mut group.mpvr_refs)?,
+            "MLSP" => group.mlsp_records = read_fixed_records(reader, chunk_size)?,
+            "MLSO" => group.mlso_records = read_fixed_records(reader, chunk_size)?,
+            "MLSS" => group.mlss_records = read_fixed_records(reader, chunk_size)?,
+            "MLSK" => group.mlsk_records = read_fixed_records(reader, chunk_size)?,
+            "MOLP" => group.molp_records = read_fixed_records(reader, chunk_size)?,
+            "MOLS" => group.mols_records = read_fixed_records(reader, chunk_size)?,
+            "MOP2" => group.mop2_records = read_fixed_records(reader, chunk_size)?,
+            "MOPL" => group.mopl_records = read_fixed_records(reader, chunk_size)?,
+            "MOS2" => group.mos2_records = read_fixed_records(reader, chunk_size)?,
+            "MOPB" => {
+                let count = chunk_size as usize / 24;
+                for _ in 0..count {
+                    group.mopb_batches.push(MopbEntry::read(reader)?);
+                }
+            }
+            "MDAL" => {
+                if chunk_size >= 4 {
+                    group.mdal_value = Some(BinReaderExt::read_le(&mut *reader)?);
+                }
+            }
+            "MBVH" => {
+                let data = read_chunk_data(reader, chunk_size)?;
+                match parse_pinned_bvh(&data) {
+                    Some(bvh) => group.bvh = Some(bvh),
+                    None => group.raw_extra_chunks.push(("MBVH".to_string(), data)),
                 }
             }
             _ => {

@@ -682,6 +682,47 @@ pub struct MobsEntry {
     pub material_id: u8,
 }
 
+/// MOPB - pinned batch list (24-byte layout matching `MOBA`).
+pub type MopbEntry = MobaEntry;
+
+/// MLSP/MLSO/MLSS/MLSK - pinned 8-byte records (`size >> 3` entries).
+pub type WmoGroupPairRecord = [u8; 8];
+
+/// MOLP - pinned 44-byte records (`size / 0x2c` entries).
+pub type WmoGroupMolpRecord = [u8; 44];
+
+/// MOLS - pinned 56-byte records (`size / 56` entries).
+pub type WmoGroupMolsRecord = [u8; 56];
+
+/// MOP2 - pinned 96-byte records (`size / 0x60` entries).
+pub type WmoGroupMop2Record = [u8; 96];
+
+/// MOPL - pinned 16-byte records (`size >> 4` entries).
+pub type WmoGroupMoplRecord = [u8; 16];
+
+/// MOS2 - pinned 108-byte records (`size / 0x6c` entries).
+pub type WmoGroupMos2Record = [u8; 108];
+
+/// MBVH - pinned 32-byte bounding-volume hierarchy nodes.
+pub type WmoGroupBvhNode = [u8; 32];
+
+/// MBVH - pinned candidate bounding-volume hierarchy (`CBH1`, version 4).
+///
+/// Header payload layout from `0x141b36bf2`: magic at `+0x00`, version at
+/// `+0x04` (`4`), node count at `+0x08`, reserved/unknown word at `+0x0c`,
+/// two `f32[3]` bounds at `+0x10` and `+0x1c`, node array at `+0x28`.
+/// Each node is 32 bytes and the chunk size must equal `count * 0x20 + 0x28`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoGroupBvh {
+    pub magic: u32,
+    pub version: u32,
+    pub count: u32,
+    pub reserved: u32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub nodes: Vec<WmoGroupBvhNode>,
+}
+
 impl Modn {
     pub fn parse(data: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         let mut names = Vec::new();

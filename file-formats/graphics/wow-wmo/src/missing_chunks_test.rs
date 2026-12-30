@@ -775,4 +775,237 @@ mod tests {
         extended.flags |= 0x400;
         assert_eq!(extended.mocv_split_count(), 2);
     }
+
+    #[test]
+    fn applies_pinned_antiportal_group_path_and_mogi_mutation() {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+        write(&mut cursor, b"MOHD", &[0u8; 64]);
+        let mogn = b"\0\0antiportal\0";
+        write(&mut cursor, b"MOGN", mogn);
+        let mut mogi = vec![0u8; 32];
+        mogi[0x1c..0x20].copy_from_slice(&(-1i32).to_le_bytes());
+        write(&mut cursor, b"MOGI", &mogi);
+        let mut read_cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut read_cursor).unwrap();
+        read_cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let mut root = parse_root_file(&mut read_cursor, discovery).unwrap();
+        assert_eq!(root.group_name_at_offset(2), Some("antiportal"));
+        let mut flags = 0x2a05u32;
+        assert!(crate::apply_wmo_antiportal_group_path(
+            &mut flags, 0, 2, &mut root, 0
+        ));
+        assert_eq!(flags, 0x0400_2a85);
+        assert_eq!(root.group_info[0].flags, 0x0400_0080);
+
+        let mut normal_flags = 0x2a05u32;
+        assert!(!crate::apply_wmo_antiportal_group_path(
+            &mut normal_flags,
+            0,
+            0,
+            &mut root,
+            0,
+        ));
+        assert_eq!(normal_flags, 0x2a05);
+
+        let mut skip_flags = 0x2a05u32;
+        assert!(crate::apply_wmo_antiportal_group_path(
+            &mut skip_flags,
+            0x100,
+            2,
+            &mut root,
+            0,
+        ));
+        assert_eq!(skip_flags, 0x2a05);
+    }
+
+    fn synth_group_with_nested(nested_chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+        let mut mogp = Vec::new();
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0x2a05u32.to_le_bytes());
+        for _ in 0..6 {
+            mogp.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        mogp.extend_from_slice(&0u16.to_le_bytes());
+        mogp.extend_from_slice(&0u16.to_le_bytes());
+        mogp.extend_from_slice(&1u16.to_le_bytes());
+        for _ in 0..3 {
+            mogp.extend_from_slice(&0u16.to_le_bytes());
+        }
+        mogp.extend_from_slice(&[0u8; 4]);
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0u32.to_le_bytes());
+        mogp.extend_from_slice(&0i16.to_le_bytes());
+        mogp.extend_from_slice(&0i16.to_le_bytes());
+        assert_eq!(mogp.len(), 68);
+        for (id, body) in nested_chunks {
+            let mut magic = **id;
+            magic.reverse();
+            mogp.extend_from_slice(&magic);
+            mogp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            mogp.extend_from_slice(body);
+        }
+        write(&mut cursor, b"MOGP", &mogp);
+        data
+    }
+
+    #[test]
+    fn parses_remaining_pinned_dispatcher_group_chunks() {
+        let mut nested: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+        let pairs: Vec<(&[u8; 4], Vec<u16>)> = vec![
+            (b"MNLR", vec![0x1111, 0x2222]),
+            (b"MFBR", vec![0x3333, 0x4444, 0x5555]),
+            (b"MFVR", vec![0x6666]),
+            (b"MAVR", vec![0x7777, 0x8888]),
+            (b"MBVR", vec![0x9999]),
+            (b"MPVR", vec![0xaaaa, 0xbbbb]),
+        ];
+        for (id, values) in &pairs {
+            let mut body = Vec::new();
+            for value in values {
+                body.extend_from_slice(&value.to_le_bytes());
+            }
+            nested.push((*id, body));
+        }
+        for (id, size) in [
+            (b"MLSP", 8usize),
+            (b"MLSO", 8),
+            (b"MLSS", 8),
+            (b"MLSK", 8),
+            (b"MOLP", 44),
+            (b"MOLS", 56),
+            (b"MOP2", 96),
+            (b"MOPL", 16),
+            (b"MOS2", 108),
+        ] {
+            let count = 2usize;
+            let mut body = Vec::with_capacity(count * size);
+            for index in 0..count {
+                for byte in 0..size {
+                    body.push(
+                        (index as u8)
+                            .wrapping_mul(37)
+                            .wrapping_add(byte as u8)
+                            .wrapping_add(id[3]),
+                    );
+                }
+            }
+            nested.push((id, body));
+        }
+        let mut mopb = Vec::new();
+        let mut batch = vec![0u8; 24];
+        batch[0x10..0x12].copy_from_slice(&7u16.to_le_bytes());
+        batch[0x14..0x16].copy_from_slice(&42u16.to_le_bytes());
+        batch[0x16] = 3;
+        batch[0x17] = 9;
+        mopb.extend_from_slice(&batch);
+        nested.push((b"MOPB", mopb));
+        nested.push((b"MDAL", 0x1234_5678u32.to_le_bytes().to_vec()));
+        nested.push((
+            b"MOGX",
+            [0x89ab_cdefu32.to_le_bytes(), 0x42u32.to_le_bytes()].concat(),
+        ));
+        let mut bvh = Vec::new();
+        bvh.extend_from_slice(&0x3148_4243u32.to_le_bytes());
+        bvh.extend_from_slice(&4u32.to_le_bytes());
+        bvh.extend_from_slice(&2u32.to_le_bytes());
+        bvh.extend_from_slice(&0x55aa_55aau32.to_le_bytes());
+        for value in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            bvh.extend_from_slice(&value.to_le_bytes());
+        }
+        bvh.extend(std::iter::repeat_n(0x11u8, 32));
+        bvh.extend(std::iter::repeat_n(0x22u8, 32));
+        nested.push((b"MBVH", bvh.clone()));
+
+        let data = synth_group_with_nested(&nested);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert_eq!(group.mnlr_refs, vec![0x1111, 0x2222]);
+        assert_eq!(group.mfbr_refs, vec![0x3333, 0x4444, 0x5555]);
+        assert_eq!(group.mfvr_refs, vec![0x6666]);
+        assert_eq!(group.mavr_refs, vec![0x7777, 0x8888]);
+        assert_eq!(group.mbvr_refs, vec![0x9999]);
+        assert_eq!(group.mpvr_refs, vec![0xaaaa, 0xbbbb]);
+        assert_eq!(group.mlsp_records.len(), 2);
+        assert_eq!(group.mlso_records.len(), 2);
+        assert_eq!(group.mlss_records.len(), 2);
+        assert_eq!(group.mlsk_records.len(), 2);
+        assert_eq!(group.molp_records.len(), 2);
+        assert_eq!(group.mols_records.len(), 2);
+        assert_eq!(group.mop2_records.len(), 2);
+        assert_eq!(group.mopl_records.len(), 2);
+        assert_eq!(group.mos2_records.len(), 2);
+        assert_eq!(group.mopb_batches.len(), 1);
+        assert_eq!(group.mopb_batches[0].max_index, 42);
+        assert_eq!(group.mopb_batches[0].flags, 3);
+        assert_eq!(group.mopb_batches[0].material_id, 9);
+        assert_eq!(group.mdal_value, Some(0x1234_5678));
+        assert_eq!(group.query_face_start, Some(0x89ab_cdef));
+        assert_eq!(group.query_face_second_word, Some(0x42));
+        let parsed_bvh = group.bvh.as_ref().expect("valid MBVH");
+        assert_eq!(parsed_bvh.magic, 0x3148_4243);
+        assert_eq!(parsed_bvh.version, 4);
+        assert_eq!(parsed_bvh.count, 2);
+        assert_eq!(parsed_bvh.reserved, 0x55aa_55aa);
+        assert_eq!(parsed_bvh.bounds_min, [1.0, 2.0, 3.0]);
+        assert_eq!(parsed_bvh.bounds_max, [4.0, 5.0, 6.0]);
+        assert_eq!(parsed_bvh.nodes[0], [0x11u8; 32]);
+        assert_eq!(parsed_bvh.nodes[1], [0x22u8; 32]);
+        for (id, _) in &nested {
+            let id = std::str::from_utf8(*id).unwrap();
+            assert!(
+                !group.raw_extra_chunks.iter().any(|(cid, _)| cid == id),
+                "{id} should be parsed, not preserved raw"
+            );
+            assert!(group.present_chunks.iter().any(|cid| cid == id));
+        }
+
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+    }
+
+    #[test]
+    fn preserves_invalid_mbvh_payload_verbatim() {
+        let mut invalid = Vec::new();
+        invalid.extend_from_slice(&0x3148_4243u32.to_le_bytes());
+        invalid.extend_from_slice(&3u32.to_le_bytes());
+        invalid.extend_from_slice(&0u32.to_le_bytes());
+        invalid.extend_from_slice(&[0u8; 0x1c]);
+        assert_eq!(invalid.len(), 0x28);
+        let data = synth_group_with_nested(&[(b"MBVH", invalid.clone())]);
+        let mut cursor = Cursor::new(data.clone());
+        let crate::ParsedWmo::Group(group) = crate::parse_wmo(&mut cursor).unwrap() else {
+            panic!("expected group");
+        };
+        assert!(group.bvh.is_none());
+        assert_eq!(group.raw_extra_chunks, vec![("MBVH".to_string(), invalid)]);
+        let mut written = Cursor::new(Vec::new());
+        crate::write_parsed_group(&mut written, &group).unwrap();
+        assert_eq!(written.into_inner(), data);
+    }
 }

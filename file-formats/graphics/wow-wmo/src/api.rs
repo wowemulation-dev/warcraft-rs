@@ -7,6 +7,8 @@ use std::io::{Read, Seek, SeekFrom};
 
 /// Result of parsing a WMO file
 #[derive(Debug, Clone)]
+// Parsed groups keep all pinned nested chunks inline as heap-owned vectors.
+#[allow(clippy::large_enum_variant)]
 pub enum ParsedWmo {
     /// Root WMO file containing header and references
     Root(WmoRoot),

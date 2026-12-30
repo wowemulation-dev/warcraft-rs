@@ -221,8 +221,15 @@ impl WmoRoot {
         (id != 0).then_some(id)
     }
 
-    /// Resolve material flags, textures, colors, shader, and UV offsets for a
-    /// material index.
+    /// Resolve a MOGN string by byte offset.
+    #[must_use]
+    pub fn group_name_at_offset(&self, offset: u32) -> Option<&str> {
+        self.group_name_offsets
+            .iter()
+            .position(|&candidate| candidate == offset)
+            .and_then(|index| self.group_names.get(index).map(String::as_str))
+    }
+
     /// Resolve the display name for a WMO group index from MOGN/MOGI.
     #[must_use]
     pub fn group_name(&self, group_index: usize) -> Option<&str> {
