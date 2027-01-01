@@ -199,11 +199,13 @@ pub use wmo_types::{
 };
 pub use volumes::{
     WMO_MFBR_CONSUMER_PRESENT, WMO_MPVD_GROUP_COUNT_OFFSET, WMO_MPVD_GROUP_SIZE,
-    WMO_MPVD_HEADER_SIZE, WMO_MPVD_MAX_GROUPS, WmoAmbientVolumeBlend, WmoAmbientVolumeSample,
-    WmoAmbientVolumeSource, WmoParticulateGroup, WmoParticulateVolume,
-    WmoParticulateVolumeSelection, pinned_evaluate_ambient_volumes, pinned_group_fog_refs,
-    pinned_particulate_volume_bounds, pinned_particulate_volume_half_extent,
-    pinned_resolve_particulate_volumes, pinned_resolve_volume_refs, pinned_scene_filter_allows,
+    WMO_MPVD_HEADER_SIZE, WMO_MPVD_MAX_GROUPS, WmoAmbientPackedColorResult, WmoAmbientVolumeBlend,
+    WmoAmbientVolumeSample, WmoAmbientVolumeSource, WmoParticulateGroup, WmoParticulateVolume,
+    WmoParticulateVolumeSelection, pinned_ambient_base_blend_weight,
+    pinned_evaluate_ambient_packed_colors, pinned_evaluate_ambient_volumes, pinned_group_fog_refs,
+    pinned_pack_color_lerp_bgra, pinned_particulate_volume_bounds,
+    pinned_particulate_volume_half_extent, pinned_resolve_particulate_volumes,
+    pinned_resolve_volume_refs, pinned_scene_filter_allows,
 };
 pub use worldmem_lighting::{
     WORLDMEM_DEFAULT_DIRECTION, WORLDMEM_DIRECTION_EPSILON_SQ, WORLDMEM_FLAG_BASE_VECTOR,

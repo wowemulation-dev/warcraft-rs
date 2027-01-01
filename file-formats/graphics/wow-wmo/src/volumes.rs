@@ -287,7 +287,9 @@ fn mavd_weight(volume: &MavdEntry, eye_local: [f32; 3]) -> Option<f32> {
 }
 
 fn mbvd_weight(volume: &MbvdEntry, eye_local: [f32; 3]) -> Option<f32> {
-    let mut minimum = 1.0f32;
+    // Pinned `0x141BAFE28` initializes the running minimum to FLT_MAX;
+    // it is not capped at 1.0. A minimum above `end` gives full weight.
+    let mut minimum = f32::MAX;
     for plane in &volume.planes {
         let value =
             eye_local[0] * plane[0] + eye_local[1] * plane[1] + eye_local[2] * plane[2] + plane[3];
@@ -302,7 +304,7 @@ fn mbvd_weight(volume: &MbvdEntry, eye_local: [f32; 3]) -> Option<f32> {
     if minimum > volume.end {
         Some(1.0)
     } else if volume.end > 0.0 {
-        Some(minimum.min(volume.end) / volume.end)
+        Some(minimum / volume.end)
     } else {
         Some(1.0)
     }
@@ -437,6 +439,161 @@ pub fn pinned_evaluate_ambient_volumes(
     blend
 }
 
+/// Result of the pinned ambient-volume color accumulation and packer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoAmbientPackedColorResult {
+    /// Final three BGRA packed colors written to view `+0x320..+0x32b`.
+    pub packed_colors: [[u8; 4]; 3],
+    /// Packed colors after volume accumulation/fallback but before base blend.
+    pub computed_colors: [[u8; 4]; 3],
+    /// Base three BGRA colors supplied by the caller (`[+0x264..+0x26c]`).
+    pub base_colors: [[u8; 4]; 3],
+    /// `0x141b64d90` weight byte (0 = computed, 255 = base).
+    pub base_blend_weight: u8,
+    /// Weight filled from base colors when `weight_sum < 1.0` (else 0).
+    pub fallback_weight: f32,
+    /// Final divisor `max(weight_sum, 1.0)`.
+    pub divisor: f32,
+}
+
+/// Pinned `0x141b64d90` per-channel 8-bit color lerp.
+///
+/// `weight == 0` leaves the destination unchanged. `weight == 255` copies
+/// RGB from the target. Intermediate weights use
+/// `dst + ((target - dst) * weight >> 8)` per channel and preserve the
+/// destination alpha byte.
+#[must_use]
+pub fn pinned_pack_color_lerp_bgra(dst: [u8; 4], weight: u8, target: [u8; 4]) -> [u8; 4] {
+    if weight == 0 {
+        return dst;
+    }
+    if weight == 255 {
+        return [target[0], target[1], target[2], dst[3]];
+    }
+    let mut out = dst;
+    let weight = i32::from(weight);
+    for channel in 0..3 {
+        let delta = i32::from(target[channel]) - i32::from(dst[channel]);
+        let step = (delta * weight) >> 8;
+        out[channel] = dst[channel].wrapping_add(step as u8);
+    }
+    out
+}
+
+/// Pinned `0x141bb0304..0x141bb034c` base blend weight.
+///
+/// A valid selected group contributes minimum portal distance (or
+/// infinity when no portal is found); an invalid group uses distance 0.
+/// The byte is `trunc(clamp((10 - distance) * 0.1, 0, 1) * 255)`.
+#[must_use]
+pub fn pinned_ambient_base_blend_weight(portal_distance: Option<f32>, has_valid_group: bool) -> u8 {
+    let distance = if has_valid_group {
+        portal_distance.unwrap_or(f32::MAX)
+    } else {
+        0.0
+    };
+    let scaled = (10.0 - distance) * 0.1;
+    let clamped = if scaled.is_nan() || scaled < 0.0 {
+        0.0
+    } else if scaled > 1.0 {
+        1.0
+    } else {
+        scaled
+    };
+    (clamped * 255.0) as u8
+}
+
+fn pack_ambient_color_bytes(blue: f32, green: f32, red: f32) -> [u8; 4] {
+    let channel = |value: f32| -> u8 {
+        if value.is_nan() {
+            return 0;
+        }
+        let clamped = value.clamp(0.0, 1.0);
+        (clamped * 255.0) as u8
+    };
+    [channel(blue), channel(green), channel(red), 255]
+}
+
+/// Exact pinned ambient-volume secondary/tertiary accumulation, fallback
+/// fill, and `0x141b64d90` packer.
+///
+/// Colors are BGRA bytes. `base_colors` are the three input packed colors
+/// used both for the `weight_sum < 1.0` fallback and as the target of the
+/// final base blend. `has_valid_group` controls the no-group base weight.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pinned_evaluate_ambient_packed_colors(
+    mavd: &[MavdEntry],
+    mbvd: &[MbvdEntry],
+    mavr_refs: &[u16],
+    mbvr_refs: &[u16],
+    eye_local: [f32; 3],
+    scene_mask: &[u64],
+    base_colors: [[u8; 4]; 3],
+    portal_distance: Option<f32>,
+    has_valid_group: bool,
+) -> WmoAmbientPackedColorResult {
+    let blend =
+        pinned_evaluate_ambient_volumes(mavd, mbvd, mavr_refs, mbvr_refs, eye_local, scene_mask);
+    let mut accum = [[0.0f32; 3]; 3];
+    let mut weight_sum = 0.0f32;
+    for sample in &blend.samples {
+        let weight = sample.weight;
+        if !weight.is_finite() || weight <= 0.0 {
+            continue;
+        }
+        weight_sum += weight;
+        let colors = if sample.use_secondary {
+            [sample.color1, sample.color2, sample.color3]
+        } else {
+            [sample.color1, sample.color1, sample.color1]
+        };
+        for color_index in 0..3 {
+            for channel in 0..3 {
+                accum[color_index][channel] +=
+                    f32::from(colors[color_index][channel]) / 255.0 * weight;
+            }
+        }
+    }
+    let (fallback_weight, divisor) = if weight_sum < 1.0 {
+        let fallback = 1.0 - weight_sum;
+        for color_index in 0..3 {
+            for channel in 0..3 {
+                accum[color_index][channel] +=
+                    f32::from(base_colors[color_index][channel]) / 255.0 * fallback;
+            }
+        }
+        (fallback, 1.0)
+    } else {
+        (0.0, weight_sum)
+    };
+    let mut computed_colors = [[0u8; 4]; 3];
+    for color_index in 0..3 {
+        computed_colors[color_index] = pack_ambient_color_bytes(
+            accum[color_index][0] / divisor,
+            accum[color_index][1] / divisor,
+            accum[color_index][2] / divisor,
+        );
+    }
+    let base_blend_weight = pinned_ambient_base_blend_weight(portal_distance, has_valid_group);
+    let mut packed_colors = [[0u8; 4]; 3];
+    for color_index in 0..3 {
+        packed_colors[color_index] = pinned_pack_color_lerp_bgra(
+            computed_colors[color_index],
+            base_blend_weight,
+            base_colors[color_index],
+        );
+    }
+    WmoAmbientPackedColorResult {
+        packed_colors,
+        computed_colors,
+        base_colors,
+        base_blend_weight,
+        fallback_weight,
+        divisor,
+    }
+}
+
 /// Effective group fog reference list used by `0x141bb3020`.
 ///
 /// A non-empty `MFVR` list overrides the four `MOGP` fog IDs; zero ids are
@@ -525,7 +682,8 @@ mod tests {
         let mavd = mavd();
         let mbvd = mbvd();
         // MAVD: eye at x=0 is inside start radius => weight 1; filter id 3 set.
-        // MBVD: plane distance is capped at 1.0, so min=1.0/end 2 => weight 0.5.
+        // MBVD: pinned running minimum starts at FLT_MAX; min=4.0 > end 2
+        // => full weight 1.0 (not capped at 1.0).
         let blend = pinned_evaluate_ambient_volumes(
             std::slice::from_ref(&mavd),
             std::slice::from_ref(&mbvd),
@@ -537,17 +695,17 @@ mod tests {
         assert_eq!(blend.samples.len(), 2);
         assert_eq!(blend.out_of_range_refs, 2);
         assert_eq!(blend.filtered_refs, 0);
-        assert_eq!(blend.weight_sum, 1.5);
+        assert_eq!(blend.weight_sum, 2.0);
         assert_eq!(blend.samples[0].weight, 1.0);
         assert_eq!(blend.samples[0].source, WmoAmbientVolumeSource::Mavd);
         assert!(blend.samples[0].use_secondary);
         assert_eq!(blend.samples[1].source, WmoAmbientVolumeSource::Mbvd);
-        assert_eq!(blend.samples[1].weight, 0.5);
+        assert_eq!(blend.samples[1].weight, 1.0);
         assert!(!blend.samples[1].use_secondary);
         let expected_c1 = [
-            (30.0 / 255.0 + 0.5 * 120.0 / 255.0) / 1.5,
-            (20.0 / 255.0 + 0.5 * 110.0 / 255.0) / 1.5,
-            (10.0 / 255.0 + 0.5 * 100.0 / 255.0) / 1.5,
+            (30.0 / 255.0 + 120.0 / 255.0) / 2.0,
+            (20.0 / 255.0 + 110.0 / 255.0) / 2.0,
+            (10.0 / 255.0 + 100.0 / 255.0) / 2.0,
         ];
         let blend1 = blend.color1_blend.expect("blend");
         for (actual, expected) in blend1.iter().zip(expected_c1) {
@@ -595,7 +753,7 @@ mod tests {
         );
         assert_eq!(boxed.samples.len(), 1);
         assert!(
-            (boxed.samples[0].weight - 0.25).abs() < 1e-6,
+            (boxed.samples[0].weight - 0.75).abs() < 1e-6,
             "weight={}",
             boxed.samples[0].weight
         );
@@ -677,5 +835,115 @@ mod tests {
         shifted.groups[0].flags |= 0x02;
         let (min_shift, _) = pinned_particulate_volume_bounds(&shifted, [0.0, 0.0, 1.0]);
         assert!((min_shift[2] - (3.25 - half + 1.0)).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn ambient_packer_lerp_matches_pinned_byte_rules() {
+        let dst = [10u8, 200, 50, 255];
+        let target = [220u8, 20, 180, 33];
+        assert_eq!(pinned_pack_color_lerp_bgra(dst, 0, target), dst);
+        assert_eq!(
+            pinned_pack_color_lerp_bgra(dst, 255, target),
+            [220, 20, 180, 255]
+        );
+        for weight in 0..=255u8 {
+            let result = pinned_pack_color_lerp_bgra(dst, weight, target);
+            assert_eq!(result[3], 255);
+            for channel in 0..3 {
+                let delta = i32::from(target[channel]) - i32::from(dst[channel]);
+                let expected = if weight == 0 {
+                    dst[channel]
+                } else if weight == 255 {
+                    target[channel]
+                } else {
+                    dst[channel].wrapping_add(((delta * i32::from(weight)) >> 8) as u8)
+                };
+                assert_eq!(
+                    result[channel], expected,
+                    "weight={weight} channel={channel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambient_base_blend_weight_matches_portal_thresholds() {
+        assert_eq!(pinned_ambient_base_blend_weight(None, false), 255);
+        assert_eq!(pinned_ambient_base_blend_weight(Some(5.0), false), 255);
+        assert_eq!(pinned_ambient_base_blend_weight(None, true), 0);
+        assert_eq!(pinned_ambient_base_blend_weight(Some(0.0), true), 255);
+        assert_eq!(pinned_ambient_base_blend_weight(Some(5.0), true), 127);
+        assert_eq!(pinned_ambient_base_blend_weight(Some(10.0), true), 0);
+        assert_eq!(pinned_ambient_base_blend_weight(Some(20.0), true), 0);
+        assert_eq!(pinned_ambient_base_blend_weight(Some(f32::NAN), true), 0);
+    }
+
+    #[test]
+    fn ambient_packed_colors_match_secondary_tertiary_fallback_and_base_blend() {
+        let mavd = mavd();
+        let mbvd = mbvd();
+        let base_colors = [[9u8, 19, 29, 255], [39, 49, 59, 255], [69, 79, 89, 255]];
+        let result = pinned_evaluate_ambient_packed_colors(
+            std::slice::from_ref(&mavd),
+            std::slice::from_ref(&mbvd),
+            &[0],
+            &[0],
+            [0.0, 0.0, 0.0],
+            &[1 << 3],
+            base_colors,
+            None,
+            true,
+        );
+        assert_eq!(result.divisor, 2.0);
+        assert_eq!(result.fallback_weight, 0.0);
+        assert_eq!(result.base_blend_weight, 0);
+        assert_eq!(result.computed_colors[0], [55, 65, 75, 255]);
+        assert_eq!(result.computed_colors[1], [70, 80, 90, 255]);
+        assert_eq!(result.computed_colors[2], [85, 95, 105, 255]);
+        assert_eq!(result.packed_colors, result.computed_colors);
+
+        let blended = pinned_evaluate_ambient_packed_colors(
+            std::slice::from_ref(&mavd),
+            std::slice::from_ref(&mbvd),
+            &[0],
+            &[0],
+            [0.0, 0.0, 0.0],
+            &[1 << 3],
+            base_colors,
+            Some(5.0),
+            true,
+        );
+        assert_eq!(blended.base_blend_weight, 127);
+        for index in 0..3 {
+            assert_eq!(
+                blended.packed_colors[index],
+                pinned_pack_color_lerp_bgra(
+                    blended.computed_colors[index],
+                    127,
+                    base_colors[index]
+                )
+            );
+        }
+
+        // Fallback when weight sum < 1: use only half-falloff MAVD.
+        let mut half = mavd;
+        half.start = 2.0;
+        half.end = 6.0;
+        let fallback = pinned_evaluate_ambient_packed_colors(
+            std::slice::from_ref(&half),
+            &[],
+            &[0],
+            &[],
+            [-4.0, 0.0, 0.0],
+            &[1 << 3],
+            base_colors,
+            None,
+            true,
+        );
+        assert!((fallback.divisor - 1.0).abs() < 1e-6);
+        assert!((fallback.fallback_weight - 0.5).abs() < 1e-6);
+        assert_eq!(fallback.computed_colors[0], [9, 19, 29, 255]);
+        assert_eq!(fallback.computed_colors[1], [39, 49, 59, 255]);
+        assert_eq!(fallback.computed_colors[2], [69, 79, 89, 255]);
     }
 }
