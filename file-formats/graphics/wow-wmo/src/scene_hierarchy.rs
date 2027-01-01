@@ -22,6 +22,10 @@
 //! `[root+0x30]` and a signed dword offset at `[root+0x20]` to advance.
 //! The typed API models the resulting ordered node list directly.
 
+use crate::scene_active_target::{
+    WmoSceneActiveFalloffEntry, WmoSceneActiveTarget, WmoSceneActiveTargetResult,
+    WmoSceneActiveTargetState,
+};
 use crate::scene_list::{
     WmoSceneListBounds, WmoSceneListCandidate, WmoSceneListError, WmoSceneListVisibilityFilter,
     append_scene_list_candidates, bounds_overlap_arrays, pinned_scene_list_vector_reserve,
@@ -138,6 +142,8 @@ pub struct WmoSceneHierarchySourceChild {
     /// Precomputed result of the optional `0x141c5f390` bounds test when
     /// the active context plane mask is non-zero.
     pub plane_visible: bool,
+    /// Target index at source object `+0x410 + child*8`, if non-null.
+    pub target: Option<usize>,
 }
 
 /// One source object in the node `+0xf0` linked list.
@@ -433,12 +439,45 @@ pub struct WmoSceneActiveResult {
 ///
 /// Returns [`WmoSceneListError::HierarchyContainerOutOfBounds`] when a
 /// selected bucket entry references a missing container.
-#[allow(clippy::too_many_lines)]
+/// Rebuild active containers without target processing.
+///
+/// # Errors
+///
+/// Returns [`WmoSceneListError`] when a container index is missing.
 pub fn pinned_scene_active_rebuild(
     nodes: &[WmoSceneHierarchyNode],
     containers: &mut [WmoSceneHierarchyContainer],
     context: &WmoSceneActiveContext,
 ) -> Result<WmoSceneActiveResult, WmoSceneListError> {
+    let (result, _) =
+        pinned_scene_active_rebuild_internal(nodes, containers, context, &mut [], &[])?;
+    Ok(result)
+}
+
+/// Rebuild active containers and process branch-A target objects.
+///
+/// # Errors
+///
+/// Returns [`WmoSceneListError`] when a container or target index is missing.
+pub fn pinned_scene_active_rebuild_with_targets(
+    nodes: &[WmoSceneHierarchyNode],
+    containers: &mut [WmoSceneHierarchyContainer],
+    targets: &mut [WmoSceneActiveTarget],
+    falloff_entries: &[WmoSceneActiveFalloffEntry],
+    context: &WmoSceneActiveContext,
+) -> Result<(WmoSceneActiveResult, WmoSceneActiveTargetResult), WmoSceneListError> {
+    pinned_scene_active_rebuild_internal(nodes, containers, context, targets, falloff_entries)
+}
+
+#[allow(clippy::too_many_lines)]
+fn pinned_scene_active_rebuild_internal(
+    nodes: &[WmoSceneHierarchyNode],
+    containers: &mut [WmoSceneHierarchyContainer],
+    context: &WmoSceneActiveContext,
+    targets: &mut [WmoSceneActiveTarget],
+    falloff_entries: &[WmoSceneActiveFalloffEntry],
+) -> Result<(WmoSceneActiveResult, WmoSceneActiveTargetResult), WmoSceneListError> {
+    let mut target_state = WmoSceneActiveTargetState::new();
     let mut result = WmoSceneActiveResult {
         active_containers: Vec::new(),
         capacity: 0,
@@ -508,30 +547,18 @@ pub fn pinned_scene_active_rebuild(
                         node.bounds.min,
                         node.bounds.max,
                     );
-                let _ = secondary_visible;
                 for (source_index, source) in node.source_objects.iter().enumerate() {
-                    result.source_objects_considered += 1;
-                    for (child_index, child) in source.children.iter().enumerate() {
-                        if child.flags & branch_mask != branch_mask {
-                            result.source_children_rejected_flags += 1;
-                            continue;
-                        }
-                        if child.word == 0 {
-                            result.source_children_rejected_word += 1;
-                            continue;
-                        }
-                        if plane_mask != 0 && !child.plane_visible {
-                            result.source_children_rejected_plane += 1;
-                            continue;
-                        }
-                        result.source_children_collected += 1;
-                        result
-                            .branch_a_selected
-                            .push(WmoSceneActiveSourceSelection {
-                                source_object: source_index,
-                                child: child_index,
-                            });
-                    }
+                    process_branch_a_source_object(
+                        &mut result,
+                        &mut target_state,
+                        source_index,
+                        source,
+                        branch_mask,
+                        plane_mask,
+                        secondary_visible,
+                        targets,
+                        falloff_entries,
+                    )?;
                 }
             }
         }
@@ -546,28 +573,17 @@ pub fn pinned_scene_active_rebuild(
                 let plane_mask =
                     (!node.frustum_plane_mask) & WMO_SCENE_HIERARCHY_ACTIVE_CULL_MASK_BITS;
                 for (source_index, source) in node.source_objects.iter().enumerate() {
-                    result.source_objects_considered += 1;
-                    for (child_index, child) in source.children.iter().enumerate() {
-                        if child.flags & branch_mask != branch_mask {
-                            result.source_children_rejected_flags += 1;
-                            continue;
-                        }
-                        if child.word == 0 {
-                            result.source_children_rejected_word += 1;
-                            continue;
-                        }
-                        if plane_mask != 0 && !child.plane_visible {
-                            result.source_children_rejected_plane += 1;
-                            continue;
-                        }
-                        result.source_children_collected += 1;
-                        result
-                            .branch_a_selected
-                            .push(WmoSceneActiveSourceSelection {
-                                source_object: source_index,
-                                child: child_index,
-                            });
-                    }
+                    process_branch_a_source_object(
+                        &mut result,
+                        &mut target_state,
+                        source_index,
+                        source,
+                        branch_mask,
+                        plane_mask,
+                        false,
+                        targets,
+                        falloff_entries,
+                    )?;
                 }
                 continue;
             }
@@ -635,7 +651,59 @@ pub fn pinned_scene_active_rebuild(
     result.container_active_frames = containers.iter().map(|c| c.active_frame).collect();
     result.container_cull_masks = containers.iter().map(|c| c.cull_mask).collect();
     result.container_words = containers.iter().map(|c| (c.word_cc, c.word_ce)).collect();
-    Ok(result)
+    Ok((result, target_state.finish(targets)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_branch_a_source_object(
+    result: &mut WmoSceneActiveResult,
+    target_state: &mut WmoSceneActiveTargetState,
+    source_index: usize,
+    source: &WmoSceneHierarchySourceObject,
+    branch_mask: u8,
+    plane_mask: u32,
+    secondary_visible: bool,
+    targets: &mut [WmoSceneActiveTarget],
+    falloff_entries: &[WmoSceneActiveFalloffEntry],
+) -> Result<(), WmoSceneListError> {
+    result.source_objects_considered += 1;
+    let mut selected_children = Vec::new();
+    for (child_index, child) in source.children.iter().enumerate() {
+        if child.flags & branch_mask != branch_mask {
+            result.source_children_rejected_flags += 1;
+            continue;
+        }
+        if child.word == 0 {
+            result.source_children_rejected_word += 1;
+            continue;
+        }
+        if plane_mask != 0 && !child.plane_visible {
+            result.source_children_rejected_plane += 1;
+            continue;
+        }
+        result.source_children_collected += 1;
+        result
+            .branch_a_selected
+            .push(WmoSceneActiveSourceSelection {
+                source_object: source_index,
+                child: child_index,
+            });
+        selected_children.push(child_index);
+    }
+    for child_index in selected_children {
+        let Some(child) = source.children.get(child_index) else {
+            continue;
+        };
+        target_state.process_child(
+            source_index,
+            child_index,
+            child,
+            targets,
+            falloff_entries,
+            secondary_visible,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1015,24 +1083,28 @@ mod tests {
                         word: 1,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: true,
+                        target: None,
                     },
                     WmoSceneHierarchySourceChild {
                         flags: 0x11,
                         word: 1,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: true,
+                        target: None,
                     },
                     WmoSceneHierarchySourceChild {
                         flags: 0x31,
                         word: 0,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: true,
+                        target: None,
                     },
                     WmoSceneHierarchySourceChild {
                         flags: 0x31,
                         word: 2,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: false,
+                        target: None,
                     },
                 ],
             }],

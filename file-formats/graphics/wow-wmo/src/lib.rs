@@ -129,6 +129,7 @@ pub mod parser;
 pub mod paths;
 pub mod portal;
 pub mod root_parser;
+pub mod scene_active_target;
 pub mod scene_hierarchy;
 pub mod scene_list;
 pub mod semantic_diff;
@@ -215,6 +216,19 @@ pub use model_binding::{
     WmoSceneObjectModelBindingPlan, pinned_scene_object_model_binding,
     pinned_scene_object_model_table_index,
 };
+pub use scene_active_target::{
+    WMO_SCENE_ACTIVE_FALLOFF_EPSILON, WMO_SCENE_ACTIVE_PAIR_SMALL_THRESHOLD,
+    WMO_SCENE_ACTIVE_PAYLOAD_FACTOR_OFFSET, WMO_SCENE_ACTIVE_SCALE_BYTE_SCALE,
+    WMO_SCENE_ACTIVE_SCALE_FULL, WMO_SCENE_ACTIVE_TARGET_BOUND_UPDATE_FLAG,
+    WMO_SCENE_ACTIVE_TARGET_CULL_FLAGS_OFFSET, WMO_SCENE_ACTIVE_TARGET_DISTANCE_SKIP_FLAG,
+    WMO_SCENE_ACTIVE_TARGET_FLAGS_OFFSET, WMO_SCENE_ACTIVE_TARGET_PAYLOAD_OFFSET,
+    WMO_SCENE_ACTIVE_TARGET_POSITION_OFFSET, WMO_SCENE_ACTIVE_TARGET_SCALE_OFFSET,
+    WMO_SCENE_ACTIVE_TARGET_STATE_FLAG_OFFSET, WMO_SCENE_ACTIVE_TARGET_STATE_PTR_OFFSET,
+    WMO_SCENE_ACTIVE_WORD_FULL_THRESHOLD, WMO_SCENE_ACTIVE_WORD_SCALE, WmoSceneActiveFalloffEntry,
+    WmoSceneActiveTarget, WmoSceneActiveTargetEvent, WmoSceneActiveTargetPair,
+    WmoSceneActiveTargetResult, WmoSceneActiveTargetState, pinned_scene_active_falloff_factor,
+    pinned_scene_active_pair_reserve,
+};
 pub use scene_hierarchy::{
     WMO_SCENE_HIERARCHY_ACTIVE_CULL_MASK_BITS, WMO_SCENE_HIERARCHY_ACTIVE_MASK_NORMAL,
     WMO_SCENE_HIERARCHY_ACTIVE_MASK_SMALL, WMO_SCENE_HIERARCHY_BUCKET_COUNT_OFFSET,
@@ -246,8 +260,8 @@ pub use scene_hierarchy::{
     WmoSceneActiveSourceSelection, WmoSceneHierarchyBucket, WmoSceneHierarchyBucketEntry,
     WmoSceneHierarchyContainer, WmoSceneHierarchyNode, WmoSceneHierarchyResult,
     WmoSceneHierarchySelection, WmoSceneHierarchySourceChild, WmoSceneHierarchySourceObject,
-    pinned_scene_active_rebuild, pinned_scene_hierarchy_collect,
-    pinned_scene_hierarchy_query_volume_positive,
+    pinned_scene_active_rebuild, pinned_scene_active_rebuild_with_targets,
+    pinned_scene_hierarchy_collect, pinned_scene_hierarchy_query_volume_positive,
 };
 pub use scene_list::{
     WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MAX_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MIN_OFFSET,

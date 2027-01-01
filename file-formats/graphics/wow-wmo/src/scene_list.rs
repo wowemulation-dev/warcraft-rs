@@ -130,6 +130,8 @@ pub enum WmoSceneListError {
     },
     /// A hierarchy bucket entry referenced a missing container index.
     HierarchyContainerOutOfBounds { index: usize, containers: usize },
+    /// A branch-A source child referenced a missing target index.
+    ActiveTargetOutOfBounds { index: usize, targets: usize },
 }
 
 impl fmt::Display for WmoSceneListError {
@@ -146,6 +148,10 @@ impl fmt::Display for WmoSceneListError {
             Self::HierarchyContainerOutOfBounds { index, containers } => write!(
                 formatter,
                 "scene-list hierarchy container index {index} is outside {containers} containers"
+            ),
+            Self::ActiveTargetOutOfBounds { index, targets } => write!(
+                formatter,
+                "scene-active target index {index} is outside {targets} targets"
             ),
         }
     }
