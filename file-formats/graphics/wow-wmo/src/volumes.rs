@@ -91,6 +91,51 @@ pub const WMO_MPVD_SCENE_OBJECT_FLAG_A: u32 = 0x200;
 pub const WMO_MPVD_SCENE_OBJECT_FLAG_B_MASK: u32 = 0x18000;
 /// Expanded Z extent for list A/B scene selection (`±64000.0`).
 pub const WMO_MPVD_SCENE_Z_BOUND: f32 = 64000.0;
+/// Runtime pointer to the per-group scene animation state array
+/// (`runtime + 0x12b0`, stride `0x1c`).
+pub const WMO_MPVD_SCENE_ANIMATION_STATE_PTR_OFFSET: usize = 0x12b0;
+/// Per-group scene animation state stride (`0x1c` bytes).
+pub const WMO_MPVD_SCENE_ANIMATION_STATE_STRIDE: usize = 0x1c;
+/// Raw group animation-key offset (`runtime group + 0x48`).
+pub const WMO_MPVD_SCENE_ANIMATION_KEY_OFFSET: usize = 0x10;
+/// Raw group animation-key stride (`12` bytes: value A, value B, time).
+pub const WMO_MPVD_SCENE_ANIMATION_KEY_STRIDE: usize = 12;
+/// Maximum key count before the raw group `+0x1fc` update-speed field.
+pub const WMO_MPVD_SCENE_ANIMATION_MAX_KEYS: usize = 41;
+/// Runtime scene visibility matrix offset (`runtime + 0x1108`, 4x4).
+pub const WMO_MPVD_SCENE_VISIBILITY_MATRIX_OFFSET: usize = 0x1108;
+/// Runtime scene visibility/fade output at `runtime + 0x11c0`.
+pub const WMO_MPVD_SCENE_VISIBILITY_FACTOR_OFFSET: usize = 0x11c0;
+/// Runtime scene state id at `runtime + 0x11d4`.
+pub const WMO_MPVD_SCENE_STATE_ID_OFFSET: usize = 0x11d4;
+/// Runtime parent pointer at `runtime + 0x10b8`.
+pub const WMO_MPVD_SCENE_PARENT_PTR_OFFSET: usize = 0x10b8;
+/// Parent code dword at `[parent + 0x10c8]`.
+pub const WMO_MPVD_SCENE_PARENT_CODE_OFFSET: usize = 0x10c8;
+/// Scene flags bit applying the extra fade step (`runtime + 8`, `0x100`).
+pub const WMO_MPVD_SCENE_FLAG_FADE_ADJUST: u32 = 0x100;
+/// Raw group visibility radius pair offset (`runtime group + 0x31c`).
+pub const WMO_MPVD_SCENE_FADE_EXTENT_OFFSET: usize = 0x2e4;
+/// Distance scale for the pinned visibility fade (`100.0`, `0x1443e306c`).
+pub const WMO_MPVD_SCENE_FADE_DISTANCE_SCALE: f32 = 100.0;
+/// Minimum visibility fade radius (`0.5`, `0x1443e245c`).
+pub const WMO_MPVD_SCENE_FADE_MIN_RADIUS: f32 = 0.5;
+/// Visibility distance epsilon squared (`2^-23`, `0x34000000`).
+pub const WMO_MPVD_SCENE_FADE_EPSILON_SQ: f32 = f32::from_bits(0x3400_0000);
+/// Visibility adjustment multiplier (`0.1`, `0x1443e2240`).
+pub const WMO_MPVD_SCENE_FADE_STEP_SCALE: f32 = 0.1;
+/// Visibility adjustment multiplier for state id `2` (`0.2`, `0x1443e22f8`).
+pub const WMO_MPVD_SCENE_FADE_STATE2_SCALE: f32 = 0.2;
+/// MT19937-64 state word count (`0x138`) used by scene animation.
+pub const WMO_MPVD_SCENE_ANIMATION_RNG_WORDS: usize = 0x138;
+/// MT19937-64 middle-word offset (`156`).
+pub const WMO_MPVD_SCENE_ANIMATION_RNG_MIDDLE: usize = 0x9c;
+/// MT19937-64 twist matrix constant (`0xb5026f5aa96619e9`).
+pub const WMO_MPVD_SCENE_ANIMATION_RNG_TWIST: u64 = 0xb502_6f5a_a966_19e9;
+/// MT19937-64 upper twist mask (`0xffffffff80000000`).
+pub const WMO_MPVD_SCENE_ANIMATION_RNG_UPPER_MASK: u64 = 0xffff_ffff_8000_0000;
+/// Scene animation random unit scale (`2^-23`, `0x34000000`).
+pub const WMO_MPVD_SCENE_ANIMATION_RANDOM_SCALE: f32 = f32::from_bits(0x3400_0000);
 
 /// Scene list consumed by the `0x141c28c40` render branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +209,17 @@ pub struct WmoParticulateVolume {
     pub groups: Vec<WmoParticulateGroup>,
 }
 
+/// One 12-byte scene-animation key at raw group `+0x10 + i*12`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoSceneAnimationKey {
+    /// Value A at key `+0x00`.
+    pub value_a: f32,
+    /// Value B at key `+0x04`.
+    pub value_b: f32,
+    /// Key time at key `+0x08`.
+    pub time: f32,
+}
+
 /// Decoded inline `WWFParticulateGroup` fields used by pinned consumers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WmoParticulateGroup {
@@ -185,6 +241,11 @@ pub struct WmoParticulateGroup {
     /// Direction vector at `group + 0x2b0`, consumed by the
     /// `0x141c11600` wind-direction aggregation.
     pub direction: [f32; 3],
+    /// Visibility radius pair at raw group `+0x2e4`/`+0x2e8`, averaged
+    /// and maxed by `0x141c13c70` for the fade distance.
+    pub fade_extents: [f32; 2],
+    /// Animation keys at raw group `+0x10 + i*12` up to `state_count`.
+    pub animation_keys: Vec<WmoSceneAnimationKey>,
 }
 
 /// Pinned `0xe8` particulate weather record state derived from an `MPVD`
@@ -257,18 +318,39 @@ impl MpvdEntry {
             if base + WMO_MPVD_GROUP_SIZE > raw.len() {
                 return None;
             }
+            let state_count = read_u32(base + 0x268);
+            let key_count = (state_count as usize).min(WMO_MPVD_SCENE_ANIMATION_MAX_KEYS);
+            let mut animation_keys = Vec::with_capacity(key_count);
+            for key in 0..key_count {
+                let offset = base
+                    + WMO_MPVD_SCENE_ANIMATION_KEY_OFFSET
+                    + key * WMO_MPVD_SCENE_ANIMATION_KEY_STRIDE;
+                if offset + WMO_MPVD_SCENE_ANIMATION_KEY_STRIDE > raw.len() {
+                    break;
+                }
+                animation_keys.push(WmoSceneAnimationKey {
+                    value_a: read_f32(offset),
+                    value_b: read_f32(offset + 4),
+                    time: read_f32(offset + 8),
+                });
+            }
             groups.push(WmoParticulateGroup {
                 index,
                 flags: read_u32(base),
                 resource_word: read_u32(base + 0x04),
                 update_speed: read_f32(base + 0x1fc),
-                state_count: read_u32(base + 0x268),
+                state_count,
                 group_size: read_f32(base + 0x2e0),
                 direction: [
                     read_f32(base + WMO_MPVD_GROUP_DIRECTION_OFFSET),
                     read_f32(base + WMO_MPVD_GROUP_DIRECTION_OFFSET + 4),
                     read_f32(base + WMO_MPVD_GROUP_DIRECTION_OFFSET + 8),
                 ],
+                fade_extents: [
+                    read_f32(base + WMO_MPVD_SCENE_FADE_EXTENT_OFFSET),
+                    read_f32(base + WMO_MPVD_SCENE_FADE_EXTENT_OFFSET + 4),
+                ],
+                animation_keys,
             });
         }
         Some(WmoParticulateVolume {
@@ -893,6 +975,345 @@ pub fn pinned_particulate_select_scene_object(
         }
         WmoParticulateSceneList::C => true,
     }
+}
+
+/// MT19937-64 state used by the pinned scene-animation draw path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoSceneAnimationRng {
+    pub state: [u64; WMO_MPVD_SCENE_ANIMATION_RNG_WORDS],
+    pub index: u32,
+}
+
+impl WmoSceneAnimationRng {
+    /// Build the standard MT19937-64 state from a seed and twist once.
+    #[must_use]
+    pub fn from_seed(seed: u64) -> Self {
+        let mut state = [0u64; WMO_MPVD_SCENE_ANIMATION_RNG_WORDS];
+        state[0] = seed;
+        for index in 1..WMO_MPVD_SCENE_ANIMATION_RNG_WORDS {
+            let previous = state[index - 1];
+            state[index] = 6_364_136_223_846_793_005u64
+                .wrapping_mul(previous ^ (previous >> 62))
+                .wrapping_add(index as u64);
+        }
+        let mut rng = Self { state, index: 0 };
+        rng.twist();
+        rng
+    }
+
+    /// Build from an explicit already-twisted state and next-word index.
+    #[must_use]
+    pub fn from_state(state: [u64; WMO_MPVD_SCENE_ANIMATION_RNG_WORDS], index: u32) -> Self {
+        Self { state, index }
+    }
+
+    /// Pinned MT19937-64 refill (`0x141c15fd0`).
+    pub fn twist(&mut self) {
+        let upper = WMO_MPVD_SCENE_ANIMATION_RNG_UPPER_MASK;
+        let magic = WMO_MPVD_SCENE_ANIMATION_RNG_TWIST;
+        let words = WMO_MPVD_SCENE_ANIMATION_RNG_WORDS;
+        let middle = WMO_MPVD_SCENE_ANIMATION_RNG_MIDDLE;
+        for i in 0..middle {
+            let next = self.state[i + 1];
+            let word = self.state[i];
+            let x = ((next ^ word) & upper) ^ next;
+            let mixed = (x >> 1) ^ if x & 1 != 0 { magic } else { 0 };
+            self.state[i] = self.state[i + middle] ^ mixed;
+        }
+        for i in middle..(words - 1) {
+            let next = self.state[i + 1];
+            let word = self.state[i];
+            let x = ((next ^ word) & upper) ^ next;
+            let mixed = (x >> 1) ^ if x & 1 != 0 { magic } else { 0 };
+            self.state[i] = self.state[i - middle] ^ mixed;
+        }
+        let first = self.state[0];
+        let last = self.state[words - 1];
+        let x = ((first ^ last) & upper) ^ first;
+        let mixed = (x >> 1) ^ if x & 1 != 0 { magic } else { 0 };
+        self.state[words - 1] = self.state[words - 1 - middle] ^ mixed;
+        self.index = 0;
+    }
+
+    /// Draw one 23-bit random integer (`0x141c1411f..0x141c14165`).
+    #[must_use]
+    pub fn next_random_raw(&mut self) -> u32 {
+        if self.index >= WMO_MPVD_SCENE_ANIMATION_RNG_WORDS as u32 {
+            self.twist();
+        }
+        let mut y = self.state[self.index as usize];
+        self.index += 1;
+        y ^= (y >> 29) & 0x5555_5555_5555_5555;
+        y ^= (y << 17) & 0x71d6_7fff_eda6_0000;
+        y ^= (y << 37) & 0xfff7_eee0_0000_0000;
+        y ^= y >> 43;
+        (y & 0x7f_ffff) as u32
+    }
+}
+
+/// Per-group runtime scene-animation record (`runtime + 0x12b0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoParticulateGroupAnimationState {
+    /// Active latch at record `+0x00`.
+    pub active: bool,
+    /// Accumulated time at record `+0x04`.
+    pub time: f32,
+    /// Interpolated output at record `+0x08`.
+    pub value: f32,
+    /// Previous random target at record `+0x0c`.
+    pub previous_target: f32,
+    /// Current random target at record `+0x10`.
+    pub target: f32,
+    /// Current key index at record `+0x14`.
+    pub key_index: u32,
+    /// Key/state count at record `+0x18`.
+    pub key_count: u32,
+}
+
+impl Default for WmoParticulateGroupAnimationState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            time: 0.0,
+            value: 1.0,
+            previous_target: 0.0,
+            target: 0.0,
+            key_index: 0,
+            key_count: 0,
+        }
+    }
+}
+
+impl WmoParticulateGroupAnimationState {
+    /// Pinned initialization from `0x141c10f50`.
+    pub fn initialize(
+        &mut self,
+        keys: &[WmoSceneAnimationKey],
+        active: bool,
+        state_count: u32,
+        rng: &mut WmoSceneAnimationRng,
+    ) {
+        if !active || state_count < 3 || keys.len() < 2 {
+            self.active = false;
+            self.value = 1.0;
+            self.key_count = 0;
+            return;
+        }
+        if self.active && self.key_count == state_count {
+            return;
+        }
+        self.previous_target = scene_animation_sample(keys[0], rng.next_random_raw());
+        self.target = scene_animation_sample(keys[1], rng.next_random_raw());
+        self.active = true;
+        self.time = 0.0;
+        self.key_index = 0;
+        self.key_count = state_count;
+    }
+
+    /// Apply one `0x141c13fe0` group animation step and return the output.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn update(
+        &mut self,
+        keys: &[WmoSceneAnimationKey],
+        dt: f32,
+        rng: &mut WmoSceneAnimationRng,
+    ) -> f32 {
+        if !self.active || self.key_count < 2 || keys.len() < self.key_count as usize {
+            return self.value;
+        }
+        self.time += dt;
+        let next_index = self.key_index + 1;
+        let next_time = keys
+            .get(next_index as usize)
+            .map_or(f32::INFINITY, |key| key.time);
+        if self.time >= next_time {
+            let divisor = self.key_count - 1;
+            self.key_index = if divisor == 0 {
+                0
+            } else {
+                next_index % divisor
+            };
+            if self.key_index == 0 {
+                self.time -= keys[(self.key_count - 1) as usize].time;
+            }
+            self.previous_target = self.target;
+            let key = keys[(self.key_index + 1) as usize];
+            self.target = scene_animation_sample(key, rng.next_random_raw());
+        }
+        let index = self.key_index as usize;
+        let Some(first) = keys.get(index) else {
+            return self.value;
+        };
+        let Some(second) = keys.get(index + 1) else {
+            return self.value;
+        };
+        let (minimum, maximum) = if second.time < first.time {
+            (second.time, first.time)
+        } else {
+            (first.time, second.time)
+        };
+        let clamped = self.time.max(minimum).min(maximum);
+        let denominator = maximum - minimum;
+        let fraction = (clamped - minimum) / denominator;
+        let output = ((fraction * (self.target - self.previous_target)) + self.previous_target)
+            .clamp(0.0, 1.0);
+        self.value = output;
+        output
+    }
+}
+
+#[must_use]
+fn scene_animation_sample(key: WmoSceneAnimationKey, raw: u32) -> f32 {
+    let raw_float = raw as f32;
+    ((raw_float * (key.value_a - key.value_b)) * WMO_MPVD_SCENE_ANIMATION_RANDOM_SCALE)
+        + key.value_b
+}
+
+/// Invert a row-major 4x4 matrix for the pinned scene visibility transform.
+#[allow(
+    clippy::needless_range_loop,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+fn pinned_scene_matrix4_inverse(matrix: &WmoMatrix4) -> Option<WmoMatrix4> {
+    let mut augmented = [[0.0f64; 8]; 4];
+    for row in 0..4 {
+        for column in 0..4 {
+            augmented[row][column] = f64::from(matrix[row][column]);
+        }
+        augmented[row][4 + row] = 1.0;
+    }
+    for column in 0..4 {
+        let mut pivot = column;
+        let mut best = augmented[column][column].abs();
+        for row in (column + 1)..4 {
+            let candidate = augmented[row][column].abs();
+            if candidate > best {
+                best = candidate;
+                pivot = row;
+            }
+        }
+        if best < 1.0e-12 {
+            return None;
+        }
+        if pivot != column {
+            augmented.swap(pivot, column);
+        }
+        let divisor = augmented[column][column];
+        for entry in 0..8 {
+            augmented[column][entry] /= divisor;
+        }
+        for row in 0..4 {
+            if row == column {
+                continue;
+            }
+            let factor = augmented[row][column];
+            if factor != 0.0 {
+                for entry in 0..8 {
+                    augmented[row][entry] -= factor * augmented[column][entry];
+                }
+            }
+        }
+    }
+    let mut result = [[0.0f32; 4]; 4];
+    for row in 0..4 {
+        for column in 0..4 {
+            result[row][column] = augmented[row][4 + column] as f32;
+        }
+    }
+    Some(result)
+}
+
+/// Pinned visibility/fade factor update (`0x141c13c70`).
+///
+/// `view_projection` is the row-major matrix at `runtime + 0x1108`; the
+/// function inverts it, clamps the point in clip space to `[-1, 1]^3`,
+/// maps the clamped point back, and computes a linear fade over
+/// `100 * sqrt(max(avg_group_extent, 0.5))`. `scene_flags`, `state_id`,
+/// `parent_code`, and `dt` apply the pinned post-fade adjustments.
+#[must_use]
+pub fn pinned_scene_visibility_fade(
+    view_projection: WmoMatrix4,
+    point: [f32; 3],
+    group_extents: &[[f32; 2]],
+    scene_flags: u32,
+    state_id: u32,
+    parent_code: Option<u32>,
+    dt: f32,
+) -> f32 {
+    let Some(inverse) = pinned_scene_matrix4_inverse(&view_projection) else {
+        return 1.0;
+    };
+    let clip = [
+        point[0] * inverse[0][0]
+            + point[1] * inverse[1][0]
+            + point[2] * inverse[2][0]
+            + inverse[3][0],
+        point[0] * inverse[0][1]
+            + point[1] * inverse[1][1]
+            + point[2] * inverse[2][1]
+            + inverse[3][1],
+        point[0] * inverse[0][2]
+            + point[1] * inverse[1][2]
+            + point[2] * inverse[2][2]
+            + inverse[3][2],
+        point[0] * inverse[0][3]
+            + point[1] * inverse[1][3]
+            + point[2] * inverse[2][3]
+            + inverse[3][3],
+    ];
+    let clamped = [
+        clip[0].clamp(-1.0, 1.0),
+        clip[1].clamp(-1.0, 1.0),
+        clip[2].clamp(-1.0, 1.0),
+        clip[3],
+    ];
+    let world = [
+        clamped[0] * view_projection[0][0]
+            + clamped[1] * view_projection[1][0]
+            + clamped[2] * view_projection[2][0]
+            + clamped[3] * view_projection[3][0],
+        clamped[0] * view_projection[0][1]
+            + clamped[1] * view_projection[1][1]
+            + clamped[2] * view_projection[2][1]
+            + clamped[3] * view_projection[3][1],
+        clamped[0] * view_projection[0][2]
+            + clamped[1] * view_projection[1][2]
+            + clamped[2] * view_projection[2][2]
+            + clamped[3] * view_projection[3][2],
+    ];
+    let dx = point[0] - world[0];
+    let dy = point[1] - world[1];
+    let dz = point[2] - world[2];
+    let distance_sq = dx * dx + dy * dy + dz * dz;
+    let mut factor = if distance_sq <= WMO_MPVD_SCENE_FADE_EPSILON_SQ {
+        1.0
+    } else {
+        let mut max_extent = 0.0f32;
+        for extent in group_extents {
+            let average = (extent[0] + extent[1]) * 0.5;
+            if average > max_extent {
+                max_extent = average;
+            }
+        }
+        let radius = max_extent.max(WMO_MPVD_SCENE_FADE_MIN_RADIUS);
+        let limit = radius.sqrt() * WMO_MPVD_SCENE_FADE_DISTANCE_SCALE;
+        ((limit - distance_sq.sqrt()) / limit).clamp(0.0, 1.0)
+    };
+    if state_id == 4 && matches!(parent_code, Some(0x222 | 0x225)) {
+        let scale = (dt * WMO_MPVD_SCENE_FADE_STEP_SCALE).min(1.0);
+        factor *= 1.0 - scale;
+    }
+    if scene_flags & WMO_MPVD_SCENE_FLAG_FADE_ADJUST != 0 {
+        let step = if state_id == 2 {
+            WMO_MPVD_SCENE_FADE_STATE2_SCALE
+        } else {
+            WMO_MPVD_SCENE_FADE_STEP_SCALE
+        };
+        let scale = (dt * step).min(1.0);
+        factor *= 1.0 - scale;
+    }
+    factor
 }
 
 /// Pinned scene-object model draw-path constants (`0x141c29c60`).
@@ -2472,6 +2893,179 @@ mod tests {
         assert_eq!(fallback.computed_colors[0], [9, 19, 29, 255]);
         assert_eq!(fallback.computed_colors[1], [39, 49, 59, 255]);
         assert_eq!(fallback.computed_colors[2], [69, 79, 89, 255]);
+    }
+
+    #[test]
+    fn scene_animation_rng_matches_mt19937_64_seed_and_twist() {
+        let mut rng = WmoSceneAnimationRng::from_seed(4242);
+        let draws: Vec<u32> = (0..8).map(|_| rng.next_random_raw()).collect();
+        assert_eq!(
+            draws,
+            vec![
+                3_731_368, 1_361_977, 4_625_140, 5_382_727, 2_677_246, 4_134_252, 1_640_500,
+                7_865_469
+            ]
+        );
+        assert_eq!(rng.index, 8);
+        // Crossing the 0x138 word limit twists and resets the index.
+        let mut state = [0u64; WMO_MPVD_SCENE_ANIMATION_RNG_WORDS];
+        state[0] = 1;
+        let mut short = WmoSceneAnimationRng::from_state(state, 0x137);
+        let _ = short.next_random_raw();
+        assert_eq!(short.index, 0x138);
+        let _ = short.next_random_raw();
+        assert_eq!(short.index, 1);
+    }
+
+    #[test]
+    fn scene_animation_state_initializes_and_interpolates_pinned_keyframes() {
+        let keys = [
+            WmoSceneAnimationKey {
+                value_a: 0.8,
+                value_b: 0.2,
+                time: 0.0,
+            },
+            WmoSceneAnimationKey {
+                value_a: 0.9,
+                value_b: 0.3,
+                time: 0.5,
+            },
+            WmoSceneAnimationKey {
+                value_a: 0.6,
+                value_b: 0.1,
+                time: 1.25,
+            },
+        ];
+        let mut rng = WmoSceneAnimationRng::from_seed(123);
+        let mut state = WmoParticulateGroupAnimationState::default();
+        state.initialize(&keys, true, 3, &mut rng);
+        assert!(state.active);
+        assert_eq!(state.key_count, 3);
+        assert_eq!(state.key_index, 0);
+        assert!((state.previous_target - 0.799_345_43).abs() < 1.0e-6);
+        assert!((state.target - 0.669_541_95).abs() < 1.0e-6);
+        let expected = [
+            0.757_808_3,
+            0.716_271_2,
+            0.674_734_1,
+            0.566_751_5,
+            0.449_276_7,
+            0.331_801_9,
+            0.214_327_1,
+            0.141_688_6,
+            0.263_341_7,
+            0.384_994_8,
+            0.500_246_7,
+            0.519_479_7,
+        ];
+        for (step, wanted) in expected.into_iter().enumerate() {
+            let value = state.update(&keys, 0.16, &mut rng);
+            assert!(
+                (value - wanted).abs() < 1.0e-5,
+                "step {}: actual={value} expected={wanted}",
+                step + 1
+            );
+        }
+        assert_eq!(rng.index, 5);
+        // Inactive or under-keyed groups clear their latch.
+        let mut inactive = WmoParticulateGroupAnimationState::default();
+        inactive.initialize(&keys, true, 2, &mut rng);
+        assert!(!inactive.active);
+        assert_eq!(inactive.value, 1.0);
+        assert_eq!(inactive.key_count, 0);
+    }
+
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn scene_visibility_fade_matches_clamped_transform_and_adjustments() {
+        let matrix = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        let inverse = pinned_scene_matrix4_inverse(&matrix).expect("invertible");
+        for row in 0..4 {
+            for column in 0..4 {
+                let value: f32 = (0..4)
+                    .map(|inner| matrix[row][inner] * inverse[inner][column])
+                    .sum();
+                let wanted = if row == column { 1.0 } else { 0.0 };
+                assert!((value - wanted).abs() < 1.0e-5);
+            }
+        }
+        let extents = [[2.0, 4.0], [1.0, 1.0]];
+        assert_eq!(
+            pinned_scene_visibility_fade(matrix, [1.0, 2.0, 3.0], &extents, 0, 0, None, 0.016),
+            1.0
+        );
+        let expected = 1.0 - 8.0f32.sqrt() / (3.0f32.sqrt() * 100.0);
+        let base =
+            pinned_scene_visibility_fade(matrix, [5.0, 1.0, -1.0], &extents, 0, 0, None, 0.016);
+        assert!(
+            (base - expected).abs() < 1.0e-5,
+            "base={base} expected={expected}"
+        );
+        let state4 = pinned_scene_visibility_fade(
+            matrix,
+            [5.0, 1.0, -1.0],
+            &extents,
+            0,
+            4,
+            Some(0x222),
+            0.5,
+        );
+        assert!((state4 - expected * 0.95).abs() < 1.0e-5);
+        let adjusted = pinned_scene_visibility_fade(
+            matrix,
+            [5.0, 1.0, -1.0],
+            &extents,
+            0x100,
+            2,
+            Some(0x225),
+            0.5,
+        );
+        assert!((adjusted - expected * 0.9).abs() < 1.0e-5);
+        let combined = pinned_scene_visibility_fade(
+            matrix,
+            [5.0, 1.0, -1.0],
+            &extents,
+            0x100,
+            4,
+            Some(0x225),
+            0.5,
+        );
+        assert!((combined - expected * 0.95 * 0.95).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn particulate_group_decodes_animation_keys_and_fade_extents() {
+        let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
+        raw[0x10ac..0x10b0].copy_from_slice(&1u32.to_le_bytes());
+        let base = WMO_MPVD_HEADER_SIZE;
+        raw[base + 0x268..base + 0x26c].copy_from_slice(&3u32.to_le_bytes());
+        raw[base + 0x2e4..base + 0x2e8].copy_from_slice(&2.5f32.to_le_bytes());
+        raw[base + 0x2e8..base + 0x2ec].copy_from_slice(&4.5f32.to_le_bytes());
+        for key in 0..3usize {
+            let offset = base + WMO_MPVD_SCENE_ANIMATION_KEY_OFFSET + key * 12;
+            raw[offset..offset + 4].copy_from_slice(&(1.0f32 + key as f32).to_le_bytes());
+            raw[offset + 4..offset + 8].copy_from_slice(&(0.25f32 * key as f32).to_le_bytes());
+            raw[offset + 8..offset + 12].copy_from_slice(&(0.5f32 * key as f32).to_le_bytes());
+        }
+        let volume = MpvdEntry { raw }
+            .pinned_particulate_volume()
+            .expect("decodes");
+        let group = &volume.groups[0];
+        assert_eq!(group.fade_extents, [2.5, 4.5]);
+        assert_eq!(group.animation_keys.len(), 3);
+        assert_eq!(
+            group.animation_keys[1],
+            WmoSceneAnimationKey {
+                value_a: 2.0,
+                value_b: 0.25,
+                time: 0.5,
+            }
+        );
     }
 
     #[test]
