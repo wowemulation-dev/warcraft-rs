@@ -247,8 +247,9 @@ pub use root_parser::{
 pub use chunks::{
     MOPL_TERRAIN_CLIP_EPSILON, MOPL_TERRAIN_CLIP_PLANE_COUNT, MOPL_TERRAIN_VERTEX_COUNT, MavdEntry,
     MbvdEntry, MpvdEntry, WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS,
-    WMO_MPVD_RECORD_SIZE, WmoBvhBlockDescriptor, WmoCutPlane, pinned_mopl_terrain_hole_mask,
-    ray_aabb_interval, ray_intersects_aabb,
+    WMO_BVH_HEADER_SIZE, WMO_BVH_NODE_SIZE, WMO_MPVD_RECORD_SIZE, WmoBvhBlockDescriptor, WmoBvhHit,
+    WmoBvhLeafNode, WmoBvhNodeEntry, WmoBvhTreeStats, WmoBvhWideNode, WmoCutPlane, WmoGroupBvh,
+    WmoGroupBvhNode, pinned_mopl_terrain_hole_mask, ray_aabb_interval, ray_intersects_aabb,
 };
 
 // Internal parsers are accessed via the ParsedWmo enum from api module

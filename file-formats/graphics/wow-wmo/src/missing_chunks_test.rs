@@ -972,7 +972,8 @@ mod tests {
         assert_eq!(parsed_bvh.count, 2);
         assert_eq!(parsed_bvh.reserved, 0x55aa_55aa);
         assert_eq!(parsed_bvh.bounds_min, [1.0, 2.0, 3.0]);
-        assert_eq!(parsed_bvh.bounds_max, [4.0, 5.0, 6.0]);
+        assert_eq!(parsed_bvh.bounds_extent, [4.0, 5.0, 6.0]);
+        assert_eq!(parsed_bvh.bounds_max(), [5.0, 7.0, 9.0]);
         assert_eq!(parsed_bvh.nodes[0], [0x11u8; 32]);
         assert_eq!(parsed_bvh.nodes[1], [0x22u8; 32]);
         for (id, _) in &nested {
@@ -1835,7 +1836,7 @@ mod tests {
         bvh.extend_from_slice(&4u32.to_le_bytes());
         bvh.extend_from_slice(&1u32.to_le_bytes());
         bvh.extend_from_slice(&0u32.to_le_bytes());
-        for value in [-10.0f32, -20.0, -30.0, 10.0, 20.0, 30.0] {
+        for value in [-10.0f32, -20.0, -30.0, 20.0, 40.0, 60.0] {
             bvh.extend_from_slice(&value.to_le_bytes());
         }
         bvh.extend(std::iter::repeat_n(0x33u8, 32));
@@ -1892,7 +1893,8 @@ mod tests {
         assert_eq!(descriptor.node_count, 1);
         assert_eq!(descriptor.node_bytes_len, 32);
         assert_eq!(descriptor.bounds_min, [-10.0, -20.0, -30.0]);
-        assert_eq!(descriptor.bounds_max, [10.0, 20.0, 30.0]);
+        assert_eq!(descriptor.bounds_extent, [20.0, 40.0, 60.0]);
+        assert_eq!(descriptor.bounds_max(), [10.0, 20.0, 30.0]);
         assert_eq!(parsed_bvh.node_bytes(), vec![0x33u8; 32]);
         let hit = parsed_bvh
             .ray_interval([-20.0, 0.0, 0.0], [1.0, 0.0, 0.0])
@@ -1983,5 +1985,229 @@ mod tests {
         let diff = crate::compare_wmo_roots(&root, &reparsed);
         assert!(diff.content_fields_preserved());
         assert!(diff.ambient_volumes_equal && diff.box_volumes_equal);
+    }
+
+    fn bvh_test_leaf(vertices: [[u16; 3]; 3]) -> [u8; 32] {
+        let packed: Vec<u64> = vertices
+            .iter()
+            .map(|v| u64::from(v[0]) | (u64::from(v[1]) << 13) | (u64::from(v[2]) << 26))
+            .collect();
+        let [v0, v1, v2] = [packed[0], packed[1], packed[2]];
+        let d0 = (0x8000u32 | u32::from(vertices[0][0])) << 16;
+        let d1 = (v0 >> 13) as u32 | (((v1 & 0x3f) as u32) << 26);
+        let d2 = (v1 >> 6) as u32;
+        let d3 = ((v2 & 0x7fff_ffff) as u32) << 1 | ((v1 >> 38) as u32 & 1);
+        let d4 = ((v2 >> 31) & 0xff) as u32;
+        let mut node = [0u8; 32];
+        for (index, word) in [d0, d1, d2, d3, d4].into_iter().enumerate() {
+            node[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        node
+    }
+
+    fn bvh_test_wide(
+        bounds_min: [f32; 3],
+        bounds_extent: [f32; 3],
+        first_child: u32,
+        children: [Option<([f32; 3], [f32; 3])>; 8],
+        internal_mask: u8,
+    ) -> ([u8; 32], [u8; 32]) {
+        let quantize = |value: f32, axis: usize, ceil: bool| -> u16 {
+            let normalized =
+                ((value - bounds_min[axis]) / bounds_extent[axis]).clamp(0.0, 1.0) * 65535.0;
+            let rounded = if ceil {
+                normalized.ceil()
+            } else {
+                normalized.floor()
+            };
+            rounded as u16
+        };
+        let present_mask: u8 = children
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (index, child)| {
+                if child.is_some() {
+                    mask | (1 << index)
+                } else {
+                    mask
+                }
+            });
+        let mut min16 = [[0u16; 8]; 3];
+        let mut max16 = [[0u16; 8]; 3];
+        let mut global_min = [u16::MAX; 3];
+        let mut global_max = [0u16; 3];
+        for (child_index, child) in children.iter().enumerate() {
+            if let Some((min, max)) = child {
+                for axis in 0..3 {
+                    min16[axis][child_index] = quantize(min[axis], axis, false);
+                    max16[axis][child_index] = quantize(max[axis], axis, true);
+                    global_min[axis] = global_min[axis].min(min16[axis][child_index]);
+                    global_max[axis] = global_max[axis].max(max16[axis][child_index]);
+                }
+            }
+        }
+        let mut shifts = [0u8; 3];
+        for axis in 0..3 {
+            let range = u32::from(global_max[axis].saturating_sub(global_min[axis]));
+            loop {
+                let step = 1u32 << shifts[axis];
+                let max_byte = range.div_ceil(step);
+                if max_byte <= 255 || shifts[axis] == 15 {
+                    break;
+                }
+                shifts[axis] += 1;
+            }
+        }
+        let mut min_bytes = [[0u8; 8]; 3];
+        let mut max_bytes = [[0u8; 8]; 3];
+        for child_index in 0..8 {
+            for axis in 0..3 {
+                let step = 1u32 << shifts[axis];
+                let base = u32::from(global_min[axis]);
+                let min_delta = u32::from(min16[axis][child_index]).saturating_sub(base);
+                let max_delta = u32::from(max16[axis][child_index]).saturating_sub(base);
+                min_bytes[axis][child_index] = (min_delta / step) as u8;
+                max_bytes[axis][child_index] = max_delta.div_ceil(step).min(255) as u8;
+            }
+        }
+        let h0 = first_child;
+        let h1 = u32::from(global_min[0]) | (u32::from(global_min[1]) << 16);
+        let h2 = u32::from(global_min[2])
+            | (u32::from(shifts[0]) << 16)
+            | (u32::from(shifts[1]) << 20)
+            | (u32::from(shifts[2]) << 24);
+        let h3 = u32::from(present_mask) | (u32::from(internal_mask & present_mask) << 8);
+        let mut first = [0u8; 32];
+        let mut second = [0u8; 32];
+        first[0..4].copy_from_slice(&h0.to_le_bytes());
+        first[4..8].copy_from_slice(&h1.to_le_bytes());
+        first[8..12].copy_from_slice(&h2.to_le_bytes());
+        first[12..16].copy_from_slice(&h3.to_le_bytes());
+        first[16..24].copy_from_slice(&min_bytes[0]);
+        first[24..32].copy_from_slice(&min_bytes[1]);
+        second[0..8].copy_from_slice(&min_bytes[2]);
+        second[8..16].copy_from_slice(&max_bytes[0]);
+        second[16..24].copy_from_slice(&max_bytes[1]);
+        second[24..32].copy_from_slice(&max_bytes[2]);
+        (first, second)
+    }
+
+    fn bvh_test_group(
+        bounds_min: [f32; 3],
+        bounds_extent: [f32; 3],
+        nodes: Vec<[u8; 32]>,
+    ) -> crate::chunks::WmoGroupBvh {
+        crate::chunks::WmoGroupBvh {
+            magic: 0x3148_4243,
+            version: 4,
+            count: nodes.len() as u32,
+            reserved: 0,
+            bounds_min,
+            bounds_extent,
+            nodes,
+        }
+    }
+
+    #[test]
+    fn decodes_mbvh_wide_and_leaf_nodes_and_raycasts_nearest_triangle() {
+        let bounds_min = [0.0, 0.0, 0.0];
+        let bounds_extent = [10.0, 10.0, 10.0];
+        let leaf0 = bvh_test_leaf([[2048, 2048, 2048], [2048, 4096, 2048], [2048, 2048, 4096]]);
+        let leaf1 = bvh_test_leaf([[6144, 2048, 2048], [6144, 4096, 2048], [6144, 2048, 4096]]);
+        let leaf0_bounds = ([2.499, 2.499, 2.499], [2.501, 5.001, 5.001]);
+        let leaf1_bounds = ([7.499, 2.499, 2.499], [7.501, 5.001, 5.001]);
+        let mut children = [None; 8];
+        children[0] = Some(leaf0_bounds);
+        children[1] = Some(leaf1_bounds);
+        let (first, second) = bvh_test_wide(bounds_min, bounds_extent, 2, children, 0);
+        let bvh = bvh_test_group(bounds_min, bounds_extent, vec![first, second, leaf0, leaf1]);
+
+        let root = bvh.decode_entry(0).expect("root wide node");
+        let crate::chunks::WmoBvhNodeEntry::Wide(wide) = root else {
+            panic!("expected wide node");
+        };
+        assert_eq!(wide.first_child, 2);
+        assert_eq!(wide.present_mask, 0b11);
+        assert_eq!(wide.internal_mask, 0);
+        assert!(wide.has_child(0));
+        assert!(!wide.has_child(2));
+        assert!(!wide.is_internal_child(0));
+
+        let leaf = bvh.decode_entry(2).expect("leaf");
+        let crate::chunks::WmoBvhNodeEntry::Leaf(leaf) = leaf else {
+            panic!("expected leaf");
+        };
+        assert_eq!(leaf.entry_index, 2);
+        assert_eq!(leaf.packed_vertices[0], [2048, 2048, 2048]);
+        assert_eq!(
+            leaf.vertex_normalized(0),
+            Some([2048.0 / 8191.0, 2048.0 / 8191.0, 2048.0 / 8191.0])
+        );
+
+        assert_eq!(
+            bvh.tree_stats(),
+            Some(crate::chunks::WmoBvhTreeStats {
+                wide_nodes: 1,
+                leaf_nodes: 2,
+                max_depth: 1
+            })
+        );
+        let hit = bvh
+            .raycast([-1.0, 2.6, 2.6], [1.0, 0.0, 0.0])
+            .expect("nearest leaf hit");
+        assert_eq!(hit.entry_index, 2);
+        assert!((hit.t - 3.5).abs() < 0.01, "t={}", hit.t);
+        assert!(hit.barycentric.iter().all(|value| *value >= 0.0));
+        assert!(bvh.intersects_ray([-1.0, 8.0, 8.0], [1.0, 0.0, 0.0]));
+        assert!(bvh.raycast([-1.0, 8.0, 8.0], [1.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn traverses_nested_mbvh_internal_wide_children() {
+        let bounds_min = [0.0, 0.0, 0.0];
+        let bounds_extent = [10.0, 10.0, 10.0];
+        let leaf_a = bvh_test_leaf([[2048, 2048, 2048], [2048, 4096, 2048], [2048, 2048, 4096]]);
+        let leaf_b = bvh_test_leaf([[6144, 2048, 2048], [6144, 4096, 2048], [6144, 2048, 4096]]);
+        let bounds_a = ([2.499, 2.499, 2.499], [2.501, 5.001, 5.001]);
+        let bounds_b = ([7.499, 2.499, 2.499], [7.501, 5.001, 5.001]);
+        let mut inner_children = [None; 8];
+        inner_children[0] = Some(bounds_a);
+        let (inner_first, inner_second) =
+            bvh_test_wide(bounds_min, bounds_extent, 5, inner_children, 0);
+        let mut root_children = [None; 8];
+        root_children[0] = Some(bounds_a);
+        root_children[1] = Some(bounds_b);
+        let (root_first, root_second) =
+            bvh_test_wide(bounds_min, bounds_extent, 2, root_children, 0b1);
+        let bvh = bvh_test_group(
+            bounds_min,
+            bounds_extent,
+            vec![
+                root_first,
+                root_second,
+                inner_first,
+                inner_second,
+                leaf_b,
+                leaf_a,
+            ],
+        );
+        assert_eq!(
+            bvh.tree_stats(),
+            Some(crate::chunks::WmoBvhTreeStats {
+                wide_nodes: 2,
+                leaf_nodes: 2,
+                max_depth: 2
+            })
+        );
+        let hit = bvh
+            .raycast([-1.0, 2.6, 2.6], [1.0, 0.0, 0.0])
+            .expect("nested leaf hit");
+        assert_eq!(hit.entry_index, 5);
+        assert!((hit.t - 3.5).abs() < 0.01, "t={}", hit.t);
+        let far = bvh
+            .raycast([8.5, 2.6, 2.6], [-1.0, 0.0, 0.0])
+            .expect("leaf B hit");
+        assert_eq!(far.entry_index, 4);
+        assert!((far.t - 1.0).abs() < 0.01, "t={}", far.t);
     }
 }

@@ -1869,7 +1869,7 @@ fn parse_pinned_bvh(data: &[u8]) -> Option<WmoGroupBvh> {
         count,
         reserved: word(0x0c),
         bounds_min: [float(0x10), float(0x14), float(0x18)],
-        bounds_max: [float(0x1c), float(0x20), float(0x24)],
+        bounds_extent: [float(0x1c), float(0x20), float(0x24)],
         nodes,
     })
 }

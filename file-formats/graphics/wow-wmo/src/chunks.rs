@@ -1076,15 +1076,27 @@ pub fn pinned_mopl_terrain_hole_mask(
 /// MOS2 - pinned 108-byte records (`size / 0x6c` entries).
 pub type WmoGroupMos2Record = [u8; 108];
 
-/// MBVH - pinned 32-byte bounding-volume hierarchy nodes.
+/// MBVH header size (`CBH1` version 4).
+pub const WMO_BVH_HEADER_SIZE: usize = 0x28;
+
+/// MBVH node-record stride in bytes.
+pub const WMO_BVH_NODE_SIZE: usize = 32;
+
+/// MBVH - pinned 32-byte bounding-volume hierarchy entries.
+///
+/// Entries are either a leaf node (one 32-byte record, high bit of dword 0
+/// set) or one half of an internal 8-child wide node (two consecutive
+/// 32-byte records). The layout matches the pinned `LBVH::GenerateBVH8`
+/// output consumed as `LBVH::Geometry::nodes`.
 pub type WmoGroupBvhNode = [u8; 32];
 
-/// MBVH - pinned candidate bounding-volume hierarchy (`CBH1`, version 4).
+/// MBVH - pinned bounding-volume hierarchy (`CBH1`, version 4).
 ///
 /// Header payload layout from `0x141b36bf2`: magic at `+0x00`, version at
-/// `+0x04` (`4`), node count at `+0x08`, reserved/unknown word at `+0x0c`,
-/// two `f32[3]` bounds at `+0x10` and `+0x1c`, node array at `+0x28`.
-/// Each node is 32 bytes and the chunk size must equal `count * 0x20 + 0x28`.
+/// `+0x04` (`4`), entry count at `+0x08`, reserved/unknown word at `+0x0c`,
+/// minimum `f32[3]` at `+0x10`, extent `f32[3]` at `+0x1c`, node array at
+/// `+0x28`. Each entry is 32 bytes and the chunk size must equal
+/// `count * 0x20 + 0x28`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WmoGroupBvh {
     pub magic: u32,
@@ -1092,18 +1104,30 @@ pub struct WmoGroupBvh {
     pub count: u32,
     pub reserved: u32,
     pub bounds_min: [f32; 3],
-    pub bounds_max: [f32; 3],
+    pub bounds_extent: [f32; 3],
     pub nodes: Vec<WmoGroupBvhNode>,
 }
 
 impl WmoGroupBvh {
-    /// Pinned `MBVH` header AABB (`+0x10` minimum, `+0x1c` maximum).
+    /// Pinned `MBVH` header bounds as `(minimum, maximum)`.
+    ///
+    /// The header stores minimum and extent; maximum is `minimum + extent`.
     #[must_use]
     pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
-        (self.bounds_min, self.bounds_max)
+        (self.bounds_min, self.bounds_max())
     }
 
-    /// Number of 32-byte hierarchy nodes stored after the `0x28` header.
+    /// Header maximum derived from `minimum + extent`.
+    #[must_use]
+    pub fn bounds_max(&self) -> [f32; 3] {
+        [
+            self.bounds_min[0] + self.bounds_extent[0],
+            self.bounds_min[1] + self.bounds_extent[1],
+            self.bounds_min[2] + self.bounds_extent[2],
+        ]
+    }
+
+    /// Number of 32-byte hierarchy entries stored after the `0x28` header.
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
@@ -1112,19 +1136,216 @@ impl WmoGroupBvh {
     /// Inclusive point-in-bounds test using the pinned `MBVH` header AABB.
     #[must_use]
     pub fn contains_point(&self, point: [f32; 3]) -> bool {
-        (0..3).all(|axis| {
-            point[axis] >= self.bounds_min[axis] && point[axis] <= self.bounds_max[axis]
-        })
+        let max = self.bounds_max();
+        (0..3).all(|axis| point[axis] >= self.bounds_min[axis] && point[axis] <= max[axis])
     }
 
-    /// Concatenated 32-byte hierarchy nodes in on-disk order.
+    /// Concatenated 32-byte hierarchy entries in on-disk order.
     #[must_use]
     pub fn node_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.nodes.len() * 32);
+        let mut bytes = Vec::with_capacity(self.nodes.len() * WMO_BVH_NODE_SIZE);
         for node in &self.nodes {
             bytes.extend_from_slice(node);
         }
         bytes
+    }
+
+    /// Decode one hierarchy entry as either an internal wide-node half pair
+    /// or a leaf triangle.
+    #[must_use]
+    pub fn decode_entry(&self, index: usize) -> Option<WmoBvhNodeEntry> {
+        let first = self.nodes.get(index)?;
+        let first_word = read_bvh_u32(first, 0);
+        if first_word & 0xE000_0000 == 0x8000_0000 {
+            let leaf = decode_bvh_leaf(index, first)?;
+            Some(WmoBvhNodeEntry::Leaf(leaf))
+        } else {
+            let second = self.nodes.get(index.checked_add(1)?)?;
+            let wide = decode_bvh_wide(index, first, second)?;
+            Some(WmoBvhNodeEntry::Wide(wide))
+        }
+    }
+
+    /// Reconstruct the pinned `LBVH::GenerateBVH8` tree metadata without
+    /// performing a ray query.
+    ///
+    /// Returns `None` when the tree is empty or any referenced entry is out
+    /// of range or malformed.
+    #[must_use]
+    pub fn tree_stats(&self) -> Option<WmoBvhTreeStats> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut visited = vec![false; self.nodes.len()];
+        let mut stack = vec![(0usize, 0usize)];
+        let mut stats = WmoBvhTreeStats::default();
+        let mut branches = 0usize;
+        while let Some((index, depth)) = stack.pop() {
+            if depth > 64 || index >= self.nodes.len() || visited[index] {
+                return None;
+            }
+            visited[index] = true;
+            branches = branches.checked_add(1)?;
+            if branches > self.nodes.len() * 2 {
+                return None;
+            }
+            stats.max_depth = stats.max_depth.max(depth);
+            match self.decode_entry(index)? {
+                WmoBvhNodeEntry::Wide(wide) => {
+                    stats.wide_nodes = stats.wide_nodes.checked_add(1)?;
+                    let mut cursor = wide.first_child as usize;
+                    for child in 0..8 {
+                        if wide.present_mask & (1 << child) == 0 {
+                            continue;
+                        }
+                        let is_internal = wide.internal_mask & (1 << child) != 0;
+                        let child_index = cursor;
+                        if is_internal {
+                            if child_index
+                                .checked_add(1)
+                                .is_none_or(|i| i >= self.nodes.len())
+                            {
+                                return None;
+                            }
+                            cursor = cursor.checked_add(2)?;
+                            stack.push((child_index, depth + 1));
+                        } else {
+                            if child_index >= self.nodes.len() {
+                                return None;
+                            }
+                            cursor = cursor.checked_add(1)?;
+                            stack.push((child_index, depth + 1));
+                        }
+                    }
+                }
+                WmoBvhNodeEntry::Leaf(_) => {
+                    stats.leaf_nodes = stats.leaf_nodes.checked_add(1)?;
+                }
+            }
+        }
+        Some(stats)
+    }
+
+    /// Clean-room node-level ray traversal and nearest triangle hit.
+    ///
+    /// The traversal uses the pinned `LBVH::GenerateBVH8` wide-node
+    /// quantization (16-bit root coordinates, per-axis shifts, 8-bit child
+    /// bounds, leaf markers) and Möller-Trumbore triangle intersection.
+    #[must_use]
+    pub fn raycast(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<WmoBvhHit> {
+        if self.nodes.is_empty()
+            || !origin.iter().all(|value| value.is_finite())
+            || !direction.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let bounds_max = self.bounds_max();
+        ray_aabb_interval(origin, direction, self.bounds_min, bounds_max)?;
+        let mut best: Option<WmoBvhHit> = None;
+        let mut visited = vec![false; self.nodes.len()];
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((index, depth)) = stack.pop() {
+            if depth > 64 || index >= self.nodes.len() || visited[index] {
+                continue;
+            }
+            visited[index] = true;
+            let Some(entry) = self.decode_entry(index) else {
+                continue;
+            };
+            match entry {
+                WmoBvhNodeEntry::Wide(wide) => {
+                    let mut cursor = wide.first_child as usize;
+                    let mut children = Vec::new();
+                    for child in 0..8 {
+                        if wide.present_mask & (1 << child) == 0 {
+                            continue;
+                        }
+                        let is_internal = wide.internal_mask & (1 << child) != 0;
+                        let child_index = cursor;
+                        if is_internal {
+                            cursor = cursor.saturating_add(2);
+                        } else {
+                            cursor = cursor.saturating_add(1);
+                        }
+                        if let Some((min, max)) =
+                            wide.child_aabb(&self.bounds_min, &self.bounds_extent, child)
+                            && let Some((t_enter, _)) =
+                                ray_aabb_interval(origin, direction, min, max)
+                        {
+                            if let Some(hit) = &best
+                                && t_enter > hit.t
+                            {
+                                continue;
+                            }
+                            children.push((t_enter, child_index, is_internal));
+                        }
+                    }
+                    children.sort_by(|left, right| {
+                        right
+                            .0
+                            .partial_cmp(&left.0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for (_t_enter, child_index, is_internal) in children {
+                        let span = if is_internal { 2 } else { 1 };
+                        if child_index.saturating_add(span) > self.nodes.len() {
+                            continue;
+                        }
+                        stack.push((child_index, depth + 1));
+                    }
+                }
+                WmoBvhNodeEntry::Leaf(leaf) => {
+                    if let Some(hit) = self.intersect_leaf(origin, direction, &leaf)
+                        && best.as_ref().is_none_or(|current| hit.t < current.t)
+                    {
+                        best = Some(hit);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn intersect_leaf(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        leaf: &WmoBvhLeafNode,
+    ) -> Option<WmoBvhHit> {
+        let vertices = [
+            leaf.vertex_world(0, self.bounds_min, self.bounds_extent),
+            leaf.vertex_world(1, self.bounds_min, self.bounds_extent),
+            leaf.vertex_world(2, self.bounds_min, self.bounds_extent),
+        ];
+        let [v0, v1, v2] = vertices;
+        let edge1 = subtract3(v1, v0);
+        let edge2 = subtract3(v2, v0);
+        let pvec = cross3(direction, edge2);
+        let det = dot3(edge1, pvec);
+        if det.abs() <= 1.0e-8 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = subtract3(origin, v0);
+        let u = dot3(tvec, pvec) * inv_det;
+        if !(-1.0e-6..=1.0 + 1.0e-6).contains(&u) {
+            return None;
+        }
+        let qvec = cross3(tvec, edge1);
+        let v = dot3(direction, qvec) * inv_det;
+        if v < -1.0e-6 || u + v > 1.0 + 1.0e-6 {
+            return None;
+        }
+        let t = dot3(edge2, qvec) * inv_det;
+        if t < 0.0 {
+            return None;
+        }
+        Some(WmoBvhHit {
+            entry_index: leaf.entry_index,
+            t,
+            barycentric: [1.0 - u - v, u, v],
+            vertices_world: vertices,
+        })
     }
 
     /// Pinned `0x60`-byte MapMem block descriptor values derived from the
@@ -1136,15 +1357,15 @@ impl WmoGroupBvh {
             flags: 1,
             node_count: self.count,
             bounds_min: self.bounds_min,
-            bounds_max: self.bounds_max,
-            node_bytes_len: self.nodes.len() * 32,
+            bounds_extent: self.bounds_extent,
+            node_bytes_len: self.nodes.len() * WMO_BVH_NODE_SIZE,
         }
     }
 
     /// Slab ray/AABB interval against the pinned `MBVH` header bounds.
     #[must_use]
     pub fn ray_interval(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<(f32, f32)> {
-        ray_aabb_interval(origin, direction, self.bounds_min, self.bounds_max)
+        ray_aabb_interval(origin, direction, self.bounds_min, self.bounds_max())
     }
 
     /// Whether a ray intersects the pinned `MBVH` header bounds.
@@ -1154,19 +1375,279 @@ impl WmoGroupBvh {
     }
 }
 
+/// Decoded MBVH node entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WmoBvhNodeEntry {
+    /// Internal 8-child wide node spanning two consecutive 32-byte entries.
+    Wide(WmoBvhWideNode),
+    /// Leaf triangle encoded in one 32-byte entry.
+    Leaf(WmoBvhLeafNode),
+}
+
+/// Decoded internal MBVH wide node.
+///
+/// Two consecutive 32-byte entries are packed as:
+/// - entry 0: `first_child`, `min_x | min_y << 16`, `min_z | shifts`,
+///   `present_mask | internal_mask << 8`, `min_x_bytes[8]`, `min_y_bytes[8]`
+/// - entry 1: `min_z_bytes[8]`, `max_x_bytes[8]`, `max_y_bytes[8]`,
+///   `max_z_bytes[8]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoBvhWideNode {
+    pub entry_index: usize,
+    pub first_child: u32,
+    pub min_x: u16,
+    pub min_y: u16,
+    pub min_z: u16,
+    pub shift_x: u8,
+    pub shift_y: u8,
+    pub shift_z: u8,
+    pub present_mask: u8,
+    pub internal_mask: u8,
+    pub min_coord: [[u8; 8]; 3],
+    pub max_coord: [[u8; 8]; 3],
+}
+
+impl WmoBvhWideNode {
+    /// Whether `child` exists in the wide node.
+    #[must_use]
+    pub fn has_child(&self, child: usize) -> bool {
+        child < 8 && self.present_mask & (1 << child) != 0
+    }
+
+    /// Whether `child` is another internal wide node rather than a leaf.
+    #[must_use]
+    pub fn is_internal_child(&self, child: usize) -> bool {
+        child < 8 && self.internal_mask & (1 << child) != 0
+    }
+
+    /// Decoded child bounds in 16-bit root-normalized coordinates.
+    #[must_use]
+    pub fn child_normalized_bounds(&self, child: usize) -> Option<([u32; 3], [u32; 3])> {
+        if !self.has_child(child) {
+            return None;
+        }
+        let shifts = [self.shift_x, self.shift_y, self.shift_z];
+        let minimums = [self.min_x, self.min_y, self.min_z];
+        let mut min_norm = [0u32; 3];
+        let mut max_norm = [0u32; 3];
+        for axis in 0..3 {
+            let step = 1u64 << shifts[axis];
+            let min_byte = u64::from(self.min_coord[axis][child]);
+            let max_byte = u64::from(self.max_coord[axis][child]);
+            let base = u64::from(minimums[axis]);
+            min_norm[axis] = base
+                .saturating_add(min_byte.saturating_mul(step))
+                .min(65535) as u32;
+            let expanded_max = base
+                .saturating_add(max_byte.saturating_mul(step))
+                .saturating_add(1)
+                .min(65535) as u32;
+            max_norm[axis] = expanded_max.max(min_norm[axis]);
+        }
+        Some((min_norm, max_norm))
+    }
+
+    /// Decoded child world AABB using the `MBVH` header minimum and extent.
+    #[must_use]
+    pub fn child_aabb(
+        &self,
+        bounds_min: &[f32; 3],
+        bounds_extent: &[f32; 3],
+        child: usize,
+    ) -> Option<([f32; 3], [f32; 3])> {
+        let (min_norm, max_norm) = self.child_normalized_bounds(child)?;
+        let mut min = [0.0f32; 3];
+        let mut max = [0.0f32; 3];
+        for axis in 0..3 {
+            let scale = bounds_extent[axis] / 65535.0;
+            min[axis] = bounds_min[axis] + min_norm[axis] as f32 * scale;
+            max[axis] = bounds_min[axis] + max_norm[axis] as f32 * scale;
+        }
+        Some((min, max))
+    }
+}
+
+/// Decoded leaf MBVH triangle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoBvhLeafNode {
+    pub entry_index: usize,
+    pub attribute_word: u16,
+    /// Three vertices as 13-bit normalized coordinates `[x, y, z]`.
+    pub packed_vertices: [[u16; 3]; 3],
+}
+
+impl WmoBvhLeafNode {
+    /// Decode a 13-bit vertex coordinate to the normalized range `0..=1`.
+    #[must_use]
+    pub fn vertex_normalized(&self, vertex: usize) -> Option<[f32; 3]> {
+        let coords = self.packed_vertices.get(vertex)?;
+        Some([
+            f32::from(coords[0]) / 8191.0,
+            f32::from(coords[1]) / 8191.0,
+            f32::from(coords[2]) / 8191.0,
+        ])
+    }
+
+    /// Decode a 13-bit vertex into world space using the header bounds.
+    #[must_use]
+    pub fn vertex_world(
+        &self,
+        vertex: usize,
+        bounds_min: [f32; 3],
+        bounds_extent: [f32; 3],
+    ) -> [f32; 3] {
+        let Some(normalized) = self.vertex_normalized(vertex) else {
+            return [0.0; 3];
+        };
+        [
+            bounds_min[0] + normalized[0] * bounds_extent[0],
+            bounds_min[1] + normalized[1] * bounds_extent[1],
+            bounds_min[2] + normalized[2] * bounds_extent[2],
+        ]
+    }
+}
+
+/// Summary of a decoded MBVH tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoBvhTreeStats {
+    pub wide_nodes: usize,
+    pub leaf_nodes: usize,
+    pub max_depth: usize,
+}
+
+/// Nearest node-level ray hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoBvhHit {
+    pub entry_index: usize,
+    pub t: f32,
+    pub barycentric: [f32; 3],
+    pub vertices_world: [[f32; 3]; 3],
+}
+
 /// MapMem/Gx block descriptor values derived from a pinned `MBVH` payload.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WmoBvhBlockDescriptor {
     /// Client block flag word at `+0x28` (always `1` from the dispatcher).
     pub flags: u32,
-    /// Node count at `+0x2c`.
+    /// Node entry count at `+0x2c`.
     pub node_count: u32,
-    /// Header bounds minimum at `+0x40`.
+    /// Header minimum bounds at `+0x40`.
     pub bounds_min: [f32; 3],
-    /// Header bounds maximum at `+0x50`.
-    pub bounds_max: [f32; 3],
+    /// Header extent bounds at `+0x50`.
+    pub bounds_extent: [f32; 3],
     /// Uploaded node byte length (`node_count * 0x20`).
     pub node_bytes_len: usize,
+}
+
+impl WmoBvhBlockDescriptor {
+    /// Maximum derived from the pinned minimum and extent.
+    #[must_use]
+    pub fn bounds_max(&self) -> [f32; 3] {
+        [
+            self.bounds_min[0] + self.bounds_extent[0],
+            self.bounds_min[1] + self.bounds_extent[1],
+            self.bounds_min[2] + self.bounds_extent[2],
+        ]
+    }
+}
+
+fn read_bvh_u32(node: &WmoGroupBvhNode, offset: usize) -> u32 {
+    u32::from_le_bytes([
+        node[offset],
+        node[offset + 1],
+        node[offset + 2],
+        node[offset + 3],
+    ])
+}
+
+fn decode_bvh_wide(
+    entry_index: usize,
+    first: &WmoGroupBvhNode,
+    second: &WmoGroupBvhNode,
+) -> Option<WmoBvhWideNode> {
+    let first_child = read_bvh_u32(first, 0);
+    if first_child & 0x8000_0000 != 0 {
+        return None;
+    }
+    let min_xy = read_bvh_u32(first, 4);
+    let min_z_shifts = read_bvh_u32(first, 8);
+    let masks = read_bvh_u32(first, 12);
+    let present_mask = (masks & 0xff) as u8;
+    let internal_mask = ((masks >> 8) & 0xff) as u8;
+    if internal_mask & !present_mask != 0 {
+        return None;
+    }
+    let min_x = (min_xy & 0xffff) as u16;
+    let min_y = (min_xy >> 16) as u16;
+    let min_z = (min_z_shifts & 0xffff) as u16;
+    let shift_x = ((min_z_shifts >> 16) & 0xf) as u8;
+    let shift_y = ((min_z_shifts >> 20) & 0xf) as u8;
+    let shift_z = ((min_z_shifts >> 24) & 0xf) as u8;
+    let mut min_coord = [[0u8; 8]; 3];
+    min_coord[0].copy_from_slice(&first[16..24]);
+    min_coord[1].copy_from_slice(&first[24..32]);
+    min_coord[2].copy_from_slice(&second[0..8]);
+    let mut max_coord = [[0u8; 8]; 3];
+    max_coord[0].copy_from_slice(&second[8..16]);
+    max_coord[1].copy_from_slice(&second[16..24]);
+    max_coord[2].copy_from_slice(&second[24..32]);
+    Some(WmoBvhWideNode {
+        entry_index,
+        first_child,
+        min_x,
+        min_y,
+        min_z,
+        shift_x,
+        shift_y,
+        shift_z,
+        present_mask,
+        internal_mask,
+        min_coord,
+        max_coord,
+    })
+}
+
+fn decode_bvh_leaf(entry_index: usize, node: &WmoGroupBvhNode) -> Option<WmoBvhLeafNode> {
+    let word0 = read_bvh_u32(node, 0);
+    if word0 & 0xE000_0000 != 0x8000_0000 {
+        return None;
+    }
+    let word1 = read_bvh_u32(node, 4);
+    let word2 = read_bvh_u32(node, 8);
+    let word3 = read_bvh_u32(node, 12);
+    let word4 = read_bvh_u32(node, 16);
+    let v0 = u64::from((word0 >> 16) & 0x1fff) | (u64::from(word1 & 0x03ff_ffff) << 13);
+    let v1 =
+        u64::from((word1 >> 26) & 0x3f) | (u64::from(word2) << 6) | (u64::from(word3 & 1) << 38);
+    let v2 = u64::from((word3 >> 1) & 0x7fff_ffff) | (u64::from(word4 & 0xff) << 31);
+    let unpack = |value: u64| -> [u16; 3] {
+        [
+            (value & 0x1fff) as u16,
+            ((value >> 13) & 0x1fff) as u16,
+            ((value >> 26) & 0x1fff) as u16,
+        ]
+    };
+    Some(WmoBvhLeafNode {
+        entry_index,
+        attribute_word: (word0 & 0xffff) as u16,
+        packed_vertices: [unpack(v0), unpack(v1), unpack(v2)],
+    })
+}
+
+fn subtract3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
+}
+
+fn cross3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+fn dot3(left: [f32; 3], right: [f32; 3]) -> f32 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
 /// Slab ray/AABB intersection interval over inclusive bounds.

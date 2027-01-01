@@ -967,7 +967,7 @@ pub fn write_group<W: Write + Seek>(writer: &mut W, group: &WmoGroup) -> Result<
         for value in bvh.bounds_min {
             push_f32(&mut data, value);
         }
-        for value in bvh.bounds_max {
+        for value in bvh.bounds_extent {
             push_f32(&mut data, value);
         }
         for node in &bvh.nodes {
