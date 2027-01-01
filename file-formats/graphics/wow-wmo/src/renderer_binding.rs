@@ -109,6 +109,64 @@ pub const WMO_RENDERER_FLUSH_TYPE_TABLE_ADDRESS: usize = 0x143f_ae5a0;
 pub const WMO_RENDERER_FLUSH_LOOKUP_TABLE_ADDRESS: usize = 0x143f_adeb0;
 /// Flush context flags table base (`0x14401ccb0`).
 pub const WMO_RENDERER_FLUSH_CONTEXT_FLAGS_ADDRESS: usize = 0x1440_1ccb0;
+/// `ID3D12GraphicsCommandList::DrawIndexedInstanced` slot (`+0x68`).
+pub const WMO_RENDERER_D3D12_DRAW_INDEXED_INSTANCED_SLOT: usize = 0x68;
+/// `ID3D12GraphicsCommandList::ResourceBarrier` slot (`+0xd0`).
+pub const WMO_RENDERER_D3D12_RESOURCE_BARRIER_SLOT: usize = 0xd0;
+/// `ID3D12GraphicsCommandList::IASetIndexBuffer` slot (`+0x158`).
+pub const WMO_RENDERER_D3D12_SET_INDEX_BUFFER_SLOT: usize = 0x158;
+/// `ID3D12GraphicsCommandList::IASetVertexBuffers` slot (`+0x160`).
+pub const WMO_RENDERER_D3D12_SET_VERTEX_BUFFERS_SLOT: usize = 0x160;
+/// `ID3D12GraphicsCommandList::Close` slot (`+0x48`).
+pub const WMO_RENDERER_D3D12_CLOSE_SLOT: usize = 0x48;
+/// `ID3D12Device::CreateCommandList` slot (`+0x60`).
+pub const WMO_RENDERER_D3D12_CREATE_COMMAND_LIST_SLOT: usize = 0x60;
+/// `DXGI_FORMAT_R32_UINT` used for 32-bit index buffers.
+pub const WMO_RENDERER_DXGI_FORMAT_R32_UINT: u32 = 42;
+/// `DXGI_FORMAT_R16_UINT` used when sub-index is `1`.
+pub const WMO_RENDERER_DXGI_FORMAT_R16_UINT: u32 = 57;
+/// `D3D12_RESOURCE_STATE_COMMON`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_COMMON: u32 = 0;
+/// `D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
+/// `D3D12_RESOURCE_STATE_INDEX_BUFFER`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_INDEX_BUFFER: u32 = 0x2;
+/// `D3D12_RESOURCE_STATE_RENDER_TARGET`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_RENDER_TARGET: u32 = 0x4;
+/// `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
+/// `D3D12_RESOURCE_STATE_DEPTH_WRITE`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_DEPTH_WRITE: u32 = 0x10;
+/// `D3D12_RESOURCE_STATE_DEPTH_READ`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_DEPTH_READ: u32 = 0x20;
+/// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+/// `D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+/// `D3D12_RESOURCE_STATE_COPY_DEST`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x400;
+/// `D3D12_RESOURCE_STATE_COPY_SOURCE`.
+pub const WMO_RENDERER_D3D12_RESOURCE_STATE_COPY_SOURCE: u32 = 0x800;
+/// `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`.
+pub const WMO_RENDERER_D3D12_BARRIER_TYPE_TRANSITION: u32 = 0;
+/// `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`.
+pub const WMO_RENDERER_D3D12_BARRIER_TYPE_ALIASING: u32 = 1;
+/// `D3D12_RESOURCE_BARRIER_TYPE_UAV`.
+pub const WMO_RENDERER_D3D12_BARRIER_TYPE_UAV: u32 = 2;
+/// Device wrapper constructor (`0x1434e0020`).
+pub const WMO_RENDERER_DEVICE_WRAPPER_CTOR: usize = 0x1434_e0020;
+/// Device command-list initialization (`0x1434e04a0`).
+pub const WMO_RENDERER_DEVICE_COMMAND_LIST_INIT: usize = 0x1434_e04a0;
+/// Device wrapper factory (`0x1434c6450`).
+pub const WMO_RENDERER_DEVICE_WRAPPER_FACTORY: usize = 0x1434_c6450;
+/// Device wrapper size (`0x3e0` bytes).
+pub const WMO_RENDERER_DEVICE_WRAPPER_SIZE: usize = 0x3e0;
+/// Device wrapper parent pointer offset (`+0x28`).
+pub const WMO_RENDERER_DEVICE_WRAPPER_PARENT_OFFSET: usize = 0x28;
+/// Parent D3D12 device pointer offset (`+0x88`).
+pub const WMO_RENDERER_PARENT_D3D12_DEVICE_OFFSET: usize = 0x88;
+/// Parent command-allocator pointer offset (`+0x978`).
+pub const WMO_RENDERER_PARENT_COMMAND_ALLOCATOR_OFFSET: usize = 0x978;
 /// Pinned type-to-opcode table for command types `0..12`.
 pub const WMO_RENDERER_FLUSH_TYPE_TABLE: [u32; 13] = [0, 1, 2, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0];
 /// Pinned 256-entry lookup table indexed by pending byte fields.
@@ -174,6 +232,123 @@ pub struct WmoRendererMaterialBindCommand {
     pub material_id: u32,
     pub sub_index: u8,
     pub command_code: u32,
+}
+
+/// `D3D12_INDEX_BUFFER_VIEW` emitted to `IASetIndexBuffer` (`+0x158`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererIndexBufferView {
+    pub buffer_location: u64,
+    pub size_in_bytes: u32,
+    pub format: u32,
+}
+
+/// `D3D12_VERTEX_BUFFER_VIEW` emitted to `IASetVertexBuffers` (`+0x160`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererVertexBufferView {
+    pub buffer_location: u64,
+    pub size_in_bytes: u32,
+    pub stride_in_bytes: u32,
+}
+
+/// Typed `ID3D12GraphicsCommandList::DrawIndexedInstanced` (`+0x68`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererDrawIndexedInstanced {
+    pub slot: usize,
+    pub index_count_per_instance: u32,
+    pub instance_count: u32,
+    pub start_index_location: u32,
+    pub base_vertex_location: i32,
+    pub start_instance_location: u32,
+}
+
+/// Typed `D3D12_RESOURCE_BARRIER` (`+0xd0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoRendererResourceBarrier {
+    Transition {
+        flags: u32,
+        resource: u64,
+        subresource: u32,
+        state_before: u32,
+        state_after: u32,
+    },
+    Aliasing {
+        resource_before: u64,
+        resource_after: u64,
+    },
+    Uav {
+        resource: u64,
+    },
+}
+
+/// Typed `ID3D12Device::CreateCommandList` facts for the device wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererCommandListCreate {
+    pub create_command_list_slot: usize,
+    pub close_slot: usize,
+    pub parent_device_offset: usize,
+    pub command_allocator_offset: usize,
+    pub wrapper_command_list_offset: usize,
+    pub node_mask: u32,
+    pub command_list_type: u32,
+    pub initial_state_null: bool,
+}
+
+/// Pinned `CreateCommandList` call parameters from `0x1434e04a0`.
+#[must_use]
+pub const fn pinned_renderer_command_list_create() -> WmoRendererCommandListCreate {
+    WmoRendererCommandListCreate {
+        create_command_list_slot: WMO_RENDERER_D3D12_CREATE_COMMAND_LIST_SLOT,
+        close_slot: WMO_RENDERER_D3D12_CLOSE_SLOT,
+        parent_device_offset: WMO_RENDERER_PARENT_D3D12_DEVICE_OFFSET,
+        command_allocator_offset: WMO_RENDERER_PARENT_COMMAND_ALLOCATOR_OFFSET,
+        wrapper_command_list_offset: WMO_RENDERER_DEVICE_COMMAND_LIST_OFFSET,
+        node_mask: 0,
+        command_list_type: 0,
+        initial_state_null: true,
+    }
+}
+
+impl WmoRendererMaterialBindCommand {
+    /// Interpret the command as a `D3D12_INDEX_BUFFER_VIEW`.
+    #[must_use]
+    pub const fn index_buffer_view(&self) -> WmoRendererIndexBufferView {
+        WmoRendererIndexBufferView {
+            buffer_location: self.address,
+            size_in_bytes: self.material_id,
+            format: self.command_code,
+        }
+    }
+}
+
+impl WmoRendererBatchDrawCommand {
+    /// Interpret the forwarded slot `+0x68` command as
+    /// `DrawIndexedInstanced`.
+    #[must_use]
+    pub const fn draw_indexed_instanced(&self) -> WmoRendererDrawIndexedInstanced {
+        WmoRendererDrawIndexedInstanced {
+            slot: self.slot,
+            index_count_per_instance: self.batch_word,
+            instance_count: self.arg_r8,
+            start_index_location: self.batch_dword,
+            base_vertex_location: self.stack_arg_5 as i32,
+            start_instance_location: self.stack_arg_6,
+        }
+    }
+}
+
+impl WmoRendererSubmitCommand {
+    /// Interpret submit records as `D3D12_VERTEX_BUFFER_VIEW` entries.
+    #[must_use]
+    pub fn vertex_buffer_views(&self) -> Vec<WmoRendererVertexBufferView> {
+        self.records
+            .iter()
+            .map(|record| WmoRendererVertexBufferView {
+                buffer_location: record.address,
+                size_in_bytes: record.handle_state,
+                stride_in_bytes: record.model_word,
+            })
+            .collect()
+    }
 }
 
 /// Submit model object at descriptor `+0x00`.
@@ -289,6 +464,7 @@ pub struct WmoRendererBatchDrawOutcome {
     pub trace_arg: u8,
     pub tls_guard_cleared: bool,
     pub command: Option<WmoRendererBatchDrawCommand>,
+    pub draw_indexed_instanced: Option<WmoRendererDrawIndexedInstanced>,
 }
 
 /// Pending-command object referenced by a device flush entry.
@@ -346,6 +522,32 @@ pub struct WmoRendererFlushRecord {
     pub word28: u32,
 }
 
+impl WmoRendererFlushRecord {
+    /// Decode the raw 32-byte record as a `D3D12_RESOURCE_BARRIER`.
+    #[must_use]
+    pub fn barrier(&self) -> Option<WmoRendererResourceBarrier> {
+        let barrier_type = (self.word0 & 0xffff_ffff) as u32;
+        let flags = (self.word0 >> 32) as u32;
+        match barrier_type {
+            0 => Some(WmoRendererResourceBarrier::Transition {
+                flags,
+                resource: self.word8,
+                subresource: (self.word16 & 0xffff_ffff) as u32,
+                state_before: (self.word16 >> 32) as u32,
+                state_after: self.word24,
+            }),
+            1 => Some(WmoRendererResourceBarrier::Aliasing {
+                resource_before: self.word8,
+                resource_after: self.word16,
+            }),
+            2 => Some(WmoRendererResourceBarrier::Uav {
+                resource: self.word8,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Typed result of device pending-command flush `0x1434de7d0`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WmoRendererDeviceFlushOutcome {
@@ -354,6 +556,7 @@ pub struct WmoRendererDeviceFlushOutcome {
     pub skipped_types: u32,
     pub command_list_slot: usize,
     pub records: Vec<WmoRendererFlushRecord>,
+    pub barriers: Vec<WmoRendererResourceBarrier>,
     pub queue_items: Vec<u64>,
     pub queue_capacity: u32,
     pub queue_grow_count: u32,
@@ -521,6 +724,7 @@ impl WmoRendererDispatchState {
             trace_arg,
             tls_guard_cleared: false,
             command: None,
+            draw_indexed_instanced: None,
         };
         if !gate_passed {
             return outcome;
@@ -553,7 +757,7 @@ impl WmoRendererDispatchState {
         self.device_prepare_calls = self.device_prepare_calls.wrapping_add(1);
         outcome.flush_calls = self.device_flush_calls;
         outcome.prepare_calls = self.device_prepare_calls;
-        outcome.command = Some(WmoRendererBatchDrawCommand {
+        let command = WmoRendererBatchDrawCommand {
             slot: WMO_RENDERER_COMMAND_BATCH_SLOT,
             batch_word,
             arg_r8,
@@ -561,7 +765,9 @@ impl WmoRendererDispatchState {
             stack_arg_5,
             stack_arg_6,
             byte_arg_7: trace_arg,
-        });
+        };
+        outcome.draw_indexed_instanced = Some(command.draw_indexed_instanced());
+        outcome.command = Some(command);
         self.tls_guard_active = false;
         outcome.tls_guard_cleared = !self.tls_guard_active;
         outcome
@@ -774,12 +980,17 @@ impl WmoRendererDispatchState {
             }
         }
         self.device_pending_commands = 0;
+        let barriers = records
+            .iter()
+            .filter_map(WmoRendererFlushRecord::barrier)
+            .collect();
         WmoRendererDeviceFlushOutcome {
             input_count: entries.len() as u32,
             emitted_count: records.len() as u32,
             skipped_types,
             command_list_slot: WMO_RENDERER_COMMAND_FLUSH_SLOT,
             records,
+            barriers,
             queue_items: self.queue.items.clone(),
             queue_capacity: self.queue.capacity,
             queue_grow_count: self.queue.grow_count,
@@ -1271,5 +1482,113 @@ mod tests {
         // Duplicate resource tokens only queue once due bitset dedupe.
         assert_eq!(state.queue.items, vec![0x58, 0x60, 0x28, 0x158, 0x160]);
         assert_eq!(outcome.queue_items, state.queue.items);
+        assert_eq!(
+            outcome.barriers,
+            vec![
+                WmoRendererResourceBarrier::Transition {
+                    flags: 2,
+                    resource: 0x1111,
+                    subresource: 0xffff_ffff,
+                    state_before: 2,
+                    state_after: 0x400,
+                },
+                WmoRendererResourceBarrier::Uav { resource: 0x1111 },
+                WmoRendererResourceBarrier::Transition {
+                    flags: 1,
+                    resource: 0x1111,
+                    subresource: 0xabcd,
+                    state_before: 0x10,
+                    state_after: 0x0100_0000,
+                },
+                WmoRendererResourceBarrier::Uav { resource: 0x1111 },
+                WmoRendererResourceBarrier::Transition {
+                    flags: 0,
+                    resource: 0x2222,
+                    subresource: 0x3333,
+                    state_before: 8,
+                    state_after: 0x1000,
+                },
+                WmoRendererResourceBarrier::Aliasing {
+                    resource_before: 0x1111,
+                    resource_after: 0x4444,
+                },
+                WmoRendererResourceBarrier::Aliasing {
+                    resource_before: 0x1111,
+                    resource_after: 0x4444,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn d3d12_command_list_semantics_and_creation() {
+        let material = WmoRendererMaterialResource {
+            id: 0x1122_3344,
+            object: WmoRendererMaterialObject {
+                base: 0x1000,
+                offset: 0x20,
+                optional_resource: None,
+            },
+        };
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        let index = state.bind_material(Some(&material), 1).expect("index");
+        assert_eq!(
+            index.index_buffer_view(),
+            WmoRendererIndexBufferView {
+                buffer_location: 0x1020,
+                size_in_bytes: 0x1122_3344,
+                format: 57,
+            }
+        );
+        let index32 = state.bind_material(Some(&material), 0).expect("index32");
+        assert_eq!(index32.index_buffer_view().format, 42);
+        let descriptors = [WmoRendererSubmitDescriptor {
+            object: Some(WmoRendererSubmitObject {
+                model_data_base: 0x5000,
+                offset: 0x14,
+                optional_resource: None,
+            }),
+            model_word: 0x20,
+            reserved: 4,
+            handle_state: 0x80,
+        }];
+        let submit = state.submit_models(2, &descriptors).expect("submit");
+        assert_eq!(
+            submit.vertex_buffer_views(),
+            vec![WmoRendererVertexBufferView {
+                buffer_location: 0x5018,
+                size_in_bytes: 0x80,
+                stride_in_bytes: 0x20,
+            }]
+        );
+        let draw = WmoRendererBatchDrawCommand {
+            slot: 0x68,
+            batch_word: 300,
+            arg_r8: 2,
+            batch_dword: 12,
+            stack_arg_5: 0xffff_fffe,
+            stack_arg_6: 1,
+            byte_arg_7: 0,
+        };
+        assert_eq!(
+            draw.draw_indexed_instanced(),
+            WmoRendererDrawIndexedInstanced {
+                slot: 0x68,
+                index_count_per_instance: 300,
+                instance_count: 2,
+                start_index_location: 12,
+                base_vertex_location: -2,
+                start_instance_location: 1,
+            }
+        );
+        let create = pinned_renderer_command_list_create();
+        assert_eq!(create.create_command_list_slot, 0x60);
+        assert_eq!(create.close_slot, 0x48);
+        assert_eq!(create.parent_device_offset, 0x88);
+        assert_eq!(create.command_allocator_offset, 0x978);
+        assert_eq!(create.wrapper_command_list_offset, 0x30);
+        assert_eq!(create.node_mask, 0);
+        assert_eq!(create.command_list_type, 0);
+        assert!(create.initial_state_null);
     }
 }
