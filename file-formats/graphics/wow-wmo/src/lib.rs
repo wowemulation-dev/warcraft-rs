@@ -129,6 +129,7 @@ pub mod parser;
 pub mod paths;
 pub mod portal;
 pub mod root_parser;
+pub mod scene_active_payload;
 pub mod scene_active_target;
 pub mod scene_bucket;
 pub mod scene_container;
@@ -232,6 +233,29 @@ pub use scene_active_target::{
     WmoSceneActiveTargetResult, WmoSceneActiveTargetState, pinned_scene_active_falloff_factor,
     pinned_scene_active_pair_reserve,
 };
+pub use scene_active_payload::{
+    WMO_SCENE_ACTIVE_PAYLOAD_BOUNDS_GATE_OFFSET, WMO_SCENE_ACTIVE_PAYLOAD_BOUNDS_GROWTH,
+    WMO_SCENE_ACTIVE_PAYLOAD_DISTANCE_EPSILON, WMO_SCENE_ACTIVE_PAYLOAD_LEVEL_CLAMP_OFFSET,
+    WMO_SCENE_ACTIVE_PAYLOAD_LEVEL_LIMIT, WMO_SCENE_ACTIVE_PAYLOAD_LEVEL_MAX_OFFSET,
+    WMO_SCENE_ACTIVE_PAYLOAD_LEVEL_MIN_OFFSET, WMO_SCENE_ACTIVE_PAYLOAD_LEVEL_REQUEST_OFFSET,
+    WMO_SCENE_ACTIVE_PAYLOAD_POINTER_GROWTH, WMO_SCENE_ACTIVE_SAMPLE_TABLE,
+    WMO_SCENE_ACTIVE_PAYLOAD_SCHEDULE_TABLE, WMO_SCENE_ACTIVE_STATE_FLAGS_OFFSET,
+    WMO_SCENE_ACTIVE_STATE_FLAGS_WORD_OFFSET, WMO_SCENE_ACTIVE_STATE_FLAG_REFRESH,
+    WMO_SCENE_ACTIVE_STATE_FLAG_SCHEDULE, WMO_SCENE_ACTIVE_STATE_FLAG_SECONDARY,
+    WMO_SCENE_ACTIVE_STATE_FLAGS_WORD_PRIMARY, WMO_SCENE_ACTIVE_STATE_FLAGS_WORD_SECONDARY,
+    WMO_SCENE_ACTIVE_STATE_KIND_OFFSET, WMO_SCENE_ACTIVE_STATE_RESULT_OFFSET,
+    WMO_SCENE_ACTIVE_STATE_TIMER_BASE_OFFSET, WMO_SCENE_ACTIVE_STATE_TIMER_CLAMP,
+    WMO_SCENE_ACTIVE_STATE_TIMER_OFFSET, WMO_SCENE_ACTIVE_STATE_TIMER_SPAN_OFFSET,
+    WMO_SCENE_ACTIVE_STATE_WORD_2_OFFSET, WmoSceneActivePayload,
+    WmoSceneActivePayloadBoundsManager, WmoSceneActivePayloadBoundsResult,
+    WmoSceneActivePayloadContext, WmoSceneActivePayloadOwner, WmoSceneActivePayloadPredicate,
+    WmoSceneActivePayloadQuery, WmoSceneActivePayloadRuntime, WmoSceneActivePayloadSampleState,
+    WmoSceneActivePayloadScaleResult, WmoSceneActivePayloadState, WmoSceneActiveStateUpdateResult,
+    pinned_scene_active_payload_apply_scale, pinned_scene_active_payload_bounds_reserve,
+    pinned_scene_active_payload_bounds_update, pinned_scene_active_payload_lod_apply,
+    pinned_scene_active_payload_pointer_reserve, pinned_scene_active_payload_sample,
+    pinned_scene_active_payload_state_update,
+};
 pub use scene_bucket::{
     WMO_SCENE_BUCKET_BIND_ACCEPT_WORD, WMO_SCENE_BUCKET_BIND_SCORE_FACTOR,
     WMO_SCENE_BUCKET_CAPACITY, WMO_SCENE_BUCKET_COUNT_OFFSET,
@@ -313,9 +337,9 @@ pub use scene_hierarchy::{
     WmoSceneHierarchyResult, WmoSceneHierarchySelection, WmoSceneHierarchySourceChild,
     WmoSceneHierarchySourceDecayChild, WmoSceneHierarchySourceDecayResult,
     WmoSceneHierarchySourceObject, pinned_scene_active_rebuild,
-    pinned_scene_active_rebuild_with_targets, pinned_scene_hierarchy_collect,
-    pinned_scene_hierarchy_merge_containers, pinned_scene_hierarchy_source_decay,
-    pinned_scene_hierarchy_query_volume_positive,
+    pinned_scene_active_rebuild_with_targets, pinned_scene_active_rebuild_with_targets_and_payload,
+    pinned_scene_hierarchy_collect, pinned_scene_hierarchy_merge_containers,
+    pinned_scene_hierarchy_source_decay, pinned_scene_hierarchy_query_volume_positive,
 };
 pub use scene_list::{
     WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MAX_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MIN_OFFSET,

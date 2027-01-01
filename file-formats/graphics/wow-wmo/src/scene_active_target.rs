@@ -17,6 +17,11 @@
 //! `0x141c59be0` growth (small threshold `0x10`), and record bound/state
 //! update events.
 
+use crate::scene_active_payload::{
+    WmoSceneActivePayload, WmoSceneActivePayloadQuery, WmoSceneActivePayloadRuntime,
+    WmoSceneActivePayloadState, pinned_scene_active_payload_apply_scale,
+    pinned_scene_active_payload_bounds_update, pinned_scene_active_payload_state_update,
+};
 use crate::scene_hierarchy::WmoSceneHierarchySourceChild;
 use crate::scene_list::WmoSceneListError;
 
@@ -75,6 +80,10 @@ pub struct WmoSceneActiveTarget {
     pub state_payload: u64,
     /// Last factor written to `payload+0x3b8`.
     pub factor: f32,
+    /// Target state object at `+0x178` consumed by `0x141bcf2c0`.
+    pub state: WmoSceneActivePayloadState,
+    /// Payload object at `+0x50` consumed by `0x141bc3960`/`0x141c5fd60`.
+    pub payload_state: WmoSceneActivePayload,
 }
 
 impl WmoSceneActiveTarget {
@@ -98,6 +107,8 @@ impl WmoSceneActiveTarget {
             state_flag,
             state_payload,
             factor: 0.0,
+            state: WmoSceneActivePayloadState::default(),
+            payload_state: WmoSceneActivePayload::default(),
         }
     }
 
@@ -152,6 +163,17 @@ pub struct WmoSceneActiveTargetResult {
     pub state_updates: usize,
     pub bound_updates: usize,
     pub target_factors: Vec<f32>,
+    pub payload_states: Vec<WmoSceneActivePayload>,
+    pub state_objects: Vec<WmoSceneActivePayloadState>,
+    pub payload_runtime: WmoSceneActivePayloadRuntime,
+    pub state_update_calls: usize,
+    pub state_predicate_calls: usize,
+    pub samples_drawn: usize,
+    pub schedule_matches: usize,
+    pub scale_update_calls: usize,
+    pub lod_update_calls: usize,
+    pub bounds_appends: usize,
+    pub bounds_skips: usize,
 }
 
 /// Pointer-vector reserve logic for the pair vector (`0x141c59be0`).
@@ -248,6 +270,15 @@ pub struct WmoSceneActiveTargetState {
     distance_cull_skips: usize,
     state_updates: usize,
     bound_updates: usize,
+    payload_runtime: WmoSceneActivePayloadRuntime,
+    state_update_calls: usize,
+    state_predicate_calls: usize,
+    samples_drawn: usize,
+    schedule_matches: usize,
+    scale_update_calls: usize,
+    lod_update_calls: usize,
+    bounds_appends: usize,
+    bounds_skips: usize,
 }
 
 impl WmoSceneActiveTargetState {
@@ -255,6 +286,15 @@ impl WmoSceneActiveTargetState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create processing state with pinned worker payload mutation inputs.
+    #[must_use]
+    pub fn with_payload_runtime(runtime: WmoSceneActivePayloadRuntime) -> Self {
+        Self {
+            payload_runtime: runtime,
+            ..Self::default()
+        }
     }
 
     /// Process one selected source child through `0x141c5b4d0` semantics.
@@ -326,9 +366,43 @@ impl WmoSceneActiveTargetState {
             return Ok(());
         }
         let target = &mut targets[target_index];
-        target.factor = factor;
-        let payload_scale = target.scale_argument();
         let state_update = target.state_flag != 0;
+        if state_update {
+            self.state_update_calls += 1;
+            let query = WmoSceneActivePayloadQuery {
+                current: self.payload_runtime.query_current,
+                position: target.transform_position,
+            };
+            let update = pinned_scene_active_payload_state_update(
+                &self.payload_runtime.owner,
+                &query,
+                &mut self.payload_runtime.sample_state,
+                &mut target.state,
+            );
+            if update.predicate_evaluated {
+                self.state_predicate_calls += 1;
+            }
+            if update.sample_drawn {
+                self.samples_drawn += 1;
+            }
+            if update.schedule_matched {
+                self.schedule_matches += 1;
+            }
+        }
+        target.factor = factor;
+        target.payload_state.factor = factor;
+        let payload_scale = target.scale_argument();
+        let scale_result = pinned_scene_active_payload_apply_scale(
+            &mut target.payload_state,
+            &self.payload_runtime.context,
+            payload_scale,
+        );
+        if scale_result.executed {
+            self.scale_update_calls += 1;
+            if scale_result.lod_updated {
+                self.lod_update_calls += 1;
+            }
+        }
         let bound_update = target.flags & WMO_SCENE_ACTIVE_TARGET_BOUND_UPDATE_FLAG != 0;
         let pair_state = if state_update {
             self.state_updates += 1;
@@ -356,6 +430,19 @@ impl WmoSceneActiveTargetState {
         self.pair_growth = new_growth;
         self.pair_count += 1;
         self.pairs.push(pair);
+        if bound_update {
+            let bounds_result = pinned_scene_active_payload_bounds_update(
+                target.payload,
+                &target.payload_state,
+                &child.bounds,
+                &mut self.payload_runtime.bounds_manager,
+            );
+            if bounds_result.appended {
+                self.bounds_appends += 1;
+            } else if bounds_result.skipped_gate {
+                self.bounds_skips += 1;
+            }
+        }
         self.events.push(WmoSceneActiveTargetEvent {
             source_object,
             child: child_index,
@@ -390,6 +477,20 @@ impl WmoSceneActiveTargetState {
             state_updates: self.state_updates,
             bound_updates: self.bound_updates,
             target_factors: targets.iter().map(|target| target.factor).collect(),
+            payload_states: targets
+                .iter()
+                .map(|target| target.payload_state.clone())
+                .collect(),
+            state_objects: targets.iter().map(|target| target.state.clone()).collect(),
+            payload_runtime: self.payload_runtime,
+            state_update_calls: self.state_update_calls,
+            state_predicate_calls: self.state_predicate_calls,
+            samples_drawn: self.samples_drawn,
+            schedule_matches: self.schedule_matches,
+            scale_update_calls: self.scale_update_calls,
+            lod_update_calls: self.lod_update_calls,
+            bounds_appends: self.bounds_appends,
+            bounds_skips: self.bounds_skips,
         }
     }
 }

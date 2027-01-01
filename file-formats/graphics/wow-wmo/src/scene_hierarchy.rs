@@ -22,6 +22,7 @@
 //! `[root+0x30]` and a signed dword offset at `[root+0x20]` to advance.
 //! The typed API models the resulting ordered node list directly.
 
+use crate::scene_active_payload::WmoSceneActivePayloadRuntime;
 use crate::scene_active_target::{
     WmoSceneActiveFalloffEntry, WmoSceneActiveTarget, WmoSceneActiveTargetResult,
     WmoSceneActiveTargetState,
@@ -685,8 +686,14 @@ pub fn pinned_scene_active_rebuild(
     containers: &mut [WmoSceneHierarchyContainer],
     context: &WmoSceneActiveContext,
 ) -> Result<WmoSceneActiveResult, WmoSceneListError> {
-    let (result, _) =
-        pinned_scene_active_rebuild_internal(nodes, containers, context, &mut [], &[])?;
+    let (result, _) = pinned_scene_active_rebuild_internal(
+        nodes,
+        containers,
+        context,
+        &mut [],
+        &[],
+        WmoSceneActivePayloadRuntime::default(),
+    )?;
     Ok(result)
 }
 
@@ -702,7 +709,38 @@ pub fn pinned_scene_active_rebuild_with_targets(
     falloff_entries: &[WmoSceneActiveFalloffEntry],
     context: &WmoSceneActiveContext,
 ) -> Result<(WmoSceneActiveResult, WmoSceneActiveTargetResult), WmoSceneListError> {
-    pinned_scene_active_rebuild_internal(nodes, containers, context, targets, falloff_entries)
+    pinned_scene_active_rebuild_internal(
+        nodes,
+        containers,
+        context,
+        targets,
+        falloff_entries,
+        WmoSceneActivePayloadRuntime::default(),
+    )
+}
+
+/// Rebuild active containers and process branch-A targets with explicit
+/// pinned payload mutation runtime (`0x141bcf2c0`/`0x141bc3960`/`0x141c5fd60`).
+///
+/// # Errors
+///
+/// Returns [`WmoSceneListError`] when a container or target index is missing.
+pub fn pinned_scene_active_rebuild_with_targets_and_payload(
+    nodes: &[WmoSceneHierarchyNode],
+    containers: &mut [WmoSceneHierarchyContainer],
+    targets: &mut [WmoSceneActiveTarget],
+    falloff_entries: &[WmoSceneActiveFalloffEntry],
+    context: &WmoSceneActiveContext,
+    payload_runtime: WmoSceneActivePayloadRuntime,
+) -> Result<(WmoSceneActiveResult, WmoSceneActiveTargetResult), WmoSceneListError> {
+    pinned_scene_active_rebuild_internal(
+        nodes,
+        containers,
+        context,
+        targets,
+        falloff_entries,
+        payload_runtime,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -712,8 +750,9 @@ fn pinned_scene_active_rebuild_internal(
     context: &WmoSceneActiveContext,
     targets: &mut [WmoSceneActiveTarget],
     falloff_entries: &[WmoSceneActiveFalloffEntry],
+    payload_runtime: WmoSceneActivePayloadRuntime,
 ) -> Result<(WmoSceneActiveResult, WmoSceneActiveTargetResult), WmoSceneListError> {
-    let mut target_state = WmoSceneActiveTargetState::new();
+    let mut target_state = WmoSceneActiveTargetState::with_payload_runtime(payload_runtime);
     let mut result = WmoSceneActiveResult {
         active_containers: Vec::new(),
         capacity: 0,
