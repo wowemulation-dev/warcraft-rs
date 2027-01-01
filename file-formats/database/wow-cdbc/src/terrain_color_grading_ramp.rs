@@ -2,9 +2,10 @@
 //!
 //! The detail-doodad loader (`0x141b6ed70`) resolves this table from
 //! `GroundEffectDoodad.TerrainColorGradingRampID`, reads fields `0`/`1`
-//! (`Min`/`Max`) to compute the ramp scale `(max == min) ? 16384 :
-//! 1 / (max - min)` and offset `-min * scale`, and binds fields `2`/`3`
-//! (`Texture0`/`Texture1`) as the two ramp textures.
+//! (`Min`/`Max`), clamps each to `6.103515625e-05` (`2^-14`), applies
+//! `log2f` (`0x143b7c1b0`), computes the ramp scale `(max == min) ? 16384 :
+//! 1 / (max_log - min_log)` and offset `-min_log * scale`, and binds fields
+//! `2`/`3` (`Texture0`/`Texture1`) as the two ramp textures.
 
 use crate::{Error, Result, Wdc5Table};
 
@@ -24,23 +25,47 @@ pub struct TerrainColorGradingRampDb2Record {
     pub texture1: u32,
 }
 
+/// Minimum field clamp applied before the `log2f` conversion at
+/// `0x141b6eedf`/`0x141b6ef0d` (`0x38800000` = `2^-14`).
+pub const TERRAIN_COLOR_GRADING_RAMP_MIN_FIELD: f32 = f32::from_bits(0x3880_0000);
+/// Fallback scale stored when the clamped `log2` bounds are equal.
+pub const TERRAIN_COLOR_GRADING_RAMP_FALLBACK_SCALE: f32 = 16_384.0;
+
 impl TerrainColorGradingRampDb2Record {
+    /// Clamped `log2f` of the row `Min` bound.
+    #[must_use]
+    pub fn log2_min(&self) -> f32 {
+        (self.min as f32)
+            .max(TERRAIN_COLOR_GRADING_RAMP_MIN_FIELD)
+            .log2()
+    }
+
+    /// Clamped `log2f` of the row `Max` bound.
+    #[must_use]
+    pub fn log2_max(&self) -> f32 {
+        (self.max as f32)
+            .max(TERRAIN_COLOR_GRADING_RAMP_MIN_FIELD)
+            .log2()
+    }
+
     /// Ramp scale stored by the client at detail state `+0x70`:
-    /// `(max == min) ? 16384.0 : 1.0 / (max - min)`.
+    /// `(max_log == min_log) ? 16384.0 : 1.0 / (max_log - min_log)`.
     #[must_use]
     pub fn ramp_scale(&self) -> f32 {
-        if self.max == self.min {
-            16384.0
+        let min_log = self.log2_min();
+        let max_log = self.log2_max();
+        if max_log == min_log {
+            TERRAIN_COLOR_GRADING_RAMP_FALLBACK_SCALE
         } else {
-            1.0 / (self.max as f32 - self.min as f32)
+            1.0 / (max_log - min_log)
         }
     }
 
     /// Ramp offset stored by the client at detail state `+0x74`:
-    /// `-min * scale`.
+    /// `-min_log * scale`.
     #[must_use]
     pub fn ramp_offset(&self) -> f32 {
-        -(self.min as f32) * self.ramp_scale()
+        -self.log2_min() * self.ramp_scale()
     }
 }
 

@@ -142,7 +142,8 @@ pub use lightning_db2::{
     LIGHTNING_FIELD_COUNT, LIGHTNING_LAYOUT_HASH, LightningDb2Record, parse_lightning_records,
 };
 pub use terrain_color_grading_ramp::{
-    TERRAIN_COLOR_GRADING_RAMP_FIELD_COUNT, TERRAIN_COLOR_GRADING_RAMP_LAYOUT_HASH,
+    TERRAIN_COLOR_GRADING_RAMP_FALLBACK_SCALE, TERRAIN_COLOR_GRADING_RAMP_FIELD_COUNT,
+    TERRAIN_COLOR_GRADING_RAMP_LAYOUT_HASH, TERRAIN_COLOR_GRADING_RAMP_MIN_FIELD,
     TerrainColorGradingRampDb2Record, TerrainColorGradingRampTable,
     parse_terrain_color_grading_ramp_records,
 };
