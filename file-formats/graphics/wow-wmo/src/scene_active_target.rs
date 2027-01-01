@@ -404,6 +404,8 @@ mod tests {
         WmoSceneHierarchySourceChild {
             flags: 0x31,
             word,
+            word_target: 0,
+            word_stamp: 0,
             bounds: WmoSceneListBounds {
                 min: [0.0, 0.0, 0.0],
                 max: [2.0, 2.0, 2.0],

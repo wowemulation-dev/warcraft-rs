@@ -245,10 +245,10 @@ pub use scene_bucket::{
     WMO_SCENE_BUCKET_SOURCE_ENTRY_STRIDE, WMO_SCENE_BUCKET_SOURCE_RECORD_RANGE_FLAG,
     WMO_SCENE_BUCKET_SOURCE_RECORD_SKIP_FLAG, WMO_SCENE_BUCKET_SOURCE_RECORD_STRIDE,
     WmoSceneBucket, WmoSceneBucketBindingContext, WmoSceneBucketBindingResult,
-    WmoSceneBucketBuildResult, WmoSceneBucketContainerDescriptor, WmoSceneBucketSlot,
-    WmoSceneBucketSlotBinding, WmoSceneBucketSource, WmoSceneBucketSourceEntry,
-    WmoSceneBucketSourceRange, WmoSceneBucketSourceRecord, pinned_scene_bucket_bind,
-    pinned_scene_bucket_populate,
+    WmoSceneBucketBuildResult, WmoSceneBucketContainerDescriptor, WmoSceneBucketDecayResult,
+    WmoSceneBucketDecaySlot, WmoSceneBucketSlot, WmoSceneBucketSlotBinding, WmoSceneBucketSource,
+    WmoSceneBucketSourceEntry, WmoSceneBucketSourceRange, WmoSceneBucketSourceRecord,
+    pinned_scene_bucket_bind, pinned_scene_bucket_decay, pinned_scene_bucket_populate,
 };
 pub use scene_hierarchy::{
     WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND, WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_LOCKED,
@@ -284,9 +284,11 @@ pub use scene_hierarchy::{
     WmoSceneActiveSourceSelection, WmoSceneHierarchyBucket, WmoSceneHierarchyBucketMergeResult,
     WmoSceneHierarchyBucketEntry, WmoSceneHierarchyContainer, WmoSceneHierarchyNode,
     WmoSceneHierarchyResult, WmoSceneHierarchySelection, WmoSceneHierarchySourceChild,
+    WmoSceneHierarchySourceDecayChild, WmoSceneHierarchySourceDecayResult,
     WmoSceneHierarchySourceObject, pinned_scene_active_rebuild,
     pinned_scene_active_rebuild_with_targets, pinned_scene_hierarchy_collect,
-    pinned_scene_hierarchy_merge_containers, pinned_scene_hierarchy_query_volume_positive,
+    pinned_scene_hierarchy_merge_containers, pinned_scene_hierarchy_source_decay,
+    pinned_scene_hierarchy_query_volume_positive,
 };
 pub use scene_list::{
     WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MAX_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MIN_OFFSET,

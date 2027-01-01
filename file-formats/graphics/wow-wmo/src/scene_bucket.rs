@@ -592,6 +592,89 @@ pub fn pinned_scene_bucket_bind(
     result
 }
 
+/// Per-slot word state after `0x141bf40a0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoSceneBucketDecaySlot {
+    pub bucket_index: usize,
+    pub slot_index: usize,
+    pub word_low: u16,
+    pub word_high: u16,
+    pub word_stamp: u32,
+}
+
+/// Result of pinned `0x141bf40a0` bucket word decay pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoSceneBucketDecayResult {
+    pub buckets_considered: usize,
+    pub slots_considered: usize,
+    /// Recomputed node active-slot count (`node+0xac`).
+    pub node_active_slots: usize,
+    /// Bucket active counts in head-to-tail traversal order.
+    pub bucket_active: Vec<u8>,
+    pub slots: Vec<WmoSceneBucketDecaySlot>,
+}
+
+/// Decay bucket slot words toward zero using pinned `0x141bf40a0` rules.
+///
+/// Walks the bucket chain from `head`, clears each slot target word
+/// (`+0x62`), reduces the smoothed word (`+0x60`) by the stamp delta
+/// `min(0xffff, trunc(f32((stamp - old_stamp) << 8)))` clamped at zero,
+/// stores the new stamp (`+0x64`), and recomputes bucket active counts
+/// (`bucket+0x01`) and the node active total (`node+0xac`). The pass does
+/// not inspect slot flags or containers.
+#[must_use]
+pub fn pinned_scene_bucket_decay(
+    buckets: &mut [WmoSceneBucket],
+    head: Option<usize>,
+    stamp: u32,
+) -> WmoSceneBucketDecayResult {
+    let mut result = WmoSceneBucketDecayResult {
+        buckets_considered: 0,
+        slots_considered: 0,
+        node_active_slots: 0,
+        bucket_active: Vec::new(),
+        slots: Vec::new(),
+    };
+    let Some(first_bucket) = head else {
+        return result;
+    };
+    let mut bucket_index = Some(first_bucket);
+    let mut visited = 0usize;
+    while let Some(index) = bucket_index {
+        if index >= buckets.len() || visited > buckets.len() {
+            break;
+        }
+        visited += 1;
+        result.buckets_considered += 1;
+        let bucket = &mut buckets[index];
+        let count = usize::from(bucket.count).min(bucket.slots.len());
+        bucket.active_count = 0;
+        for slot_index in 0..count {
+            let slot = &mut bucket.slots[slot_index];
+            result.slots_considered += 1;
+            let delta = binding_delta(stamp, slot.word_stamp);
+            let smoothed = slot.word_low.saturating_sub(delta);
+            slot.word_low = smoothed;
+            slot.word_high = 0;
+            slot.word_stamp = stamp;
+            if smoothed != 0 {
+                bucket.active_count = bucket.active_count.saturating_add(1);
+            }
+            result.slots.push(WmoSceneBucketDecaySlot {
+                bucket_index: index,
+                slot_index,
+                word_low: smoothed,
+                word_high: 0,
+                word_stamp: stamp,
+            });
+        }
+        result.node_active_slots += usize::from(bucket.active_count);
+        result.bucket_active.push(bucket.active_count);
+        bucket_index = bucket.next;
+    }
+    result
+}
+
 impl WmoSceneBucketSlot {
     /// Bounds reconstructed from stored `f32` bits.
     #[must_use]
@@ -847,5 +930,49 @@ mod tests {
         assert_eq!(second.containers_created, 0);
         assert!(second.descriptors.is_empty());
         assert_eq!(buckets[0].slots[0].word_low, 0x0200);
+    }
+
+    #[test]
+    fn decays_bucket_words_to_zero_and_recomputes_active_counts() {
+        let mut source = source(2);
+        source.records[1].flags_word = 0;
+        source.entries[0].bounds = bounds(0.0, 1.0);
+        source.entries[0].score = 1.0;
+        source.entries[1].bounds = bounds(0.0, 1.0);
+        source.entries[1].score = 1.0;
+        let mut buckets = Vec::new();
+        let mut head = None;
+        let mut node_bounds = WmoSceneListBounds {
+            min: [f32::INFINITY; 3],
+            max: [f32::NEG_INFINITY; 3],
+        };
+        pinned_scene_bucket_populate(&source, &mut buckets, &mut head, &mut node_bounds)
+            .expect("bucket build");
+        let context = binding_context();
+        let bound = pinned_scene_bucket_bind(&mut buckets, head, &context);
+        assert_eq!(bound.node_active_slots, 2);
+        let same_stamp = pinned_scene_bucket_decay(&mut buckets, head, 1);
+        assert_eq!(same_stamp.buckets_considered, 1);
+        assert_eq!(same_stamp.slots_considered, 2);
+        assert_eq!(same_stamp.node_active_slots, 2);
+        assert_eq!(same_stamp.bucket_active, vec![2]);
+        assert_eq!(buckets[0].slots[0].word_low, 0x0100);
+        assert_eq!(buckets[0].slots[0].word_high, 0);
+        assert_eq!(buckets[0].slots[0].word_stamp, 1);
+        let next = pinned_scene_bucket_decay(&mut buckets, head, 2);
+        assert_eq!(next.node_active_slots, 0);
+        assert_eq!(next.bucket_active, vec![0]);
+        assert_eq!(buckets[0].active_count, 0);
+        assert_eq!(buckets[0].slots[0].word_low, 0);
+        assert_eq!(buckets[0].slots[0].word_high, 0);
+        assert_eq!(buckets[0].slots[0].word_stamp, 2);
+        assert_eq!(buckets[0].slots[1].word_low, 0);
+        assert_eq!(buckets[0].slots[1].word_stamp, 2);
+        assert_eq!(next.slots.len(), 2);
+        assert_eq!(next.slots[0].word_low, 0);
+        assert_eq!(next.slots[0].word_high, 0);
+        assert_eq!(next.slots[0].word_stamp, 2);
+        assert_eq!(same_stamp.slots[0].word_low, 0x0100);
+        assert_eq!(same_stamp.slots[0].word_high, 0);
     }
 }

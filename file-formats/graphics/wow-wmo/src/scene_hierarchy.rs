@@ -149,7 +149,12 @@ pub fn pinned_scene_hierarchy_query_volume_positive(query: WmoSceneListBounds) -
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WmoSceneHierarchySourceChild {
     pub flags: u8,
+    /// Smoothed factor word (`+0x90`).
     pub word: u16,
+    /// Target gate word (`+0x92`) cleared by `0x141bf3e50`.
+    pub word_target: u16,
+    /// Word update stamp (`+0x94`).
+    pub word_stamp: u32,
     pub bounds: WmoSceneListBounds,
     /// Precomputed result of the optional `0x141c5f390` bounds test when
     /// the active context plane mask is non-zero.
@@ -381,6 +386,92 @@ pub fn pinned_scene_hierarchy_collect(
     result.reserve_growths = reserve_growths;
     result.container_visit_stamps = containers.iter().map(|c| c.visit_stamp).collect();
     Ok(result)
+}
+
+/// Per-child word state after `0x141bf3e50`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoSceneHierarchySourceDecayChild {
+    pub node: usize,
+    pub source_object: usize,
+    pub child: usize,
+    pub word: u16,
+    pub word_target: u16,
+    pub word_stamp: u32,
+}
+
+/// Result of pinned `0x141bf3e50` source-object word decay pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoSceneHierarchySourceDecayResult {
+    pub nodes_considered: usize,
+    pub source_objects_considered: usize,
+    pub children_considered: usize,
+    /// Per-node active total (`node+0xac`).
+    pub node_active_slots: Vec<usize>,
+    /// Per-node, per-source active child counts (`source+0x3a`).
+    pub source_active_counts: Vec<Vec<u8>>,
+    pub children: Vec<WmoSceneHierarchySourceDecayChild>,
+}
+
+fn source_decay_delta(stamp: u32, previous: u32) -> u16 {
+    let shifted = stamp.wrapping_sub(previous).wrapping_shl(8);
+    let converted = (shifted as f32).trunc() as u64;
+    u16::try_from(converted.min(u64::from(u16::MAX))).unwrap_or(u16::MAX)
+}
+
+/// Decay source-object child words toward zero using pinned `0x141bf3e50`
+/// rules.
+///
+/// Resets the node active total, then for each source object walks children
+/// at `+0x90` stride 8: clears target word `+0x92`, reduces smoothed word
+/// `+0x90` by the stamp delta, stores the stamp at `+0x94`, increments the
+/// source active count for non-zero smoothed words, and adds the source
+/// active count into the node active total.
+#[must_use]
+pub fn pinned_scene_hierarchy_source_decay(
+    nodes: &mut [WmoSceneHierarchyNode],
+    stamp: u32,
+) -> WmoSceneHierarchySourceDecayResult {
+    let mut result = WmoSceneHierarchySourceDecayResult {
+        nodes_considered: 0,
+        source_objects_considered: 0,
+        children_considered: 0,
+        node_active_slots: Vec::with_capacity(nodes.len()),
+        source_active_counts: Vec::with_capacity(nodes.len()),
+        children: Vec::new(),
+    };
+    for (node_index, node) in nodes.iter_mut().enumerate() {
+        result.nodes_considered += 1;
+        let mut node_active = 0usize;
+        let mut source_counts = Vec::with_capacity(node.source_objects.len());
+        for (source_index, source) in node.source_objects.iter_mut().enumerate() {
+            result.source_objects_considered += 1;
+            let mut active = 0u8;
+            for (child_index, child) in source.children.iter_mut().enumerate() {
+                result.children_considered += 1;
+                let delta = source_decay_delta(stamp, child.word_stamp);
+                let smoothed = child.word.saturating_sub(delta);
+                child.word = smoothed;
+                child.word_target = 0;
+                child.word_stamp = stamp;
+                if smoothed != 0 {
+                    active = active.saturating_add(1);
+                }
+                result.children.push(WmoSceneHierarchySourceDecayChild {
+                    node: node_index,
+                    source_object: source_index,
+                    child: child_index,
+                    word: smoothed,
+                    word_target: 0,
+                    word_stamp: stamp,
+                });
+            }
+            node_active += usize::from(active);
+            source_counts.push(active);
+        }
+        result.node_active_slots.push(node_active);
+        result.source_active_counts.push(source_counts);
+    }
+    result
 }
 
 /// Result of pinned `0x141bf42e0` bucket container merge pass.
@@ -1236,6 +1327,8 @@ mod tests {
                     WmoSceneHierarchySourceChild {
                         flags: 0x31,
                         word: 1,
+                        word_target: 0,
+                        word_stamp: 0,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: true,
                         target: None,
@@ -1243,6 +1336,8 @@ mod tests {
                     WmoSceneHierarchySourceChild {
                         flags: 0x11,
                         word: 1,
+                        word_target: 0,
+                        word_stamp: 0,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: true,
                         target: None,
@@ -1250,6 +1345,8 @@ mod tests {
                     WmoSceneHierarchySourceChild {
                         flags: 0x31,
                         word: 0,
+                        word_target: 0,
+                        word_stamp: 0,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: true,
                         target: None,
@@ -1257,6 +1354,8 @@ mod tests {
                     WmoSceneHierarchySourceChild {
                         flags: 0x31,
                         word: 2,
+                        word_target: 0,
+                        word_stamp: 0,
                         bounds: bounds([0.0; 3], [1.0; 3]),
                         plane_visible: false,
                         target: None,
@@ -1459,5 +1558,58 @@ mod tests {
         assert_eq!(result.nodes_skipped_cull, 1);
         assert_eq!(result.slots_merged, 0);
         assert_eq!(skipped, before);
+    }
+
+    #[test]
+    fn decays_source_child_words_and_counts_active_children() {
+        let child = |word, word_target, word_stamp| WmoSceneHierarchySourceChild {
+            flags: 0x31,
+            word,
+            word_target,
+            word_stamp,
+            bounds: bounds([0.0; 3], [1.0; 3]),
+            plane_visible: true,
+            target: None,
+        };
+        let mut nodes = vec![WmoSceneHierarchyNode {
+            flags_word: WMO_SCENE_HIERARCHY_NODE_FLAG_ACTIVE,
+            flags_byte: 0,
+            bounds: bounds([-1.0; 3], [1.0; 3]),
+            buckets: Vec::new(),
+            frustum_visible: false,
+            frustum_plane_mask: 0,
+            extra_visible: false,
+            source_objects: vec![
+                WmoSceneHierarchySourceObject {
+                    children: vec![child(0x0100, 0xff00, 1), child(0, 0xff00, 1)],
+                },
+                WmoSceneHierarchySourceObject {
+                    children: vec![child(0x0200, 0xff00, 1)],
+                },
+            ],
+        }];
+        let same = pinned_scene_hierarchy_source_decay(&mut nodes, 1);
+        assert_eq!(same.nodes_considered, 1);
+        assert_eq!(same.source_objects_considered, 2);
+        assert_eq!(same.children_considered, 3);
+        assert_eq!(same.node_active_slots, vec![2]);
+        assert_eq!(same.source_active_counts, vec![vec![1, 1]]);
+        let node = &nodes[0];
+        assert_eq!(node.source_objects[0].children[0].word, 0x0100);
+        assert_eq!(node.source_objects[0].children[0].word_target, 0);
+        assert_eq!(node.source_objects[0].children[0].word_stamp, 1);
+        let next = pinned_scene_hierarchy_source_decay(&mut nodes, 2);
+        assert_eq!(next.node_active_slots, vec![1]);
+        assert_eq!(next.source_active_counts, vec![vec![0, 1]]);
+        assert_eq!(nodes[0].source_objects[0].children[0].word, 0);
+        assert_eq!(nodes[0].source_objects[0].children[1].word, 0);
+        assert_eq!(nodes[0].source_objects[1].children[0].word, 0x0100);
+        assert_eq!(nodes[0].source_objects[1].children[0].word_stamp, 2);
+        assert_eq!(next.children.len(), 3);
+        assert_eq!(next.children[0].word, 0);
+        assert_eq!(next.children[0].word_target, 0);
+        assert_eq!(next.children[0].word_stamp, 2);
+        assert_eq!(nodes[0].source_objects[0].children[0].word_target, 0);
+        assert_eq!(same.children[0].word, 0x0100);
     }
 }
