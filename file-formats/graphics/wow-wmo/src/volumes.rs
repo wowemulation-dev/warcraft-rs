@@ -73,6 +73,12 @@ pub const WMO_MPVD_WEATHER_PARTICLE_MAX: u32 = 512;
 pub const WMO_MPVD_DIRECTION_EPSILON_SQ: f32 = f32::from_bits(0x3480_0000);
 /// Pinned direction length gate (`2^-23`, `0x1443e1e54`).
 pub const WMO_MPVD_DIRECTION_EPSILON: f32 = f32::from_bits(0x3400_0000);
+/// Pinned auxiliary wind timer reset in seconds (`5.0`, `0x40a00000`).
+pub const WMO_MPVD_WEATHER_AUX_TIMER: f32 = 5.0;
+/// Pinned group-offset smoothing step cap (`0.2`, `0x1443e22f8`).
+pub const WMO_MPVD_GROUP_SMOOTH_STEP_CAP: f32 = 0.2;
+/// Pinned group-offset smoothing gain (`10.0`, `0x1443e2e34`).
+pub const WMO_MPVD_GROUP_SMOOTH_GAIN: f32 = 10.0;
 
 /// Row-major 4x4 row-vector transform (`p' = p * M`), matching the
 /// pinned client matrix layout.
@@ -556,6 +562,207 @@ pub fn pinned_particulate_wind_direction(
     }
     let inverse = 1.0 / length;
     [sum[0] * inverse, sum[1] * inverse, sum[2] * inverse]
+}
+
+/// Runtime state updated by `0x141c121d0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoParticulateUpdateState {
+    /// Fade time at `+0x11bc`.
+    pub fade_time: f32,
+    /// Fade rate/target at `+0x11c4`.
+    pub fade_rate: f32,
+    /// Fade upper limit at `+0x11c8`.
+    pub fade_limit: f32,
+    /// Latched active byte at `+0x11d0`.
+    pub active: bool,
+    /// Previous auxiliary wind at `+0x1194`.
+    pub aux_previous: [f32; 3],
+    /// Target auxiliary wind at `+0x11a0`.
+    pub aux_target: [f32; 3],
+    /// Current smoothed auxiliary wind at `+0x11ac`.
+    pub aux_current: [f32; 3],
+    /// Five-second auxiliary timer at `+0x11b8`.
+    pub aux_timer: f32,
+    /// Previous scene position at `+0x1188`.
+    pub last_position: [f32; 3],
+    /// Per-group smoothed offsets at `+0x1398` (`group + 0x34c`
+    /// stride).
+    pub group_offsets: Vec<[f32; 3]>,
+    /// Last reset scene tick at `+0x13f0`.
+    pub last_reset_tick: u32,
+}
+
+impl WmoParticulateUpdateState {
+    /// Construct the pinned zero runtime state with factory fade clamp
+    /// `clamp(initial_fade, 0, 1)`.
+    #[must_use]
+    pub fn new(group_count: usize, initial_fade: f32) -> Self {
+        let fade_limit = initial_fade.clamp(0.0, 1.0);
+        Self {
+            fade_time: fade_limit,
+            fade_rate: 0.0,
+            fade_limit,
+            active: false,
+            aux_previous: [0.0; 3],
+            aux_target: [0.0; 3],
+            aux_current: [0.0; 3],
+            aux_timer: 0.0,
+            last_position: [0.0; 3],
+            group_offsets: vec![[0.0; 3]; group_count],
+            last_reset_tick: 0,
+        }
+    }
+
+    /// Apply one `0x141c121d0` update step.
+    ///
+    /// `gate` is the `0x141c14e30` result; `group_speeds` are the
+    /// decoded group `update_speed` values; `global_step` is the
+    /// `0x143a2eb90` value. Returns the scene-position delta.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        gate: bool,
+        group_speeds: &[f32],
+        position: [f32; 3],
+        global_step: f32,
+    ) -> [f32; 3] {
+        let mut fade;
+        if gate {
+            self.active = true;
+            if self.fade_rate != 0.0 {
+                fade = self.fade_time + self.fade_rate * dt;
+            } else {
+                fade = self.fade_limit;
+            }
+        } else {
+            fade = 0.0;
+        }
+        if self.fade_rate > 0.0 {
+            if fade > self.fade_limit {
+                fade = self.fade_limit;
+            }
+        } else if fade < 0.0 {
+            fade = 0.0;
+        }
+        self.fade_time = fade;
+
+        let mut smoothed = self.aux_current;
+        for axis in 0..3 {
+            smoothed[axis] =
+                (self.aux_target[axis] - self.aux_current[axis]) * dt + self.aux_current[axis];
+        }
+        let timer = self.aux_timer - dt;
+        if timer < 0.0 {
+            self.aux_previous = smoothed;
+            self.aux_current = self.aux_target;
+            self.aux_timer = WMO_MPVD_WEATHER_AUX_TIMER;
+        } else {
+            self.aux_current = smoothed;
+            self.aux_timer = timer;
+        }
+
+        let delta = [
+            position[0] - self.last_position[0],
+            position[1] - self.last_position[1],
+            position[2] - self.last_position[2],
+        ];
+        for (index, offset) in self.group_offsets.iter_mut().enumerate() {
+            let speed = group_speeds.get(index).copied().unwrap_or(0.0);
+            if speed < WMO_MPVD_DIRECTION_EPSILON {
+                *offset = delta;
+            } else {
+                let step = global_step.min(WMO_MPVD_GROUP_SMOOTH_STEP_CAP);
+                let factor = (step * (speed * WMO_MPVD_GROUP_SMOOTH_GAIN)).min(1.0);
+                for axis in 0..3 {
+                    offset[axis] = offset[axis] + (delta[axis] - offset[axis]) * factor;
+                }
+            }
+        }
+        self.last_position = position;
+        delta
+    }
+
+    /// Pinned `0x141c1252f` 120-tick reset due test.
+    #[must_use]
+    pub const fn grid_reset_due(&self, scene_tick: u32) -> bool {
+        scene_tick.wrapping_sub(self.last_reset_tick) >= WMO_MPVD_WEATHER_RESET_TICKS
+    }
+}
+
+/// Runtime `u16` weather-grid occupancy bitmap matching `0x141c29720`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoParticulateGridBitmap {
+    pub grid_min: [i32; 2],
+    pub grid_counts: [i32; 2],
+    pub words: Vec<u16>,
+}
+
+impl WmoParticulateGridBitmap {
+    /// Allocate the zeroed grid bitmap for a decoded weather record.
+    #[must_use]
+    pub fn new(record: &WmoParticulateWeatherRecord) -> Self {
+        Self {
+            grid_min: record.grid_min,
+            grid_counts: record.grid_counts,
+            words: vec![0; record.bitmap_words],
+        }
+    }
+
+    /// Clear the bitmap (`0x141c28ba0` reset path).
+    pub fn reset(&mut self) {
+        self.words.fill(0);
+    }
+
+    fn word_and_bit(&self, grid_x: i32, grid_y: i32) -> Option<(usize, u32)> {
+        let cell_x = (grid_x >> 4) - self.grid_min[0];
+        let cell_y = (grid_y >> 4) - self.grid_min[1];
+        if cell_x < 0
+            || cell_y < 0
+            || cell_x >= self.grid_counts[0]
+            || cell_y >= self.grid_counts[1]
+        {
+            return None;
+        }
+        let cell = (cell_x as usize)
+            .checked_mul(self.grid_counts[1] as usize)?
+            .checked_add(cell_y as usize)?;
+        let word = cell
+            .checked_mul(WMO_MPVD_WEATHER_GRID_WORDS_PER_CELL)?
+            .checked_add((grid_x & 0x0f) as usize)?;
+        let bit = (grid_y & 0x0f) as u32;
+        if word >= self.words.len() {
+            return None;
+        }
+        Some((word, bit))
+    }
+
+    /// Mark the subcell encoded by runtime object coordinates
+    /// `(grid_x = +0xd4, grid_y = +0xd0)`.
+    pub fn mark_grid_coord(&mut self, grid_x: i32, grid_y: i32) -> bool {
+        let Some((word, bit)) = self.word_and_bit(grid_x, grid_y) else {
+            return false;
+        };
+        self.words[word] |= 1u16 << bit;
+        true
+    }
+
+    /// Test a subcell bit without modifying the bitmap.
+    #[must_use]
+    pub fn test_grid_coord(&self, grid_x: i32, grid_y: i32) -> bool {
+        let Some((word, bit)) = self.word_and_bit(grid_x, grid_y) else {
+            return false;
+        };
+        (self.words[word] >> bit) & 1 != 0
+    }
+
+    /// Number of set subcell bits.
+    #[must_use]
+    pub fn occupied_bits(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| usize::try_from(word.count_ones()).unwrap_or(0))
+            .sum()
+    }
 }
 
 /// Pinned `0x141c28610`/`0x141c287f0` weather-record state for a volume.
@@ -1570,6 +1777,82 @@ mod tests {
             .pinned_particulate_volume()
             .expect("decoded MPVD");
         assert!(pinned_particulate_weather_record(&volume, placement).is_none());
+    }
+
+    #[test]
+    fn particulate_update_state_matches_target_timer_and_group_smoothing() {
+        let mut state = WmoParticulateUpdateState::new(2, 2.0);
+        assert_eq!(state.fade_limit, 1.0);
+        let delta = state.update(0.016, true, &[0.0, 1.0], [0.0; 3], 0.016);
+        assert!(state.active);
+        assert_eq!(state.fade_time, 1.0);
+        assert_eq!(state.aux_timer, 5.0);
+        assert_eq!(delta, [0.0; 3]);
+        assert_eq!(state.aux_current, [0.0; 3]);
+        assert_eq!(state.group_offsets, [[0.0; 3], [0.0; 3]]);
+
+        state.aux_target = [1.0, 2.0, 3.0];
+        state.update(0.016, true, &[0.0, 1.0], [10.0, 0.0, 0.0], 0.016);
+        for (actual, expected) in state.aux_current.iter().zip([0.016, 0.032, 0.048]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert!((state.aux_timer - 4.984).abs() < 1e-5);
+        assert_eq!(state.group_offsets[0], [10.0, 0.0, 0.0]);
+        let expected_smoothed = 10.0 * 0.016 * 10.0;
+        assert!((state.group_offsets[1][0] - expected_smoothed).abs() < 1e-5);
+
+        state.aux_timer = 0.01;
+        let before = state.aux_current;
+        let expected_previous = [
+            before[0] + (state.aux_target[0] - before[0]) * 0.016,
+            before[1] + (state.aux_target[1] - before[1]) * 0.016,
+            before[2] + (state.aux_target[2] - before[2]) * 0.016,
+        ];
+        state.update(0.016, true, &[0.0, 1.0], [10.0, 0.0, 0.0], 0.016);
+        assert_eq!(state.aux_current, state.aux_target);
+        for (actual, expected) in state.aux_previous.iter().zip(expected_previous) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert_eq!(state.aux_timer, 5.0);
+        assert!(state.grid_reset_due(0x78));
+        assert!(!state.grid_reset_due(0x77));
+        state.update(0.016, false, &[0.0, 1.0], [10.0, 0.0, 0.0], 0.016);
+        assert_eq!(state.fade_time, 0.0);
+    }
+
+    #[test]
+    fn particulate_grid_bitmap_matches_scene_cell_indexing() {
+        let volume = MpvdEntry {
+            raw: raw_mpvd(
+                0x09,
+                0,
+                [10.0, 20.0, 30.0],
+                [600.0, 600.0, 10.0],
+                [0.0; 3],
+                &[(0x40, [0.0, 1.0, 0.0], 1.0)],
+            ),
+        }
+        .pinned_particulate_volume()
+        .expect("decoded MPVD");
+        let record = pinned_particulate_weather_record(&volume, pinned_identity_matrix())
+            .expect("weather record");
+        let mut bitmap = WmoParticulateGridBitmap::new(&record);
+        assert_eq!(bitmap.words.len(), 64);
+        let x0 = (record.grid_min[0] << 4) + 3;
+        let y0 = (record.grid_min[1] << 4) + 7;
+        let x1 = ((record.grid_min[0] + 1) << 4) + 5;
+        let y1 = ((record.grid_min[1] + 1) << 4) + 2;
+        assert!(bitmap.mark_grid_coord(x0, y0));
+        assert!(bitmap.mark_grid_coord(x1, y1));
+        assert!(bitmap.test_grid_coord(x0, y0));
+        assert!(bitmap.test_grid_coord(x1, y1));
+        assert!(!bitmap.test_grid_coord(x0, y1));
+        assert_eq!(bitmap.occupied_bits(), 2);
+        assert!(!bitmap.mark_grid_coord((record.grid_min[0] << 4) - 1, y0));
+        assert!(!bitmap.mark_grid_coord((record.grid_min[0] + record.grid_counts[0]) << 4, y0));
+        bitmap.reset();
+        assert_eq!(bitmap.occupied_bits(), 0);
+        assert!(!bitmap.test_grid_coord(x0, y0));
     }
 
     #[test]
