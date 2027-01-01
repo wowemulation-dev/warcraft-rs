@@ -121,6 +121,11 @@ pub const WMO_RENDERER_D3D12_SET_INDEX_BUFFER_SLOT: usize = 0x158;
 pub const WMO_RENDERER_D3D12_SET_VERTEX_BUFFERS_SLOT: usize = 0x160;
 /// `ID3D12GraphicsCommandList::SetDescriptorHeaps` slot (`+0xe0`).
 pub const WMO_RENDERER_D3D12_SET_DESCRIPTOR_HEAPS_SLOT: usize = 0xe0;
+/// `ID3D12Device::CopyDescriptors` slot (`+0xb8`).
+pub const WMO_RENDERER_D3D12_COPY_DESCRIPTORS_SLOT: usize = 0xb8;
+/// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable`
+/// slot (`+0x100`).
+pub const WMO_RENDERER_D3D12_SET_ROOT_DESCRIPTOR_TABLE_SLOT: usize = 0x100;
 /// `ID3D12GraphicsCommandList::Close` slot (`+0x48`).
 pub const WMO_RENDERER_D3D12_CLOSE_SLOT: usize = 0x48;
 /// `ID3D12Device::CreateCommandList` slot (`+0x60`).
@@ -310,6 +315,11 @@ pub struct WmoRendererPrepareEntry {
     /// Byte at entry `+0x14`; when non-zero counts come from the
     /// prepare count table indexed by the mask bit.
     pub table_indexed: bool,
+    /// Byte at `[entry.qword0 + 4]`; value `3` selects ring 0,
+    /// otherwise ring 1 during descriptor flush.
+    pub ring_selector: u8,
+    /// Dword at entry `+0x10` (source descriptor base index).
+    pub source_base_index: u32,
 }
 
 /// One count-table row (`8` bytes: base dword `+0x00`, count `+0x04`).
@@ -336,6 +346,14 @@ pub struct WmoRendererDescriptorRing {
     /// Allocation granularity used when a new page is allocated
     /// (typed model of `0x1434c25b0` rounding).
     pub page_alloc_unit: u32,
+    /// Descriptor heap type passed to `CopyDescriptors` (`[ring+0x10]+0xf8`).
+    pub heap_type: u32,
+    /// Descriptor byte stride (`[ring+0x10]+0xfc`).
+    pub descriptor_stride: u32,
+    /// CPU descriptor handle base of the active page (`page+0x10`).
+    pub page_cpu_base: u64,
+    /// GPU descriptor handle base of the active page (`page+0x20`).
+    pub page_gpu_base: u64,
 }
 
 /// Typed device descriptor-prepare state behind `device+0xf8`.
@@ -368,12 +386,49 @@ pub struct WmoRendererSetDescriptorHeaps {
     pub heaps: Vec<u64>,
 }
 
+/// Typed `ID3D12Device::CopyDescriptors` call emitted by flush helper
+/// `0x1434e36f0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererCopyDescriptors {
+    pub slot: usize,
+    pub dst_range_count: u32,
+    pub dst_cpu_handle: u64,
+    pub dst_range_size: u32,
+    pub src_range_count: u32,
+    pub source_start_index: u32,
+    pub heap_type: u32,
+    pub descriptor_stride: u32,
+}
+
+/// Typed `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable`
+/// call emitted by flush helper `0x1434e36f0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererSetGraphicsRootDescriptorTable {
+    pub slot: usize,
+    pub root_index: u32,
+    pub gpu_handle: u64,
+}
+
+/// Typed descriptor flush operation for one pending metadata index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererDescriptorFlush {
+    pub index: u32,
+    pub ring: u8,
+    pub count: u32,
+    pub source_start_index: u32,
+    pub copy_descriptors: WmoRendererCopyDescriptors,
+    pub set_root_descriptor_table: WmoRendererSetGraphicsRootDescriptorTable,
+    pub skipped: bool,
+    pub failed: bool,
+}
+
 /// Typed outcome of device descriptor prepare `0x1434e2e00`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WmoRendererDevicePrepareOutcome {
     pub ring_commits: Vec<WmoRendererDescriptorCommit>,
     pub set_descriptor_heaps: Option<WmoRendererSetDescriptorHeaps>,
     pub flushed_indices: Vec<u32>,
+    pub flushes: Vec<WmoRendererDescriptorFlush>,
     pub active_mask_before: u64,
     pub active_mask_after: u64,
     pub pending_mask_after: u64,
@@ -1316,6 +1371,89 @@ impl WmoRendererDevicePrepareState {
         ring.page_present && ring.page_capacity.wrapping_sub(ring.page_used) >= count
     }
 
+    /// Reproduce descriptor flush helper `0x1434e36f0` for one pending
+    /// metadata index: copy descriptors into the ring page
+    /// (`ID3D12Device::CopyDescriptors`, slot `+0xb8`) and bind the
+    /// root descriptor table (`SetGraphicsRootDescriptorTable`, slot
+    /// `+0x100`).
+    pub fn flush_descriptor_index(&mut self, index: u32) -> WmoRendererDescriptorFlush {
+        let entry = self
+            .entries
+            .get(index as usize)
+            .copied()
+            .unwrap_or_default();
+        let ring_index = if entry.ring_selector == 3 { 0 } else { 1 };
+        let mut r15 = 0u32;
+        let mut count = entry.descriptor_count;
+        if entry.table_indexed {
+            let row = self.counts.get(index as usize).copied().unwrap_or_default();
+            if row.count == 0 {
+                if self.flags & 1 == 0 {
+                    return WmoRendererDescriptorFlush {
+                        index,
+                        ring: ring_index as u8,
+                        skipped: true,
+                        ..WmoRendererDescriptorFlush::default()
+                    };
+                }
+                count = 1;
+            } else {
+                let ring = &self.rings[ring_index];
+                let used = if ring.page_present {
+                    ring.page_used.wrapping_add(ring.page_offset)
+                } else {
+                    0
+                };
+                r15 = row.base.min(used);
+                count = row.base.wrapping_sub(r15).wrapping_add(row.count);
+            }
+        }
+        let ring = &mut self.rings[ring_index];
+        if !Self::ring_commit(ring, count, 1) {
+            return WmoRendererDescriptorFlush {
+                index,
+                ring: ring_index as u8,
+                count,
+                source_start_index: entry.source_base_index.wrapping_add(r15),
+                failed: true,
+                ..WmoRendererDescriptorFlush::default()
+            };
+        }
+        let used_before = ring.page_used;
+        let stride = ring.descriptor_stride;
+        let dst_offset = u64::from(used_before).wrapping_mul(u64::from(stride));
+        let dst_cpu_handle = ring.page_cpu_base.wrapping_add(dst_offset);
+        let gpu_handle = ring
+            .page_gpu_base
+            .wrapping_add(dst_offset)
+            .wrapping_sub(u64::from(r15.wrapping_mul(stride)));
+        ring.page_used = used_before.wrapping_add(count);
+        let source_start_index = entry.source_base_index.wrapping_add(r15);
+        WmoRendererDescriptorFlush {
+            index,
+            ring: ring_index as u8,
+            count,
+            source_start_index,
+            copy_descriptors: WmoRendererCopyDescriptors {
+                slot: WMO_RENDERER_D3D12_COPY_DESCRIPTORS_SLOT,
+                dst_range_count: 1,
+                dst_cpu_handle,
+                dst_range_size: count,
+                src_range_count: count,
+                source_start_index,
+                heap_type: ring.heap_type,
+                descriptor_stride: stride,
+            },
+            set_root_descriptor_table: WmoRendererSetGraphicsRootDescriptorTable {
+                slot: WMO_RENDERER_D3D12_SET_ROOT_DESCRIPTOR_TABLE_SLOT,
+                root_index: index,
+                gpu_handle,
+            },
+            skipped: false,
+            failed: false,
+        }
+    }
+
     /// Reproduce device descriptor prepare `0x1434e2e00': process both
     /// descriptor rings, emit `SetDescriptorHeaps` (`+0xe0`) when a
     /// ring is dirty, flush pending descriptor indices, and commit the
@@ -1364,7 +1502,7 @@ impl WmoRendererDevicePrepareState {
                 self.pending_mask |= active_requested;
                 let pending_ring_mask = ring_mask & self.pending_mask;
                 let (sum_act, max_act) = self.mask_metrics(pending_ring_mask);
-                let count = sum_act.max(max_act).max(1);
+                let count = sum_act.wrapping_add(max_act).max(1);
                 let returned = Self::ring_commit(&mut self.rings[ring_index], count, 0);
                 commits.push(WmoRendererDescriptorCommit {
                     ring: ring_index as u8,
@@ -1386,11 +1524,13 @@ impl WmoRendererDevicePrepareState {
             self.flags |= 1;
         }
         let mut flushed = Vec::new();
+        let mut flushes = Vec::new();
         let mut pending = self.pending_mask;
         while pending != 0 {
             let index = pending.trailing_zeros();
             pending &= pending - 1;
             flushed.push(index);
+            flushes.push(self.flush_descriptor_index(index));
         }
         self.active_mask |= self.pending_mask;
         let flag_was_set = self.flags & 1 != 0;
@@ -1400,6 +1540,7 @@ impl WmoRendererDevicePrepareState {
             ring_commits: commits,
             set_descriptor_heaps,
             flushed_indices: flushed,
+            flushes,
             active_mask_before: active_before,
             active_mask_after: self.active_mask,
             pending_mask_after: self.pending_mask,
@@ -1949,14 +2090,20 @@ mod tests {
                 WmoRendererPrepareEntry {
                     descriptor_count: 0,
                     table_indexed: true,
+                    ring_selector: 3,
+                    source_base_index: 0,
                 },
                 WmoRendererPrepareEntry {
                     descriptor_count: 5,
                     table_indexed: false,
+                    ring_selector: 3,
+                    source_base_index: 0,
                 },
                 WmoRendererPrepareEntry {
                     descriptor_count: 2,
                     table_indexed: false,
+                    ring_selector: 0,
+                    source_base_index: 0,
                 },
             ],
             counts: vec![
@@ -2025,5 +2172,123 @@ mod tests {
         assert_eq!(prepare.rings[1].page_capacity, 64);
         assert!(!prepare.rings[1].dirty);
         assert_eq!(prepare.pending_mask, 0);
+        assert_eq!(outcome.flushes.len(), 2);
+        assert_eq!(outcome.flushes[0].index, 0);
+        assert_eq!(outcome.flushes[0].ring, 0);
+        assert_eq!(outcome.flushes[0].count, 3);
+        assert_eq!(outcome.flushes[0].source_start_index, 10);
+        assert_eq!(outcome.flushes[0].copy_descriptors.slot, 0xb8);
+        assert_eq!(outcome.flushes[0].copy_descriptors.dst_range_count, 1);
+        assert_eq!(outcome.flushes[0].copy_descriptors.src_range_count, 3);
+        assert_eq!(outcome.flushes[0].set_root_descriptor_table.slot, 0x100);
+        assert_eq!(outcome.flushes[0].set_root_descriptor_table.root_index, 0);
+        assert_eq!(outcome.flushes[1].index, 1);
+        assert_eq!(outcome.flushes[1].count, 5);
+        assert_eq!(outcome.flushes[1].source_start_index, 0);
+        assert!(!outcome.flushes[0].skipped);
+        assert!(!outcome.flushes[0].failed);
+        assert_eq!(prepare.rings[0].page_used, 28);
+    }
+
+    #[test]
+    fn device_prepare_active_branch_and_flush_copy_semantics() {
+        let mut state = WmoRendererDevicePrepareState {
+            active_mask: 0b0011,
+            pending_mask: 0,
+            ring0_mask: 0b0011,
+            ring1_mask: 0,
+            flags: 0,
+            entries: vec![
+                WmoRendererPrepareEntry {
+                    descriptor_count: 4,
+                    table_indexed: false,
+                    ring_selector: 3,
+                    source_base_index: 7,
+                },
+                WmoRendererPrepareEntry {
+                    descriptor_count: 0,
+                    table_indexed: true,
+                    ring_selector: 3,
+                    source_base_index: 100,
+                },
+            ],
+            counts: vec![
+                WmoRendererPrepareCount::default(),
+                WmoRendererPrepareCount { base: 6, count: 2 },
+            ],
+            rings: [
+                WmoRendererDescriptorRing {
+                    dirty: true,
+                    heap_handle: 0x10,
+                    page_present: false,
+                    page_alloc_unit: 16,
+                    heap_type: 2,
+                    descriptor_stride: 8,
+                    page_cpu_base: 0x1000,
+                    page_gpu_base: 0x2000,
+                    ..WmoRendererDescriptorRing::default()
+                },
+                WmoRendererDescriptorRing::default(),
+            ],
+        };
+        let outcome = state.prepare();
+        // Active branch count = sum(4 + 2) + max(base 6) = 12; ring 1
+        // still commits the clamped minimum of 1.
+        assert_eq!(outcome.ring_commits.len(), 2);
+        assert_eq!(outcome.ring_commits[0].ring, 0);
+        assert_eq!(outcome.ring_commits[0].count, 12);
+        assert!(outcome.ring_commits[0].returned);
+        assert_eq!(outcome.ring_commits[1].ring, 1);
+        assert_eq!(outcome.ring_commits[1].count, 1);
+        assert_eq!(outcome.flushed_indices, vec![0, 1]);
+        assert_eq!(outcome.flushes[0].count, 4);
+        assert_eq!(outcome.flushes[0].source_start_index, 7);
+        assert_eq!(outcome.flushes[0].copy_descriptors.dst_cpu_handle, 0x1000);
+        assert_eq!(
+            outcome.flushes[0].set_root_descriptor_table.gpu_handle,
+            0x2000
+        );
+        assert_eq!(outcome.flushes[1].count, 4);
+        assert_eq!(outcome.flushes[1].source_start_index, 104);
+        assert_eq!(outcome.flushes[1].copy_descriptors.dst_cpu_handle, 0x1020);
+        assert_eq!(
+            outcome.flushes[1].set_root_descriptor_table.gpu_handle,
+            0x2000
+        );
+        assert_eq!(outcome.flushes[1].copy_descriptors.heap_type, 2);
+        assert_eq!(outcome.flushes[1].copy_descriptors.descriptor_stride, 8);
+        assert_eq!(state.rings[0].page_used, 8);
+
+        let mut skip_state = WmoRendererDevicePrepareState {
+            flags: 0,
+            entries: vec![WmoRendererPrepareEntry {
+                descriptor_count: 0,
+                table_indexed: true,
+                ring_selector: 3,
+                source_base_index: 0,
+            }],
+            counts: vec![WmoRendererPrepareCount::default()],
+            ..WmoRendererDevicePrepareState::default()
+        };
+        let skipped = skip_state.flush_descriptor_index(0);
+        assert!(skipped.skipped);
+        assert!(!skipped.failed);
+        assert_eq!(skipped.count, 0);
+
+        let mut fail_state = WmoRendererDevicePrepareState {
+            entries: vec![WmoRendererPrepareEntry {
+                descriptor_count: 5,
+                table_indexed: false,
+                ring_selector: 0,
+                source_base_index: 9,
+            }],
+            ..WmoRendererDevicePrepareState::default()
+        };
+        let failed = fail_state.flush_descriptor_index(0);
+        assert!(failed.failed);
+        assert!(!failed.skipped);
+        assert_eq!(failed.ring, 1);
+        assert_eq!(failed.count, 5);
+        assert_eq!(failed.source_start_index, 9);
     }
 }
