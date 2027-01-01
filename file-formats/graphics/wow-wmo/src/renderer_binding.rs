@@ -47,6 +47,16 @@ pub const WMO_RENDERER_MATERIAL_ID_DEFAULT: u32 = 0x2a;
 pub const WMO_RENDERER_MATERIAL_COMMAND_SIZE: usize = 0x10;
 /// Submit record size (`16` bytes).
 pub const WMO_RENDERER_SUBMIT_RECORD_SIZE: usize = 0x10;
+/// Renderer interface palette-acquire slot (`+0x1c8`).
+pub const WMO_RENDERER_SLOT_PALETTE_ACQUIRE: usize = 0x1c8;
+/// Renderer interface palette-commit slot (`+0x1d0`).
+pub const WMO_RENDERER_SLOT_PALETTE_COMMIT: usize = 0x1d0;
+/// Renderer interface batch-draw slot (`+0x1b0`).
+pub const WMO_RENDERER_SLOT_BATCH_DRAW: usize = 0x1b0;
+/// Palette slot stride (`0xe` entries per palette group).
+pub const WMO_RENDERER_PALETTE_SLOT_STRIDE: u16 = 0xe;
+/// Palette allocation limit argument (`0x100`).
+pub const WMO_RENDERER_PALETTE_LIMIT: u32 = 0x100;
 /// Resource queue default capacity (`0x1000`).
 pub const WMO_RENDERER_RESOURCE_QUEUE_DEFAULT: u32 = 0x1000;
 /// Resource queue capacity growth (`1.5` f32).
@@ -127,6 +137,51 @@ pub struct WmoRendererSubmitCommand {
     pub records: Vec<WmoRendererSubmitRecord>,
 }
 
+/// Result of the palette allocator call `0x1434768c0` consumed by `+0x1c8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererPaletteAllocation {
+    pub data: u64,
+    pub count: u32,
+}
+
+/// One palette slot written by `+0x1c8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererPaletteSlot {
+    pub data: u64,
+    pub count: u32,
+    pub limit: u32,
+}
+
+/// Result of palette acquire `+0x1c8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererPaletteAcquireResult {
+    pub palette_index: u8,
+    pub range: u8,
+    pub stored: bool,
+    pub slot: Option<WmoRendererPaletteSlot>,
+}
+
+/// Result of palette commit `+0x1d0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererPaletteCommitResult {
+    pub palette_index: u8,
+    pub range: u8,
+    pub bit_set: bool,
+    pub slot_present: bool,
+}
+
+/// Forwarded command record for command-list slot `+0x68` (`+0x1b0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererBatchDrawCommand {
+    pub slot: usize,
+    pub batch_word: u16,
+    pub arg_r8: u32,
+    pub batch_dword: u32,
+    pub stack_arg_5: u32,
+    pub stack_arg_6: u32,
+    pub byte_arg_7: u8,
+}
+
 /// Mutable renderer command/resource queue state for the pinned internals.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WmoRendererDispatchState {
@@ -134,6 +189,9 @@ pub struct WmoRendererDispatchState {
     pub device_present: bool,
     pub queue: WmoRendererResourceQueue,
     pub resources: BTreeMap<u64, WmoRendererOptionalResourceState>,
+    pub palette_slots: BTreeMap<(u8, u8), WmoRendererPaletteSlot>,
+    pub palette_masks_a: BTreeMap<u8, u32>,
+    pub palette_masks_b: BTreeMap<u8, u32>,
 }
 
 impl WmoRendererDispatchState {
@@ -168,7 +226,93 @@ impl WmoRendererDispatchState {
                 grow_count: 0,
             },
             resources,
+            palette_slots: BTreeMap::new(),
+            palette_masks_a: BTreeMap::new(),
+            palette_masks_b: BTreeMap::new(),
         }
+    }
+
+    /// Reproduce renderer vtable `+0x1c8` palette acquire.
+    pub fn acquire_palette(
+        &mut self,
+        palette_index: u8,
+        range: u8,
+        limit: u32,
+        allocation: Option<&WmoRendererPaletteAllocation>,
+    ) -> WmoRendererPaletteAcquireResult {
+        let Some(allocation) = allocation else {
+            return WmoRendererPaletteAcquireResult {
+                palette_index,
+                range,
+                stored: false,
+                slot: None,
+            };
+        };
+        let slot = WmoRendererPaletteSlot {
+            data: allocation.data,
+            count: allocation.count,
+            limit,
+        };
+        self.palette_slots.insert((palette_index, range), slot);
+        WmoRendererPaletteAcquireResult {
+            palette_index,
+            range,
+            stored: true,
+            slot: Some(slot),
+        }
+    }
+
+    /// Reproduce renderer vtable `+0x1d0` palette commit masks.
+    pub fn commit_palette(
+        &mut self,
+        palette_index: u8,
+        range: u8,
+    ) -> WmoRendererPaletteCommitResult {
+        let slot_present = self.palette_slots.contains_key(&(palette_index, range));
+        if !slot_present && self.enabled {
+            return WmoRendererPaletteCommitResult {
+                palette_index,
+                range,
+                bit_set: false,
+                slot_present,
+            };
+        }
+        let bit = 1u32 << (range & 31);
+        *self.palette_masks_a.entry(palette_index).or_insert(0) |= bit;
+        *self.palette_masks_b.entry(palette_index).or_insert(0) |= bit;
+        WmoRendererPaletteCommitResult {
+            palette_index,
+            range,
+            bit_set: true,
+            slot_present,
+        }
+    }
+
+    /// Reproduce renderer vtable `+0x1b0` batch draw forwarding to
+    /// command-list slot `+0x68` after the `0x14347dc90` gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_batch_draw(
+        &self,
+        gate_passed: bool,
+        batch_word: u16,
+        arg_r8: u32,
+        batch_dword: u32,
+        stack_arg_5: u32,
+        stack_arg_6: u32,
+        byte_arg_7: u8,
+    ) -> Option<WmoRendererBatchDrawCommand> {
+        if !gate_passed {
+            return None;
+        }
+        Some(WmoRendererBatchDrawCommand {
+            slot: WMO_RENDERER_COMMAND_BATCH_SLOT,
+            batch_word,
+            arg_r8,
+            batch_dword,
+            stack_arg_5,
+            stack_arg_6,
+            byte_arg_7,
+        })
     }
 
     fn queue_optional_resource(&mut self, token: Option<u64>) -> bool {
@@ -374,5 +518,52 @@ mod tests {
         assert_eq!(grow.queue.capacity, 3);
         assert_eq!(grow.queue.items, vec![100, 101, 9]);
         assert_eq!(grow.queue.grow_count, 1);
+    }
+
+    #[test]
+    fn palette_geometry_slots_and_batch_draw_gate() {
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        assert_eq!(
+            state
+                .acquire_palette(
+                    0,
+                    1,
+                    0x80,
+                    Some(&WmoRendererPaletteAllocation {
+                        data: 0x1234_5678,
+                        count: 0x20,
+                    })
+                )
+                .slot,
+            Some(WmoRendererPaletteSlot {
+                data: 0x1234_5678,
+                count: 0x20,
+                limit: 0x80,
+            })
+        );
+        let commit = state.commit_palette(0, 1);
+        assert!(commit.bit_set);
+        assert!(commit.slot_present);
+        assert_eq!(state.palette_masks_a[&0], 2);
+        assert_eq!(state.palette_masks_b[&0], 2);
+        let missing = state.commit_palette(0, 2);
+        assert!(!missing.bit_set);
+        assert!(!missing.slot_present);
+        let mut disabled = WmoRendererDispatchState::default();
+        assert!(disabled.commit_palette(0, 3).bit_set);
+        assert_eq!(disabled.palette_masks_a[&0], 8);
+        assert_eq!(
+            state.dispatch_batch_draw(true, 7, 1, 0x99, 0, 0, 0),
+            Some(WmoRendererBatchDrawCommand {
+                slot: 0x68,
+                batch_word: 7,
+                arg_r8: 1,
+                batch_dword: 0x99,
+                stack_arg_5: 0,
+                stack_arg_6: 0,
+                byte_arg_7: 0,
+            })
+        );
+        assert_eq!(state.dispatch_batch_draw(false, 7, 1, 0x99, 0, 0, 0), None);
     }
 }
