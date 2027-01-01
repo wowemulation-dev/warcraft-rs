@@ -324,6 +324,80 @@ pub fn pinned_resolve_light_sets(
     resolution
 }
 
+/// Clean-room consumer gain applied to one pinned light-set light record.
+///
+/// The client range consumers decode `MOLP`/`MOLS`/`MOP2`/`MOS2` records
+/// and forward position/color/range/intensity fields; the final GPU light
+/// algebra is not translated under the clean-room rule. This helper gives
+/// the engine a deterministic linear falloff with the same shared fields:
+/// `range = attenuation_end`, `start = attenuation_start`, diffuse
+/// `max(dot(normal, normalize(light_position - vertex_position)), 0)`, and
+/// the engine's existing point-light gain of 0.5.
+pub const WMO_LIGHT_SET_LIGHT_GAIN: f32 = 0.5;
+
+/// Bounded linear attenuation for one pinned light-set light record.
+#[must_use]
+pub fn pinned_light_set_light_falloff(light: &WmoLightSetLight, distance: f32) -> f32 {
+    if !distance.is_finite() || distance < 0.0 {
+        return 0.0;
+    }
+    let start = light.attenuation_start;
+    let end = light.attenuation_end;
+    if !start.is_finite() || !end.is_finite() {
+        return 0.0;
+    }
+    if end > start {
+        (1.0 - (distance - start) / (end - start)).clamp(0.0, 1.0)
+    } else if end > 0.0 && distance <= end {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Clean-room vertex contribution from one decoded pinned light record.
+///
+/// `color_bgra` is converted from BGRA to linear RGB by `1/255`, scaled by
+/// `intensity`, bounded linear attenuation, and clamped diffuse N·L.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn pinned_light_set_light_contribution(
+    light: &WmoLightSetLight,
+    vertex_position: [f32; 3],
+    normal: [f32; 3],
+) -> [f32; 3] {
+    let delta = [
+        light.position[0] - vertex_position[0],
+        light.position[1] - vertex_position[1],
+        light.position[2] - vertex_position[2],
+    ];
+    let distance_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if !distance_sq.is_finite() || distance_sq <= 1.0e-12 {
+        return [0.0; 3];
+    }
+    let distance = distance_sq.sqrt();
+    let falloff = pinned_light_set_light_falloff(light, distance);
+    if falloff <= 0.0 {
+        return [0.0; 3];
+    }
+    let ndotl = ((normal[0] * delta[0] + normal[1] * delta[1] + normal[2] * delta[2]) / distance)
+        .clamp(0.0, 1.0);
+    let weight = intensity_scale(light.intensity) * falloff * ndotl * WMO_LIGHT_SET_LIGHT_GAIN;
+    [
+        f32::from(light.color_bgra[2]) / 255.0 * weight,
+        f32::from(light.color_bgra[1]) / 255.0 * weight,
+        f32::from(light.color_bgra[0]) / 255.0 * weight,
+    ]
+}
+
+fn intensity_scale(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +542,33 @@ mod tests {
         assert_eq!(filtered.empty_ranges, 1);
         assert_eq!(filtered.out_of_range_count, 2);
         assert_eq!(filtered.ranges.len(), 2);
+    }
+
+    #[test]
+    fn light_set_contribution_uses_bgra_fields_and_bounded_attenuation() {
+        let light = WmoLightSetLight {
+            light_index: 7,
+            color_bgra: [32, 64, 255, 255],
+            position: [0.0, 0.0, 0.0],
+            attenuation_start: 1.0,
+            attenuation_end: 5.0,
+            intensity: 2.0,
+            rotation: [0.0; 3],
+            tail_parameter: None,
+        };
+        let contribution =
+            pinned_light_set_light_contribution(&light, [3.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+        let expected_weight = 2.0 * 0.5 * 0.5;
+        assert!((contribution[0] - expected_weight).abs() < 1e-6);
+        assert!((contribution[1] - 64.0 / 255.0 * expected_weight).abs() < 1e-6);
+        assert!((contribution[2] - 32.0 / 255.0 * expected_weight).abs() < 1e-6);
+        assert_eq!(
+            pinned_light_set_light_contribution(&light, [3.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            [0.0; 3]
+        );
+        assert_eq!(
+            pinned_light_set_light_contribution(&light, [5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            [0.0; 3]
+        );
     }
 }

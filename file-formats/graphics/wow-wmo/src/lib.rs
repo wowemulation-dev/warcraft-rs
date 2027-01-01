@@ -168,8 +168,9 @@ pub use group_parser::{
     pinned_collision_filter_mask,
 };
 pub use light_sets::{
-    WMO_LIGHT_SET_RANGE_SIZE, WMO_LIGHT_SET_VISIBILITY_OFFSET, WmoLightSetLight, WmoLightSetRange,
-    WmoLightSetResolution, WmoLightSetResolvedRange, WmoLightSetStream,
+    WMO_LIGHT_SET_LIGHT_GAIN, WMO_LIGHT_SET_RANGE_SIZE, WMO_LIGHT_SET_VISIBILITY_OFFSET,
+    WmoLightSetLight, WmoLightSetRange, WmoLightSetResolution, WmoLightSetResolvedRange,
+    WmoLightSetStream, pinned_light_set_light_contribution, pinned_light_set_light_falloff,
     pinned_light_set_record_visible, pinned_resolve_light_sets,
 };
 pub use liquid::{
