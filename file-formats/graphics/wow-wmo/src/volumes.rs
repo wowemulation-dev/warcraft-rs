@@ -1341,6 +1341,16 @@ pub const WMO_MPVD_MODEL_BATCH_STRIDE: usize = 0x18;
 pub const WMO_MPVD_MODEL_BATCH_DWORD_OFFSET: usize = 0x00;
 /// Batch word passed in `edx` to renderer vtable `+0x1b0`.
 pub const WMO_MPVD_MODEL_BATCH_WORD_OFFSET: usize = 0x04;
+/// Full 24-byte record field offsets relative to the record base
+/// (`raw + index * 0x18`). The `batch_dword`/`batch_word` view above
+/// starts at record base `+0x0c`.
+pub const WMO_MPVD_MODEL_BATCH_START_INDEX_OFFSET: usize = 0x0c;
+pub const WMO_MPVD_MODEL_BATCH_COUNT_OFFSET: usize = 0x10;
+pub const WMO_MPVD_MODEL_BATCH_MIN_INDEX_OFFSET: usize = 0x12;
+pub const WMO_MPVD_MODEL_BATCH_MAX_INDEX_OFFSET: usize = 0x14;
+pub const WMO_MPVD_MODEL_BATCH_FLAGS_OFFSET: usize = 0x16;
+pub const WMO_MPVD_MODEL_BATCH_MATERIAL_OFFSET: usize = 0x17;
+pub const WMO_MPVD_MODEL_BATCH_MATERIAL_WORD_OFFSET: usize = 0x0a;
 /// Identity matrices written after the `+0x1c8` palette call (`8 * 16`).
 pub const WMO_MPVD_MODEL_PALETTE_MATRICES: usize = 8;
 /// Renderer vtable slot used after resolving the model handle (`0xb0`).
@@ -1361,12 +1371,67 @@ pub const WMO_MPVD_RENDERER_PALETTE_RANGE: u32 = 0x80;
 pub const WMO_MPVD_RENDERER_PALETTE_INDEX: i32 = -1;
 
 /// One decoded pinned scene-object model batch record (`0x141c29ed0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The 24-byte record has the `MOBA`/`MOPB` layout: bounding boxes at
+/// `+0x00..+0x0b`, start index at `+0x0c`, count at `+0x10`, min/max
+/// vertex indices at `+0x12/+0x14`, flags at `+0x16`, and material id
+/// at `+0x17`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WmoSceneObjectModelBatch {
-    /// Dword at batch `+0x00`, passed in `r9d` to vtable `+0x1b0`.
+    /// Start index at record `+0x0c`, passed in `r9d` to vtable `+0x1b0`.
     pub batch_dword: u32,
-    /// Word at batch `+0x04`, passed in `edx` to vtable `+0x1b0`.
+    /// Index count at record `+0x10`, passed in `edx` to vtable `+0x1b0`.
     pub batch_word: u16,
+    /// Bounding box minimum `i16` triplet at record `+0x00..+0x06`.
+    pub bounding_box_min: [i16; 3],
+    /// Bounding box maximum `i16` triplet at record `+0x06..+0x0c`;
+    /// `bounding_box_max[2]` overlaps the flag-`0x02` material word.
+    pub bounding_box_max: [i16; 3],
+    /// Minimum vertex index at record `+0x12`.
+    pub min_index: u16,
+    /// Maximum vertex index at record `+0x14`.
+    pub max_index: u16,
+    /// Batch flags at record `+0x16`.
+    pub flags: u8,
+    /// Material id byte at record `+0x17` (used when flag `0x02` is clear).
+    pub material_id: u8,
+}
+
+impl WmoSceneObjectModelBatch {
+    /// Material id selected by the pinned batch rule: flag `0x02` uses
+    /// the `u16` at `+0x0a`, otherwise byte `+0x17`.
+    #[must_use]
+    pub fn pinned_material_id(&self) -> u32 {
+        if self.flags & 0x02 != 0 {
+            u32::from(self.bounding_box_max[2] as u16)
+        } else {
+            u32::from(self.material_id)
+        }
+    }
+
+    /// Minimum vertex index with the flag-`0x04` high byte at record
+    /// byte `0x00`.
+    #[must_use]
+    pub fn pinned_min_index(&self) -> u32 {
+        let low = u32::from(self.min_index);
+        if self.flags & 0x04 != 0 {
+            low | (u32::from((self.bounding_box_min[0] as u16) & 0x00FF) << 16)
+        } else {
+            low
+        }
+    }
+
+    /// Maximum vertex index with the flag-`0x04` high byte at record
+    /// byte `0x01`.
+    #[must_use]
+    pub fn pinned_max_index(&self) -> u32 {
+        let low = u32::from(self.max_index);
+        if self.flags & 0x04 != 0 {
+            low | (u32::from((self.bounding_box_min[0] as u16) >> 8) << 16)
+        } else {
+            low
+        }
+    }
 }
 
 /// Ordered renderer/helper call represented by `0x141c29c60`.
@@ -1411,12 +1476,13 @@ pub struct WmoSceneObjectDrawPlan {
     pub binding: WmoSceneObjectModelPlanBinding,
 }
 
-/// Decode the pinned model-instance batch stream.
+/// Decode the pinned model-instance 24-byte batch stream.
 ///
-/// `raw` starts at the pointer stored at `instance+0xc0`; the first record
-/// begins at byte `0xc` (`WMO_MPVD_MODEL_BATCH_HEADER_SIZE`) and records
-/// use stride `0x18`, with `batch_dword` at `+0x00` and `batch_word` at
-/// `+0x04`. The result is clamped to the bytes available.
+/// `raw` points at `[instance+0xc0]`. Record `index` starts at byte
+/// `index * 0x18`; its `start_index`/`count` fields are at
+/// `header(0x0c) + batch_dword/batch_word` offsets inside the record,
+/// matching the view consumed by `0x141c29ed0`. The result is clamped to
+/// complete 24-byte records available in `raw`.
 #[must_use]
 pub fn pinned_scene_object_model_batches(
     raw: &[u8],
@@ -1424,33 +1490,36 @@ pub fn pinned_scene_object_model_batches(
 ) -> Vec<WmoSceneObjectModelBatch> {
     let mut batches = Vec::new();
     for index in 0..count {
-        let Some(base) = WMO_MPVD_MODEL_BATCH_HEADER_SIZE
-            .checked_add(index.saturating_mul(WMO_MPVD_MODEL_BATCH_STRIDE))
-        else {
+        let Some(record_base) = index.checked_mul(WMO_MPVD_MODEL_BATCH_STRIDE) else {
             break;
         };
-        let Some(dword_end) = base.checked_add(WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 4) else {
+        let Some(record_end) = record_base.checked_add(WMO_MPVD_MODEL_BATCH_STRIDE) else {
             break;
         };
-        let Some(word_end) = base.checked_add(WMO_MPVD_MODEL_BATCH_WORD_OFFSET + 2) else {
-            break;
-        };
-        if word_end > raw.len() || dword_end > raw.len() {
+        if record_end > raw.len() {
             break;
         }
+        let read_i16 = |offset: usize| -> i16 {
+            i16::from_le_bytes([raw[record_base + offset], raw[record_base + offset + 1]])
+        };
+        let read_u16 = |offset: usize| -> u16 {
+            u16::from_le_bytes([raw[record_base + offset], raw[record_base + offset + 1]])
+        };
         let dword = u32::from_le_bytes([
-            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET],
-            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 1],
-            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 2],
-            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 3],
-        ]);
-        let word = u16::from_le_bytes([
-            raw[base + WMO_MPVD_MODEL_BATCH_WORD_OFFSET],
-            raw[base + WMO_MPVD_MODEL_BATCH_WORD_OFFSET + 1],
+            raw[record_base + WMO_MPVD_MODEL_BATCH_START_INDEX_OFFSET],
+            raw[record_base + WMO_MPVD_MODEL_BATCH_START_INDEX_OFFSET + 1],
+            raw[record_base + WMO_MPVD_MODEL_BATCH_START_INDEX_OFFSET + 2],
+            raw[record_base + WMO_MPVD_MODEL_BATCH_START_INDEX_OFFSET + 3],
         ]);
         batches.push(WmoSceneObjectModelBatch {
             batch_dword: dword,
-            batch_word: word,
+            batch_word: read_u16(WMO_MPVD_MODEL_BATCH_COUNT_OFFSET),
+            bounding_box_min: [read_i16(0), read_i16(2), read_i16(4)],
+            bounding_box_max: [read_i16(6), read_i16(8), read_i16(10)],
+            min_index: read_u16(WMO_MPVD_MODEL_BATCH_MIN_INDEX_OFFSET),
+            max_index: read_u16(WMO_MPVD_MODEL_BATCH_MAX_INDEX_OFFSET),
+            flags: raw[record_base + WMO_MPVD_MODEL_BATCH_FLAGS_OFFSET],
+            material_id: raw[record_base + WMO_MPVD_MODEL_BATCH_MATERIAL_OFFSET],
         });
     }
     batches
@@ -3100,14 +3169,34 @@ mod tests {
     }
 
     #[test]
-    fn scene_object_model_batches_decode_pinned_header_and_stride() {
+    fn scene_object_model_batches_decode_pinned_record_and_material_binding() {
         let mut raw = vec![0u8; 0x0c + 2 * 0x18 + 3];
-        raw[0..0x0c].fill(0xaa);
+        for (offset, value) in [
+            (0usize, 0i16),
+            (2, -2),
+            (4, 3),
+            (6, 4),
+            (8, -5),
+            (10, 0x0201),
+        ] {
+            raw[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
         raw[0x0c..0x10].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         raw[0x10..0x12].copy_from_slice(&0x9abcu16.to_le_bytes());
-        let second = 0x0c + 0x18;
-        raw[second..second + 4].copy_from_slice(&7u32.to_le_bytes());
-        raw[second + 4..second + 6].copy_from_slice(&3u16.to_le_bytes());
+        raw[0x12..0x14].copy_from_slice(&0x1111u16.to_le_bytes());
+        raw[0x14..0x16].copy_from_slice(&0x2222u16.to_le_bytes());
+        raw[0x16] = 0x06;
+        raw[0x17] = 0x44;
+        let second = 0x18;
+        let bbox_min0 = 0x1234i16;
+        raw[second..second + 2].copy_from_slice(&bbox_min0.to_le_bytes());
+        raw[second + 10..second + 12].copy_from_slice(&7i16.to_le_bytes());
+        raw[second + 0x0c..second + 0x10].copy_from_slice(&7u32.to_le_bytes());
+        raw[second + 0x10..second + 0x12].copy_from_slice(&3u16.to_le_bytes());
+        raw[second + 0x12..second + 0x14].copy_from_slice(&0x2222u16.to_le_bytes());
+        raw[second + 0x14..second + 0x16].copy_from_slice(&0x3333u16.to_le_bytes());
+        raw[second + 0x16] = 0x04;
+        raw[second + 0x17] = 0x55;
         let decoded = pinned_scene_object_model_batches(&raw, 2);
         assert_eq!(
             decoded,
@@ -3115,13 +3204,31 @@ mod tests {
                 WmoSceneObjectModelBatch {
                     batch_dword: 0x1234_5678,
                     batch_word: 0x9abc,
+                    bounding_box_min: [0, -2, 3],
+                    bounding_box_max: [4, -5, 0x0201],
+                    min_index: 0x1111,
+                    max_index: 0x2222,
+                    flags: 0x06,
+                    material_id: 0x44,
                 },
                 WmoSceneObjectModelBatch {
                     batch_dword: 7,
                     batch_word: 3,
+                    bounding_box_min: [bbox_min0, 0, 0],
+                    bounding_box_max: [0, 0, 7],
+                    min_index: 0x2222,
+                    max_index: 0x3333,
+                    flags: 0x04,
+                    material_id: 0x55,
                 },
             ]
         );
+        assert_eq!(decoded[0].pinned_material_id(), 0x0201);
+        assert_eq!(decoded[1].pinned_material_id(), 0x55);
+        assert_eq!(decoded[0].pinned_min_index(), 0x1111);
+        assert_eq!(decoded[0].pinned_max_index(), 0x2222);
+        assert_eq!(decoded[1].pinned_min_index(), 0x34_2222);
+        assert_eq!(decoded[1].pinned_max_index(), 0x12_3333);
         assert_eq!(
             pinned_scene_object_model_batches(&raw[..0x0c + 0x17], 2).len(),
             1
@@ -3155,10 +3262,12 @@ mod tests {
             WmoSceneObjectModelBatch {
                 batch_dword: 11,
                 batch_word: 22,
+                ..WmoSceneObjectModelBatch::default()
             },
             WmoSceneObjectModelBatch {
                 batch_dword: 33,
                 batch_word: 44,
+                ..WmoSceneObjectModelBatch::default()
             },
         ];
         let plan = pinned_scene_object_draw_plan(5, 2, 0x100, input, scene, &batches);
