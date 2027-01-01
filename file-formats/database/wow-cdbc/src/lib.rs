@@ -74,6 +74,7 @@ mod error;
 #[cfg(any(feature = "serde", feature = "csv_export"))]
 mod export;
 mod field_parser;
+mod ground_effect_doodad;
 mod header;
 mod lightning_db2;
 mod liquid_db2;
@@ -109,6 +110,10 @@ pub use liquid_db2::{
     LIQUID_OBJECT_LAYOUT_HASH, LIQUID_TYPE_FIELD_COUNT, LIQUID_TYPE_LAYOUT_HASH,
     LiquidMaterialDb2Record, LiquidObjectDb2Record, LiquidTypeDb2Record,
     parse_liquid_material_records, parse_liquid_object_records, parse_liquid_type_records,
+};
+pub use ground_effect_doodad::{
+    GROUND_EFFECT_DOODAD_DB2_FIELD_COUNT, GROUND_EFFECT_DOODAD_DB2_LAYOUT_HASH,
+    GroundEffectDoodadDb2Record, GroundEffectDoodadTable, parse_ground_effect_doodad_records,
 };
 pub use liquid_type::{
     LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, expand_texture_template,
