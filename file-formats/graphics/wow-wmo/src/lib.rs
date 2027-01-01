@@ -128,6 +128,7 @@ pub mod parsed_writer;
 pub mod parser;
 pub mod paths;
 pub mod portal;
+pub mod renderer_binding;
 pub mod root_parser;
 pub mod scene_active_payload;
 pub mod scene_active_target;
@@ -224,6 +225,19 @@ pub use model_binding::{
     pinned_scene_object_model_binding, pinned_scene_object_model_binding_from_instance,
     pinned_scene_object_model_submit, pinned_scene_object_model_submit_from_instance,
     pinned_scene_object_model_table_entry, pinned_scene_object_model_table_index,
+};
+pub use renderer_binding::{
+    WMO_RENDERER_COMMAND_BATCH_SLOT, WMO_RENDERER_COMMAND_BIND_SLOT,
+    WMO_RENDERER_COMMAND_SUBMIT_SLOT, WMO_RENDERER_DEVICE_COMMAND_LIST_OFFSET,
+    WMO_RENDERER_DEVICE_RESOURCE_QUEUE_OFFSET, WMO_RENDERER_ENABLE_FLAG_ADDRESS,
+    WMO_RENDERER_INTERFACE_DEVICE_OFFSET, WMO_RENDERER_INTERFACE_MAIN_OFFSET,
+    WMO_RENDERER_MATERIAL_COMMAND_SIZE, WMO_RENDERER_MATERIAL_ID_DEFAULT,
+    WMO_RENDERER_MATERIAL_ID_SUBINDEX_ONE, WMO_RENDERER_RESOURCE_QUEUE_DEFAULT,
+    WMO_RENDERER_RESOURCE_QUEUE_GROWTH, WMO_RENDERER_SUBMIT_RECORD_SIZE, WMO_RENDERER_VTABLE_BASE,
+    WmoRendererDispatchState, WmoRendererMaterialBindCommand, WmoRendererMaterialObject,
+    WmoRendererMaterialResource, WmoRendererOptionalResourceState, WmoRendererResourceQueue,
+    WmoRendererSubmitCommand, WmoRendererSubmitDescriptor, WmoRendererSubmitObject,
+    WmoRendererSubmitRecord,
 };
 pub use scene_active_target::{
     WMO_SCENE_ACTIVE_FALLOFF_EPSILON, WMO_SCENE_ACTIVE_PAIR_SMALL_THRESHOLD,
