@@ -132,6 +132,10 @@ pub const WMO_RENDERER_D3D12_EXECUTE_INDIRECT_SLOT: usize = 0x1d8;
 pub const WMO_RENDERER_D3D12_RSSET_SHADING_RATE_IMAGE_SLOT: usize = 0x270;
 /// Main-object byte set to 1/0 by renderer slot `+0x198`.
 pub const WMO_RENDERER_SHADING_RATE_ENABLE_OFFSET: usize = 0x25c5;
+/// Renderer vtable slots `+0x170` default outputs and `+0x178` model
+/// array vertex-buffer submit.
+pub const WMO_RENDERER_SLOT_DEFAULT_OUTPUTS: usize = 0x170;
+pub const WMO_RENDERER_SLOT_MODEL_ARRAY_SUBMIT: usize = 0x178;
 /// Context command-signature selector offset used by renderer slot `+0x1b8`.
 pub const WMO_RENDERER_INDIRECT_SIGNATURE_PRIMARY_OFFSET: usize = 0xe70;
 /// Context command-signature selector offset used by renderer slot `+0x1c0`.
@@ -160,7 +164,16 @@ pub const WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE10: u8 = 0x0c;
 pub const WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE11: u8 = 0x80;
 pub const WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE12: u8 = 0x80;
 pub const WMO_RENDERER_SHADING_ENTRY_RECORD_BYTE10: u8 = 4;
-/// Pinned addresses for slots `+0x190` and `+0x198`.
+/// State-registration query word/type for slot `+0x178`.
+pub const WMO_RENDERER_MODEL_ARRAY_STATE_QUERY_WORD: u16 = 0x0202;
+pub const WMO_RENDERER_MODEL_ARRAY_STATE_TYPE: u8 = 2;
+/// Constant 32-bit outputs written by slot `+0x170` in argument order.
+pub const WMO_RENDERER_DEFAULT_OUTPUT_ZERO: u32 = 0;
+pub const WMO_RENDERER_DEFAULT_OUTPUT_ONE: u32 = 0x3f80_0000;
+/// Pinned addresses for slots `+0x170`, `+0x178`, and `+0x190`/`+0x198`.
+pub const WMO_RENDERER_DEFAULT_OUTPUTS: usize = 0x1433_8f60;
+pub const WMO_RENDERER_MODEL_ARRAY_SUBMIT: usize = 0x1434_80f60;
+pub const WMO_RENDERER_MODEL_ARRAY_SUBMIT_HELPER: usize = 0x1434_d86e0;
 pub const WMO_RENDERER_INDEX_BIND_DIRECT: usize = 0x1434_80e10;
 pub const WMO_RENDERER_SHADING_RATE_IMAGE: usize = 0x1434_7c840;
 pub const WMO_RENDERER_SHADING_RATE_HELPER: usize = 0x1434_80e00;
@@ -491,6 +504,65 @@ pub struct WmoRendererShadingRateOutcome {
     pub resource_update: Option<WmoRendererShadingResourceUpdate>,
     pub entry_updates: Vec<WmoRendererShadingEntryUpdate>,
     pub command: Option<WmoRendererShadingRateImage>,
+}
+
+/// Constant 32-bit outputs written by renderer vtable `+0x170`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererDefaultOutputs {
+    pub output0: u32,
+    pub output1: u32,
+    pub output2: u32,
+    pub output3: u32,
+    pub output4: u32,
+    pub output5: u32,
+}
+
+/// Pinned output tuple written by `0x1433e8f60` (`+0x170`).
+#[must_use]
+pub const fn pinned_renderer_default_outputs() -> WmoRendererDefaultOutputs {
+    WmoRendererDefaultOutputs {
+        output0: WMO_RENDERER_DEFAULT_OUTPUT_ZERO,
+        output1: WMO_RENDERER_DEFAULT_OUTPUT_ONE,
+        output2: WMO_RENDERER_DEFAULT_OUTPUT_ZERO,
+        output3: WMO_RENDERER_DEFAULT_OUTPUT_ONE,
+        output4: WMO_RENDERER_DEFAULT_OUTPUT_ZERO,
+        output5: WMO_RENDERER_DEFAULT_OUTPUT_ONE,
+    }
+}
+
+/// One object entry consumed by renderer slot `+0x178`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererModelArrayEntry {
+    /// False stops the native loop at this array position.
+    pub present: bool,
+    /// Byte `[object+0x1d]`; zero enables state registration.
+    pub object_state_byte: u8,
+    /// Abstract key for `[object+0x10]` state-table lookup/record.
+    pub state_key: u64,
+    /// Qword at `[[object+0x10]+0x08]`.
+    pub buffer_base: u64,
+    /// Per-entry dword added to `buffer_base` (arg6 array).
+    pub buffer_offset: u32,
+    /// Per-entry dword copied to `SizeInBytes` (arg7 array).
+    pub size_in_bytes: u32,
+    /// Stride dword resolved through the arg4 descriptor chain.
+    pub stride_in_bytes: u32,
+    /// Optional resource at `[[object+0x10]+0x58]`.
+    pub optional_resource: Option<u64>,
+}
+
+/// Typed result of renderer vtable `+0x178` model-array submit.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WmoRendererModelArrayOutcome {
+    pub applied: bool,
+    pub start_slot: u32,
+    pub processed_count: u32,
+    pub block_bit: u32,
+    pub block_bits: u32,
+    pub state_updates: Vec<WmoRendererStateUpdate>,
+    pub command_slot: usize,
+    pub records: Vec<WmoRendererVertexBufferView>,
+    pub queued_resources: Vec<u64>,
 }
 
 /// Typed `ID3D12GraphicsCommandList::DrawIndexedInstanced` (`+0x68`).
@@ -1325,6 +1397,101 @@ impl WmoRendererDispatchState {
         self.tls_guard_active = false;
         outcome.tls_guard_cleared = !self.tls_guard_active;
         outcome
+    }
+
+    /// Reproduce renderer vtable `+0x178` (`0x143480f60`): check
+    /// enable/device, walk the object-pointer array until a null entry,
+    /// update the ring block bit and state table (`query 0x202`, state
+    /// `2`), build 16-byte vertex-buffer records from parallel
+    /// offset/size/stride inputs, queue optional resources, and forward
+    /// `IASetVertexBuffers` at command-list slot `+0x160`.
+    pub fn dispatch_model_array_submit_full(
+        &mut self,
+        start_slot: u32,
+        entries: &[WmoRendererModelArrayEntry],
+    ) -> WmoRendererModelArrayOutcome {
+        if !self.enabled || !self.device_present {
+            return WmoRendererModelArrayOutcome {
+                start_slot,
+                ..WmoRendererModelArrayOutcome::default()
+            };
+        }
+        let mut records = Vec::new();
+        let mut state_updates = Vec::new();
+        let mut queued_resources = Vec::new();
+        let mut block_bit = 0u32;
+        for entry in entries {
+            if !entry.present {
+                break;
+            }
+            block_bit = 1u32 << (self.batch_block_index & 31);
+            self.batch_block_bits |= block_bit;
+            if entry.object_state_byte == 0 {
+                match self.render_state.get(&entry.state_key).copied() {
+                    Some(existing) if existing.state == WMO_RENDERER_MODEL_ARRAY_STATE_TYPE => {}
+                    Some(existing) => {
+                        let previous = existing.state;
+                        if let Some(table) = self.render_state.get_mut(&entry.state_key) {
+                            table.state = WMO_RENDERER_MODEL_ARRAY_STATE_TYPE;
+                        }
+                        state_updates.push(WmoRendererStateUpdate {
+                            query_word: WMO_RENDERER_MODEL_ARRAY_STATE_QUERY_WORD,
+                            desired_state: WMO_RENDERER_MODEL_ARRAY_STATE_TYPE,
+                            key: entry.state_key,
+                            entry_created: false,
+                            previous_state: previous,
+                            update_emitted: true,
+                            record_byte10: 0,
+                            record_dword14: WMO_RENDERER_INDIRECT_STATE_DWORD,
+                        });
+                    }
+                    None => {
+                        self.render_state.insert(
+                            entry.state_key,
+                            WmoRendererStateEntry {
+                                key: entry.state_key,
+                                word: WMO_RENDERER_MODEL_ARRAY_STATE_QUERY_WORD,
+                                state: WMO_RENDERER_MODEL_ARRAY_STATE_TYPE,
+                            },
+                        );
+                        state_updates.push(WmoRendererStateUpdate {
+                            query_word: WMO_RENDERER_MODEL_ARRAY_STATE_QUERY_WORD,
+                            desired_state: WMO_RENDERER_MODEL_ARRAY_STATE_TYPE,
+                            key: entry.state_key,
+                            entry_created: true,
+                            previous_state: 0,
+                            update_emitted: false,
+                            record_byte10: 0,
+                            record_dword14: 0,
+                        });
+                    }
+                }
+            }
+            records.push(WmoRendererVertexBufferView {
+                buffer_location: entry
+                    .buffer_base
+                    .wrapping_add(u64::from(entry.buffer_offset)),
+                size_in_bytes: entry.size_in_bytes,
+                stride_in_bytes: entry.stride_in_bytes,
+            });
+            if let Some(token) = entry.optional_resource
+                && self.queue_optional_resource(Some(token))
+            {
+                queued_resources.push(token);
+            }
+        }
+        let processed_count = records.len() as u32;
+        WmoRendererModelArrayOutcome {
+            applied: true,
+            start_slot,
+            processed_count,
+            block_bit,
+            block_bits: self.batch_block_bits,
+            state_updates,
+            command_slot: WMO_RENDERER_D3D12_SET_VERTEX_BUFFERS_SLOT,
+            records,
+            queued_resources,
+        }
     }
 
     /// Reproduce renderer vtable `+0x190` (`0x143480e10`): check
@@ -3187,5 +3354,147 @@ mod tests {
         let outcome = disabled.dispatch_shading_rate_image_full(true, &entries);
         assert!(!outcome.applied);
         assert_eq!(outcome.command, None);
+    }
+
+    #[test]
+    fn default_outputs_and_model_array_submit_semantics() {
+        let outputs = pinned_renderer_default_outputs();
+        assert_eq!(
+            outputs,
+            WmoRendererDefaultOutputs {
+                output0: 0,
+                output1: 0x3f80_0000,
+                output2: 0,
+                output3: 0x3f80_0000,
+                output4: 0,
+                output5: 0x3f80_0000,
+            }
+        );
+
+        let mut state =
+            WmoRendererDispatchState::new(true, true, 0, 0, [(0x11, true), (0x22, true)]);
+        state.batch_block_index = 3;
+        state.render_state.insert(
+            0x7001,
+            WmoRendererStateEntry {
+                key: 0x7001,
+                word: 0x202,
+                state: 5,
+            },
+        );
+        let entries = vec![
+            WmoRendererModelArrayEntry {
+                present: true,
+                object_state_byte: 0,
+                state_key: 0x7000,
+                buffer_base: 0x1000,
+                buffer_offset: 0x20,
+                size_in_bytes: 16,
+                stride_in_bytes: 32,
+                optional_resource: Some(0x11),
+            },
+            WmoRendererModelArrayEntry {
+                present: true,
+                object_state_byte: 0,
+                state_key: 0x7001,
+                buffer_base: 0x2000,
+                buffer_offset: 0,
+                size_in_bytes: 24,
+                stride_in_bytes: 48,
+                optional_resource: None,
+            },
+            WmoRendererModelArrayEntry {
+                present: true,
+                object_state_byte: 1,
+                state_key: 0x7002,
+                buffer_base: 0x3000,
+                buffer_offset: 4,
+                size_in_bytes: 8,
+                stride_in_bytes: 12,
+                optional_resource: Some(0x22),
+            },
+            WmoRendererModelArrayEntry {
+                present: false,
+                object_state_byte: 0,
+                state_key: 0x7003,
+                buffer_base: 0x4000,
+                buffer_offset: 0,
+                size_in_bytes: 4,
+                stride_in_bytes: 4,
+                optional_resource: None,
+            },
+        ];
+        let outcome = state.dispatch_model_array_submit_full(1, &entries);
+        assert!(outcome.applied);
+        assert_eq!(outcome.start_slot, 1);
+        assert_eq!(outcome.processed_count, 3);
+        assert_eq!(outcome.block_bit, 1 << 3);
+        assert_eq!(outcome.block_bits, 1 << 3);
+        assert_eq!(outcome.command_slot, 0x160);
+        assert_eq!(outcome.state_updates.len(), 2);
+        assert_eq!(
+            outcome.state_updates[0],
+            WmoRendererStateUpdate {
+                query_word: 0x202,
+                desired_state: 2,
+                key: 0x7000,
+                entry_created: true,
+                previous_state: 0,
+                update_emitted: false,
+                record_byte10: 0,
+                record_dword14: 0,
+            }
+        );
+        assert_eq!(
+            outcome.state_updates[1],
+            WmoRendererStateUpdate {
+                query_word: 0x202,
+                desired_state: 2,
+                key: 0x7001,
+                entry_created: false,
+                previous_state: 5,
+                update_emitted: true,
+                record_byte10: 0,
+                record_dword14: 0xffff_ffff,
+            }
+        );
+        assert_eq!(
+            outcome.records,
+            vec![
+                WmoRendererVertexBufferView {
+                    buffer_location: 0x1020,
+                    size_in_bytes: 16,
+                    stride_in_bytes: 32,
+                },
+                WmoRendererVertexBufferView {
+                    buffer_location: 0x2000,
+                    size_in_bytes: 24,
+                    stride_in_bytes: 48,
+                },
+                WmoRendererVertexBufferView {
+                    buffer_location: 0x3004,
+                    size_in_bytes: 8,
+                    stride_in_bytes: 12,
+                },
+            ]
+        );
+        assert_eq!(outcome.queued_resources, vec![0x11, 0x22]);
+        assert_eq!(state.queue.items, vec![0x11, 0x22]);
+        assert!(!state.render_state.contains_key(&0x7002));
+
+        let outcome = state.dispatch_model_array_submit_full(1, &entries[..2]);
+        assert!(outcome.state_updates.is_empty());
+        assert_eq!(outcome.queued_resources, Vec::<u64>::new());
+        assert_eq!(outcome.processed_count, 2);
+
+        let outcome = state.dispatch_model_array_submit_full(2, &[]);
+        assert!(outcome.applied);
+        assert_eq!(outcome.processed_count, 0);
+        assert_eq!(outcome.block_bit, 0);
+        assert!(outcome.records.is_empty());
+        let mut disabled = WmoRendererDispatchState::new(false, true, 0, 0, []);
+        let outcome = disabled.dispatch_model_array_submit_full(0, &entries);
+        assert!(!outcome.applied);
+        assert!(outcome.records.is_empty());
     }
 }
