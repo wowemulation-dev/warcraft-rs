@@ -215,10 +215,15 @@ pub use wmo_types::{
 pub use model_binding::{
     WMO_SCENE_OBJECT_MATERIAL_RESOURCE_OFFSET, WMO_SCENE_OBJECT_MODEL_BINDING_FIELDS,
     WMO_SCENE_OBJECT_MODEL_SUBMIT_ARG_R8, WMO_SCENE_OBJECT_MODEL_SUBMIT_DESCRIPTOR_SIZE,
-    WMO_SCENE_OBJECT_MODEL_SUBMIT_RESERVED, WMO_SCENE_OBJECT_MODEL_TABLE_BASE_OFFSET,
-    WMO_SCENE_OBJECT_MODEL_TABLE_ENTRY_STRIDE, WmoSceneObjectModelBindDescriptor,
-    WmoSceneObjectModelBindingPlan, pinned_scene_object_model_binding,
-    pinned_scene_object_model_table_index,
+    WMO_SCENE_OBJECT_MODEL_SUBMIT_ONLY_SLOT, WMO_SCENE_OBJECT_MODEL_SUBMIT_RESERVED,
+    WMO_SCENE_OBJECT_MODEL_TABLE_BASE_OFFSET, WMO_SCENE_OBJECT_MODEL_TABLE_ENTRY_STRIDE,
+    WmoSceneObjectModelBindDescriptor, WmoSceneObjectModelBindingCall,
+    WmoSceneObjectModelBindingError, WmoSceneObjectModelBindingPlan, WmoSceneObjectModelHandle,
+    WmoSceneObjectModelInstance, WmoSceneObjectModelMaterial, WmoSceneObjectModelPlanBinding,
+    WmoSceneObjectModelSubmitPlan, WmoSceneObjectModelTable, WmoSceneObjectModelTableEntry,
+    pinned_scene_object_model_binding, pinned_scene_object_model_binding_from_instance,
+    pinned_scene_object_model_submit, pinned_scene_object_model_submit_from_instance,
+    pinned_scene_object_model_table_entry, pinned_scene_object_model_table_index,
 };
 pub use scene_active_target::{
     WMO_SCENE_ACTIVE_FALLOFF_EPSILON, WMO_SCENE_ACTIVE_PAIR_SMALL_THRESHOLD,
@@ -403,9 +408,9 @@ pub use volumes::{
     pinned_particulate_volume_half_extent, pinned_particulate_weather_record,
     pinned_particulate_wind_direction, pinned_resolve_particulate_volumes,
     pinned_resolve_volume_refs, pinned_scene_filter_allows, pinned_scene_object_draw_plan,
-    pinned_scene_object_model_batches, pinned_scene_visibility_fade,
-    pinned_scene_object_model_matrix, pinned_sin_cos_f32, pinned_sin_cos_pair_f32, pinned_sin_f32,
-    pinned_transform_unit_box,
+    pinned_scene_object_draw_plan_with_model_binding, pinned_scene_object_model_batches,
+    pinned_scene_visibility_fade, pinned_scene_object_model_matrix, pinned_sin_cos_f32,
+    pinned_sin_cos_pair_f32, pinned_sin_f32, pinned_transform_unit_box,
 };
 pub use worldmem_lighting::{
     WORLDMEM_DEFAULT_DIRECTION, WORLDMEM_DIRECTION_EPSILON_SQ, WORLDMEM_FLAG_BASE_VECTOR,

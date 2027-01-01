@@ -19,6 +19,7 @@
 //! distance/plane weights, MFED filter gating, and reference resolution.
 
 use crate::chunks::{MavdEntry, MbvdEntry, MpvdEntry, WMO_MPVD_RECORD_SIZE};
+use crate::model_binding::WmoSceneObjectModelPlanBinding;
 
 /// `MFBR` has no recovered consumer in the pinned 1.60.1 image.
 pub const WMO_MFBR_CONSUMER_PRESENT: bool = false;
@@ -1406,6 +1407,8 @@ pub struct WmoSceneObjectDrawPlan {
     pub palette_identity_matrices: usize,
     pub batches: Vec<WmoSceneObjectModelBatch>,
     pub calls: Vec<WmoSceneObjectDrawCall>,
+    /// Typed model/material/submit binding attached to the draw plan.
+    pub binding: WmoSceneObjectModelPlanBinding,
 }
 
 /// Decode the pinned model-instance batch stream.
@@ -1473,10 +1476,37 @@ pub fn pinned_scene_object_draw_plan(
     scene_matrix: WmoMatrix4,
     batches: &[WmoSceneObjectModelBatch],
 ) -> WmoSceneObjectDrawPlan {
+    pinned_scene_object_draw_plan_with_model_binding(
+        model_index,
+        sub_index,
+        material_state,
+        input_matrix,
+        scene_matrix,
+        batches,
+        WmoSceneObjectModelPlanBinding::Unspecified,
+    )
+}
+
+/// Build the draw plan with an attached typed model/material/submit
+/// binding (`0x141bd2eb0` bind+submit or `0x141bd2f50` submit-only).
+#[must_use]
+pub fn pinned_scene_object_draw_plan_with_model_binding(
+    model_index: u8,
+    sub_index: u8,
+    material_state: u32,
+    input_matrix: WmoMatrix4,
+    scene_matrix: WmoMatrix4,
+    batches: &[WmoSceneObjectModelBatch],
+    binding: WmoSceneObjectModelPlanBinding,
+) -> WmoSceneObjectDrawPlan {
     let mut calls = vec![
         WmoSceneObjectDrawCall::ResolveModelHandle { model_index },
         WmoSceneObjectDrawCall::SelectModel { model_index },
-        WmoSceneObjectDrawCall::BindModel { sub_index },
+    ];
+    if !matches!(binding, WmoSceneObjectModelPlanBinding::SubmitOnly(_)) {
+        calls.push(WmoSceneObjectDrawCall::BindModel { sub_index });
+    }
+    calls.extend([
         WmoSceneObjectDrawCall::SubmitModel {
             model_index,
             material_state,
@@ -1487,7 +1517,7 @@ pub fn pinned_scene_object_draw_plan(
             matrix_count: WMO_MPVD_MODEL_PALETTE_MATRICES,
         },
         WmoSceneObjectDrawCall::CommitPalette,
-    ];
+    ]);
     for batch in batches {
         calls.push(WmoSceneObjectDrawCall::DrawBatch {
             batch_word: batch.batch_word,
@@ -1502,6 +1532,7 @@ pub fn pinned_scene_object_draw_plan(
         palette_identity_matrices: WMO_MPVD_MODEL_PALETTE_MATRICES,
         batches: batches.to_vec(),
         calls,
+        binding,
     }
 }
 
@@ -3136,6 +3167,7 @@ mod tests {
         assert_eq!(plan.material_state, 0x100);
         assert_eq!(plan.model_matrix, matrix);
         assert_eq!(plan.palette_identity_matrices, 8);
+        assert_eq!(plan.binding, WmoSceneObjectModelPlanBinding::Unspecified);
         assert_eq!(
             plan.calls,
             vec![
