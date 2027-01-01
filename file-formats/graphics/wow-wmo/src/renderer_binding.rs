@@ -126,6 +126,32 @@ pub const WMO_RENDERER_D3D12_COPY_DESCRIPTORS_SLOT: usize = 0xb8;
 /// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable`
 /// slot (`+0x100`).
 pub const WMO_RENDERER_D3D12_SET_ROOT_DESCRIPTOR_TABLE_SLOT: usize = 0x100;
+/// `ID3D12GraphicsCommandList::ExecuteIndirect` slot (`+0x1d8`).
+pub const WMO_RENDERER_D3D12_EXECUTE_INDIRECT_SLOT: usize = 0x1d8;
+/// Context command-signature selector offset used by renderer slot `+0x1b8`.
+pub const WMO_RENDERER_INDIRECT_SIGNATURE_PRIMARY_OFFSET: usize = 0xe70;
+/// Context command-signature selector offset used by renderer slot `+0x1c0`.
+pub const WMO_RENDERER_INDIRECT_SIGNATURE_SECONDARY_OFFSET: usize = 0xe78;
+/// Renderer vtable slot `+0x1b8` `ExecuteIndirect` primary signature path.
+pub const WMO_RENDERER_SLOT_INDIRECT_PRIMARY: usize = 0x1b8;
+/// Renderer vtable slot `+0x1c0` `ExecuteIndirect` secondary signature path.
+pub const WMO_RENDERER_SLOT_INDIRECT_SECONDARY: usize = 0x1c0;
+/// Renderer vtable slot `+0x1a0` two-byte frame state setter.
+pub const WMO_RENDERER_SLOT_PAIR_BYTES: usize = 0x1a0;
+/// Byte offsets written by renderer slot `+0x1a0` (interface-relative).
+pub const WMO_RENDERER_PAIR_BYTE_OFFSET: usize = 0x582;
+pub const WMO_RENDERER_PAIR_BYTE_HIGH_OFFSET: usize = 0x583;
+/// State-registration query word/type emitted by indirect paths.
+pub const WMO_RENDERER_INDIRECT_STATE_QUERY_WORD: u16 = 0x0404;
+pub const WMO_RENDERER_INDIRECT_STATE_TYPE: u8 = 4;
+pub const WMO_RENDERER_INDIRECT_STATE_DWORD: u32 = 0xffff_ffff;
+/// Pinned addresses for the ExecuteIndirect wrappers/bodies and pair
+/// byte setter.
+pub const WMO_RENDERER_INDIRECT_PRIMARY: usize = 0x1434_7ca30;
+pub const WMO_RENDERER_INDIRECT_SECONDARY: usize = 0x1434_7cc20;
+pub const WMO_RENDERER_INDIRECT_WRAPPER_PRIMARY: usize = 0x1434_80ba0;
+pub const WMO_RENDERER_INDIRECT_WRAPPER_SECONDARY: usize = 0x1434_80b80;
+pub const WMO_RENDERER_PAIR_BYTES_FN: usize = 0x1434_80de0;
 /// `ID3D12GraphicsCommandList::Close` slot (`+0x48`).
 pub const WMO_RENDERER_D3D12_CLOSE_SLOT: usize = 0x48;
 /// `ID3D12Device::CreateCommandList` slot (`+0x60`).
@@ -293,6 +319,66 @@ pub struct WmoRendererDrawInstanced {
     pub instance_count: u32,
     pub start_vertex_location: u32,
     pub start_instance_location: u32,
+}
+
+/// Typed `ID3D12GraphicsCommandList::ExecuteIndirect` (`+0x1d8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererExecuteIndirect {
+    pub slot: usize,
+    pub signature_offset: usize,
+    pub command_signature: u64,
+    pub max_command_count: u32,
+    pub argument_buffer: u64,
+    pub argument_buffer_offset: u32,
+    pub count_buffer: u64,
+    pub count_buffer_offset: u64,
+    pub cleanup_token: Option<u64>,
+    pub cleanup_queued: bool,
+}
+
+/// State-table entry updated by renderer slot `+0x190`/`+0x1b8`/`+0x1c0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererStateEntry {
+    pub key: u64,
+    pub word: u16,
+    pub state: u8,
+}
+
+/// Typed state-registration update record passed to `0x1434ec9d0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererStateUpdate {
+    pub query_word: u16,
+    pub desired_state: u8,
+    pub key: u64,
+    pub entry_created: bool,
+    pub previous_state: u8,
+    pub update_emitted: bool,
+    pub record_byte10: u8,
+    pub record_dword14: u32,
+}
+
+/// Typed result of renderer vtable `+0x1b8`/`+0x1c0` indirect paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererIndirectOutcome {
+    pub gate_passed: bool,
+    pub failure_flags: u8,
+    pub block_bit: u32,
+    pub block_bits: u32,
+    pub trace_arg: u8,
+    pub flush_called: bool,
+    pub prepare_called: bool,
+    pub flush_calls: u32,
+    pub prepare_calls: u32,
+    pub tls_guard_cleared: bool,
+    pub state_update: Option<WmoRendererStateUpdate>,
+    pub execute: Option<WmoRendererExecuteIndirect>,
+}
+
+/// Result of renderer vtable `+0x1a0` pair-byte setter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererPairBytesOutcome {
+    pub updated: bool,
+    pub bytes: [u8; 2],
 }
 
 /// Typed `ID3D12GraphicsCommandList::DrawIndexedInstanced` (`+0x68`).
@@ -789,6 +875,8 @@ pub struct WmoRendererDispatchState {
     pub device_flush_calls: u32,
     pub device_prepare_calls: u32,
     pub tls_guard_active: bool,
+    pub pair_bytes: [u8; 2],
+    pub render_state: BTreeMap<u64, WmoRendererStateEntry>,
 }
 
 impl WmoRendererDispatchState {
@@ -835,6 +923,8 @@ impl WmoRendererDispatchState {
             device_flush_calls: 0,
             device_prepare_calls: 0,
             tls_guard_active: false,
+            pair_bytes: [0, 0],
+            render_state: BTreeMap::new(),
         }
     }
 
@@ -986,6 +1076,133 @@ impl WmoRendererDispatchState {
             instance_count,
             start_vertex_location,
             start_instance_location,
+        });
+        self.tls_guard_active = false;
+        outcome.tls_guard_cleared = !self.tls_guard_active;
+        outcome
+    }
+
+    /// Reproduce renderer vtable `+0x1a0` (`0x143480de0`):
+    /// when a non-null source is supplied, copy its first two bytes to
+    /// the state fields at interface offsets `+0x582`/`+0x583`.
+    pub fn set_pair_bytes(&mut self, source: Option<[u8; 2]>) -> WmoRendererPairBytesOutcome {
+        let updated = source.is_some();
+        if let Some(bytes) = source {
+            self.pair_bytes = bytes;
+        }
+        WmoRendererPairBytesOutcome {
+            updated,
+            bytes: self.pair_bytes,
+        }
+    }
+
+    /// Reproduce renderer vtable `+0x1b8` (`0x14347ca30`, primary
+    /// signature selector `[context+0xe70]`) and `+0x1c0`
+    /// (`0x14347cc20`, secondary selector `[context+0xe78]`):
+    /// gate, ring block-bit update, optional state-table registration
+    /// (`query word 0x404`, desired state `4`), trace/flush/prepare
+    /// hooks, `ExecuteIndirect` slot `+0x1d8`, and post-call cleanup
+    /// queue insertion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_execute_indirect_full(
+        &mut self,
+        signature_offset: usize,
+        command_signature: u64,
+        max_command_count: u32,
+        argument_buffer: u64,
+        argument_buffer_offset: u32,
+        object_state_byte: u8,
+        state_key: u64,
+        cleanup_token: Option<u64>,
+        trace_arg: u8,
+    ) -> WmoRendererIndirectOutcome {
+        let gate_passed = self.batch_gate();
+        let mut outcome = WmoRendererIndirectOutcome {
+            gate_passed,
+            failure_flags: self.failure_flags,
+            block_bit: 0,
+            block_bits: self.batch_block_bits,
+            trace_arg,
+            flush_called: false,
+            prepare_called: false,
+            flush_calls: self.device_flush_calls,
+            prepare_calls: self.device_prepare_calls,
+            tls_guard_cleared: false,
+            state_update: None,
+            execute: None,
+        };
+        if !gate_passed {
+            return outcome;
+        }
+        let block_bit = 1u32 << (self.batch_block_index & 31);
+        self.batch_block_bits |= block_bit;
+        self.tls_guard_active = true;
+        outcome.block_bit = block_bit;
+        outcome.block_bits = self.batch_block_bits;
+        if object_state_byte == 0 {
+            match self.render_state.get(&state_key).copied() {
+                Some(entry) if entry.state == WMO_RENDERER_INDIRECT_STATE_TYPE => {}
+                Some(entry) => {
+                    let previous = entry.state;
+                    if let Some(entry) = self.render_state.get_mut(&state_key) {
+                        entry.state = WMO_RENDERER_INDIRECT_STATE_TYPE;
+                    }
+                    outcome.state_update = Some(WmoRendererStateUpdate {
+                        query_word: WMO_RENDERER_INDIRECT_STATE_QUERY_WORD,
+                        desired_state: WMO_RENDERER_INDIRECT_STATE_TYPE,
+                        key: state_key,
+                        entry_created: false,
+                        previous_state: previous,
+                        update_emitted: true,
+                        record_byte10: 0,
+                        record_dword14: WMO_RENDERER_INDIRECT_STATE_DWORD,
+                    });
+                }
+                None => {
+                    self.render_state.insert(
+                        state_key,
+                        WmoRendererStateEntry {
+                            key: state_key,
+                            word: WMO_RENDERER_INDIRECT_STATE_QUERY_WORD,
+                            state: WMO_RENDERER_INDIRECT_STATE_TYPE,
+                        },
+                    );
+                    outcome.state_update = Some(WmoRendererStateUpdate {
+                        query_word: WMO_RENDERER_INDIRECT_STATE_QUERY_WORD,
+                        desired_state: WMO_RENDERER_INDIRECT_STATE_TYPE,
+                        key: state_key,
+                        entry_created: true,
+                        previous_state: 0,
+                        update_emitted: false,
+                        record_byte10: 0,
+                        record_dword14: 0,
+                    });
+                }
+            }
+        }
+        if self.device_pending_commands != 0 {
+            outcome.flush_called = true;
+            self.device_flush_calls = self.device_flush_calls.wrapping_add(1);
+        }
+        outcome.prepare_called = true;
+        self.device_prepare_calls = self.device_prepare_calls.wrapping_add(1);
+        outcome.flush_calls = self.device_flush_calls;
+        outcome.prepare_calls = self.device_prepare_calls;
+        let cleanup_queued = match cleanup_token {
+            Some(token) => self.queue_optional_resource(Some(token)),
+            None => false,
+        };
+        outcome.execute = Some(WmoRendererExecuteIndirect {
+            slot: WMO_RENDERER_D3D12_EXECUTE_INDIRECT_SLOT,
+            signature_offset,
+            command_signature,
+            max_command_count,
+            argument_buffer,
+            argument_buffer_offset,
+            count_buffer: 0,
+            count_buffer_offset: 0,
+            cleanup_token,
+            cleanup_queued,
         });
         self.tls_guard_active = false;
         outcome.tls_guard_cleared = !self.tls_guard_active;
@@ -2290,5 +2507,115 @@ mod tests {
         assert_eq!(failed.ring, 1);
         assert_eq!(failed.count, 5);
         assert_eq!(failed.source_start_index, 9);
+    }
+
+    #[test]
+    fn pair_bytes_and_execute_indirect_semantics() {
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, [(0x55, true)]);
+        assert!(!state.set_pair_bytes(None).updated);
+        let pair = state.set_pair_bytes(Some([0x12, 0x34]));
+        assert!(pair.updated);
+        assert_eq!(pair.bytes, [0x12, 0x34]);
+        assert_eq!(state.pair_bytes, [0x12, 0x34]);
+
+        state.gate_object = Some(WmoRendererBatchGateObject {
+            kind: 0,
+            state: 1,
+            payload: Some(1),
+            table_index: 1,
+        });
+        state.batch_block_index = 2;
+        state.device_pending_commands = 1;
+        let outcome = state.dispatch_execute_indirect_full(
+            WMO_RENDERER_INDIRECT_SIGNATURE_PRIMARY_OFFSET,
+            0x9000,
+            17,
+            0x2000,
+            0x30,
+            0,
+            0x4000,
+            Some(0x55),
+            7,
+        );
+        assert!(outcome.gate_passed);
+        assert_eq!(outcome.block_bits, 1 << 2);
+        assert!(outcome.flush_called);
+        assert!(outcome.prepare_called);
+        assert_eq!(outcome.flush_calls, 1);
+        assert_eq!(outcome.prepare_calls, 1);
+        assert!(outcome.tls_guard_cleared);
+        assert_eq!(
+            outcome.state_update,
+            Some(WmoRendererStateUpdate {
+                query_word: 0x404,
+                desired_state: 4,
+                key: 0x4000,
+                entry_created: true,
+                previous_state: 0,
+                update_emitted: false,
+                record_byte10: 0,
+                record_dword14: 0,
+            })
+        );
+        let execute = outcome.execute.expect("execute indirect");
+        assert_eq!(execute.slot, 0x1d8);
+        assert_eq!(execute.signature_offset, 0xe70);
+        assert_eq!(execute.command_signature, 0x9000);
+        assert_eq!(execute.max_command_count, 17);
+        assert_eq!(execute.argument_buffer, 0x2000);
+        assert_eq!(execute.argument_buffer_offset, 0x30);
+        assert_eq!(execute.count_buffer, 0);
+        assert_eq!(execute.count_buffer_offset, 0);
+        assert_eq!(execute.cleanup_token, Some(0x55));
+        assert!(execute.cleanup_queued);
+        assert_eq!(state.queue.items, vec![0x55]);
+        assert_eq!(state.render_state.get(&0x4000).unwrap().state, 4);
+
+        // Existing entry with a different state emits the transition record.
+        state.render_state.insert(
+            0x4001,
+            WmoRendererStateEntry {
+                key: 0x4001,
+                word: 0x404,
+                state: 2,
+            },
+        );
+        state.queue.items.clear();
+        let outcome = state.dispatch_execute_indirect_full(
+            WMO_RENDERER_INDIRECT_SIGNATURE_SECONDARY_OFFSET,
+            0x9001,
+            5,
+            0x2100,
+            0x40,
+            0,
+            0x4001,
+            None,
+            8,
+        );
+        assert_eq!(outcome.execute.unwrap().signature_offset, 0xe78);
+        let update = outcome.state_update.unwrap();
+        assert!(!update.entry_created);
+        assert!(update.update_emitted);
+        assert_eq!(update.previous_state, 2);
+        assert_eq!(update.desired_state, 4);
+        assert_eq!(update.record_dword14, 0xffff_ffff);
+        assert_eq!(state.render_state.get(&0x4001).unwrap().state, 4);
+
+        // State byte already 4 or object state non-zero skips registration.
+        let outcome =
+            state.dispatch_execute_indirect_full(0xe78, 0x9002, 1, 0x2200, 0, 0, 0x4001, None, 9);
+        assert_eq!(outcome.state_update, None);
+        let outcome =
+            state.dispatch_execute_indirect_full(0xe78, 0x9003, 1, 0x2300, 0, 1, 0x4002, None, 9);
+        assert_eq!(outcome.state_update, None);
+        assert!(!state.render_state.contains_key(&0x4002));
+
+        // Gate failure returns without state or command emission.
+        state.gate_object.as_mut().unwrap().state = 2;
+        let outcome =
+            state.dispatch_execute_indirect_full(0xe70, 0x9004, 1, 0x2400, 0, 0, 0x4003, None, 9);
+        assert!(!outcome.gate_passed);
+        assert_eq!(outcome.execute, None);
+        assert!(!state.render_state.contains_key(&0x4003));
     }
 }
