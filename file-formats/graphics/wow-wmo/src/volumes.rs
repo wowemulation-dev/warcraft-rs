@@ -40,6 +40,39 @@ pub const WMO_MPVD_SIZE_OFFSET: usize = 0x14;
 pub const WMO_MPVD_ROTATION_OFFSET: usize = 0x20;
 /// Pinned static-scale squared-length gate (`2^-22`, `0x1443e1e58`).
 pub const WMO_MPVD_STATIC_SCALE_EPSILON: f32 = 2.384_185_8e-7;
+/// Raw `MPVD` header direction-transform mode offset (`runtime + 0xc`).
+pub const WMO_MPVD_DIRECTION_MODE_OFFSET: usize = 0x04;
+/// Raw inline group direction vector offset (`runtime group + 0x2e8`).
+pub const WMO_MPVD_GROUP_DIRECTION_OFFSET: usize = 0x2b0;
+/// Group flag bit selecting the group as a direction source (`0x40`).
+pub const WMO_MPVD_GROUP_FLAG_DIRECTION_SOURCE: u32 = 0x40;
+/// Group flag bit stopping the direction scan (`0x1000`).
+pub const WMO_MPVD_GROUP_FLAG_DIRECTION_STOP: u32 = 0x1000;
+/// Group flag bit enabling the linked auxiliary direction (`0x4000`).
+pub const WMO_MPVD_GROUP_FLAG_DIRECTION_LINK: u32 = 0x4000;
+/// Group flag bit required before adding the auxiliary direction
+/// (`0x10000`).
+pub const WMO_MPVD_GROUP_FLAG_DIRECTION_AUX: u32 = 0x10000;
+/// Root flag mask required to create the `0xe8` weather record (`0x1c`).
+pub const WMO_MPVD_ROOT_WEATHER_RECORD_MASK: u32 = 0x1c;
+/// Allocated weather record size in bytes (`0xe8`).
+pub const WMO_MPVD_WEATHER_RECORD_SIZE: usize = 0xe8;
+/// Pinned weather-grid origin (`17066.666`, `0x1443e3278`).
+pub const WMO_MPVD_WEATHER_GRID_ORIGIN: f32 = f32::from_bits(0x4685_5555);
+/// Pinned weather-grid scale (`0.001875`, `0x1443e1f98`).
+pub const WMO_MPVD_WEATHER_GRID_SCALE: f32 = f32::from_bits(0x3af5_c28f);
+/// Pinned `u16` bitmap words per weather-grid cell (`256` bits).
+pub const WMO_MPVD_WEATHER_GRID_WORDS_PER_CELL: usize = 16;
+/// Pinned weather-grid reset interval in scene ticks (`0x78`).
+pub const WMO_MPVD_WEATHER_RESET_TICKS: u32 = 0x78;
+/// Pinned weather particle capacity lower clamp (`16`).
+pub const WMO_MPVD_WEATHER_PARTICLE_MIN: u32 = 16;
+/// Pinned weather particle capacity upper clamp (`512`).
+pub const WMO_MPVD_WEATHER_PARTICLE_MAX: u32 = 512;
+/// Pinned direction squared-length gate (`2^-22`, `0x1443e1e58`).
+pub const WMO_MPVD_DIRECTION_EPSILON_SQ: f32 = f32::from_bits(0x3480_0000);
+/// Pinned direction length gate (`2^-23`, `0x1443e1e54`).
+pub const WMO_MPVD_DIRECTION_EPSILON: f32 = f32::from_bits(0x3400_0000);
 
 /// Row-major 4x4 row-vector transform (`p' = p * M`), matching the
 /// pinned client matrix layout.
@@ -88,6 +121,10 @@ pub fn pinned_scene_filter_allows(filter_id: u16, scene_mask: &[u64]) -> bool {
 pub struct WmoParticulateVolume {
     /// Raw header flags dword at `MPVD + 0x00` (`runtime + 0x08`).
     pub flags: u32,
+    /// Direction transform mode at `MPVD + 0x04` (`runtime + 0x0c`):
+    /// `0` uses the placement matrix, `1` uses the raw group vector,
+    /// other values yield zero.
+    pub direction_mode: u32,
     /// Volume position at `MPVD + 0x08` (`runtime + 0x10`).
     pub position: [f32; 3],
     /// Static full-size vector at `MPVD + 0x14` (`runtime + 0x1c`).
@@ -119,6 +156,34 @@ pub struct WmoParticulateGroup {
     /// Group size at `group + 0x2e0`, maxed by `0x141c151d0` and used for
     /// the AABB half extent in `0x141c114a0`.
     pub group_size: f32,
+    /// Direction vector at `group + 0x2b0`, consumed by the
+    /// `0x141c11600` wind-direction aggregation.
+    pub direction: [f32; 3],
+}
+
+/// Pinned `0xe8` particulate weather record state derived from an `MPVD`
+/// volume and its bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoParticulateWeatherRecord {
+    /// Minimum weather-grid cell indices `(x, y)`.
+    pub grid_min: [i32; 2],
+    /// Weather-grid cell counts `(x, y)`; negative when bounds invert.
+    pub grid_counts: [i32; 2],
+    /// Number of `u16` words in the `16` words-per-cell bitmap.
+    pub bitmap_words: usize,
+    /// Bitmap byte length (`bitmap_words * 2`).
+    pub bitmap_bytes: usize,
+    /// Particle capacity clamp from `0x141c287f0`
+    /// (`clamp(trunc(2 * max(dx, dy)), 16, 512)`).
+    pub particle_capacity: u32,
+    /// Pinned grid reset interval in scene ticks (`0x78`).
+    pub reset_ticks: u32,
+    /// Constructor default direction `+0x14..+0x1c` (`[1, 0, 0]`).
+    pub default_direction: [f32; 3],
+    /// Constructor default scale/vector `+0x20..+0x28` (`[1, 1, 1]`).
+    pub default_scale: [f32; 3],
+    /// Constructor default flags bytes `+0x30..+0x32` (`[1, 1, 1]`).
+    pub default_flags: [u8; 3],
 }
 
 /// One `MPVR` reference resolved to a decoded particulate volume.
@@ -173,10 +238,16 @@ impl MpvdEntry {
                 update_speed: read_f32(base + 0x1fc),
                 state_count: read_u32(base + 0x268),
                 group_size: read_f32(base + 0x2e0),
+                direction: [
+                    read_f32(base + WMO_MPVD_GROUP_DIRECTION_OFFSET),
+                    read_f32(base + WMO_MPVD_GROUP_DIRECTION_OFFSET + 4),
+                    read_f32(base + WMO_MPVD_GROUP_DIRECTION_OFFSET + 8),
+                ],
             });
         }
         Some(WmoParticulateVolume {
             flags: read_u32(0),
+            direction_mode: read_u32(WMO_MPVD_DIRECTION_MODE_OFFSET),
             position: [read_f32(0x08), read_f32(0x0c), read_f32(0x10)],
             size: [
                 read_f32(WMO_MPVD_SIZE_OFFSET),
@@ -411,6 +482,136 @@ pub fn pinned_transform_unit_box(matrix: &WmoMatrix4) -> ([f32; 3], [f32; 3]) {
         }
     }
     (minimum, maximum)
+}
+
+/// Pinned `0x141c11600` wind-direction aggregation for a decoded volume.
+///
+/// Groups with flag `0x40` contribute; bit `0x1000` stops the scan;
+/// mode `0` transforms the group vector by the placement upper `3x3`,
+/// mode `1` keeps it unchanged, and other modes contribute zero. When
+/// both flags `0x4000` and `0x10000` occur, `aux_direction` (runtime
+/// `+0x11ac..+0x11b4`) is added. The sum is normalized with the pinned
+/// `2^-22` squared-length and `2^-23` length gates; a degenerate sum
+/// returns `[0.0, 0.0, -1.0]`.
+#[must_use]
+pub fn pinned_particulate_wind_direction(
+    volume: &WmoParticulateVolume,
+    placement: WmoMatrix4,
+    aux_direction: [f32; 3],
+) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    for group in &volume.groups {
+        if group.flags & WMO_MPVD_GROUP_FLAG_DIRECTION_SOURCE == 0 {
+            continue;
+        }
+        if group.flags & WMO_MPVD_GROUP_FLAG_DIRECTION_STOP != 0 {
+            break;
+        }
+        let vector = group.direction;
+        let length_squared =
+            (vector[1] * vector[1] + vector[0] * vector[0]) + vector[2] * vector[2];
+        if length_squared <= WMO_MPVD_DIRECTION_EPSILON_SQ {
+            continue;
+        }
+        let length = length_squared.sqrt();
+        if length <= WMO_MPVD_DIRECTION_EPSILON {
+            continue;
+        }
+        let transformed = match volume.direction_mode {
+            0 => [
+                (vector[1] * placement[1][0] + vector[0] * placement[0][0])
+                    + vector[2] * placement[2][0],
+                (vector[1] * placement[1][1] + vector[0] * placement[0][1])
+                    + vector[2] * placement[2][1],
+                (vector[1] * placement[1][2] + vector[0] * placement[0][2])
+                    + vector[2] * placement[2][2],
+            ],
+            1 => vector,
+            _ => [0.0, 0.0, 0.0],
+        };
+        for axis in 0..3 {
+            sum[axis] += transformed[axis];
+        }
+    }
+    let has_link = volume
+        .groups
+        .iter()
+        .any(|group| group.flags & WMO_MPVD_GROUP_FLAG_DIRECTION_LINK != 0);
+    let has_aux = volume
+        .groups
+        .iter()
+        .any(|group| group.flags & WMO_MPVD_GROUP_FLAG_DIRECTION_AUX != 0);
+    if has_link && has_aux {
+        for axis in 0..3 {
+            sum[axis] += aux_direction[axis];
+        }
+    }
+    let length_squared = (sum[1] * sum[1] + sum[0] * sum[0]) + sum[2] * sum[2];
+    if length_squared <= WMO_MPVD_DIRECTION_EPSILON_SQ {
+        return [0.0, 0.0, -1.0];
+    }
+    let length = length_squared.sqrt();
+    if length < WMO_MPVD_DIRECTION_EPSILON {
+        return [0.0, 0.0, -1.0];
+    }
+    let inverse = 1.0 / length;
+    [sum[0] * inverse, sum[1] * inverse, sum[2] * inverse]
+}
+
+/// Pinned `0x141c28610`/`0x141c287f0` weather-record state for a volume.
+///
+/// The record is created only when raw flags contain any of `0x1c` and
+/// at least one group has flag `0x40`. Grid counts come from the
+/// `0x141c114a0` bounds with look direction `[1, 0, 0]`;
+/// [`pinned_particulate_wind_direction`] supplies the stored direction.
+#[must_use]
+pub fn pinned_particulate_weather_record(
+    volume: &WmoParticulateVolume,
+    placement: WmoMatrix4,
+) -> Option<WmoParticulateWeatherRecord> {
+    if volume.flags & WMO_MPVD_ROOT_WEATHER_RECORD_MASK == 0
+        || !volume
+            .groups
+            .iter()
+            .any(|group| group.flags & WMO_MPVD_GROUP_FLAG_DIRECTION_SOURCE != 0)
+    {
+        return None;
+    }
+    let (bounds_min, bounds_max) =
+        pinned_particulate_volume_bounds_with_placement(volume, [1.0, 0.0, 0.0], placement);
+    let grid_index = |coordinate: f32| -> i32 {
+        ((WMO_MPVD_WEATHER_GRID_ORIGIN - coordinate) * WMO_MPVD_WEATHER_GRID_SCALE) as i32
+    };
+    let grid_min = [grid_index(bounds_max[0]), grid_index(bounds_max[1])];
+    let grid_counts = [
+        grid_index(bounds_min[0]) - grid_min[0] + 1,
+        grid_index(bounds_min[1]) - grid_min[1] + 1,
+    ];
+    let (bitmap_words, bitmap_bytes) = if grid_counts[0] > 0 && grid_counts[1] > 0 {
+        let words = (grid_counts[0] as usize)
+            .saturating_mul(grid_counts[1] as usize)
+            .saturating_mul(WMO_MPVD_WEATHER_GRID_WORDS_PER_CELL);
+        (words, words.saturating_mul(2))
+    } else {
+        (0, 0)
+    };
+    let dx = bounds_max[0] - bounds_min[0];
+    let dy = bounds_max[1] - bounds_min[1];
+    let particle_capacity = ((dx.max(dy) * 2.0) as i32).clamp(
+        WMO_MPVD_WEATHER_PARTICLE_MIN as i32,
+        WMO_MPVD_WEATHER_PARTICLE_MAX as i32,
+    ) as u32;
+    Some(WmoParticulateWeatherRecord {
+        grid_min,
+        grid_counts,
+        bitmap_words,
+        bitmap_bytes,
+        particle_capacity,
+        reset_ticks: WMO_MPVD_WEATHER_RESET_TICKS,
+        default_direction: [1.0, 0.0, 0.0],
+        default_scale: [1.0, 1.0, 1.0],
+        default_flags: [1, 1, 1],
+    })
 }
 
 /// Pinned `0x141c114a0` particulate-volume bounds with the given parent
@@ -1022,10 +1223,47 @@ mod tests {
         let _ = WMO_MFBR_CONSUMER_PRESENT;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn raw_mpvd(
+        flags: u32,
+        mode: u32,
+        position: [f32; 3],
+        size: [f32; 3],
+        rotation: [f32; 3],
+        groups: &[(u32, [f32; 3], f32)],
+    ) -> Vec<u8> {
+        let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
+        raw[0..4].copy_from_slice(&flags.to_le_bytes());
+        raw[4..8].copy_from_slice(&mode.to_le_bytes());
+        for (offset, values) in [
+            (0x08usize, position),
+            (WMO_MPVD_SIZE_OFFSET, size),
+            (WMO_MPVD_ROTATION_OFFSET, rotation),
+        ] {
+            for (index, value) in values.into_iter().enumerate() {
+                let start = offset + index * 4;
+                raw[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        raw[WMO_MPVD_GROUP_COUNT_OFFSET..WMO_MPVD_GROUP_COUNT_OFFSET + 4]
+            .copy_from_slice(&(groups.len() as u32).to_le_bytes());
+        for (index, (group_flags, direction, group_size)) in groups.iter().enumerate() {
+            let base = WMO_MPVD_HEADER_SIZE + index * WMO_MPVD_GROUP_SIZE;
+            raw[base..base + 4].copy_from_slice(&group_flags.to_le_bytes());
+            for (axis, value) in direction.iter().enumerate() {
+                let start = base + WMO_MPVD_GROUP_DIRECTION_OFFSET + axis * 4;
+                raw[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            raw[base + 0x2e0..base + 0x2e4].copy_from_slice(&group_size.to_le_bytes());
+        }
+        raw
+    }
+
     #[test]
     fn decodes_mpvd_header_groups_and_resolves_mpvr_selections() {
         let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
         raw[0] = 0x0c;
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
         raw[0x08..0x0c].copy_from_slice(&1.5f32.to_le_bytes());
         raw[0x0c..0x10].copy_from_slice(&(-2.0f32).to_le_bytes());
         raw[0x10..0x14].copy_from_slice(&3.25f32.to_le_bytes());
@@ -1048,6 +1286,10 @@ mod tests {
         raw[group0 + 0x1fc..group0 + 0x200].copy_from_slice(&1.25f32.to_le_bytes());
         raw[group0 + 0x268..group0 + 0x26c].copy_from_slice(&4u32.to_le_bytes());
         raw[group0 + 0x2e0..group0 + 0x2e4].copy_from_slice(&2.0f32.to_le_bytes());
+        for (axis, value) in [0.25f32, -0.5, 0.75].into_iter().enumerate() {
+            let start = group0 + WMO_MPVD_GROUP_DIRECTION_OFFSET + axis * 4;
+            raw[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        }
         let group1 = group0 + WMO_MPVD_GROUP_SIZE;
         raw[group1..group1 + 4].copy_from_slice(&0x01u32.to_le_bytes());
         raw[group1 + 0x04..group1 + 0x08].copy_from_slice(&0u32.to_le_bytes());
@@ -1057,6 +1299,7 @@ mod tests {
         let entry = MpvdEntry { raw: raw.clone() };
         let volume = entry.pinned_particulate_volume().expect("decoded MPVD");
         assert_eq!(volume.flags, 0x0c);
+        assert_eq!(volume.direction_mode, 1);
         assert_eq!(volume.position, [1.5, -2.0, 3.25]);
         assert_eq!(volume.size, [4.0, 2.0, 6.0]);
         assert_eq!(volume.rotation, [0.25, -0.5, 1.0]);
@@ -1067,6 +1310,7 @@ mod tests {
         assert_eq!(volume.groups[0].update_speed, 1.25);
         assert_eq!(volume.groups[0].state_count, 4);
         assert_eq!(volume.groups[0].group_size, 2.0);
+        assert_eq!(volume.groups[0].direction, [0.25, -0.5, 0.75]);
         assert_eq!(volume.groups[1].resource_word, 0);
 
         let mut raw_inactive = raw;
@@ -1153,6 +1397,179 @@ mod tests {
         let (min, max) = pinned_particulate_volume_bounds(&zero_size, [0.0; 3]);
         assert_eq!(min, [-1.0, -1.0, -1.0]);
         assert_eq!(max, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn particulate_wind_direction_matches_pinned_aggregation() {
+        let raw = raw_mpvd(
+            0x04,
+            0,
+            [0.0; 3],
+            [2.0; 3],
+            [0.0; 3],
+            &[(0x40, [0.0, 3.0, 4.0], 1.0), (0x00, [9.0, 9.0, 9.0], 1.0)],
+        );
+        let volume = MpvdEntry { raw }
+            .pinned_particulate_volume()
+            .expect("decoded MPVD");
+        let placement = [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let direction = pinned_particulate_wind_direction(&volume, placement, [0.0; 3]);
+        assert!((direction[0] - 0.6).abs() < 1e-6);
+        assert!((direction[1]).abs() < 1e-6);
+        assert!((direction[2] - 0.8).abs() < 1e-6);
+
+        let direct = MpvdEntry {
+            raw: raw_mpvd(
+                0x04,
+                1,
+                [0.0; 3],
+                [2.0; 3],
+                [0.0; 3],
+                &[(0x40, [0.0, 3.0, 4.0], 1.0)],
+            ),
+        };
+        let volume = direct.pinned_particulate_volume().expect("decoded MPVD");
+        let direction = pinned_particulate_wind_direction(&volume, placement, [0.0; 3]);
+        assert!((direction[1] - 0.6).abs() < 1e-6);
+        assert!((direction[2] - 0.8).abs() < 1e-6);
+
+        let stop = MpvdEntry {
+            raw: raw_mpvd(
+                0x04,
+                1,
+                [0.0; 3],
+                [2.0; 3],
+                [0.0; 3],
+                &[
+                    (0x40, [1.0, 0.0, 0.0], 1.0),
+                    (0x1040, [9.0, 0.0, 0.0], 1.0),
+                    (0x40, [0.0, 1.0, 0.0], 1.0),
+                ],
+            ),
+        };
+        let volume = stop.pinned_particulate_volume().expect("decoded MPVD");
+        assert_eq!(
+            pinned_particulate_wind_direction(&volume, placement, [0.0; 3]),
+            [1.0, 0.0, 0.0]
+        );
+
+        let zero = MpvdEntry {
+            raw: raw_mpvd(
+                0x04,
+                2,
+                [0.0; 3],
+                [2.0; 3],
+                [0.0; 3],
+                &[(0x40, [1.0, 0.0, 0.0], 1.0)],
+            ),
+        };
+        let volume = zero.pinned_particulate_volume().expect("decoded MPVD");
+        assert_eq!(
+            pinned_particulate_wind_direction(&volume, placement, [0.0; 3]),
+            [0.0, 0.0, -1.0]
+        );
+
+        let linked = MpvdEntry {
+            raw: raw_mpvd(
+                0x04,
+                1,
+                [0.0; 3],
+                [2.0; 3],
+                [0.0; 3],
+                &[
+                    (0x40, [0.0, 3.0, 4.0], 1.0),
+                    (0x4000, [0.0; 3], 1.0),
+                    (0x10000, [0.0; 3], 1.0),
+                ],
+            ),
+        };
+        let volume = linked.pinned_particulate_volume().expect("decoded MPVD");
+        let direction = pinned_particulate_wind_direction(&volume, placement, [0.0, -6.0, -8.0]);
+        assert!((direction[0]).abs() < 1e-6);
+        assert!((direction[1] + 0.6).abs() < 1e-6);
+        assert!((direction[2] + 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn particulate_weather_record_matches_creation_gate_and_grid() {
+        let static_volume = MpvdEntry {
+            raw: raw_mpvd(
+                0x05,
+                0,
+                [10.0, 20.0, 30.0],
+                [2.0, 4.0, 6.0],
+                [0.0; 3],
+                &[(0x40, [0.0, 1.0, 0.0], 1.0)],
+            ),
+        };
+        let volume = static_volume
+            .pinned_particulate_volume()
+            .expect("decoded MPVD");
+        let placement = pinned_identity_matrix();
+        let record =
+            pinned_particulate_weather_record(&volume, placement).expect("weather record created");
+        assert_eq!(record.grid_min, [31, 31]);
+        assert_eq!(record.grid_counts, [1, 1]);
+        assert_eq!(record.bitmap_words, 16);
+        assert_eq!(record.bitmap_bytes, 32);
+        assert_eq!(record.particle_capacity, 16);
+        assert_eq!(record.reset_ticks, 0x78);
+        assert_eq!(record.default_direction, [1.0, 0.0, 0.0]);
+        assert_eq!(record.default_scale, [1.0, 1.0, 1.0]);
+        assert_eq!(record.default_flags, [1, 1, 1]);
+
+        let large_volume = MpvdEntry {
+            raw: raw_mpvd(
+                0x09,
+                0,
+                [10.0, 20.0, 30.0],
+                [600.0, 600.0, 10.0],
+                [0.0; 3],
+                &[(0x40, [0.0, 1.0, 0.0], 1.0)],
+            ),
+        };
+        let volume = large_volume
+            .pinned_particulate_volume()
+            .expect("decoded MPVD");
+        let record =
+            pinned_particulate_weather_record(&volume, placement).expect("weather record created");
+        assert_eq!(record.grid_counts, [2, 2]);
+        assert_eq!(record.bitmap_words, 64);
+        assert_eq!(record.bitmap_bytes, 128);
+        assert_eq!(record.particle_capacity, 512);
+
+        let no_gate = MpvdEntry {
+            raw: raw_mpvd(
+                0x01,
+                0,
+                [0.0; 3],
+                [2.0; 3],
+                [0.0; 3],
+                &[(0x40, [0.0, 1.0, 0.0], 1.0)],
+            ),
+        };
+        let volume = no_gate.pinned_particulate_volume().expect("decoded MPVD");
+        assert!(pinned_particulate_weather_record(&volume, placement).is_none());
+
+        let no_group_gate = MpvdEntry {
+            raw: raw_mpvd(
+                0x04,
+                0,
+                [0.0; 3],
+                [2.0; 3],
+                [0.0; 3],
+                &[(0x00, [0.0, 1.0, 0.0], 1.0)],
+            ),
+        };
+        let volume = no_group_gate
+            .pinned_particulate_volume()
+            .expect("decoded MPVD");
+        assert!(pinned_particulate_weather_record(&volume, placement).is_none());
     }
 
     #[test]
