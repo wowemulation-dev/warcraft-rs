@@ -168,10 +168,15 @@ pub use group_parser::{
     pinned_collision_filter_mask,
 };
 pub use light_sets::{
-    WMO_LIGHT_SET_LIGHT_GAIN, WMO_LIGHT_SET_RANGE_SIZE, WMO_LIGHT_SET_VISIBILITY_OFFSET,
-    WmoLightSetLight, WmoLightSetRange, WmoLightSetResolution, WmoLightSetResolvedRange,
-    WmoLightSetStream, pinned_light_set_light_contribution, pinned_light_set_light_falloff,
-    pinned_light_set_record_visible, pinned_resolve_light_sets,
+    WMO_LIGHT_SET_LIGHT_GAIN, WMO_LIGHT_SET_RANGE_SIZE, WMO_LIGHT_SET_SPOT_BOUND_PADDING,
+    WMO_LIGHT_SET_SPOT_HALF_ANGLE_SCALE, WMO_LIGHT_SET_SPOT_LOCAL_FORWARD,
+    WMO_LIGHT_SET_VISIBILITY_OFFSET, WmoLightSetLight, WmoLightSetOrientation, WmoLightSetRange,
+    WmoLightSetResolution, WmoLightSetResolvedRange, WmoLightSetStream,
+    pinned_light_set_cone_bounds_radius, pinned_light_set_cone_half_angle,
+    pinned_light_set_light_cone_factor, pinned_light_set_light_contribution,
+    pinned_light_set_light_falloff, pinned_light_set_matrix_multiply_3x3,
+    pinned_light_set_orientation, pinned_light_set_record_visible,
+    pinned_light_set_rotation_forward, pinned_light_set_rotation_matrix, pinned_resolve_light_sets,
 };
 pub use liquid::{
     MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,

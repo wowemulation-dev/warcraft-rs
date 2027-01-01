@@ -335,6 +335,193 @@ pub fn pinned_resolve_light_sets(
 /// the engine's existing point-light gain of 0.5.
 pub const WMO_LIGHT_SET_LIGHT_GAIN: f32 = 0.5;
 
+/// Pinned spot-cone half-angle scale in `0x141c5f440`.
+///
+/// The `MLSS`/`MLSO` consumers multiply the `+0x34` tail parameter by
+/// `0.5` before calling `tan`, so the tail parameter is the full cone
+/// aperture in radians.
+pub const WMO_LIGHT_SET_SPOT_HALF_ANGLE_SCALE: f32 = 0.5;
+
+/// Pinned spot-cone bounding-box padding in `0x141c5f440`.
+///
+/// The consumer computes `tan(tail * 0.5) * attenuation_end + 0.5` as the
+/// local `x`/`y` half-extent of the light cone bounding box over local
+/// `z = 0..attenuation_end`.
+pub const WMO_LIGHT_SET_SPOT_BOUND_PADDING: f32 = 0.5;
+
+/// Pinned local spot-cone forward axis (`+Z`).
+///
+/// `0x141c5f440` builds the cone bounds from `[-v, -v, 0]` and
+/// `[v, v, attenuation_end]`; the rotated local `+Z` column is the cone
+/// axis transformed to world space by `0x143a3f8d0`.
+pub const WMO_LIGHT_SET_SPOT_LOCAL_FORWARD: [f32; 3] = [0.0, 0.0, 1.0];
+
+/// Pinned rotation matrix reconstructed by `0x143a3fdd0`.
+///
+/// The builder consumes the light record `rotation` at `+0x20..+0x2c`
+/// as `(x, y, z)` radians and returns
+/// `Rz(z) * Ry(y) * Rx(x)` in row-major order, using the matrix multiply
+/// at `0x143a3f8d0`.
+#[must_use]
+pub fn pinned_light_set_rotation_matrix(rotation: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sin_x, cos_x) = rotation[0].sin_cos();
+    let (sin_y, cos_y) = rotation[1].sin_cos();
+    let (sin_z, cos_z) = rotation[2].sin_cos();
+    let rx = [[1.0, 0.0, 0.0], [0.0, cos_x, -sin_x], [0.0, sin_x, cos_x]];
+    let ry = [[cos_y, 0.0, sin_y], [0.0, 1.0, 0.0], [-sin_y, 0.0, cos_y]];
+    let rz = [[cos_z, -sin_z, 0.0], [sin_z, cos_z, 0.0], [0.0, 0.0, 1.0]];
+    pinned_light_set_matrix_multiply_3x3(rz, pinned_light_set_matrix_multiply_3x3(ry, rx))
+}
+
+/// Row-major 3x3 matrix product matching `0x143a3f8d0`.
+#[must_use]
+pub fn pinned_light_set_matrix_multiply_3x3(
+    left: [[f32; 3]; 3],
+    right: [[f32; 3]; 3],
+) -> [[f32; 3]; 3] {
+    let mut result = [[0.0f32; 3]; 3];
+    for (row_out, row_left) in result.iter_mut().zip(left) {
+        row_out[0] =
+            row_left[0] * right[0][0] + row_left[1] * right[1][0] + row_left[2] * right[2][0];
+        row_out[1] =
+            row_left[0] * right[0][1] + row_left[1] * right[1][1] + row_left[2] * right[2][1];
+        row_out[2] =
+            row_left[0] * right[0][2] + row_left[1] * right[1][2] + row_left[2] * right[2][2];
+    }
+    result
+}
+
+/// Rotated local spot-cone forward axis (`rotation_matrix * +Z`).
+#[must_use]
+pub fn pinned_light_set_rotation_forward(rotation: [f32; 3]) -> [f32; 3] {
+    let matrix = pinned_light_set_rotation_matrix(rotation);
+    [
+        matrix[0][2] * WMO_LIGHT_SET_SPOT_LOCAL_FORWARD[2],
+        matrix[1][2] * WMO_LIGHT_SET_SPOT_LOCAL_FORWARD[2],
+        matrix[2][2] * WMO_LIGHT_SET_SPOT_LOCAL_FORWARD[2],
+    ]
+}
+
+/// Pinned cone half-angle (`tail * 0.5`) for streams with `+0x34`.
+#[must_use]
+pub fn pinned_light_set_cone_half_angle(light: &WmoLightSetLight) -> Option<f32> {
+    light
+        .tail_parameter
+        .map(|tail| (tail * WMO_LIGHT_SET_SPOT_HALF_ANGLE_SCALE).max(0.0))
+}
+
+/// Pinned local cone bounds half-extent from `0x141c5f440`.
+///
+/// Returns `None` when the tail is absent/non-finite or the half-angle is
+/// outside the tangent's positive branch `[0, pi/2)`.
+#[must_use]
+pub fn pinned_light_set_cone_bounds_radius(light: &WmoLightSetLight) -> Option<f32> {
+    let half = pinned_light_set_cone_half_angle(light)?;
+    if !half.is_finite() || half >= core::f32::consts::FRAC_PI_2 {
+        return None;
+    }
+    let range = light.attenuation_end;
+    if !range.is_finite() {
+        return None;
+    }
+    let radius = half.tan() * range.max(0.0) + WMO_LIGHT_SET_SPOT_BOUND_PADDING;
+    radius.is_finite().then_some(radius)
+}
+
+/// Derived pinned light orientation and spot-cone metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoLightSetOrientation {
+    /// `Rz(z) * Ry(y) * Rx(x)` row-major rotation matrix.
+    pub rotation_matrix: [[f32; 3]; 3],
+    /// World-space cone forward axis (`rotation_matrix * +Z`).
+    pub forward: [f32; 3],
+    /// Pinned `tail * 0.5` cone half-angle in radians.
+    pub cone_half_angle: Option<f32>,
+    /// Cone radius at `attenuation_end` (`tan(half_angle) * range`).
+    pub cone_radius_at_range: Option<f32>,
+    /// Pinned cull-bounds half-extent (`tan(half_angle) * range + 0.5`).
+    pub cone_bounds_radius: Option<f32>,
+}
+
+/// Compute the pinned orientation and spot-cone metadata for one light.
+#[must_use]
+pub fn pinned_light_set_orientation(light: &WmoLightSetLight) -> WmoLightSetOrientation {
+    let rotation_matrix = pinned_light_set_rotation_matrix(light.rotation);
+    let forward = [
+        rotation_matrix[0][2],
+        rotation_matrix[1][2],
+        rotation_matrix[2][2],
+    ];
+    let cone_half_angle = pinned_light_set_cone_half_angle(light);
+    let cone_radius_at_range = cone_half_angle.and_then(|half| {
+        if !half.is_finite()
+            || half >= core::f32::consts::FRAC_PI_2
+            || !light.attenuation_end.is_finite()
+        {
+            return None;
+        }
+        let radius = half.tan() * light.attenuation_end.max(0.0);
+        radius.is_finite().then_some(radius)
+    });
+    WmoLightSetOrientation {
+        rotation_matrix,
+        forward,
+        cone_half_angle,
+        cone_radius_at_range,
+        cone_bounds_radius: pinned_light_set_cone_bounds_radius(light),
+    }
+}
+
+/// Clean-room spot-cone response derived from pinned rotation/aperture.
+///
+/// Streams without a `+0x34` tail parameter are point lights and return
+/// `1`. Tail-bearing lights use the pinned `rotation` Euler matrix and
+/// local `+Z` forward axis with half-angle `tail * 0.5`; the edge response
+/// linearly fades from `1` on the axis to `0` at the cone boundary. The
+/// angular fade is a clean-room consumer because the client GPU light
+/// algebra is not translated.
+#[must_use]
+pub fn pinned_light_set_light_cone_factor(
+    light: &WmoLightSetLight,
+    vertex_position: [f32; 3],
+) -> f32 {
+    let Some(half_angle) = pinned_light_set_cone_half_angle(light) else {
+        return 1.0;
+    };
+    if !half_angle.is_finite() {
+        return 0.0;
+    }
+    if half_angle >= core::f32::consts::PI {
+        return 1.0;
+    }
+    let forward = pinned_light_set_rotation_forward(light.rotation);
+    let to_vertex = [
+        vertex_position[0] - light.position[0],
+        vertex_position[1] - light.position[1],
+        vertex_position[2] - light.position[2],
+    ];
+    let distance_sq =
+        to_vertex[0] * to_vertex[0] + to_vertex[1] * to_vertex[1] + to_vertex[2] * to_vertex[2];
+    if !distance_sq.is_finite() || distance_sq <= 1.0e-12 {
+        return 0.0;
+    }
+    let distance = distance_sq.sqrt();
+    let cos_angle =
+        ((to_vertex[0] * forward[0] + to_vertex[1] * forward[1] + to_vertex[2] * forward[2])
+            / distance)
+            .clamp(-1.0, 1.0);
+    let cos_half = half_angle.cos();
+    if cos_angle <= cos_half {
+        return 0.0;
+    }
+    let denominator = 1.0 - cos_half;
+    if denominator <= 1.0e-6 {
+        1.0
+    } else {
+        ((cos_angle - cos_half) / denominator).clamp(0.0, 1.0)
+    }
+}
+
 /// Bounded linear attenuation for one pinned light-set light record.
 #[must_use]
 pub fn pinned_light_set_light_falloff(light: &WmoLightSetLight, distance: f32) -> f32 {
@@ -380,9 +567,14 @@ pub fn pinned_light_set_light_contribution(
     if falloff <= 0.0 {
         return [0.0; 3];
     }
+    let cone = pinned_light_set_light_cone_factor(light, vertex_position);
+    if cone <= 0.0 {
+        return [0.0; 3];
+    }
     let ndotl = ((normal[0] * delta[0] + normal[1] * delta[1] + normal[2] * delta[2]) / distance)
         .clamp(0.0, 1.0);
-    let weight = intensity_scale(light.intensity) * falloff * ndotl * WMO_LIGHT_SET_LIGHT_GAIN;
+    let weight =
+        intensity_scale(light.intensity) * falloff * ndotl * cone * WMO_LIGHT_SET_LIGHT_GAIN;
     [
         f32::from(light.color_bgra[2]) / 255.0 * weight,
         f32::from(light.color_bgra[1]) / 255.0 * weight,
@@ -569,6 +761,84 @@ mod tests {
         assert_eq!(
             pinned_light_set_light_contribution(&light, [5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
             [0.0; 3]
+        );
+    }
+
+    #[test]
+    fn euler_rotation_matrix_matches_pinned_order_and_forward_axis() {
+        let identity = pinned_light_set_rotation_matrix([0.0; 3]);
+        assert_eq!(
+            identity,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
+        assert_eq!(pinned_light_set_rotation_forward([0.0; 3]), [0.0, 0.0, 1.0]);
+
+        // Rz * Ry * Rx: Rx(+90deg) maps local +Z to -Y, Ry leaves -Y
+        // unchanged, and Rz(+90deg) maps -Y to +X.
+        let quarter = core::f32::consts::FRAC_PI_2;
+        let combined = pinned_light_set_rotation_matrix([quarter, quarter, quarter]);
+        let expected = pinned_light_set_matrix_multiply_3x3(
+            [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            pinned_light_set_matrix_multiply_3x3(
+                [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+                [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            ),
+        );
+        for row in 0..3 {
+            for column in 0..3 {
+                assert!((combined[row][column] - expected[row][column]).abs() < 1.0e-5);
+            }
+        }
+        let forward = pinned_light_set_rotation_forward([quarter, quarter, quarter]);
+        assert!((forward[0] - 1.0).abs() < 1.0e-5);
+        assert!((forward[1] - 0.0).abs() < 1.0e-5);
+        assert!((forward[2] - 0.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn spot_cone_uses_pinned_tail_aperture_and_rotation() {
+        let half_turn = core::f32::consts::FRAC_PI_2;
+        let mut light = WmoLightSetLight {
+            light_index: 9,
+            color_bgra: [255, 255, 255, 255],
+            position: [0.0, 0.0, 0.0],
+            attenuation_start: 0.0,
+            attenuation_end: 4.0,
+            intensity: 2.0,
+            rotation: [0.0; 3],
+            tail_parameter: Some(half_turn),
+        };
+        let orientation = pinned_light_set_orientation(&light);
+        assert!(
+            (orientation.cone_half_angle.unwrap() - core::f32::consts::FRAC_PI_4).abs() < 1.0e-5
+        );
+        assert_eq!(orientation.forward, [0.0, 0.0, 1.0]);
+        assert!((orientation.cone_bounds_radius.unwrap() - 4.5).abs() < 1.0e-5);
+        assert!((orientation.cone_radius_at_range.unwrap() - 4.0).abs() < 1.0e-5);
+        assert!((pinned_light_set_light_cone_factor(&light, [0.0, 0.0, 2.0]) - 1.0).abs() < 1e-6);
+        assert_eq!(
+            pinned_light_set_light_cone_factor(&light, [2.0, 0.0, 0.0]),
+            0.0
+        );
+        assert!(
+            (pinned_light_set_light_contribution(&light, [0.0, 0.0, 2.0], [0.0, 0.0, -1.0])[0]
+                - 0.5)
+                .abs()
+                < 1.0e-6
+        );
+        assert_eq!(
+            pinned_light_set_light_contribution(&light, [2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            [0.0; 3]
+        );
+
+        // Rotate the cone +90deg around Y so +X becomes the forward axis.
+        light.rotation = [0.0, half_turn, 0.0];
+        let rotated = pinned_light_set_rotation_forward(light.rotation);
+        assert!(rotated[0] > 0.999);
+        assert!(pinned_light_set_light_cone_factor(&light, [2.0, 0.0, 0.0]) > 0.999);
+        assert_eq!(
+            pinned_light_set_light_cone_factor(&light, [0.0, 0.0, 2.0]),
+            0.0
         );
     }
 }
