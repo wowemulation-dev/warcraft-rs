@@ -119,6 +119,7 @@ pub mod doodads;
 pub mod error;
 pub mod file_type;
 pub mod group_parser;
+pub mod light_sets;
 pub mod liquid;
 pub mod mddl;
 pub mod mogx;
@@ -164,6 +165,11 @@ pub use group_parser::{
     WmoCollisionMesh, WmoGroupBspMetadata, WmoGroupHeaderInfo, WmoGroupParser,
     apply_wmo_antiportal_group_path, parse_wmo_group_bsp_metadata, parse_wmo_group_header,
     pinned_collision_filter_mask,
+};
+pub use light_sets::{
+    WMO_LIGHT_SET_RANGE_SIZE, WMO_LIGHT_SET_VISIBILITY_OFFSET, WmoLightSetLight, WmoLightSetRange,
+    WmoLightSetResolution, WmoLightSetResolvedRange, WmoLightSetStream,
+    pinned_light_set_record_visible, pinned_resolve_light_sets,
 };
 pub use liquid::{
     MliqVertex, WMO_LIQUID_TILE_SIZE, WmoLiquidMesh, WmoLiquidSurface, parse_liquid_surface,
