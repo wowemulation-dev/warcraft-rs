@@ -134,6 +134,7 @@ pub mod scene_bucket;
 pub mod scene_container;
 pub mod scene_hierarchy;
 pub mod scene_list;
+pub mod scene_release;
 pub mod semantic_diff;
 pub mod types;
 pub mod validator;
@@ -269,6 +270,12 @@ pub use scene_container::{
     pinned_scene_container_hash, pinned_scene_container_populate_candidates,
     pinned_scene_container_transform, pinned_scene_transform_bounds, pinned_scene_visibility_hash,
     pinned_scene_visibility_lookup, pinned_scene_visibility_resolve,
+};
+pub use scene_release::{
+    WMO_SCENE_HANDLE_ENTRY_STRIDE, WMO_SCENE_HANDLE_SLOT_RELEASED, WMO_SCENE_RELEASE_NODE_C0_FLAG,
+    WMO_SCENE_RELEASE_OWNER_ENTRY_COUNT, WmoSceneHandleSlot, WmoSceneHandleTable,
+    WmoSceneNodeReleaseResult, WmoSceneReleaseNode, WmoSceneReleaseOwner,
+    WmoSceneReleaseOwnerEntry, pinned_scene_node_release,
 };
 pub use scene_hierarchy::{
     WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND, WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_LOCKED,

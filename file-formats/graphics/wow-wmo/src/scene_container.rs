@@ -211,6 +211,8 @@ pub struct WmoSceneContainer {
     pub registry_key: u32,
     /// Splitmix64 low dword hash stored at `+0x40`.
     pub hash: u32,
+    /// Container reference count at `+0x0c`.
+    pub ref_count: u32,
     /// Object flags at `+0x08` (constructor `0x11`).
     pub object_flags: u32,
     /// Bounds at `+0xb0..+0xc7` (descriptor copy, then candidate pop update).
@@ -732,6 +734,7 @@ pub fn pinned_scene_container_create(
     let container = WmoSceneContainer {
         registry_key,
         hash,
+        ref_count: 0,
         object_flags: WMO_SCENE_CONTAINER_OBJECT_FLAGS,
         bounds: descriptor.bounds,
         scene_flag_word,
@@ -950,6 +953,7 @@ mod tests {
         let mut container = WmoSceneContainer {
             registry_key: 0,
             hash: 0,
+            ref_count: 0,
             object_flags: WMO_SCENE_CONTAINER_OBJECT_FLAGS,
             bounds: WmoSceneListBounds {
                 min: [0.0; 3],
