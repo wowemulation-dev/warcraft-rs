@@ -128,6 +128,8 @@ pub enum WmoSceneListError {
         candidates: usize,
         words: usize,
     },
+    /// A hierarchy bucket entry referenced a missing container index.
+    HierarchyContainerOutOfBounds { index: usize, containers: usize },
 }
 
 impl fmt::Display for WmoSceneListError {
@@ -140,6 +142,10 @@ impl fmt::Display for WmoSceneListError {
             } => write!(
                 formatter,
                 "scene-list visibility {kind} array has {words} words for {candidates} candidates"
+            ),
+            Self::HierarchyContainerOutOfBounds { index, containers } => write!(
+                formatter,
+                "scene-list hierarchy container index {index} is outside {containers} containers"
             ),
         }
     }
@@ -161,25 +167,103 @@ pub struct WmoSceneListSelection {
 }
 
 /// Reproduce one `comiss a, b; jb` rejection test (unordered rejects).
-fn comiss_below(a: f32, b: f32) -> bool {
+pub(crate) fn comiss_below(a: f32, b: f32) -> bool {
     a.is_nan() || b.is_nan() || a < b
 }
 
 /// Reproduce one `comiss a, b; ja` rejection test (unordered does not reject).
-fn comiss_above(a: f32, b: f32) -> bool {
+pub(crate) fn comiss_above(a: f32, b: f32) -> bool {
     !a.is_nan() && !b.is_nan() && a > b
 }
 
-fn bounds_overlap(query: &WmoSceneListBounds, candidate: &WmoSceneListCandidate) -> bool {
+pub(crate) fn bounds_overlap_arrays(
+    query: &WmoSceneListBounds,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+) -> bool {
     for axis in 0..3 {
-        if comiss_below(query.max[axis], candidate.bounds_min[axis]) {
+        if comiss_below(query.max[axis], bounds_min[axis]) {
             return false;
         }
-        if comiss_above(query.min[axis], candidate.bounds_max[axis]) {
+        if comiss_above(query.min[axis], bounds_max[axis]) {
             return false;
         }
     }
     true
+}
+
+fn bounds_overlap(query: &WmoSceneListBounds, candidate: &WmoSceneListCandidate) -> bool {
+    bounds_overlap_arrays(query, candidate.bounds_min, candidate.bounds_max)
+}
+
+pub(crate) fn validate_visibility(
+    candidate_count: usize,
+    visibility: Option<&WmoSceneListVisibilityFilter>,
+) -> Result<(), WmoSceneListError> {
+    if let Some(filter) = visibility.filter(|filter| filter.enabled()) {
+        if filter.state_words.len() < candidate_count {
+            return Err(WmoSceneListError::VisibilityLengthMismatch {
+                kind: "state",
+                candidates: candidate_count,
+                words: filter.state_words.len(),
+            });
+        }
+        if filter.mask_words.len() < candidate_count {
+            return Err(WmoSceneListError::VisibilityLengthMismatch {
+                kind: "mask",
+                candidates: candidate_count,
+                words: filter.mask_words.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Append accepted candidate indices into an in-progress scene-list vector.
+///
+/// Returns only the local indices accepted for this candidate slice; the
+/// vector `count`, `capacity`, `growth`, and `reserve_growths` state carries
+/// across calls so hierarchy traversal can append multiple containers into
+/// the same pointer vector.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_scene_list_candidates(
+    candidates: &[WmoSceneListCandidate],
+    query: WmoSceneListBounds,
+    visibility: Option<&WmoSceneListVisibilityFilter>,
+    count: &mut u32,
+    capacity: &mut u32,
+    growth: &mut u32,
+    reserve_growths: &mut usize,
+) -> Result<Vec<usize>, WmoSceneListError> {
+    validate_visibility(candidates.len(), visibility)?;
+    let mut indices = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if visibility.is_some_and(|filter| filter.rejects(index)) {
+            continue;
+        }
+        if candidate.scene_flag_word & WMO_SCENE_LIST_SCENE_FLAG_DRAWABLE == 0 {
+            continue;
+        }
+        if candidate.model_slot_word == WMO_SCENE_LIST_MODEL_INSTANCE_SENTINEL {
+            continue;
+        }
+        if candidate.model_batch_count == 0 {
+            continue;
+        }
+        if !bounds_overlap(&query, candidate) {
+            continue;
+        }
+        let (new_capacity, new_growth) =
+            pinned_scene_list_vector_reserve(*count, *capacity, *growth, 1);
+        if new_capacity != *capacity {
+            *reserve_growths += 1;
+        }
+        *capacity = new_capacity;
+        *growth = new_growth;
+        *count += 1;
+        indices.push(index);
+    }
+    Ok(indices)
 }
 
 /// Reconstruct the pointer-vector reserve logic in `0x141c3c900`.
@@ -241,53 +325,19 @@ pub fn pinned_scene_list_populate(
     query: WmoSceneListBounds,
     visibility: Option<&WmoSceneListVisibilityFilter>,
 ) -> Result<WmoSceneListSelection, WmoSceneListError> {
-    if let Some(filter) = visibility.filter(|filter| filter.enabled()) {
-        if filter.state_words.len() < candidates.len() {
-            return Err(WmoSceneListError::VisibilityLengthMismatch {
-                kind: "state",
-                candidates: candidates.len(),
-                words: filter.state_words.len(),
-            });
-        }
-        if filter.mask_words.len() < candidates.len() {
-            return Err(WmoSceneListError::VisibilityLengthMismatch {
-                kind: "mask",
-                candidates: candidates.len(),
-                words: filter.mask_words.len(),
-            });
-        }
-    }
-    let mut indices = Vec::new();
     let mut count = 0u32;
     let mut capacity = 0u32;
     let mut growth = 0u32;
     let mut reserve_growths = 0usize;
-    for (index, candidate) in candidates.iter().enumerate() {
-        if visibility.is_some_and(|filter| filter.rejects(index)) {
-            continue;
-        }
-        if candidate.scene_flag_word & WMO_SCENE_LIST_SCENE_FLAG_DRAWABLE == 0 {
-            continue;
-        }
-        if candidate.model_slot_word == WMO_SCENE_LIST_MODEL_INSTANCE_SENTINEL {
-            continue;
-        }
-        if candidate.model_batch_count == 0 {
-            continue;
-        }
-        if !bounds_overlap(&query, candidate) {
-            continue;
-        }
-        let (new_capacity, new_growth) =
-            pinned_scene_list_vector_reserve(count, capacity, growth, 1);
-        if new_capacity != capacity {
-            reserve_growths += 1;
-        }
-        capacity = new_capacity;
-        growth = new_growth;
-        count += 1;
-        indices.push(index);
-    }
+    let indices = append_scene_list_candidates(
+        candidates,
+        query,
+        visibility,
+        &mut count,
+        &mut capacity,
+        &mut growth,
+        &mut reserve_growths,
+    )?;
     Ok(WmoSceneListSelection {
         indices,
         capacity,

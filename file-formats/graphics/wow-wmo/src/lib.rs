@@ -122,12 +122,14 @@ pub mod group_parser;
 pub mod light_sets;
 pub mod liquid;
 pub mod mddl;
+pub mod model_binding;
 pub mod mogx;
 pub mod parsed_writer;
 pub mod parser;
 pub mod paths;
 pub mod portal;
 pub mod root_parser;
+pub mod scene_hierarchy;
 pub mod scene_list;
 pub mod semantic_diff;
 pub mod types;
@@ -204,6 +206,32 @@ pub use wmo_types::{
     WmoConvexVolumePlanes, WmoDoodadDef, WmoDoodadSet, WmoFlags, WmoGroupInfo, WmoHeader, WmoLight,
     WmoLightProperties, WmoLightType, WmoMaterial, WmoMaterialFlags, WmoPortal, WmoPortalReference,
     WmoRoot,
+};
+pub use model_binding::{
+    WMO_SCENE_OBJECT_MATERIAL_RESOURCE_OFFSET, WMO_SCENE_OBJECT_MODEL_BINDING_FIELDS,
+    WMO_SCENE_OBJECT_MODEL_SUBMIT_ARG_R8, WMO_SCENE_OBJECT_MODEL_SUBMIT_DESCRIPTOR_SIZE,
+    WMO_SCENE_OBJECT_MODEL_SUBMIT_RESERVED, WMO_SCENE_OBJECT_MODEL_TABLE_BASE_OFFSET,
+    WMO_SCENE_OBJECT_MODEL_TABLE_ENTRY_STRIDE, WmoSceneObjectModelBindDescriptor,
+    WmoSceneObjectModelBindingPlan, pinned_scene_object_model_binding,
+    pinned_scene_object_model_table_index,
+};
+pub use scene_hierarchy::{
+    WMO_SCENE_HIERARCHY_BUCKET_COUNT_OFFSET, WMO_SCENE_HIERARCHY_BUCKET_ENTRY_BOUNDS_OFFSET,
+    WMO_SCENE_HIERARCHY_BUCKET_ENTRY_BOUNDS_STRIDE,
+    WMO_SCENE_HIERARCHY_BUCKET_ENTRY_CONTAINER_OFFSET, WMO_SCENE_HIERARCHY_BUCKET_NEXT_OFFSET,
+    WMO_SCENE_HIERARCHY_CONTAINER_CANDIDATE_COUNT_OFFSET,
+    WMO_SCENE_HIERARCHY_CONTAINER_CANDIDATE_PTR_OFFSET,
+    WMO_SCENE_HIERARCHY_CONTAINER_VISIBILITY_PTR_OFFSET,
+    WMO_SCENE_HIERARCHY_NODE_BOUNDS_MAX_OFFSET, WMO_SCENE_HIERARCHY_NODE_BOUNDS_MIN_OFFSET,
+    WMO_SCENE_HIERARCHY_NODE_BUCKET_PTR_OFFSET, WMO_SCENE_HIERARCHY_NODE_CULL_FLAG,
+    WMO_SCENE_HIERARCHY_NODE_CULL_FLAGS_OFFSET, WMO_SCENE_HIERARCHY_NODE_FLAG_ACTIVE,
+    WMO_SCENE_HIERARCHY_NODE_FLAGS_OFFSET, WMO_SCENE_HIERARCHY_QUERY_ENABLE_FLAG,
+    WMO_SCENE_HIERARCHY_QUERY_VOLUME_OFFSET, WMO_SCENE_HIERARCHY_VISIBILITY_FLAGS_OFFSET,
+    WMO_SCENE_HIERARCHY_VISIBILITY_MASK_PTR_OFFSET,
+    WMO_SCENE_HIERARCHY_VISIBILITY_STATE_PTR_OFFSET, WmoSceneHierarchyBucket,
+    WmoSceneHierarchyBucketEntry, WmoSceneHierarchyContainer, WmoSceneHierarchyNode,
+    WmoSceneHierarchyResult, WmoSceneHierarchySelection, pinned_scene_hierarchy_collect,
+    pinned_scene_hierarchy_query_volume_positive,
 };
 pub use scene_list::{
     WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MAX_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MIN_OFFSET,
