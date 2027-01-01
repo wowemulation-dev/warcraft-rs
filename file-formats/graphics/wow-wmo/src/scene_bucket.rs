@@ -381,6 +381,9 @@ pub struct WmoSceneBucketBindingContext {
 pub struct WmoSceneBucketContainerDescriptor {
     pub node_word: u32,
     pub key: u32,
+    /// Clean-room candidate tag from the source record; not part of the
+    /// client descriptor bytes.
+    pub candidate: Option<usize>,
     pub payload_u32: [u32; 7],
     pub bounds: WmoSceneListBounds,
     pub flags_word: u16,
@@ -479,6 +482,7 @@ fn container_descriptor(
         } else {
             0
         },
+        candidate: record.container,
         payload_u32: record.payload_u32,
         bounds: slot.bounds(),
         flags_word: record.flags_word,
@@ -849,6 +853,7 @@ mod tests {
         let descriptor = &result.descriptors[0];
         assert_eq!(descriptor.node_word, 0x1234);
         assert_eq!(descriptor.key, 100);
+        assert_eq!(descriptor.candidate, Some(0));
         assert_eq!(descriptor.payload_u32, [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(descriptor.bounds, bounds(0.0, 1.0));
         assert_eq!(

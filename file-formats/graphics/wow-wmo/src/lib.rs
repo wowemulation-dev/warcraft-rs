@@ -131,6 +131,7 @@ pub mod portal;
 pub mod root_parser;
 pub mod scene_active_target;
 pub mod scene_bucket;
+pub mod scene_container;
 pub mod scene_hierarchy;
 pub mod scene_list;
 pub mod semantic_diff;
@@ -249,6 +250,17 @@ pub use scene_bucket::{
     WmoSceneBucketDecaySlot, WmoSceneBucketSlot, WmoSceneBucketSlotBinding, WmoSceneBucketSource,
     WmoSceneBucketSourceEntry, WmoSceneBucketSourceRange, WmoSceneBucketSourceRecord,
     pinned_scene_bucket_bind, pinned_scene_bucket_decay, pinned_scene_bucket_populate,
+};
+pub use scene_container::{
+    WMO_SCENE_CONTAINER_DEG_TO_RAD, WMO_SCENE_CONTAINER_DESC_FLAG_SCALE,
+    WMO_SCENE_CONTAINER_DESC_FLAG_EXTRA, WMO_SCENE_CONTAINER_DESC_FLAG_SCALE_DEFAULT,
+    WMO_SCENE_CONTAINER_DESC_FLAG_0X10, WMO_SCENE_CONTAINER_DESC_FLAG_0X20,
+    WMO_SCENE_CONTAINER_FLAG_DRAWABLE, WMO_SCENE_CONTAINER_FLAG_EXTRA_800000,
+    WMO_SCENE_CONTAINER_FLAG_MODE_TWO, WMO_SCENE_CONTAINER_INITIAL_FLAG_DWORD,
+    WMO_SCENE_CONTAINER_PI, WMO_SCENE_CONTAINER_SCALE_STEP, WMO_SCENE_CONTAINER_SIZE,
+    WmoSceneContainer, WmoSceneContainerCreateResult, WmoSceneContainerCreationContext,
+    WmoSceneContainerRegistry, WmoSceneContainerVisibility, pinned_scene_container_create,
+    pinned_scene_container_hash,
 };
 pub use scene_hierarchy::{
     WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND, WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_LOCKED,
