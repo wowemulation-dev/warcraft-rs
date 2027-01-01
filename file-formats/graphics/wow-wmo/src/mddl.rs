@@ -1023,6 +1023,20 @@ pub fn pinned_mddl_detail_wind_weight(anim_scale: f32, local_z: f32) -> f32 {
     anim_scale * clamped
 }
 
+/// Pinned detail vertex wind parameters (`0x141b6f130`) written to the
+/// expanded detail stream `TEXCOORD1.xy` (VS `v2.xy`):
+/// `x = if local_z > 0 { min(1.0, 1.25 / local_z) } else { 1.0 }`,
+/// `y = Animscale * clamp(local_z * 2/3, 0, 1)`.
+#[must_use]
+pub fn pinned_mddl_detail_wind_vertex_params(anim_scale: f32, local_z: f32) -> [f32; 2] {
+    let ratio = if local_z > 0.0 {
+        (1.25 / local_z).min(1.0)
+    } else {
+        1.0
+    };
+    [ratio, pinned_mddl_detail_wind_weight(anim_scale, local_z)]
+}
+
 /// Replay the pinned per-entry detail-doodad variation consumer
 /// (`0x141b6f5c0`).
 ///
@@ -1481,6 +1495,13 @@ mod tests {
         assert!((pinned_mddl_detail_wind_weight(1.0, 0.75) - 0.5).abs() < 1.0e-6);
         assert_eq!(pinned_mddl_detail_wind_weight(1.0, -0.5), 0.0);
         assert_eq!(pinned_mddl_detail_wind_weight(1.0, 2.0), 1.0);
+        assert_eq!(pinned_mddl_detail_wind_vertex_params(1.0, -0.5), [1.0, 0.0]);
+        let [ratio, weight] = pinned_mddl_detail_wind_vertex_params(0.5, 0.75);
+        assert!((ratio - 1.0).abs() < 1.0e-6);
+        assert!((weight - 0.25).abs() < 1.0e-6);
+        let [ratio, weight] = pinned_mddl_detail_wind_vertex_params(1.0, 2.5);
+        assert!((ratio - 0.5).abs() < 1.0e-6);
+        assert!((weight - 1.0).abs() < 1.0e-6);
         assert!((zero.wind_phase_radians() - 9.0 * std::f32::consts::TAU / 255.0).abs() < 1.0e-6);
     }
 
