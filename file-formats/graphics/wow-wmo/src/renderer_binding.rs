@@ -128,6 +128,10 @@ pub const WMO_RENDERER_D3D12_COPY_DESCRIPTORS_SLOT: usize = 0xb8;
 pub const WMO_RENDERER_D3D12_SET_ROOT_DESCRIPTOR_TABLE_SLOT: usize = 0x100;
 /// `ID3D12GraphicsCommandList::ExecuteIndirect` slot (`+0x1d8`).
 pub const WMO_RENDERER_D3D12_EXECUTE_INDIRECT_SLOT: usize = 0x1d8;
+/// `ID3D12GraphicsCommandList5::RSSetShadingRateImage` slot (`+0x270`).
+pub const WMO_RENDERER_D3D12_RSSET_SHADING_RATE_IMAGE_SLOT: usize = 0x270;
+/// Main-object byte set to 1/0 by renderer slot `+0x198`.
+pub const WMO_RENDERER_SHADING_RATE_ENABLE_OFFSET: usize = 0x25c5;
 /// Context command-signature selector offset used by renderer slot `+0x1b8`.
 pub const WMO_RENDERER_INDIRECT_SIGNATURE_PRIMARY_OFFSET: usize = 0xe70;
 /// Context command-signature selector offset used by renderer slot `+0x1c0`.
@@ -145,6 +149,21 @@ pub const WMO_RENDERER_PAIR_BYTE_HIGH_OFFSET: usize = 0x583;
 pub const WMO_RENDERER_INDIRECT_STATE_QUERY_WORD: u16 = 0x0404;
 pub const WMO_RENDERER_INDIRECT_STATE_TYPE: u8 = 4;
 pub const WMO_RENDERER_INDIRECT_STATE_DWORD: u32 = 0xffff_ffff;
+/// State-registration query words/types for slots `+0x190` and `+0x198`.
+pub const WMO_RENDERER_INDEX_STATE_QUERY_WORD: u16 = 0x0101;
+pub const WMO_RENDERER_INDEX_STATE_TYPE: u8 = 1;
+pub const WMO_RENDERER_SHADING_STATE_QUERY_WORD: u16 = 0x1515;
+pub const WMO_RENDERER_SHADING_STATE_TYPE: u8 = 0x15;
+/// Fixed state-record fields emitted by `0x1434d6610` and
+/// `0x1434d63b0` for slot `+0x198`.
+pub const WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE10: u8 = 0x0c;
+pub const WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE11: u8 = 0x80;
+pub const WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE12: u8 = 0x80;
+pub const WMO_RENDERER_SHADING_ENTRY_RECORD_BYTE10: u8 = 4;
+/// Pinned addresses for slots `+0x190` and `+0x198`.
+pub const WMO_RENDERER_INDEX_BIND_DIRECT: usize = 0x1434_80e10;
+pub const WMO_RENDERER_SHADING_RATE_IMAGE: usize = 0x1434_7c840;
+pub const WMO_RENDERER_SHADING_RATE_HELPER: usize = 0x1434_80e00;
 /// Pinned addresses for the ExecuteIndirect wrappers/bodies and pair
 /// byte setter.
 pub const WMO_RENDERER_INDIRECT_PRIMARY: usize = 0x1434_7ca30;
@@ -379,6 +398,99 @@ pub struct WmoRendererIndirectOutcome {
 pub struct WmoRendererPairBytesOutcome {
     pub updated: bool,
     pub bytes: [u8; 2],
+}
+
+/// One 24-byte state-table record passed to `0x1434ec9d0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererStateRecord {
+    pub key: u64,
+    pub qword8: u64,
+    pub byte10: u8,
+    pub byte11: u8,
+    pub byte12: u8,
+    pub dword14: u32,
+}
+
+/// Typed result of renderer vtable `+0x190` direct index bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererIndexBindOutcome {
+    pub applied: bool,
+    pub block_bit: u32,
+    pub block_bits: u32,
+    pub state_update: Option<WmoRendererStateUpdate>,
+    pub command: Option<WmoRendererMaterialBindCommand>,
+    pub optional_resource_queued: bool,
+}
+
+impl WmoRendererIndexBindOutcome {
+    /// Decode the emitted slot `+0x158` command as an index buffer view.
+    #[must_use]
+    pub const fn index_buffer_view(&self) -> Option<WmoRendererIndexBufferView> {
+        match self.command {
+            Some(command) => Some(command.index_buffer_view()),
+            None => None,
+        }
+    }
+}
+
+/// One 24-byte entry in the shading-rate object array processed by
+/// renderer slot `+0x198`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererShadingRateEntry {
+    /// Resolved `ID3D12Resource*` passed for entry 0 when
+    /// `resource_pointer` is non-null.
+    pub resolved_resource: u64,
+    /// Qword at entry `+0x00` used as resource-table value.
+    pub resource_pointer: u64,
+    /// Dword at entry `+0x08` copied to state record `+0x14`.
+    pub value: u32,
+    /// Dword at entry `+0x0c` (combined resource-table key low).
+    pub key_low: u32,
+    /// Word at entry `+0x10` (combined resource-table key high).
+    pub key_high: u16,
+    /// Byte at entry `+0x12`; non-zero skips entry state processing.
+    pub state: u8,
+}
+
+/// Resource-table update for slot `+0x198` entry 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererShadingResourceUpdate {
+    pub key: u64,
+    pub entry_created: bool,
+    pub update_emitted: bool,
+    pub previous_resource: u64,
+    pub new_resource: u64,
+    pub record: Option<WmoRendererStateRecord>,
+}
+
+/// State-table update for one shading-rate entry (`query 0x1515`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererShadingEntryUpdate {
+    pub slot: u32,
+    pub entry_created: bool,
+    pub update_emitted: bool,
+    pub previous_state: u8,
+    pub new_state: u8,
+    pub record: Option<WmoRendererStateRecord>,
+}
+
+/// Typed `ID3D12GraphicsCommandList5::RSSetShadingRateImage` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererShadingRateImage {
+    pub slot: usize,
+    pub resource: u64,
+}
+
+/// Typed result of renderer vtable `+0x198` shading-rate path.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WmoRendererShadingRateOutcome {
+    pub applied: bool,
+    pub frame_flag: bool,
+    pub block_bit: u32,
+    pub block_bits: u32,
+    pub resource_update: Option<WmoRendererShadingResourceUpdate>,
+    pub entry_updates: Vec<WmoRendererShadingEntryUpdate>,
+    pub command: Option<WmoRendererShadingRateImage>,
 }
 
 /// Typed `ID3D12GraphicsCommandList::DrawIndexedInstanced` (`+0x68`).
@@ -877,6 +989,9 @@ pub struct WmoRendererDispatchState {
     pub tls_guard_active: bool,
     pub pair_bytes: [u8; 2],
     pub render_state: BTreeMap<u64, WmoRendererStateEntry>,
+    pub shading_rate_enabled: bool,
+    pub shading_resources: BTreeMap<u64, u64>,
+    pub shading_entries: BTreeMap<u64, WmoRendererStateEntry>,
 }
 
 impl WmoRendererDispatchState {
@@ -925,6 +1040,9 @@ impl WmoRendererDispatchState {
             tls_guard_active: false,
             pair_bytes: [0, 0],
             render_state: BTreeMap::new(),
+            shading_rate_enabled: false,
+            shading_resources: BTreeMap::new(),
+            shading_entries: BTreeMap::new(),
         }
     }
 
@@ -1207,6 +1325,247 @@ impl WmoRendererDispatchState {
         self.tls_guard_active = false;
         outcome.tls_guard_cleared = !self.tls_guard_active;
         outcome
+    }
+
+    /// Reproduce renderer vtable `+0x190` (`0x143480e10`): check
+    /// enable/device/object, update the ring block bit, register the
+    /// direct object state (`query 0x101`, desired state `1`), emit the
+    /// index bind via helper `0x1434d8570` (slot `+0x158`
+    /// `IASetIndexBuffer`), and queue the optional resource.
+    pub fn dispatch_index_bind_full(
+        &mut self,
+        object: Option<&WmoRendererMaterialObject>,
+        offset: u32,
+        material_id: u32,
+        index_flag: u8,
+        state_key: u64,
+        object_state_byte: u8,
+    ) -> WmoRendererIndexBindOutcome {
+        if !self.enabled || !self.device_present {
+            return WmoRendererIndexBindOutcome::default();
+        }
+        let Some(object) = object else {
+            return WmoRendererIndexBindOutcome::default();
+        };
+        let block_bit = 1u32 << (self.batch_block_index & 31);
+        self.batch_block_bits |= block_bit;
+        let mut state_update = None;
+        if object_state_byte == 0 {
+            match self.render_state.get(&state_key).copied() {
+                Some(entry) if entry.state == WMO_RENDERER_INDEX_STATE_TYPE => {}
+                Some(entry) => {
+                    let previous = entry.state;
+                    if let Some(entry) = self.render_state.get_mut(&state_key) {
+                        entry.state = WMO_RENDERER_INDEX_STATE_TYPE;
+                    }
+                    state_update = Some(WmoRendererStateUpdate {
+                        query_word: WMO_RENDERER_INDEX_STATE_QUERY_WORD,
+                        desired_state: WMO_RENDERER_INDEX_STATE_TYPE,
+                        key: state_key,
+                        entry_created: false,
+                        previous_state: previous,
+                        update_emitted: true,
+                        record_byte10: 0,
+                        record_dword14: WMO_RENDERER_INDIRECT_STATE_DWORD,
+                    });
+                }
+                None => {
+                    self.render_state.insert(
+                        state_key,
+                        WmoRendererStateEntry {
+                            key: state_key,
+                            word: WMO_RENDERER_INDEX_STATE_QUERY_WORD,
+                            state: WMO_RENDERER_INDEX_STATE_TYPE,
+                        },
+                    );
+                    state_update = Some(WmoRendererStateUpdate {
+                        query_word: WMO_RENDERER_INDEX_STATE_QUERY_WORD,
+                        desired_state: WMO_RENDERER_INDEX_STATE_TYPE,
+                        key: state_key,
+                        entry_created: true,
+                        previous_state: 0,
+                        update_emitted: false,
+                        record_byte10: 0,
+                        record_dword14: 0,
+                    });
+                }
+            }
+        }
+        let sub_index = if index_flag == 0 { 1 } else { 0 };
+        let command_code = if index_flag == 0 { 0x39 } else { 0x2a };
+        let command = WmoRendererMaterialBindCommand {
+            slot: WMO_RENDERER_COMMAND_BIND_SLOT,
+            address: object.base.wrapping_add(u64::from(offset)),
+            material_id,
+            sub_index,
+            command_code,
+        };
+        let optional_resource_queued = self.queue_optional_resource(object.optional_resource);
+        WmoRendererIndexBindOutcome {
+            applied: true,
+            block_bit,
+            block_bits: self.batch_block_bits,
+            state_update,
+            command: Some(command),
+            optional_resource_queued,
+        }
+    }
+
+    /// Reproduce renderer vtable `+0x198` (`0x14347c840`): check
+    /// enable/device, toggle the main-object byte at `+0x25c5`, update
+    /// the ring block bit, update resource-table and state-table
+    /// records for the 24-byte entry array, and emit
+    /// `RSSetShadingRateImage` (slot `+0x270`) with entry 0's
+    /// resolved resource or null.
+    pub fn dispatch_shading_rate_image_full(
+        &mut self,
+        object_present: bool,
+        entries: &[WmoRendererShadingRateEntry],
+    ) -> WmoRendererShadingRateOutcome {
+        if !self.enabled || !self.device_present {
+            return WmoRendererShadingRateOutcome {
+                frame_flag: self.shading_rate_enabled,
+                ..WmoRendererShadingRateOutcome::default()
+            };
+        }
+        if !object_present {
+            self.shading_rate_enabled = false;
+            return WmoRendererShadingRateOutcome {
+                applied: true,
+                frame_flag: false,
+                command: Some(WmoRendererShadingRateImage {
+                    slot: WMO_RENDERER_D3D12_RSSET_SHADING_RATE_IMAGE_SLOT,
+                    resource: 0,
+                }),
+                ..WmoRendererShadingRateOutcome::default()
+            };
+        }
+        self.shading_rate_enabled = true;
+        let block_bit = 1u32 << (self.batch_block_index & 31);
+        self.batch_block_bits |= block_bit;
+        let mut resource_update = None;
+        if let Some(entry0) = entries.first() {
+            let combined = (u64::from(entry0.key_high) << 32) | u64::from(entry0.key_low);
+            if combined != 0 && entry0.resource_pointer != 0 {
+                match self.shading_resources.get(&combined).copied() {
+                    None => {
+                        self.shading_resources
+                            .insert(combined, entry0.resource_pointer);
+                        resource_update = Some(WmoRendererShadingResourceUpdate {
+                            key: combined,
+                            entry_created: true,
+                            update_emitted: false,
+                            previous_resource: 0,
+                            new_resource: entry0.resource_pointer,
+                            record: None,
+                        });
+                    }
+                    Some(previous) if previous != entry0.resource_pointer => {
+                        self.shading_resources
+                            .insert(combined, entry0.resource_pointer);
+                        resource_update = Some(WmoRendererShadingResourceUpdate {
+                            key: combined,
+                            entry_created: false,
+                            update_emitted: true,
+                            previous_resource: previous,
+                            new_resource: entry0.resource_pointer,
+                            record: Some(WmoRendererStateRecord {
+                                key: previous,
+                                qword8: entry0.resource_pointer,
+                                byte10: WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE10,
+                                byte11: WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE11,
+                                byte12: WMO_RENDERER_SHADING_RESOURCE_RECORD_BYTE12,
+                                dword14: WMO_RENDERER_INDIRECT_STATE_DWORD,
+                            }),
+                        });
+                    }
+                    Some(previous) => {
+                        resource_update = Some(WmoRendererShadingResourceUpdate {
+                            key: combined,
+                            entry_created: false,
+                            update_emitted: false,
+                            previous_resource: previous,
+                            new_resource: entry0.resource_pointer,
+                            record: None,
+                        });
+                    }
+                }
+            }
+        }
+        let mut entry_updates = Vec::new();
+        for (slot, entry) in entries.iter().enumerate() {
+            if entry.state != 0 {
+                continue;
+            }
+            let table_key = slot as u64;
+            match self.shading_entries.get(&table_key).copied() {
+                None => {
+                    self.shading_entries.insert(
+                        table_key,
+                        WmoRendererStateEntry {
+                            key: table_key,
+                            word: WMO_RENDERER_SHADING_STATE_QUERY_WORD,
+                            state: WMO_RENDERER_SHADING_STATE_TYPE,
+                        },
+                    );
+                    entry_updates.push(WmoRendererShadingEntryUpdate {
+                        slot: slot as u32,
+                        entry_created: true,
+                        update_emitted: false,
+                        previous_state: 0,
+                        new_state: WMO_RENDERER_SHADING_STATE_TYPE,
+                        record: None,
+                    });
+                }
+                Some(existing) if existing.state == WMO_RENDERER_SHADING_STATE_TYPE => {
+                    entry_updates.push(WmoRendererShadingEntryUpdate {
+                        slot: slot as u32,
+                        entry_created: false,
+                        update_emitted: false,
+                        previous_state: existing.state,
+                        new_state: existing.state,
+                        record: None,
+                    });
+                }
+                Some(existing) => {
+                    let previous = existing.state;
+                    if let Some(existing) = self.shading_entries.get_mut(&table_key) {
+                        existing.state = WMO_RENDERER_SHADING_STATE_TYPE;
+                    }
+                    entry_updates.push(WmoRendererShadingEntryUpdate {
+                        slot: slot as u32,
+                        entry_created: false,
+                        update_emitted: true,
+                        previous_state: previous,
+                        new_state: WMO_RENDERER_SHADING_STATE_TYPE,
+                        record: Some(WmoRendererStateRecord {
+                            key: entry.resource_pointer,
+                            qword8: 0,
+                            byte10: WMO_RENDERER_SHADING_ENTRY_RECORD_BYTE10,
+                            byte11: previous,
+                            byte12: WMO_RENDERER_SHADING_STATE_TYPE,
+                            dword14: entry.value,
+                        }),
+                    });
+                }
+            }
+        }
+        let command_resource = match entries.first() {
+            Some(entry0) if entry0.resource_pointer != 0 => entry0.resolved_resource,
+            _ => 0,
+        };
+        WmoRendererShadingRateOutcome {
+            applied: true,
+            frame_flag: true,
+            block_bit,
+            block_bits: self.batch_block_bits,
+            resource_update,
+            entry_updates,
+            command: Some(WmoRendererShadingRateImage {
+                slot: WMO_RENDERER_D3D12_RSSET_SHADING_RATE_IMAGE_SLOT,
+                resource: command_resource,
+            }),
+        }
     }
 
     /// Reproduce renderer vtable `+0x1c8` palette acquire.
@@ -2617,5 +2976,216 @@ mod tests {
         assert!(!outcome.gate_passed);
         assert_eq!(outcome.execute, None);
         assert!(!state.render_state.contains_key(&0x4003));
+    }
+
+    #[test]
+    fn direct_index_bind_and_shading_rate_semantics() {
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, [(0x77, true)]);
+        state.batch_block_index = 1;
+        let object = WmoRendererMaterialObject {
+            base: 0x1000,
+            offset: 0x20,
+            optional_resource: Some(0x77),
+        };
+        let outcome = state.dispatch_index_bind_full(Some(&object), 0x20, 9, 0, 0x5000, 0);
+        assert!(outcome.applied);
+        assert_eq!(outcome.block_bit, 1 << 1);
+        assert_eq!(
+            outcome.state_update,
+            Some(WmoRendererStateUpdate {
+                query_word: 0x101,
+                desired_state: 1,
+                key: 0x5000,
+                entry_created: true,
+                previous_state: 0,
+                update_emitted: false,
+                record_byte10: 0,
+                record_dword14: 0,
+            })
+        );
+        let command = outcome.command.expect("direct index command");
+        assert_eq!(command.slot, 0x158);
+        assert_eq!(command.address, 0x1020);
+        assert_eq!(command.material_id, 9);
+        assert_eq!(command.sub_index, 1);
+        assert_eq!(command.command_code, 0x39);
+        let view = outcome.index_buffer_view().unwrap();
+        assert_eq!(view.buffer_location, 0x1020);
+        assert_eq!(view.size_in_bytes, 9);
+        assert_eq!(view.format, 0x39);
+        assert!(outcome.optional_resource_queued);
+        assert_eq!(state.queue.items, vec![0x77]);
+
+        state.queue.items.clear();
+        let outcome = state.dispatch_index_bind_full(Some(&object), 0x30, 10, 1, 0x5000, 0);
+        assert_eq!(outcome.state_update, None);
+        let command = outcome.command.unwrap();
+        assert_eq!(command.address, 0x1030);
+        assert_eq!(command.sub_index, 0);
+        assert_eq!(command.command_code, 0x2a);
+        // Resource already queued for this queue id.
+        assert!(!outcome.optional_resource_queued);
+
+        state.render_state.insert(
+            0x5001,
+            WmoRendererStateEntry {
+                key: 0x5001,
+                word: 0x101,
+                state: 2,
+            },
+        );
+        let outcome = state.dispatch_index_bind_full(Some(&object), 0, 1, 0, 0x5001, 0);
+        let update = outcome.state_update.unwrap();
+        assert!(!update.entry_created);
+        assert!(update.update_emitted);
+        assert_eq!(update.previous_state, 2);
+        assert_eq!(update.desired_state, 1);
+        assert_eq!(update.query_word, 0x101);
+        assert_eq!(update.record_dword14, 0xffff_ffff);
+        let outcome = state.dispatch_index_bind_full(Some(&object), 0, 1, 0, 0x5002, 1);
+        assert_eq!(outcome.state_update, None);
+        assert!(!state.render_state.contains_key(&0x5002));
+        let mut disabled = WmoRendererDispatchState::new(false, true, 0, 0, []);
+        assert!(
+            !disabled
+                .dispatch_index_bind_full(Some(&object), 0, 1, 0, 0x5003, 0)
+                .applied
+        );
+        assert!(
+            !state
+                .dispatch_index_bind_full(None, 0, 1, 0, 0x5004, 0)
+                .applied
+        );
+
+        state.batch_block_index = 2;
+        let entries = vec![
+            WmoRendererShadingRateEntry {
+                resolved_resource: 0xa000,
+                resource_pointer: 0x8000,
+                value: 5,
+                key_low: 0x11,
+                key_high: 0x22,
+                state: 0,
+            },
+            WmoRendererShadingRateEntry {
+                resolved_resource: 0,
+                resource_pointer: 0x8100,
+                value: 7,
+                key_low: 0,
+                key_high: 0,
+                state: 0,
+            },
+            WmoRendererShadingRateEntry {
+                resolved_resource: 0,
+                resource_pointer: 0x8200,
+                value: 9,
+                key_low: 0,
+                key_high: 0,
+                state: 1,
+            },
+        ];
+        state.shading_entries.insert(
+            1,
+            WmoRendererStateEntry {
+                key: 1,
+                word: 0x1515,
+                state: 3,
+            },
+        );
+        let outcome = state.dispatch_shading_rate_image_full(true, &entries);
+        assert!(outcome.applied);
+        assert!(outcome.frame_flag);
+        assert_eq!(outcome.block_bit, 1 << 2);
+        let combined = (0x22u64 << 32) | 0x11;
+        assert_eq!(
+            outcome.resource_update,
+            Some(WmoRendererShadingResourceUpdate {
+                key: combined,
+                entry_created: true,
+                update_emitted: false,
+                previous_resource: 0,
+                new_resource: 0x8000,
+                record: None,
+            })
+        );
+        assert_eq!(outcome.entry_updates.len(), 2);
+        assert!(outcome.entry_updates[0].entry_created);
+        assert!(!outcome.entry_updates[0].update_emitted);
+        assert_eq!(outcome.entry_updates[0].new_state, 0x15);
+        assert!(outcome.entry_updates[1].update_emitted);
+        assert_eq!(outcome.entry_updates[1].previous_state, 3);
+        assert_eq!(
+            outcome.entry_updates[1].record,
+            Some(WmoRendererStateRecord {
+                key: 0x8100,
+                qword8: 0,
+                byte10: 4,
+                byte11: 3,
+                byte12: 0x15,
+                dword14: 7,
+            })
+        );
+        assert_eq!(
+            outcome.command,
+            Some(WmoRendererShadingRateImage {
+                slot: 0x270,
+                resource: 0xa000,
+            })
+        );
+
+        let outcome = state.dispatch_shading_rate_image_full(true, &entries);
+        let resource_update = outcome.resource_update.unwrap();
+        assert!(!resource_update.entry_created);
+        assert!(!resource_update.update_emitted);
+        assert_eq!(resource_update.record, None);
+        assert!(
+            outcome
+                .entry_updates
+                .iter()
+                .all(|update| !update.entry_created && !update.update_emitted)
+        );
+
+        let mut updated_entries = entries.clone();
+        updated_entries[0].resource_pointer = 0x8010;
+        let outcome = state.dispatch_shading_rate_image_full(true, &updated_entries);
+        let resource_update = outcome.resource_update.unwrap();
+        assert!(resource_update.update_emitted);
+        assert_eq!(resource_update.previous_resource, 0x8000);
+        assert_eq!(resource_update.new_resource, 0x8010);
+        assert_eq!(
+            resource_update.record,
+            Some(WmoRendererStateRecord {
+                key: 0x8000,
+                qword8: 0x8010,
+                byte10: 0x0c,
+                byte11: 0x80,
+                byte12: 0x80,
+                dword14: 0xffff_ffff,
+            })
+        );
+
+        let outcome = state.dispatch_shading_rate_image_full(true, &[]);
+        assert!(outcome.resource_update.is_none());
+        assert_eq!(
+            outcome.command,
+            Some(WmoRendererShadingRateImage {
+                slot: 0x270,
+                resource: 0,
+            })
+        );
+        let outcome = state.dispatch_shading_rate_image_full(false, &entries);
+        assert!(!outcome.frame_flag);
+        assert_eq!(outcome.block_bit, 0);
+        assert_eq!(
+            outcome.command,
+            Some(WmoRendererShadingRateImage {
+                slot: 0x270,
+                resource: 0,
+            })
+        );
+        let mut disabled = WmoRendererDispatchState::new(false, true, 0, 0, []);
+        let outcome = disabled.dispatch_shading_rate_image_full(true, &entries);
+        assert!(!outcome.applied);
+        assert_eq!(outcome.command, None);
     }
 }
