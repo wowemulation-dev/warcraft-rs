@@ -31,6 +31,42 @@ pub const WMO_MPVD_MAX_GROUPS: usize = 5;
 pub const WMO_MPVD_GROUP_SIZE: usize = 0x34c;
 /// Pinned `MPVD` inline group count offset.
 pub const WMO_MPVD_GROUP_COUNT_OFFSET: usize = 0x10ac;
+/// Raw `MPVD` header flag selecting the static transform branch
+/// (`0x141c114d8`).
+pub const WMO_MPVD_FLAG_STATIC: u32 = 0x01;
+/// Raw `MPVD` header size/scale vector offset (`runtime + 0x1c`).
+pub const WMO_MPVD_SIZE_OFFSET: usize = 0x14;
+/// Raw `MPVD` header Euler rotation offset (`runtime + 0x28`).
+pub const WMO_MPVD_ROTATION_OFFSET: usize = 0x20;
+/// Pinned static-scale squared-length gate (`2^-22`, `0x1443e1e58`).
+pub const WMO_MPVD_STATIC_SCALE_EPSILON: f32 = 2.384_185_8e-7;
+
+/// Row-major 4x4 row-vector transform (`p' = p * M`), matching the
+/// pinned client matrix layout.
+pub type WmoMatrix4 = [[f32; 4]; 4];
+
+fn pinned_identity_matrix() -> WmoMatrix4 {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn pinned_matrix_multiply(left: &WmoMatrix4, right: &WmoMatrix4) -> WmoMatrix4 {
+    let mut result = [[0.0f32; 4]; 4];
+    for row in 0..4 {
+        for column in 0..4 {
+            let mut value = 0.0f32;
+            for inner in 0..4 {
+                value += left[row][inner] * right[inner][column];
+            }
+            result[row][column] = value;
+        }
+    }
+    result
+}
 
 /// Test an `MFED` filter id against the client `scene + 0x1f0` mask words.
 /// A zero id admits the record; otherwise bit `id & 0x3f` of word
@@ -54,6 +90,11 @@ pub struct WmoParticulateVolume {
     pub flags: u32,
     /// Volume position at `MPVD + 0x08` (`runtime + 0x10`).
     pub position: [f32; 3],
+    /// Static full-size vector at `MPVD + 0x14` (`runtime + 0x1c`).
+    pub size: [f32; 3],
+    /// Static Euler rotation in radians (X, Y, Z) at `MPVD + 0x20`
+    /// (`runtime + 0x28`).
+    pub rotation: [f32; 3],
     /// Declared group count at `MPVD + 0x10ac`.
     pub declared_group_count: u32,
     /// Decoded inline groups, at most [`WMO_MPVD_MAX_GROUPS`].
@@ -137,6 +178,16 @@ impl MpvdEntry {
         Some(WmoParticulateVolume {
             flags: read_u32(0),
             position: [read_f32(0x08), read_f32(0x0c), read_f32(0x10)],
+            size: [
+                read_f32(WMO_MPVD_SIZE_OFFSET),
+                read_f32(WMO_MPVD_SIZE_OFFSET + 4),
+                read_f32(WMO_MPVD_SIZE_OFFSET + 8),
+            ],
+            rotation: [
+                read_f32(WMO_MPVD_ROTATION_OFFSET),
+                read_f32(WMO_MPVD_ROTATION_OFFSET + 4),
+                read_f32(WMO_MPVD_ROTATION_OFFSET + 8),
+            ],
             declared_group_count,
             groups,
         })
@@ -191,16 +242,194 @@ pub fn pinned_particulate_volume_half_extent(volume: &WmoParticulateVolume) -> f
     0.5 * 3.0f32.sqrt() * max_size
 }
 
-/// Pinned `0x141c114a0` particulate-volume bounds for the
-/// non-static (`flags & 1 == 0`) raw-record path.
-///
-/// When group 0 has flag bit `0x02`, the group size times `0.5` is added
-/// along `look_direction` before the symmetric half-extent box is built.
+/// Pinned `0x1439a9150` fast-path `f32` sine (range reduction plus
+/// degree-9 odd polynomial). Inputs outside `|x| <= 10000` use the
+/// standard library fallback.
 #[must_use]
-pub fn pinned_particulate_volume_bounds(
+pub fn pinned_sin_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let abs_x = f32::from_bits(bits & 0x7fff_ffff);
+    if abs_x.is_nan() || abs_x > 10000.0 {
+        return x.sin();
+    }
+    const INV_PI: f32 = f32::from_bits(0x3ea2_f983);
+    const MAGIC: f32 = f32::from_bits(0x4b40_0000);
+    const PI_HI: f32 = f32::from_bits(0x4049_0000);
+    const PI_MID: f32 = f32::from_bits(0x3a7d_a000);
+    const PI_LO: f32 = f32::from_bits(0x3422_2000);
+    const PI_LO2: f32 = f32::from_bits(0x2cb4_611a);
+    const POLY_0: f32 = f32::from_bits(0x362e_def8);
+    const POLY_1: f32 = f32::from_bits(0xb94f_b7ff);
+    const POLY_2: f32 = f32::from_bits(0x3c08_8766);
+    const POLY_3: f32 = f32::from_bits(0xbe2a_aaa6);
+
+    let biased = (abs_x * INV_PI) + MAGIC;
+    let parity_mask = (biased.to_bits() & 1) << 31;
+    let whole = biased - MAGIC;
+    let mut reduced = abs_x - (PI_HI * whole);
+    reduced -= PI_MID * whole;
+    reduced -= PI_LO * whole;
+    reduced -= PI_LO2 * whole;
+    let signed_reduced = f32::from_bits(reduced.to_bits() ^ parity_mask);
+    let squared = signed_reduced * signed_reduced;
+    let mut polynomial = POLY_0 * squared;
+    polynomial += POLY_1;
+    polynomial *= squared;
+    polynomial += POLY_2;
+    polynomial *= squared;
+    polynomial += POLY_3;
+    let delta = (squared * polynomial) * signed_reduced;
+    let result = signed_reduced + delta;
+    f32::from_bits(result.to_bits() ^ (bits & 0x8000_0000))
+}
+
+/// Pinned `0x1439a8a80` scalar sine/cosine pair.
+#[must_use]
+pub fn pinned_sin_cos_f32(x: f32) -> (f32, f32) {
+    const SMALL_LIMIT: f32 = f32::from_bits(0x3900_0000);
+    const HALF: f32 = f32::from_bits(0x3f00_0000);
+    const ONE: f32 = f32::from_bits(0x3f80_0000);
+    const HALF_PI: f32 = f32::from_bits(0x3fc9_0fdb);
+    let bits = x.to_bits();
+    let abs_x = f32::from_bits(bits & 0x7fff_ffff);
+    if abs_x < SMALL_LIMIT {
+        let cosine = ONE - ((x * x) * HALF);
+        (x, cosine)
+    } else {
+        (pinned_sin_f32(x), pinned_sin_f32(abs_x + HALF_PI))
+    }
+}
+
+/// Pinned `0x1439a8ac3` paired sine/cosine helper for two angles.
+#[must_use]
+pub fn pinned_sin_cos_pair_f32(first: f32, second: f32) -> ([f32; 2], [f32; 2]) {
+    const HALF_PI: f32 = f32::from_bits(0x3fc9_0fdb);
+    (
+        [pinned_sin_f32(first), pinned_sin_f32(first + HALF_PI)],
+        [pinned_sin_f32(second), pinned_sin_f32(second + HALF_PI)],
+    )
+}
+
+/// Pinned `0x143a3df70` Euler-to-quaternion conversion.
+///
+/// Angles are `(X, Y, Z)` radians; each is halved and combined with the
+/// pinned quaternion formula using the pinned pure-`f32` sine helpers.
+#[must_use]
+pub fn pinned_particulate_euler_quaternion(rotation: [f32; 3]) -> [f32; 4] {
+    let (sin_x, cos_x) = pinned_sin_cos_f32(rotation[0] * 0.5);
+    let ([sin_z, cos_z], [sin_y, cos_y]) =
+        pinned_sin_cos_pair_f32(rotation[2] * 0.5, rotation[1] * 0.5);
+    [
+        sin_x * (cos_y * cos_z) - cos_x * (sin_y * sin_z),
+        cos_x * (sin_y * cos_z) + sin_x * (cos_y * sin_z),
+        cos_x * (cos_y * sin_z) - sin_x * (sin_y * cos_z),
+        cos_x * (cos_y * cos_z) + sin_x * (sin_y * sin_z),
+    ]
+}
+
+/// Pinned `0x143a3b340` quaternion-to-row-vector rotation matrix.
+///
+/// The quaternion is `(X, Y, Z, W)`; the upper 3x3 rotates row vectors.
+#[must_use]
+pub fn pinned_particulate_quaternion_matrix(quaternion: [f32; 4]) -> WmoMatrix4 {
+    let [x, y, z, w] = quaternion;
+    let two_x = x + x;
+    let two_y = y + y;
+    let two_z = z + z;
+    let xz2 = two_z * x;
+    let zw2 = two_z * w;
+    let yw2 = two_y * w;
+    let xy2 = two_y * x;
+    let xw2 = two_x * w;
+    let xx2 = two_x * x;
+    let zz2 = two_z * z;
+    let yy2 = two_y * y;
+    let yz2 = two_z * y;
+    [
+        [1.0 - (zz2 + yy2), xy2 + zw2, xz2 - yw2, 0.0],
+        [xy2 - zw2, 1.0 - (zz2 + xx2), yz2 + xw2, 0.0],
+        [xz2 + yw2, yz2 - xw2, 1.0 - (yy2 + xx2), 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Pinned `0x141c142b0` static particulate-volume transform
+/// (`S * R * T * placement`).
+///
+/// `S` is `diag(size * 0.5)` unless the squared length is at most the
+/// pinned `2^-22` epsilon (then identity). `R` is the pinned Euler
+/// rotation, `T` translates by `position`, and `placement` is the
+/// runtime `+0x10c8` parent/map matrix copied by `0x141b50a1f`.
+#[must_use]
+pub fn pinned_particulate_static_transform(
+    volume: &WmoParticulateVolume,
+    placement: WmoMatrix4,
+) -> WmoMatrix4 {
+    let [sx, sy, sz] = volume.size;
+    let length_squared = sx * sx + sy * sy + sz * sz;
+    let diagonal = if length_squared > WMO_MPVD_STATIC_SCALE_EPSILON && length_squared.sqrt() > 0.0
+    {
+        [sx * 0.5, sy * 0.5, sz * 0.5]
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let mut scale = pinned_identity_matrix();
+    scale[0][0] = diagonal[0];
+    scale[1][1] = diagonal[1];
+    scale[2][2] = diagonal[2];
+
+    let rotation_matrix =
+        pinned_particulate_quaternion_matrix(pinned_particulate_euler_quaternion(volume.rotation));
+
+    let mut translation = pinned_identity_matrix();
+    translation[3][0] = volume.position[0];
+    translation[3][1] = volume.position[1];
+    translation[3][2] = volume.position[2];
+
+    let scaled_rotation = pinned_matrix_multiply(&scale, &rotation_matrix);
+    let rotated_translation = pinned_matrix_multiply(&scaled_rotation, &translation);
+    pinned_matrix_multiply(&rotated_translation, &placement)
+}
+
+/// Pinned `0x143a41780` unit-box transform into min/max bounds.
+#[must_use]
+pub fn pinned_transform_unit_box(matrix: &WmoMatrix4) -> ([f32; 3], [f32; 3]) {
+    let mut minimum = [matrix[3][0], matrix[3][1], matrix[3][2]];
+    let mut maximum = minimum;
+    for axis in 0..3 {
+        for row in matrix.iter().take(3) {
+            let coefficient = row[axis];
+            let negative = -coefficient;
+            let positive = coefficient;
+            let (low, high) = if negative < positive {
+                (negative, positive)
+            } else {
+                (positive, negative)
+            };
+            minimum[axis] += low;
+            maximum[axis] += high;
+        }
+    }
+    (minimum, maximum)
+}
+
+/// Pinned `0x141c114a0` particulate-volume bounds with the given parent
+/// placement matrix.
+///
+/// Static volumes (`flags & 1`) transform the unit box `[-1,1]^3` by
+/// [`pinned_particulate_static_transform`]; non-static volumes use the
+/// raw position, optional group-0 look-direction offset, and symmetric
+/// group-size half extent.
+#[must_use]
+pub fn pinned_particulate_volume_bounds_with_placement(
     volume: &WmoParticulateVolume,
     look_direction: [f32; 3],
+    placement: WmoMatrix4,
 ) -> ([f32; 3], [f32; 3]) {
+    if volume.flags & WMO_MPVD_FLAG_STATIC != 0 {
+        let matrix = pinned_particulate_static_transform(volume, placement);
+        return pinned_transform_unit_box(&matrix);
+    }
     let mut center = volume.position;
     if let Some(first) = volume.groups.first()
         && first.flags & 0x02 != 0
@@ -214,6 +443,23 @@ pub fn pinned_particulate_volume_bounds(
     (
         [center[0] - half, center[1] - half, center[2] - half],
         [center[0] + half, center[1] + half, center[2] + half],
+    )
+}
+
+/// Pinned `0x141c114a0` particulate-volume bounds for the non-static
+/// (`flags & 1 == 0`) raw-record path.
+///
+/// When group 0 has flag bit `0x02`, the group size times `0.5` is added
+/// along `look_direction` before the symmetric half-extent box is built.
+#[must_use]
+pub fn pinned_particulate_volume_bounds(
+    volume: &WmoParticulateVolume,
+    look_direction: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    pinned_particulate_volume_bounds_with_placement(
+        volume,
+        look_direction,
+        pinned_identity_matrix(),
     )
 }
 
@@ -783,6 +1029,17 @@ mod tests {
         raw[0x08..0x0c].copy_from_slice(&1.5f32.to_le_bytes());
         raw[0x0c..0x10].copy_from_slice(&(-2.0f32).to_le_bytes());
         raw[0x10..0x14].copy_from_slice(&3.25f32.to_le_bytes());
+        raw[WMO_MPVD_SIZE_OFFSET..WMO_MPVD_SIZE_OFFSET + 4].copy_from_slice(&4.0f32.to_le_bytes());
+        raw[WMO_MPVD_SIZE_OFFSET + 4..WMO_MPVD_SIZE_OFFSET + 8]
+            .copy_from_slice(&2.0f32.to_le_bytes());
+        raw[WMO_MPVD_SIZE_OFFSET + 8..WMO_MPVD_SIZE_OFFSET + 12]
+            .copy_from_slice(&6.0f32.to_le_bytes());
+        raw[WMO_MPVD_ROTATION_OFFSET..WMO_MPVD_ROTATION_OFFSET + 4]
+            .copy_from_slice(&0.25f32.to_le_bytes());
+        raw[WMO_MPVD_ROTATION_OFFSET + 4..WMO_MPVD_ROTATION_OFFSET + 8]
+            .copy_from_slice(&(-0.5f32).to_le_bytes());
+        raw[WMO_MPVD_ROTATION_OFFSET + 8..WMO_MPVD_ROTATION_OFFSET + 12]
+            .copy_from_slice(&1.0f32.to_le_bytes());
         raw[WMO_MPVD_GROUP_COUNT_OFFSET..WMO_MPVD_GROUP_COUNT_OFFSET + 4]
             .copy_from_slice(&2u32.to_le_bytes());
         let group0 = WMO_MPVD_HEADER_SIZE;
@@ -801,6 +1058,8 @@ mod tests {
         let volume = entry.pinned_particulate_volume().expect("decoded MPVD");
         assert_eq!(volume.flags, 0x0c);
         assert_eq!(volume.position, [1.5, -2.0, 3.25]);
+        assert_eq!(volume.size, [4.0, 2.0, 6.0]);
+        assert_eq!(volume.rotation, [0.25, -0.5, 1.0]);
         assert_eq!(volume.declared_group_count, 2);
         assert_eq!(volume.groups.len(), 2);
         assert_eq!(volume.groups[0].flags, 0x40);
@@ -835,6 +1094,122 @@ mod tests {
         shifted.groups[0].flags |= 0x02;
         let (min_shift, _) = pinned_particulate_volume_bounds(&shifted, [0.0, 0.0, 1.0]);
         assert!((min_shift[2] - (3.25 - half + 1.0)).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn static_particulate_volume_uses_pinned_transform_branch() {
+        let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
+        raw[0] = WMO_MPVD_FLAG_STATIC as u8;
+        raw[0x08..0x0c].copy_from_slice(&1.0f32.to_le_bytes());
+        raw[0x0c..0x10].copy_from_slice(&2.0f32.to_le_bytes());
+        raw[0x10..0x14].copy_from_slice(&3.0f32.to_le_bytes());
+        for (offset, value) in [(0x14, 4.0f32), (0x18, 2.0), (0x1c, 6.0)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        raw[WMO_MPVD_GROUP_COUNT_OFFSET..WMO_MPVD_GROUP_COUNT_OFFSET + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        let group0 = WMO_MPVD_HEADER_SIZE;
+        raw[group0..group0 + 4].copy_from_slice(&0x02u32.to_le_bytes());
+        raw[group0 + 0x2e0..group0 + 0x2e4].copy_from_slice(&2.0f32.to_le_bytes());
+        let volume = MpvdEntry { raw }
+            .pinned_particulate_volume()
+            .expect("decoded static MPVD");
+        assert_eq!(volume.flags & WMO_MPVD_FLAG_STATIC, 1);
+
+        let (min, max) = pinned_particulate_volume_bounds(&volume, [0.0, 0.0, 1.0]);
+        for axis in 0..3 {
+            let expected_half = [2.0, 1.0, 3.0][axis];
+            let expected_center = [1.0, 2.0, 3.0][axis];
+            assert!((min[axis] - (expected_center - expected_half)).abs() < 1e-5);
+            assert!((max[axis] - (expected_center + expected_half)).abs() < 1e-5);
+        }
+
+        // 90 degrees around Z rotates the local X size into world Y.
+        let mut rotated = volume.clone();
+        rotated.rotation = [0.0, 0.0, std::f32::consts::FRAC_PI_2];
+        let (min, max) = pinned_particulate_volume_bounds(&rotated, [0.0; 3]);
+        let half = [
+            (max[0] - min[0]) * 0.5,
+            (max[1] - min[1]) * 0.5,
+            (max[2] - min[2]) * 0.5,
+        ];
+        assert!((half[0] - 1.0).abs() < 1e-5);
+        assert!((half[1] - 2.0).abs() < 1e-5);
+        assert!((half[2] - 3.0).abs() < 1e-5);
+
+        // Parent placement composes on the right (S * R * T * placement).
+        let mut placement = pinned_identity_matrix();
+        placement[3][0] = 10.0;
+        let (min, max) =
+            pinned_particulate_volume_bounds_with_placement(&volume, [0.0; 3], placement);
+        assert!((min[0] - 9.0).abs() < 1e-5);
+        assert!((max[0] - 13.0).abs() < 1e-5);
+
+        // Zero size uses the identity scale and still transforms the unit box.
+        let mut zero_size = volume.clone();
+        zero_size.size = [0.0; 3];
+        zero_size.position = [0.0; 3];
+        zero_size.rotation = [0.0; 3];
+        let (min, max) = pinned_particulate_volume_bounds(&zero_size, [0.0; 3]);
+        assert_eq!(min, [-1.0, -1.0, -1.0]);
+        assert_eq!(max, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn pinned_sin_matches_fast_path_bits() {
+        for (input, expected_bits) in [
+            (0.0f32, 0x0000_0000u32),
+            (0.15, 0x3e19_0650),
+            (-0.7, 0xbf24_eb73),
+            (std::f32::consts::FRAC_PI_2, 0x3f7f_ffff),
+            (std::f32::consts::PI, 0xb3bb_bd2e),
+            (100.0, 0xbf01_a12e),
+        ] {
+            let actual = pinned_sin_f32(input);
+            assert_eq!(actual.to_bits(), expected_bits, "input={input}");
+            assert!((actual - input.sin()).abs() < 2e-7);
+        }
+        let (sin, cos) = pinned_sin_cos_f32(1.0e-6);
+        assert_eq!(sin, 1.0e-6);
+        assert_eq!(cos, 1.0f32 - 0.5f32 * 1.0e-6f32 * 1.0e-6f32);
+    }
+
+    #[test]
+    fn static_particulate_transform_matches_emulated_pinned_matrix() {
+        let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
+        raw[0] = WMO_MPVD_FLAG_STATIC as u8;
+        for (offset, values) in [
+            (0x08usize, [1.2f32, -2.3, 0.7]),
+            (0x14, [2.0, 3.0, 4.0]),
+            (0x20, [0.3, -0.5, 0.8]),
+        ] {
+            for (index, value) in values.into_iter().enumerate() {
+                let start = offset + index * 4;
+                raw[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let volume = MpvdEntry { raw }
+            .pinned_particulate_volume()
+            .expect("decoded static MPVD");
+        let placement: WmoMatrix4 = pinned_identity_matrix();
+        let matrix = pinned_particulate_static_transform(&volume, placement);
+        for (row, expected) in matrix.iter().zip([
+            [0.611_42f32, 0.629_54, 0.479_43, 0.0],
+            [-1.176_04, 0.845_93, 0.389_02, 0.0],
+            [-0.214_21, -1.068_9, 1.676_77, 0.0],
+            [1.2, -2.3, 0.7, 1.0],
+        ]) {
+            for (actual, expected) in row.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-4,
+                    "actual={actual} expected={expected}"
+                );
+            }
+        }
+        let expected_bounds = pinned_transform_unit_box(&matrix);
+        let via_bounds =
+            pinned_particulate_volume_bounds_with_placement(&volume, [0.0; 3], placement);
+        assert_eq!(via_bounds, expected_bounds);
     }
 
     #[test]

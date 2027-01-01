@@ -198,14 +198,18 @@ pub use wmo_types::{
     WmoMaterialFlags, WmoPortal, WmoPortalReference, WmoRoot,
 };
 pub use volumes::{
-    WMO_MFBR_CONSUMER_PRESENT, WMO_MPVD_GROUP_COUNT_OFFSET, WMO_MPVD_GROUP_SIZE,
-    WMO_MPVD_HEADER_SIZE, WMO_MPVD_MAX_GROUPS, WmoAmbientPackedColorResult, WmoAmbientVolumeBlend,
-    WmoAmbientVolumeSample, WmoAmbientVolumeSource, WmoParticulateGroup, WmoParticulateVolume,
-    WmoParticulateVolumeSelection, pinned_ambient_base_blend_weight,
-    pinned_evaluate_ambient_packed_colors, pinned_evaluate_ambient_volumes, pinned_group_fog_refs,
-    pinned_pack_color_lerp_bgra, pinned_particulate_volume_bounds,
-    pinned_particulate_volume_half_extent, pinned_resolve_particulate_volumes,
-    pinned_resolve_volume_refs, pinned_scene_filter_allows,
+    WMO_MFBR_CONSUMER_PRESENT, WMO_MPVD_FLAG_STATIC, WMO_MPVD_GROUP_COUNT_OFFSET,
+    WMO_MPVD_GROUP_SIZE, WMO_MPVD_HEADER_SIZE, WMO_MPVD_MAX_GROUPS, WMO_MPVD_ROTATION_OFFSET,
+    WMO_MPVD_SIZE_OFFSET, WMO_MPVD_STATIC_SCALE_EPSILON, WmoAmbientPackedColorResult,
+    WmoAmbientVolumeBlend, WmoAmbientVolumeSample, WmoAmbientVolumeSource, WmoMatrix4,
+    WmoParticulateGroup, WmoParticulateVolume, WmoParticulateVolumeSelection,
+    pinned_ambient_base_blend_weight, pinned_evaluate_ambient_packed_colors,
+    pinned_evaluate_ambient_volumes, pinned_group_fog_refs, pinned_pack_color_lerp_bgra,
+    pinned_particulate_euler_quaternion, pinned_particulate_quaternion_matrix,
+    pinned_particulate_static_transform, pinned_particulate_volume_bounds,
+    pinned_particulate_volume_bounds_with_placement, pinned_particulate_volume_half_extent,
+    pinned_resolve_particulate_volumes, pinned_resolve_volume_refs, pinned_scene_filter_allows,
+    pinned_sin_cos_f32, pinned_sin_cos_pair_f32, pinned_sin_f32, pinned_transform_unit_box,
 };
 pub use worldmem_lighting::{
     WORLDMEM_DEFAULT_DIRECTION, WORLDMEM_DIRECTION_EPSILON_SQ, WORLDMEM_FLAG_BASE_VECTOR,
