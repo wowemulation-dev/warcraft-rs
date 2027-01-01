@@ -128,6 +128,7 @@ pub mod parser;
 pub mod paths;
 pub mod portal;
 pub mod root_parser;
+pub mod scene_list;
 pub mod semantic_diff;
 pub mod types;
 pub mod validator;
@@ -203,6 +204,19 @@ pub use wmo_types::{
     WmoConvexVolumePlanes, WmoDoodadDef, WmoDoodadSet, WmoFlags, WmoGroupInfo, WmoHeader, WmoLight,
     WmoLightProperties, WmoLightType, WmoMaterial, WmoMaterialFlags, WmoPortal, WmoPortalReference,
     WmoRoot,
+};
+pub use scene_list::{
+    WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MAX_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MIN_OFFSET,
+    WMO_SCENE_LIST_DESCRIPTOR_MODEL_PTR_ARRAY_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_MODEL_SLOT_OFFSET,
+    WMO_SCENE_LIST_DESCRIPTOR_SCENE_FLAGS_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_VISIT_STAMP_OFFSET,
+    WMO_SCENE_LIST_MODEL_INSTANCE_BATCH_COUNT_OFFSET, WMO_SCENE_LIST_MODEL_INSTANCE_SENTINEL,
+    WMO_SCENE_LIST_MODEL_INSTANCE_SLOT_WORD_OFFSET, WMO_SCENE_LIST_SCENE_FLAG_DRAWABLE,
+    WMO_SCENE_LIST_VECTOR_CAPACITY_OFFSET, WMO_SCENE_LIST_VECTOR_COUNT_OFFSET,
+    WMO_SCENE_LIST_VECTOR_GROWTH_OFFSET, WMO_SCENE_LIST_VECTOR_PTR_OFFSET,
+    WMO_SCENE_LIST_VECTOR_SMALL_THRESHOLD, WMO_SCENE_LIST_VISIBILITY_GATE_FLAG,
+    WMO_SCENE_LIST_VISIBILITY_MASK_BIT, WMO_SCENE_LIST_VISIBILITY_STATE_MASK, WmoSceneListBounds,
+    WmoSceneListCandidate, WmoSceneListError, WmoSceneListSelection, WmoSceneListVisibilityFilter,
+    pinned_scene_list_populate, pinned_scene_list_vector_reserve,
 };
 pub use volumes::{
     WMO_MFBR_CONSUMER_PRESENT, WMO_MPVD_DIRECTION_EPSILON, WMO_MPVD_DIRECTION_EPSILON_SQ,
