@@ -890,14 +890,137 @@ pub struct MddlDetailVariation {
     pub signed_random: f32,
     /// `Pushscale` clamped to `[0, 1]`, matching the client's `+3` byte.
     pub push_scale: f32,
+    /// Quantized `Pushscale` byte (`trunc(push_scale * 255)`).
+    pub push_byte: u8,
     /// `Flags & 0x1` align-to-surface-normal bit.
     pub align_to_normal: bool,
     /// Quantized size byte (`trunc(size * 127.5)`).
     pub size_byte: u8,
-    /// Quantized rotation byte (`trunc(angle * 255 / 2pi)`).
+    /// Quantized raw rotation byte (`trunc(angle * 255 / 2pi)`).
     pub rotation_byte: u8,
-    /// Signed random byte (`trunc(signed * 255.000015)`).
+    /// Quantized signed random / wind-phase byte (`trunc(signed * 255.000015)`).
     pub random_byte: u8,
+}
+
+impl MddlDetailVariation {
+    /// Persistent wind-phase angle recovered from record byte `+29`.
+    #[must_use]
+    pub fn wind_phase_radians(&self) -> f32 {
+        f32::from(self.random_byte) * (std::f32::consts::TAU / 255.0)
+    }
+}
+
+/// Detail instance orientation built from the pinned placement normal and
+/// variation (`0x141b6f5c0`/`0x141b6f78c`).
+///
+/// `quaternion` is `[x, y, z, w]`, the product of the normal-align
+/// quaternion and the Z rotation quaternion. For `Flags & 1` rows the
+/// record stores the axis-angle representation of that product at bytes
+/// `+24..+27`; for unflagged rows it stores the default +Z axis bytes
+/// `127/127/255` and the raw rotation angle byte.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MddlDetailOrientation {
+    pub quaternion: [f32; 4],
+    pub axis: [f32; 3],
+    pub angle_radians: f32,
+    pub axis_bytes: [u8; 3],
+    pub angle_byte: u8,
+    pub align_to_normal: bool,
+}
+
+fn mddl_quaternion_from_axis_angle(axis: [f32; 3], angle_radians: f32) -> [f32; 4] {
+    let half = angle_radians * 0.5;
+    let sin = half.sin();
+    [axis[0] * sin, axis[1] * sin, axis[2] * sin, half.cos()]
+}
+
+fn mddl_quaternion_multiply(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
+    [
+        left[3] * right[0] + left[0] * right[3] + left[1] * right[2] - left[2] * right[1],
+        left[3] * right[1] - left[0] * right[2] + left[1] * right[3] + left[2] * right[0],
+        left[3] * right[2] + left[0] * right[1] - left[1] * right[0] + left[2] * right[3],
+        left[3] * right[3] - left[0] * right[0] - left[1] * right[1] - left[2] * right[2],
+    ]
+}
+
+fn mddl_encode_unit_vector(vector: [f32; 3]) -> [u8; 3] {
+    [
+        ((vector[0] + 1.0) * 127.5) as i32 as u8,
+        ((vector[1] + 1.0) * 127.5) as i32 as u8,
+        ((vector[2] + 1.0) * 127.5) as i32 as u8,
+    ]
+}
+
+/// Replay the pinned detail orientation/axis-angle encoding from the
+/// 0x20-byte record (`+24..+27`).
+#[must_use]
+pub fn pinned_mddl_detail_orientation(
+    normal: [f32; 3],
+    variation: &MddlDetailVariation,
+) -> MddlDetailOrientation {
+    const ROTATION_QUANT: f32 = 40.584_51;
+    if variation.align_to_normal {
+        let horizontal_sq = normal[0] * normal[0] + normal[1] * normal[1];
+        let q_align = if horizontal_sq < 2.384_186e-7 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            let inv = 1.0 / horizontal_sq.sqrt();
+            let axis = [-normal[1] * inv, normal[0] * inv, 0.0];
+            let angle = normal[2].clamp(-1.0, 1.0).acos();
+            mddl_quaternion_from_axis_angle(axis, angle)
+        };
+        let half = variation.rotation_radians * 0.5;
+        let q_rotation = [0.0, 0.0, half.sin(), half.cos()];
+        let quaternion = mddl_quaternion_multiply(q_align, q_rotation);
+        let xyz_sq = quaternion[0] * quaternion[0]
+            + quaternion[1] * quaternion[1]
+            + quaternion[2] * quaternion[2];
+        let (axis, angle_radians) = if xyz_sq <= 0.0 {
+            ([1.0, 0.0, 0.0], 0.0)
+        } else {
+            let inv = 1.0 / xyz_sq.sqrt();
+            (
+                [
+                    quaternion[0] * inv,
+                    quaternion[1] * inv,
+                    quaternion[2] * inv,
+                ],
+                2.0 * quaternion[3].clamp(-1.0, 1.0).acos(),
+            )
+        };
+        MddlDetailOrientation {
+            quaternion,
+            axis,
+            angle_radians,
+            axis_bytes: mddl_encode_unit_vector(axis),
+            angle_byte: (angle_radians * ROTATION_QUANT) as i32 as u8,
+            align_to_normal: true,
+        }
+    } else {
+        let half = variation.rotation_radians * 0.5;
+        let quaternion = [0.0, 0.0, half.sin(), half.cos()];
+        MddlDetailOrientation {
+            quaternion,
+            axis: [0.0, 0.0, 1.0],
+            angle_radians: variation.rotation_radians,
+            axis_bytes: [127, 127, 255],
+            angle_byte: (variation.rotation_radians * ROTATION_QUANT) as i32 as u8,
+            align_to_normal: false,
+        }
+    }
+}
+
+/// Pinned detail vertex wind weight (`0x141b6f130`): `Animscale *
+/// clamp(local_z * 2/3, 0, 1)`.
+#[must_use]
+pub fn pinned_mddl_detail_wind_weight(anim_scale: f32, local_z: f32) -> f32 {
+    let wind = local_z * 0.666_666_7;
+    let clamped = if wind >= 0.0 {
+        if wind > 1.0 { 1.0 } else { wind }
+    } else {
+        0.0
+    };
+    anim_scale * clamped
 }
 
 /// Replay the pinned per-entry detail-doodad variation consumer
@@ -960,6 +1083,7 @@ pub fn pinned_mddl_detail_variation(
         rotation_radians,
         signed_random,
         push_scale,
+        push_byte: (push_scale * 255.0) as i32 as u8,
         align_to_normal,
         size_byte: (size_scale * SIZE_QUANT) as i32 as u8,
         rotation_byte: (rotation_radians * ROTATION_QUANT) as i32 as u8,
@@ -1296,6 +1420,7 @@ mod tests {
         assert!((variation.rotation_radians - 5.597_128).abs() < 1e-6);
         assert!((variation.signed_random + 0.961_681_84).abs() < 1e-6);
         assert_eq!(variation.push_scale, 1.0);
+        assert_eq!(variation.push_byte, 255);
         assert!(variation.align_to_normal);
         assert_eq!(variation.size_byte, 100);
         assert_eq!(variation.rotation_byte, 227);
@@ -1311,9 +1436,52 @@ mod tests {
         assert!((zero.rotation_radians - 5.009_406).abs() < 1e-6);
         assert!((zero.signed_random - 0.037_179_112).abs() < 1e-6);
         assert_eq!(zero.push_scale, 1.0);
+        assert_eq!(zero.push_byte, 255);
         assert_eq!(zero.size_byte, 126);
         assert_eq!(zero.rotation_byte, 203);
         assert_eq!(zero.random_byte, 9);
+        let default_orientation = pinned_mddl_detail_orientation([0.0, 0.0, 1.0], &zero);
+        assert_eq!(default_orientation.axis_bytes, [127, 127, 255]);
+        assert_eq!(default_orientation.angle_byte, 203);
+        assert_eq!(default_orientation.quaternion[0], 0.0);
+        assert_eq!(default_orientation.quaternion[1], 0.0);
+        let mut aligned =
+            pinned_mddl_detail_variation(0, &zero_entry, 1.0, 1.0, 0.0, 0.0, 1.0, true);
+        aligned.rotation_radians = 0.0;
+        let x_orientation = pinned_mddl_detail_orientation([1.0, 0.0, 0.0], &aligned);
+        assert_eq!(x_orientation.axis_bytes, [127, 255, 127]);
+        assert_eq!(x_orientation.angle_byte, 63);
+        assert!(x_orientation.axis[1] > 0.999);
+        let normal: [f32; 3] = [0.2, -0.3, 0.9];
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        let unit = [normal[0] / len, normal[1] / len, normal[2] / len];
+        let orientation = pinned_mddl_detail_orientation(unit, &aligned);
+        let q = orientation.quaternion;
+        let rotate = |v: [f32; 3]| {
+            let qv = [q[0], q[1], q[2]];
+            let cross = |a: [f32; 3], b: [f32; 3]| {
+                [
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ]
+            };
+            let uv = cross(qv, v);
+            let uuv = cross(qv, uv);
+            [
+                v[0] + 2.0 * (q[3] * uv[0] + uuv[0]),
+                v[1] + 2.0 * (q[3] * uv[1] + uuv[1]),
+                v[2] + 2.0 * (q[3] * uv[2] + uuv[2]),
+            ]
+        };
+        let rotated = rotate([0.0, 0.0, 1.0]);
+        for axis in 0..3 {
+            assert!((rotated[axis] - unit[axis]).abs() < 1.0e-5);
+        }
+        assert!((pinned_mddl_detail_wind_weight(1.0, 0.75) - 0.5).abs() < 1.0e-6);
+        assert_eq!(pinned_mddl_detail_wind_weight(1.0, -0.5), 0.0);
+        assert_eq!(pinned_mddl_detail_wind_weight(1.0, 2.0), 1.0);
+        assert!((zero.wind_phase_radians() - 9.0 * std::f32::consts::TAU / 255.0).abs() < 1.0e-6);
     }
 
     #[test]
