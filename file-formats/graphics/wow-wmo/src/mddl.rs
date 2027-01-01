@@ -877,6 +877,96 @@ pub fn pinned_mddl_detail_placement(
     Some((position, normal))
 }
 
+/// Per-entry detail-doodad variation recovered from the pinned render
+/// consumer (`0x141b6f5c0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MddlDetailVariation {
+    /// Interpolated `Size_variation_min..Size_variation_max` scale.
+    pub size_scale: f32,
+    /// Interpolated rotation angle in radians.
+    pub rotation_radians: f32,
+    /// Second RNG draw mapped to `[-1, 1)`; the client stores it in the
+    /// 32-byte detail record at byte `+29`.
+    pub signed_random: f32,
+    /// `Pushscale` clamped to `[0, 1]`, matching the client's `+3` byte.
+    pub push_scale: f32,
+    /// `Flags & 0x1` align-to-surface-normal bit.
+    pub align_to_normal: bool,
+    /// Quantized size byte (`trunc(size * 127.5)`).
+    pub size_byte: u8,
+    /// Quantized rotation byte (`trunc(angle * 255 / 2pi)`).
+    pub rotation_byte: u8,
+    /// Signed random byte (`trunc(signed * 255.000015)`).
+    pub random_byte: u8,
+}
+
+/// Replay the pinned per-entry detail-doodad variation consumer
+/// (`0x141b6f5c0`).
+///
+/// The seed key reuses the MDDL evaluator entry key:
+/// `(attribute & 0xff) << 24 | (b & 0xff) << 16 | (a & 0xff) << 8 |
+/// (out0 & 0xff)`. Three successive mix draws produce the size factor,
+/// signed random, and rotation angle. The rotation base mirrors the
+/// client's `(2pi - max_rad) + pi` and `((2pi - min_rad) + pi) - base`
+/// f32 expression order.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pinned_mddl_detail_variation(
+    attribute: u16,
+    entry: &MddlEntry,
+    size_variation_min: f32,
+    size_variation_max: f32,
+    rotation_variation_min: f32,
+    rotation_variation_max: f32,
+    push_scale: f32,
+    align_to_normal: bool,
+) -> MddlDetailVariation {
+    const DEG_TO_RAD: f32 = 0.017_453_292;
+    const SIZE_QUANT: f32 = 127.5;
+    const ROTATION_QUANT: f32 = 40.584_51;
+    const RANDOM_QUANT: f32 = 255.000_02;
+    let key = (u32::from(attribute & 0xff) << 24)
+        | (u32::from(entry.b & 0xff) << 16)
+        | (u32::from(entry.a & 0xff) << 8)
+        | (entry.out0 & 0xff);
+    let (_value, rng) = pinned_mddl_seed(key);
+    let (rng, draw1) = pinned_mddl_mix_step(rng);
+    let rand1 = f32::from_bits(0x3f80_0000 | (draw1 & 0x007f_ffff));
+    let size_scale = size_variation_min + (rand1 - 1.0) * (size_variation_max - size_variation_min);
+    let (rng, draw2) = pinned_mddl_mix_step(rng);
+    let rand2 = f32::from_bits(0x3f80_0000 | (draw2 & 0x007f_ffff));
+    let signed_random = if (draw2 as i32) < 0 {
+        2.0 - rand2
+    } else {
+        rand2 - 2.0
+    };
+    let (_rng, draw3) = pinned_mddl_mix_step(rng);
+    let rand3 = f32::from_bits(0x3f80_0000 | (draw3 & 0x007f_ffff));
+    let max_rad = rotation_variation_max * DEG_TO_RAD;
+    let min_rad = rotation_variation_min * DEG_TO_RAD;
+    let two_pi = 2.0 * std::f32::consts::PI;
+    let rotation_base = (two_pi - max_rad) + std::f32::consts::PI;
+    let rotation_span = ((two_pi - min_rad) + std::f32::consts::PI) - rotation_base;
+    let rotation_radians = rotation_base + (rand3 - 1.0) * rotation_span;
+    let push_scale = if push_scale.is_nan() || push_scale < 0.0 {
+        0.0
+    } else if push_scale > 1.0 {
+        1.0
+    } else {
+        push_scale
+    };
+    MddlDetailVariation {
+        size_scale,
+        rotation_radians,
+        signed_random,
+        push_scale,
+        align_to_normal,
+        size_byte: (size_scale * SIZE_QUANT) as i32 as u8,
+        rotation_byte: (rotation_radians * ROTATION_QUANT) as i32 as u8,
+        random_byte: (signed_random * RANDOM_QUANT) as i32 as u8,
+    }
+}
+
 impl crate::group_parser::WmoGroup {
     /// Run the pinned MDDL/MOGX callback pipeline for this group.
     pub fn pinned_mddl_run(
@@ -1190,6 +1280,40 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn detail_variation_matches_pinned_vectors() {
+        let entry = MddlEntry {
+            out0: 7,
+            a: 0x1234,
+            b: 0xabcd,
+            value: 0,
+        };
+        let variation =
+            pinned_mddl_detail_variation(0x1234, &entry, 0.67, 1.33, 0.0, 360.0, 1.0, true);
+        assert!((variation.size_scale - 0.784_325_66).abs() < 1e-6);
+        assert!((variation.rotation_radians - 5.597_128).abs() < 1e-6);
+        assert!((variation.signed_random + 0.961_681_84).abs() < 1e-6);
+        assert_eq!(variation.push_scale, 1.0);
+        assert!(variation.align_to_normal);
+        assert_eq!(variation.size_byte, 100);
+        assert_eq!(variation.rotation_byte, 227);
+        assert_eq!(variation.random_byte, 11);
+        let zero_entry = MddlEntry {
+            out0: 0,
+            a: 0,
+            b: 0,
+            value: 0,
+        };
+        let zero = pinned_mddl_detail_variation(0, &zero_entry, 0.67, 1.33, 0.0, 360.0, 2.0, false);
+        assert!((zero.size_scale - 0.992_480_4).abs() < 1e-6);
+        assert!((zero.rotation_radians - 5.009_406).abs() < 1e-6);
+        assert!((zero.signed_random - 0.037_179_112).abs() < 1e-6);
+        assert_eq!(zero.push_scale, 1.0);
+        assert_eq!(zero.size_byte, 126);
+        assert_eq!(zero.rotation_byte, 203);
+        assert_eq!(zero.random_byte, 9);
     }
 
     #[test]
