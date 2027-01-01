@@ -378,6 +378,13 @@ impl MddlEntry {
         pinned_mddl_entry_hash(self.a, self.b)
     }
 
+    /// Low 24-bit detail-doodad ID consumed by `0x141b70ae0` and
+    /// `0x141b6f78c`.
+    #[must_use]
+    pub fn doodad_id(&self) -> u32 {
+        self.value & 0x00ff_ffff
+    }
+
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 12] {
         let mut out = [0u8; 12];
@@ -823,6 +830,53 @@ pub fn pinned_mddl_run(
     })
 }
 
+/// Decode one MDDL entry into the pinned barycentric surface placement
+/// (`0x141b6f78c`).
+///
+/// `out0` indexes the group triangle stream, and the two `u16` fields
+/// are barycentric weights for vertices 0 and 1 divided by `65535`;
+/// vertex 2 receives `(65535 - a - b) / 65535`.
+#[must_use]
+pub fn pinned_mddl_detail_placement(
+    indices: &[u16],
+    positions: &[crate::chunks::MovtEntry],
+    entry: &MddlEntry,
+) -> Option<([f32; 3], [f32; 3])> {
+    const SCALE: f32 = 1.0 / 65535.0;
+    let triangle = entry.out0 as usize;
+    let base = triangle.checked_mul(3)?;
+    let i0 = usize::from(*indices.get(base)?);
+    let i1 = usize::from(*indices.get(base + 1)?);
+    let i2 = usize::from(*indices.get(base + 2)?);
+    let p0 = positions.get(i0)?;
+    let p1 = positions.get(i1)?;
+    let p2 = positions.get(i2)?;
+    let a = f32::from(entry.a) * SCALE;
+    let b = f32::from(entry.b) * SCALE;
+    let w_sum = 65535u32.saturating_sub(u32::from(entry.a) + u32::from(entry.b));
+    let w = w_sum as f32 * SCALE;
+    let position = [
+        p0.x * a + p1.x * b + p2.x * w,
+        p0.y * a + p1.y * b + p2.y * w,
+        p0.z * a + p1.z * b + p2.z * w,
+    ];
+    let e1 = [p1.x - p0.x, p1.y - p0.y, p1.z - p0.z];
+    let e2 = [p2.x - p0.x, p2.y - p0.y, p2.z - p0.z];
+    let normal = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let len_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    let normal = if len_sq > 1.0e-12 {
+        let inv = 1.0 / len_sq.sqrt();
+        [normal[0] * inv, normal[1] * inv, normal[2] * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    Some((position, normal))
+}
+
 impl crate::group_parser::WmoGroup {
     /// Run the pinned MDDL/MOGX callback pipeline for this group.
     pub fn pinned_mddl_run(
@@ -840,6 +894,13 @@ impl crate::group_parser::WmoGroup {
             &areas,
             None,
         )
+    }
+
+    /// Decode one MDDL entry into the pinned barycentric surface placement
+    /// (`0x141b6f78c`).
+    #[must_use]
+    pub fn pinned_mddl_detail_placement(&self, entry: &MddlEntry) -> Option<([f32; 3], [f32; 3])> {
+        pinned_mddl_detail_placement(&self.vertex_indices, &self.vertex_positions, entry)
     }
 }
 
@@ -1047,6 +1108,88 @@ mod tests {
         assert_eq!(exclude.triangle_hits[0][0], count - 1);
         assert!(include.entries.iter().all(|entry| entry.value == 77));
         assert!(exclude.entries.iter().all(|entry| entry.value == 88));
+    }
+
+    #[test]
+    fn detail_placement_uses_pinned_barycentric_weights() {
+        let indices = [0u16, 1, 2];
+        let positions = [
+            crate::chunks::MovtEntry {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            crate::chunks::MovtEntry {
+                x: 2.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            crate::chunks::MovtEntry {
+                x: 0.0,
+                y: 3.0,
+                z: 0.0,
+            },
+        ];
+        let p0 = pinned_mddl_detail_placement(
+            &indices,
+            &positions,
+            &MddlEntry {
+                out0: 0,
+                a: 65535,
+                b: 0,
+                value: 9,
+            },
+        )
+        .unwrap();
+        assert!((p0.0[0]).abs() < 1e-4 && (p0.0[1]).abs() < 1e-4);
+        let p1 = pinned_mddl_detail_placement(
+            &indices,
+            &positions,
+            &MddlEntry {
+                out0: 0,
+                a: 0,
+                b: 65535,
+                value: 9,
+            },
+        )
+        .unwrap();
+        assert!((p1.0[0] - 2.0).abs() < 1e-4 && p1.0[1].abs() < 1e-4);
+        let p2 = pinned_mddl_detail_placement(
+            &indices,
+            &positions,
+            &MddlEntry {
+                out0: 0,
+                a: 0,
+                b: 0,
+                value: 9,
+            },
+        )
+        .unwrap();
+        assert!(p2.0[0].abs() < 1e-4 && (p2.0[1] - 3.0).abs() < 1e-4);
+        assert!((p2.1[2] - 1.0).abs() < 1e-4);
+        assert_eq!(
+            MddlEntry {
+                out0: 0,
+                a: 0,
+                b: 0,
+                value: 0xff12_3456
+            }
+            .doodad_id(),
+            0x12_3456
+        );
+        assert!(
+            pinned_mddl_detail_placement(
+                &indices,
+                &positions,
+                &MddlEntry {
+                    out0: 5,
+                    a: 0,
+                    b: 0,
+                    value: 1
+                },
+            )
+            .is_none()
+        );
     }
 
     #[test]
