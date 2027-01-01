@@ -19,6 +19,7 @@
 
 use crate::scene_bucket::WmoSceneBucketContainerDescriptor;
 use crate::scene_list::WmoSceneListBounds;
+use crate::volumes::pinned_sin_cos_f32;
 use std::collections::BTreeMap;
 
 /// Container allocation size (`0x270`).
@@ -306,7 +307,7 @@ fn flip_sign(value: f32) -> f32 {
 }
 
 fn rotate_ce60(matrix: &mut [f32; 16], angle: f32) {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = pinned_sin_cos_f32(angle);
     let neg_sin = -sin;
     for column in 0..4 {
         let row0 = matrix[column];
@@ -317,7 +318,7 @@ fn rotate_ce60(matrix: &mut [f32; 16], angle: f32) {
 }
 
 fn rotate_cdd0(matrix: &mut [f32; 16], angle: f32) {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = pinned_sin_cos_f32(angle);
     let neg_sin = -sin;
     for column in 0..4 {
         let row0 = matrix[column];
@@ -328,7 +329,7 @@ fn rotate_cdd0(matrix: &mut [f32; 16], angle: f32) {
 }
 
 fn rotate_cd40(matrix: &mut [f32; 16], angle: f32) {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = pinned_sin_cos_f32(angle);
     let neg_sin = -sin;
     for column in 0..4 {
         let row1 = matrix[4 + column];
@@ -1055,5 +1056,54 @@ mod tests {
         );
         assert!(transformed.min[0] <= transformed.max[0]);
         assert!((transformed.max[0] - 2.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn transform_matrix_bits_match_pinned_trig_oracle() {
+        let (forward, inverse) = pinned_scene_container_transform([0.7, -0.4, 1.1], 1.3);
+        let forward_bits: Vec<u32> = forward.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(
+            forward_bits,
+            vec![
+                0x3f6a_7247,
+                0x3f45_78b1,
+                0x3f01_9932,
+                0x0000_0000,
+                0xbf39_966b,
+                0x3e24_34cb,
+                0x3f88_972a,
+                0x0000_0000,
+                0x3f12_1c05,
+                0xbf84_5be8,
+                0x3f0b_0a57,
+                0x0000_0000,
+                0x0000_0000,
+                0x0000_0000,
+                0x0000_0000,
+                0x3f80_0000,
+            ]
+        );
+        let inverse_bits: Vec<u32> = inverse.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(
+            inverse_bits,
+            vec![
+                0x3f0a_b9c7,
+                0xbedb_a15b,
+                0x3eac_e91e,
+                0x0000_0000,
+                0x3ee9_b1ae,
+                0x3dc2_53b1,
+                0xbf1c_a34d,
+                0x0000_0000,
+                0x3e99_5ef5,
+                0x3f21_a544,
+                0x3ea4_8b7c,
+                0x0000_0000,
+                0x8000_0000,
+                0x0000_0000,
+                0x0000_0000,
+                0x3f80_0000,
+            ]
+        );
     }
 }
