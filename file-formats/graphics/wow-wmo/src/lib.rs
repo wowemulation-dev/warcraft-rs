@@ -120,6 +120,7 @@ pub mod error;
 pub mod file_type;
 pub mod group_parser;
 pub mod liquid;
+pub mod mddl;
 pub mod mogx;
 pub mod parsed_writer;
 pub mod parser;

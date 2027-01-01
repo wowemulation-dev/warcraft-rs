@@ -169,6 +169,21 @@ impl ResolvedWmoMaterial {
 }
 
 impl WmoRoot {
+    /// Raw top-level chunk payload preserved verbatim from the source file.
+    #[must_use]
+    pub fn raw_chunk(&self, id: &str) -> Option<&[u8]> {
+        self.raw_extra_chunks
+            .iter()
+            .find(|(chunk_id, _)| chunk_id == id)
+            .map(|(_, data)| data.as_slice())
+    }
+
+    /// Raw 1.60.1 `MDDL` root payload when present.
+    #[must_use]
+    pub fn mddl_bytes(&self) -> Option<&[u8]> {
+        self.raw_chunk("MDDL")
+    }
+
     /// WMO ambient color as normalized RGBA.
     ///
     /// MOHD stores ambient color as BGRA bytes; this converts it to RGBA.
