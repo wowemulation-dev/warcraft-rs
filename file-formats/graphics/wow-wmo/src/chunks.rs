@@ -244,6 +244,11 @@ impl ModdEntry {
     pub fn uses_interior_lighting(&self) -> bool {
         (self.name_index_and_flags & 0x02000000) != 0
     }
+
+    /// High-byte `MODD` flags stored in bits 24..31.
+    pub const fn flags(&self) -> u8 {
+        (self.name_index_and_flags >> 24) as u8
+    }
 }
 
 /// MFOG - Fog chunk

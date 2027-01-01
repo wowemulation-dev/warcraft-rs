@@ -55,6 +55,63 @@ pub const WORLDMEM_FLAGS2_BASE_SAMPLE: u32 = 0x0000_0010;
 pub const WORLDMEM_FLAGS2_MDAL: u32 = 0x0000_0002;
 /// Internal `flags2` bit 3: cached state complete (`+0x4c` bit 3).
 pub const WORLDMEM_FLAGS2_CACHED: u32 = 0x0000_0008;
+/// Internal render flag set by `MODD.flags & 0x20` (`+0x48` bit 29).
+pub const WORLDMEM_FLAG_RENDER_2000_0000: u32 = 0x2000_0000;
+/// Internal `flags2` bit 0 set by `MODD.flags & 0x10` (`+0x4c` bit 0).
+pub const WORLDMEM_FLAGS2_RENDER_BIT0: u32 = 0x0000_0001;
+/// Internal `flags2` bit 9 set by `MODD.flags & 0x80` (`+0x4c` bit 9).
+pub const WORLDMEM_FLAGS2_RENDER_BIT9: u32 = 0x0000_0200;
+
+/// Translate the `MODD` record high-byte flags into the cached runtime
+/// state `+0x48`/`+0x4c` flags built by the pinned `0x141b7eac0` cache
+/// builder.
+///
+/// The caller derives the object from a 40-byte `MODD` doodad record:
+/// byte `+3` is the high byte of `name_index_and_flags`. Bit 0 only sets
+/// the unrelated render-state word `+0x10 |= 0x800`; bits 1..3 and 5 set
+/// `+0x48` flags; bits 4, 6, and 7 set `+0x4c` flags.
+#[must_use]
+pub fn pinned_worldmem_flags_from_modd_flags(modd_flags: u8) -> (u32, u32) {
+    let mut flags = 0u32;
+    let mut flags2 = 0u32;
+    if modd_flags & 0x02 != 0 {
+        flags |= WORLDMEM_FLAG_FINAL_DIRECTION;
+    }
+    if modd_flags & 0x04 != 0 {
+        flags |= WORLDMEM_FLAG_LIGHT_SAMPLE;
+    }
+    if modd_flags & 0x08 != 0 {
+        flags |= WORLDMEM_FLAG_BASE_VECTOR;
+    }
+    if modd_flags & 0x10 != 0 {
+        flags2 |= WORLDMEM_FLAGS2_RENDER_BIT0;
+    }
+    if modd_flags & 0x20 != 0 {
+        flags |= WORLDMEM_FLAG_RENDER_2000_0000;
+    }
+    if modd_flags & 0x40 != 0 {
+        flags2 |= WORLDMEM_FLAGS2_PROMOTE_SAMPLE;
+    }
+    if modd_flags & 0x80 != 0 {
+        flags2 |= WORLDMEM_FLAGS2_RENDER_BIT9;
+    }
+    (flags, flags2)
+}
+
+/// Whether `MODD.flags` bit 0 requests the cached render-state `+0x10`
+/// bit `0x800` (`0x141b7ecdb..0x141b7ecd4`).
+#[must_use]
+pub const fn pinned_modd_render_state_bit_800(modd_flags: u8) -> bool {
+    modd_flags & 0x01 != 0
+}
+
+/// Select the initial WorldMem float light index from the view/light
+/// record selector byte `+0x5d` bit 0 (`0x141bb3ea7..0x141bb3ebf`):
+/// set selects `0.0`, clear selects `1.0`.
+#[must_use]
+pub const fn pinned_worldmem_light_index_from_selector(selector_bit: bool) -> f32 {
+    if selector_bit { 0.0 } else { 1.0 }
+}
 
 /// Input state for one runtime group lighting-state update.
 #[derive(Debug, Clone)]
@@ -566,5 +623,54 @@ mod tests {
         assert_eq!(floored[2], 0.0);
         let untouched = floor_hsv_value([0.6, 0.3, 0.1]);
         assert_eq!(untouched, [0.6, 0.3, 0.1]);
+    }
+
+    #[test]
+    fn modd_flags_translate_to_pinned_runtime_flags() {
+        assert_eq!(pinned_worldmem_flags_from_modd_flags(0), (0, 0));
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x02),
+            (WORLDMEM_FLAG_FINAL_DIRECTION, 0)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x04),
+            (WORLDMEM_FLAG_LIGHT_SAMPLE, 0)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x08),
+            (WORLDMEM_FLAG_BASE_VECTOR, 0)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x10),
+            (0, WORLDMEM_FLAGS2_RENDER_BIT0)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x20),
+            (WORLDMEM_FLAG_RENDER_2000_0000, 0)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x40),
+            (0, WORLDMEM_FLAGS2_PROMOTE_SAMPLE)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0x80),
+            (0, WORLDMEM_FLAGS2_RENDER_BIT9)
+        );
+        assert_eq!(
+            pinned_worldmem_flags_from_modd_flags(0xfe),
+            (
+                WORLDMEM_FLAG_FINAL_DIRECTION
+                    | WORLDMEM_FLAG_LIGHT_SAMPLE
+                    | WORLDMEM_FLAG_BASE_VECTOR
+                    | WORLDMEM_FLAG_RENDER_2000_0000,
+                WORLDMEM_FLAGS2_RENDER_BIT0
+                    | WORLDMEM_FLAGS2_PROMOTE_SAMPLE
+                    | WORLDMEM_FLAGS2_RENDER_BIT9
+            )
+        );
+        assert!(pinned_modd_render_state_bit_800(1));
+        assert!(!pinned_modd_render_state_bit_800(0xfe));
+        assert_eq!(pinned_worldmem_light_index_from_selector(true), 0.0);
+        assert_eq!(pinned_worldmem_light_index_from_selector(false), 1.0);
     }
 }
