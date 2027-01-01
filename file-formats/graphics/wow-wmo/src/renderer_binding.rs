@@ -57,6 +57,38 @@ pub const WMO_RENDERER_SLOT_BATCH_DRAW: usize = 0x1b0;
 pub const WMO_RENDERER_PALETTE_SLOT_STRIDE: u16 = 0xe;
 /// Palette allocation limit argument (`0x100`).
 pub const WMO_RENDERER_PALETTE_LIMIT: u32 = 0x100;
+/// Renderer batch-draw gate function (`0x14347dc90`).
+pub const WMO_RENDERER_BATCH_GATE_ADDRESS: usize = 0x1434_7dc90;
+/// Renderer gate-object pointer offset (`main+0x978`).
+pub const WMO_RENDERER_GATE_OBJECT_OFFSET: usize = 0x978;
+/// Renderer batch accumulator dword offset (`main+0x2328`).
+pub const WMO_RENDERER_BATCH_ACCUMULATOR_OFFSET: usize = 0x2328;
+/// Renderer batch block-bits dword offset (`main+0x38`).
+pub const WMO_RENDERER_BATCH_BLOCK_BITS_OFFSET: usize = 0x38;
+/// Renderer batch block-index byte offset (`main+0x3d`).
+pub const WMO_RENDERER_BATCH_BLOCK_INDEX_OFFSET: usize = 0x3d;
+/// Renderer failure-flag byte offset (`main+0x211c`).
+pub const WMO_RENDERER_FAILURE_FLAGS_OFFSET: usize = 0x211c;
+/// Gate-object state byte offset (`+0x08`).
+pub const WMO_RENDERER_GATE_STATE_OFFSET: usize = 0x08;
+/// Gate-object payload pointer offset (`+0x10`).
+pub const WMO_RENDERER_GATE_PAYLOAD_OFFSET: usize = 0x10;
+/// Gate-object batch table-index byte offset (`+0x4e`).
+pub const WMO_RENDERER_GATE_TABLE_INDEX_OFFSET: usize = 0x4e;
+/// Device pending-command dword offset (`+0x50`).
+pub const WMO_RENDERER_DEVICE_PENDING_OFFSET: usize = 0x50;
+/// Device prepare subobject offset passed to `0x1434e2e00` (`+0xf8`).
+pub const WMO_RENDERER_DEVICE_PREPARE_OFFSET: usize = 0xf8;
+/// TLS trace slot offset added to `gs:[0x58]` (`0x6660`).
+pub const WMO_RENDERER_TLS_TRACE_SLOT_OFFSET: usize = 0x6660;
+/// Batch subtrahend table base (`0x143fac770`), 8 pinned dwords.
+pub const WMO_RENDERER_BATCH_SUBTRAHEND_TABLE_ADDRESS: usize = 0x143f_ac770;
+/// Batch divisor table base (`0x143fac788`), 8 pinned dwords.
+pub const WMO_RENDERER_BATCH_DIVISOR_TABLE_ADDRESS: usize = 0x143f_ac788;
+/// Pinned subtrahends indexed by gate-object `+0x4e`.
+pub const WMO_RENDERER_BATCH_SUBTRAHENDS: [u32; 8] = [0, 0, 1, 0, 2, 0, 1, 2];
+/// Pinned divisors indexed by gate-object `+0x4e`.
+pub const WMO_RENDERER_BATCH_DIVISORS: [u32; 8] = [1, 2, 1, 3, 1, 0, 0xc, 0x13];
 /// Resource queue default capacity (`0x1000`).
 pub const WMO_RENDERER_RESOURCE_QUEUE_DEFAULT: u32 = 0x1000;
 /// Resource queue capacity growth (`1.5` f32).
@@ -174,12 +206,48 @@ pub struct WmoRendererPaletteCommitResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WmoRendererBatchDrawCommand {
     pub slot: usize,
-    pub batch_word: u16,
+    pub batch_word: u32,
     pub arg_r8: u32,
     pub batch_dword: u32,
     pub stack_arg_5: u32,
     pub stack_arg_6: u32,
     pub byte_arg_7: u8,
+}
+
+/// Gate object at `main+0x978` consumed by `0x14347dc90` and `+0x1b0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererBatchGateObject {
+    /// Byte at object `+0x00` (other paths test it as a type).
+    pub kind: u8,
+    /// Byte at object `+0x08`; gate passes only when this is `1`.
+    pub state: u8,
+    /// Qword read through pointer at object `+0x10`; `None` means null.
+    pub payload: Option<u64>,
+    /// Byte at object `+0x4e` indexing the subtrahend/divisor tables.
+    pub table_index: u8,
+}
+
+/// Typed result of the full renderer `+0x1b0` batch-draw path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererBatchDrawOutcome {
+    pub gate_passed: bool,
+    pub failure_flags: u8,
+    pub table_index: u8,
+    pub subtrahend: u32,
+    pub divisor: u32,
+    pub quotient: u32,
+    pub delta: u32,
+    pub accumulator: u32,
+    pub block_bit: u32,
+    pub block_bits: u32,
+    pub divide_by_zero: bool,
+    pub flush_called: bool,
+    pub prepare_called: bool,
+    pub flush_calls: u32,
+    pub prepare_calls: u32,
+    pub trace_arg: u8,
+    pub tls_guard_cleared: bool,
+    pub command: Option<WmoRendererBatchDrawCommand>,
 }
 
 /// Mutable renderer command/resource queue state for the pinned internals.
@@ -192,6 +260,15 @@ pub struct WmoRendererDispatchState {
     pub palette_slots: BTreeMap<(u8, u8), WmoRendererPaletteSlot>,
     pub palette_masks_a: BTreeMap<u8, u32>,
     pub palette_masks_b: BTreeMap<u8, u32>,
+    pub gate_object: Option<WmoRendererBatchGateObject>,
+    pub failure_flags: u8,
+    pub batch_accumulator: u32,
+    pub batch_block_index: u8,
+    pub batch_block_bits: u32,
+    pub device_pending_commands: u32,
+    pub device_flush_calls: u32,
+    pub device_prepare_calls: u32,
+    pub tls_guard_active: bool,
 }
 
 impl WmoRendererDispatchState {
@@ -229,7 +306,125 @@ impl WmoRendererDispatchState {
             palette_slots: BTreeMap::new(),
             palette_masks_a: BTreeMap::new(),
             palette_masks_b: BTreeMap::new(),
+            gate_object: None,
+            failure_flags: 0,
+            batch_accumulator: 0,
+            batch_block_index: 0,
+            batch_block_bits: 0,
+            device_pending_commands: 0,
+            device_flush_calls: 0,
+            device_prepare_calls: 0,
+            tls_guard_active: false,
         }
+    }
+
+    /// Reproduce the full gate `0x14347dc90` against `main+0x978`.
+    pub fn batch_gate(&mut self) -> bool {
+        let passes = if !self.enabled {
+            false
+        } else {
+            match &self.gate_object {
+                Some(object) if object.state != 2 => {
+                    let payload = object.payload.unwrap_or(0) & 0x0000_ffff_ffff_ffff;
+                    object.state == 1 && payload != 0
+                }
+                _ => false,
+            }
+        };
+        if !passes {
+            self.failure_flags |= 1;
+        }
+        passes
+    }
+
+    /// Reproduce the full renderer `+0x1b0` batch-draw path:
+    /// gate, table lookup/division, accumulator update, block bit,
+    /// device flush/prepare hooks, and command-list slot `+0x68`
+    /// forwarding.
+    pub fn dispatch_batch_draw_full(
+        &mut self,
+        batch_word: u32,
+        arg_r8: u32,
+        batch_dword: u32,
+        stack_arg_5: u32,
+        stack_arg_6: u32,
+        trace_arg: u8,
+    ) -> WmoRendererBatchDrawOutcome {
+        let gate_passed = self.batch_gate();
+        let table_index = self.gate_object.map_or(0, |object| object.table_index);
+        let subtrahend = usize::from(table_index)
+            .checked_sub(0)
+            .and_then(|index| WMO_RENDERER_BATCH_SUBTRAHENDS.get(index))
+            .copied()
+            .unwrap_or(0);
+        let divisor = usize::from(table_index)
+            .checked_sub(0)
+            .and_then(|index| WMO_RENDERER_BATCH_DIVISORS.get(index))
+            .copied()
+            .unwrap_or(0);
+        let mut outcome = WmoRendererBatchDrawOutcome {
+            gate_passed,
+            failure_flags: self.failure_flags,
+            table_index,
+            subtrahend,
+            divisor,
+            quotient: 0,
+            delta: 0,
+            accumulator: self.batch_accumulator,
+            block_bit: 0,
+            block_bits: self.batch_block_bits,
+            divide_by_zero: false,
+            flush_called: false,
+            prepare_called: false,
+            flush_calls: self.device_flush_calls,
+            prepare_calls: self.device_prepare_calls,
+            trace_arg,
+            tls_guard_cleared: false,
+            command: None,
+        };
+        if !gate_passed {
+            return outcome;
+        }
+        if divisor == 0 {
+            outcome.divide_by_zero = true;
+            outcome.failure_flags = self.failure_flags;
+            return outcome;
+        }
+        let quotient = if divisor == 1 {
+            batch_word
+        } else {
+            batch_word / divisor
+        };
+        let delta = quotient.wrapping_sub(subtrahend).wrapping_mul(arg_r8);
+        self.batch_accumulator = self.batch_accumulator.wrapping_add(delta);
+        let block_bit = 1u32 << (self.batch_block_index & 31);
+        self.batch_block_bits |= block_bit;
+        self.tls_guard_active = true;
+        outcome.quotient = quotient;
+        outcome.delta = delta;
+        outcome.accumulator = self.batch_accumulator;
+        outcome.block_bit = block_bit;
+        outcome.block_bits = self.batch_block_bits;
+        if self.device_pending_commands != 0 {
+            outcome.flush_called = true;
+            self.device_flush_calls = self.device_flush_calls.wrapping_add(1);
+        }
+        outcome.prepare_called = true;
+        self.device_prepare_calls = self.device_prepare_calls.wrapping_add(1);
+        outcome.flush_calls = self.device_flush_calls;
+        outcome.prepare_calls = self.device_prepare_calls;
+        outcome.command = Some(WmoRendererBatchDrawCommand {
+            slot: WMO_RENDERER_COMMAND_BATCH_SLOT,
+            batch_word,
+            arg_r8,
+            batch_dword,
+            stack_arg_5,
+            stack_arg_6,
+            byte_arg_7: trace_arg,
+        });
+        self.tls_guard_active = false;
+        outcome.tls_guard_cleared = !self.tls_guard_active;
+        outcome
     }
 
     /// Reproduce renderer vtable `+0x1c8` palette acquire.
@@ -294,7 +489,7 @@ impl WmoRendererDispatchState {
     pub fn dispatch_batch_draw(
         &self,
         gate_passed: bool,
-        batch_word: u16,
+        batch_word: u32,
         arg_r8: u32,
         batch_dword: u32,
         stack_arg_5: u32,
@@ -565,5 +760,94 @@ mod tests {
             })
         );
         assert_eq!(state.dispatch_batch_draw(false, 7, 1, 0x99, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn batch_gate_and_full_dispatch_internals() {
+        let object = WmoRendererBatchGateObject {
+            kind: 1,
+            state: 1,
+            payload: Some(0x1234_5678_9abc_def0),
+            table_index: 1,
+        };
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        state.gate_object = Some(object);
+        state.device_pending_commands = 2;
+        state.batch_block_index = 5;
+        assert!(state.batch_gate());
+        assert_eq!(state.failure_flags, 0);
+        let outcome = state.dispatch_batch_draw_full(0x1234_5678, 3, 0xaa, 1, 2, 7);
+        assert!(outcome.gate_passed);
+        assert_eq!(outcome.table_index, 1);
+        assert_eq!(outcome.subtrahend, 0);
+        assert_eq!(outcome.divisor, 2);
+        assert_eq!(outcome.quotient, 0x091a_2b3c);
+        assert_eq!(outcome.delta, 0x1b4e_81b4);
+        assert_eq!(outcome.accumulator, 0x1b4e_81b4);
+        assert_eq!(outcome.block_bit, 1 << 5);
+        assert_eq!(outcome.block_bits, 1 << 5);
+        assert!(outcome.flush_called);
+        assert!(outcome.prepare_called);
+        assert_eq!(outcome.flush_calls, 1);
+        assert_eq!(outcome.prepare_calls, 1);
+        assert!(outcome.tls_guard_cleared);
+        assert_eq!(
+            outcome.command,
+            Some(WmoRendererBatchDrawCommand {
+                slot: 0x68,
+                batch_word: 0x1234_5678,
+                arg_r8: 3,
+                batch_dword: 0xaa,
+                stack_arg_5: 1,
+                stack_arg_6: 2,
+                byte_arg_7: 7,
+            })
+        );
+        // Payload mask is 48-bit; high bits alone fail the gate and set flag bit 1.
+        let mut masked = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        masked.gate_object = Some(WmoRendererBatchGateObject {
+            payload: Some(0xffff_0000_0000_0000),
+            ..object
+        });
+        assert!(!masked.batch_gate());
+        assert_eq!(masked.failure_flags, 1);
+        let failed = masked.dispatch_batch_draw_full(9, 1, 0, 0, 0, 0);
+        assert!(!failed.gate_passed);
+        assert_eq!(failed.command, None);
+        assert_eq!(failed.accumulator, 0);
+        // State 2, missing object, zero payload, and disabled global flag all fail.
+        for bad in [
+            WmoRendererBatchGateObject { state: 2, ..object },
+            WmoRendererBatchGateObject { state: 0, ..object },
+            WmoRendererBatchGateObject {
+                payload: None,
+                ..object
+            },
+            WmoRendererBatchGateObject {
+                payload: Some(0),
+                ..object
+            },
+        ] {
+            let mut s = WmoRendererDispatchState::new(true, true, 0, 0, []);
+            s.gate_object = Some(bad);
+            assert!(!s.batch_gate());
+            assert_eq!(s.failure_flags, 1);
+        }
+        let mut disabled = WmoRendererDispatchState::new(false, true, 0, 0, []);
+        disabled.gate_object = Some(object);
+        assert!(!disabled.batch_gate());
+        assert_eq!(disabled.failure_flags, 1);
+        // Zero divisor models the #DE path without updating state.
+        let mut zero_div = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        zero_div.gate_object = Some(WmoRendererBatchGateObject {
+            table_index: 5,
+            ..object
+        });
+        let fault = zero_div.dispatch_batch_draw_full(10, 2, 0, 0, 0, 0);
+        assert!(fault.gate_passed);
+        assert!(fault.divide_by_zero);
+        assert_eq!(fault.command, None);
+        assert_eq!(zero_div.batch_accumulator, 0);
+        assert_eq!(zero_div.device_prepare_calls, 0);
     }
 }
