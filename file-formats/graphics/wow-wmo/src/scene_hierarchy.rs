@@ -95,8 +95,20 @@ pub const WMO_SCENE_HIERARCHY_BUCKET_ENTRY_WORD_OFFSET: usize = 0x60;
 pub const WMO_SCENE_HIERARCHY_BUCKET_ENTRY_WORD_STRIDE: usize = 0x08;
 /// Container active frame field offset (`+0x9c`).
 pub const WMO_SCENE_HIERARCHY_CONTAINER_ACTIVE_FRAME_OFFSET: usize = 0x9c;
-/// Container frustum bounds offset (`+0xb0`).
+/// Container frustum bounds offset (`+0xb0`, six f32 min/max).
 pub const WMO_SCENE_HIERARCHY_CONTAINER_BOUNDS_OFFSET: usize = 0xb0;
+/// Container flag byte offset (`+0xac`).
+pub const WMO_SCENE_HIERARCHY_CONTAINER_FLAG_BYTE_OFFSET: usize = 0xac;
+/// Container flag byte bit propagated to slot/node (`+0xac & 0x08`).
+pub const WMO_SCENE_HIERARCHY_CONTAINER_FLAG_MERGE: u8 = 0x08;
+/// Node flags word bit set when a merged container flag is active (`+0x58`).
+pub const WMO_SCENE_HIERARCHY_NODE_FLAG_MERGED: u32 = 0x04;
+/// Bucket entry flag bit marking a bound container (`+0x10`).
+pub const WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND: u8 = 0x01;
+/// Bucket entry flag bit preventing release while words are zero (`+0x10`).
+pub const WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_LOCKED: u8 = 0x02;
+/// Bucket entry flag bit set from container flag `+0xac & 0x08`.
+pub const WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_MERGED: u8 = 0x08;
 /// Container merged low word offset (`+0xcc`).
 pub const WMO_SCENE_HIERARCHY_CONTAINER_WORD_CC_OFFSET: usize = 0xcc;
 /// Container merged high word offset (`+0xce`).
@@ -197,7 +209,11 @@ pub struct WmoSceneHierarchyContainer {
     pub candidates: Vec<WmoSceneListCandidate>,
     /// Active rebuild frame version (`+0x9c`).
     pub active_frame: u32,
-    /// Raw `0x143a42580` plane mask for the container bounds (`+0xb0`).
+    /// Container bounds min/max at `+0xb0..+0xc8`.
+    pub bounds: WmoSceneListBounds,
+    /// Container flag byte at `+0xac`.
+    pub flag_byte: u8,
+    /// Raw `0x143a42580` plane mask for the container bounds.
     pub frustum_mask: u32,
     /// Active rebuild cull mask (`+0xd4`), `!frustum_mask & 0x3f`.
     pub cull_mask: u32,
@@ -364,6 +380,135 @@ pub fn pinned_scene_hierarchy_collect(
     result.growth = growth;
     result.reserve_growths = reserve_growths;
     result.container_visit_stamps = containers.iter().map(|c| c.visit_stamp).collect();
+    Ok(result)
+}
+
+/// Result of pinned `0x141bf42e0` bucket container merge pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoSceneHierarchyBucketMergeResult {
+    pub nodes_considered: usize,
+    pub nodes_skipped_cull: usize,
+    pub buckets_considered: usize,
+    pub slots_considered: usize,
+    pub slots_skipped_unbound: usize,
+    pub containers_released: usize,
+    pub slots_merged: usize,
+    pub slot_flags_set: usize,
+    pub nodes_with_merged_flag: usize,
+    pub node_flags_words: Vec<u32>,
+    pub node_bounds_min: Vec<[u32; 3]>,
+    pub node_bounds_max: Vec<[u32; 3]>,
+}
+
+fn bounds_to_bits(bounds: WmoSceneListBounds) -> ([u32; 3], [u32; 3]) {
+    (bounds.min.map(f32::to_bits), bounds.max.map(f32::to_bits))
+}
+
+/// Merge bound container bounds into bucket entries and node bounds using
+/// pinned `0x141bf42e0` rules.
+///
+/// Nodes with cull flag `+0x48 & 0x10` are skipped. For each entry with
+/// bound flag bit `0x01`, entries without lock flag bit `0x02` and both
+/// word fields zero release their container pointer and clear bit `0x01`.
+/// Remaining entries union their container bounds (`+0xb0..+0xc8`) into
+/// entry bounds, union the entry bounds into node bounds (`+0x90..+0xa4`),
+/// and propagate container flag byte bit `0x08` into entry flag bit `0x08`
+/// and node flags word bit `0x04`.
+///
+/// # Errors
+///
+/// Returns [`WmoSceneListError::HierarchyContainerOutOfBounds`] when a
+/// referenced container index is missing.
+#[allow(clippy::too_many_lines)]
+pub fn pinned_scene_hierarchy_merge_containers(
+    nodes: &mut [WmoSceneHierarchyNode],
+    containers: &mut [WmoSceneHierarchyContainer],
+) -> Result<WmoSceneHierarchyBucketMergeResult, WmoSceneListError> {
+    let mut result = WmoSceneHierarchyBucketMergeResult {
+        nodes_considered: 0,
+        nodes_skipped_cull: 0,
+        buckets_considered: 0,
+        slots_considered: 0,
+        slots_skipped_unbound: 0,
+        containers_released: 0,
+        slots_merged: 0,
+        slot_flags_set: 0,
+        nodes_with_merged_flag: 0,
+        node_flags_words: Vec::with_capacity(nodes.len()),
+        node_bounds_min: Vec::with_capacity(nodes.len()),
+        node_bounds_max: Vec::with_capacity(nodes.len()),
+    };
+    for node in nodes {
+        result.nodes_considered += 1;
+        if node.flags_byte & WMO_SCENE_HIERARCHY_NODE_CULL_FLAG != 0 {
+            result.nodes_skipped_cull += 1;
+            result.node_flags_words.push(node.flags_word);
+            let (min_bits, max_bits) = bounds_to_bits(node.bounds);
+            result.node_bounds_min.push(min_bits);
+            result.node_bounds_max.push(max_bits);
+            continue;
+        }
+        let WmoSceneHierarchyNode {
+            flags_word,
+            bounds: node_bounds,
+            buckets,
+            ..
+        } = node;
+        for bucket in buckets.iter_mut() {
+            result.buckets_considered += 1;
+            for entry in &mut bucket.entries {
+                result.slots_considered += 1;
+                if entry.flags & WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND == 0 {
+                    result.slots_skipped_unbound += 1;
+                    continue;
+                }
+                if entry.flags & WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_LOCKED == 0
+                    && entry.word_low == 0
+                    && entry.word_high == 0
+                    && let Some(container_index) = entry.container
+                {
+                    if container_index >= containers.len() {
+                        return Err(WmoSceneListError::HierarchyContainerOutOfBounds {
+                            index: container_index,
+                            containers: containers.len(),
+                        });
+                    }
+                    entry.container = None;
+                    entry.flags &= !WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND;
+                    result.containers_released += 1;
+                }
+                let Some(container_index) = entry.container else {
+                    continue;
+                };
+                if container_index >= containers.len() {
+                    return Err(WmoSceneListError::HierarchyContainerOutOfBounds {
+                        index: container_index,
+                        containers: containers.len(),
+                    });
+                }
+                let container = &containers[container_index];
+                for axis in 0..3 {
+                    entry.bounds.min[axis] = entry.bounds.min[axis].min(container.bounds.min[axis]);
+                    entry.bounds.max[axis] = entry.bounds.max[axis].max(container.bounds.max[axis]);
+                    node_bounds.min[axis] = node_bounds.min[axis].min(entry.bounds.min[axis]);
+                    node_bounds.max[axis] = node_bounds.max[axis].max(entry.bounds.max[axis]);
+                }
+                result.slots_merged += 1;
+                if container.flag_byte & WMO_SCENE_HIERARCHY_CONTAINER_FLAG_MERGE != 0 {
+                    entry.flags |= WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_MERGED;
+                    *flags_word |= WMO_SCENE_HIERARCHY_NODE_FLAG_MERGED;
+                    result.slot_flags_set += 1;
+                }
+            }
+        }
+        if *flags_word & WMO_SCENE_HIERARCHY_NODE_FLAG_MERGED != 0 {
+            result.nodes_with_merged_flag += 1;
+        }
+        result.node_flags_words.push(*flags_word);
+        let (min_bits, max_bits) = bounds_to_bits(*node_bounds);
+        result.node_bounds_min.push(min_bits);
+        result.node_bounds_max.push(max_bits);
+    }
     Ok(result)
 }
 
@@ -754,6 +899,8 @@ mod tests {
                 }),
                 candidates: vec![candidate(0.0, 1.0), candidate(0.0, 1.0)],
                 active_frame: 0,
+                bounds: bounds([-1.0; 3], [1.0; 3]),
+                flag_byte: 0,
                 frustum_mask: 0,
                 cull_mask: 0,
                 word_cc: 0,
@@ -765,6 +912,8 @@ mod tests {
                 visibility: None,
                 candidates: vec![candidate(0.0, 1.0)],
                 active_frame: 0,
+                bounds: bounds([-1.0; 3], [1.0; 3]),
+                flag_byte: 0,
                 frustum_mask: 0,
                 cull_mask: 0,
                 word_cc: 0,
@@ -776,6 +925,8 @@ mod tests {
                 visibility: None,
                 candidates: vec![candidate(10.0, 11.0)],
                 active_frame: 0,
+                bounds: bounds([10.0; 3], [11.0; 3]),
+                flag_byte: 0,
                 frustum_mask: 0,
                 cull_mask: 0,
                 word_cc: 0,
@@ -908,6 +1059,8 @@ mod tests {
             visibility: None,
             candidates: vec![candidate(0.0, 1.0)],
             active_frame: 0,
+            bounds: bounds([-1.0; 3], [1.0; 3]),
+            flag_byte: 0,
             frustum_mask: 0,
             cull_mask: 0,
             word_cc: 0,
@@ -1015,6 +1168,8 @@ mod tests {
             visibility: None,
             candidates: vec![candidate(0.0, 1.0)],
             active_frame,
+            bounds: bounds([-1.0; 3], [1.0; 3]),
+            flag_byte: 0,
             frustum_mask,
             cull_mask: 0,
             word_cc,
@@ -1231,5 +1386,78 @@ mod tests {
         assert_eq!(result.bucket_entries_rejected_plane, 0);
         assert_eq!(result.container_cull_masks, vec![0]);
         assert_eq!(result.container_words, vec![(4, 5)]);
+    }
+
+    #[test]
+    fn merges_container_bounds_releases_entries_and_propagates_flags() {
+        let mut containers = vec![WmoSceneHierarchyContainer {
+            scene_flag_word: WMO_SCENE_LIST_SCENE_FLAG_DRAWABLE,
+            visit_stamp: 0,
+            visibility: None,
+            candidates: vec![candidate(2.0, 5.0)],
+            active_frame: 0,
+            bounds: bounds([2.0; 3], [5.0; 3]),
+            flag_byte: WMO_SCENE_HIERARCHY_CONTAINER_FLAG_MERGE,
+            frustum_mask: 0,
+            cull_mask: 0,
+            word_cc: 0,
+            word_ce: 0,
+        }];
+        let entry =
+            |container, flags, word_low, word_high, min, max| WmoSceneHierarchyBucketEntry {
+                container,
+                bounds: bounds([min; 3], [max; 3]),
+                flags,
+                word_low,
+                word_high,
+                plane_visible: false,
+            };
+        let mut nodes = vec![WmoSceneHierarchyNode {
+            flags_word: WMO_SCENE_HIERARCHY_NODE_FLAG_ACTIVE,
+            flags_byte: 0,
+            bounds: bounds([-1.0; 3], [1.0; 3]),
+            buckets: vec![WmoSceneHierarchyBucket {
+                entries: vec![
+                    entry(Some(0), 0x01, 0, 0, 0.5, 0.75),
+                    entry(Some(0), 0x01, 5, 0, 0.0, 1.0),
+                    entry(Some(0), 0x03, 0, 0, 0.0, 1.0),
+                    entry(Some(0), 0x00, 5, 0, 0.0, 1.0),
+                ],
+            }],
+            frustum_visible: false,
+            frustum_plane_mask: 0,
+            extra_visible: false,
+            source_objects: Vec::new(),
+        }];
+        let result =
+            pinned_scene_hierarchy_merge_containers(&mut nodes, &mut containers).expect("merge");
+        assert_eq!(result.nodes_considered, 1);
+        assert_eq!(result.nodes_skipped_cull, 0);
+        assert_eq!(result.buckets_considered, 1);
+        assert_eq!(result.slots_considered, 4);
+        assert_eq!(result.slots_skipped_unbound, 1);
+        assert_eq!(result.containers_released, 1);
+        assert_eq!(result.slots_merged, 2);
+        assert_eq!(result.slot_flags_set, 2);
+        assert_eq!(result.nodes_with_merged_flag, 1);
+        assert_eq!(result.node_flags_words, vec![0x204]);
+        assert_eq!(result.node_bounds_min, vec![[(-1.0f32).to_bits(); 3]]);
+        assert_eq!(result.node_bounds_max, vec![[5.0f32.to_bits(); 3]]);
+        let entries = &nodes[0].buckets[0].entries;
+        assert_eq!(entries[0].container, None);
+        assert_eq!(entries[0].flags, 0);
+        assert_eq!(entries[1].flags, 0x09);
+        assert_eq!(entries[1].bounds.min, [0.0; 3]);
+        assert_eq!(entries[1].bounds.max, [5.0; 3]);
+        assert_eq!(entries[2].flags, 0x0b);
+        assert_eq!(entries[3].flags, 0);
+        let mut skipped = nodes.clone();
+        skipped[0].flags_byte = WMO_SCENE_HIERARCHY_NODE_CULL_FLAG;
+        let before = skipped.clone();
+        let result = pinned_scene_hierarchy_merge_containers(&mut skipped, &mut containers)
+            .expect("skip cull");
+        assert_eq!(result.nodes_skipped_cull, 1);
+        assert_eq!(result.slots_merged, 0);
+        assert_eq!(skipped, before);
     }
 }

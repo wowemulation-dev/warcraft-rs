@@ -251,6 +251,9 @@ pub use scene_bucket::{
     pinned_scene_bucket_populate,
 };
 pub use scene_hierarchy::{
+    WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_BOUND, WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_LOCKED,
+    WMO_SCENE_HIERARCHY_BUCKET_ENTRY_FLAG_MERGED, WMO_SCENE_HIERARCHY_CONTAINER_FLAG_BYTE_OFFSET,
+    WMO_SCENE_HIERARCHY_CONTAINER_FLAG_MERGE, WMO_SCENE_HIERARCHY_NODE_FLAG_MERGED,
     WMO_SCENE_HIERARCHY_ACTIVE_CULL_MASK_BITS, WMO_SCENE_HIERARCHY_ACTIVE_MASK_NORMAL,
     WMO_SCENE_HIERARCHY_ACTIVE_MASK_SMALL, WMO_SCENE_HIERARCHY_BUCKET_COUNT_OFFSET,
     WMO_SCENE_HIERARCHY_BUCKET_ENTRY_BOUNDS_OFFSET, WMO_SCENE_HIERARCHY_BUCKET_ENTRY_BOUNDS_STRIDE,
@@ -278,11 +281,12 @@ pub use scene_hierarchy::{
     WMO_SCENE_HIERARCHY_WORKER_ACTIVE_COUNT_OFFSET, WMO_SCENE_HIERARCHY_WORKER_ACTIVE_PTR_OFFSET,
     WMO_SCENE_HIERARCHY_WORKER_FLAG_BRANCH_A, WMO_SCENE_HIERARCHY_WORKER_FLAG_BRANCH_B,
     WMO_SCENE_HIERARCHY_WORKER_FRAME_VERSION_OFFSET, WmoSceneActiveContext, WmoSceneActiveResult,
-    WmoSceneActiveSourceSelection, WmoSceneHierarchyBucket, WmoSceneHierarchyBucketEntry,
-    WmoSceneHierarchyContainer, WmoSceneHierarchyNode, WmoSceneHierarchyResult,
-    WmoSceneHierarchySelection, WmoSceneHierarchySourceChild, WmoSceneHierarchySourceObject,
-    pinned_scene_active_rebuild, pinned_scene_active_rebuild_with_targets,
-    pinned_scene_hierarchy_collect, pinned_scene_hierarchy_query_volume_positive,
+    WmoSceneActiveSourceSelection, WmoSceneHierarchyBucket, WmoSceneHierarchyBucketMergeResult,
+    WmoSceneHierarchyBucketEntry, WmoSceneHierarchyContainer, WmoSceneHierarchyNode,
+    WmoSceneHierarchyResult, WmoSceneHierarchySelection, WmoSceneHierarchySourceChild,
+    WmoSceneHierarchySourceObject, pinned_scene_active_rebuild,
+    pinned_scene_active_rebuild_with_targets, pinned_scene_hierarchy_collect,
+    pinned_scene_hierarchy_merge_containers, pinned_scene_hierarchy_query_volume_positive,
 };
 pub use scene_list::{
     WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MAX_OFFSET, WMO_SCENE_LIST_DESCRIPTOR_BOUNDS_MIN_OFFSET,
