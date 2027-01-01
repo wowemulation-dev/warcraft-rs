@@ -26,6 +26,11 @@ fn shipped_ground_effect_doodad_table_is_cfd94a21() {
     assert_eq!(header.record_count, 428);
     let records = parse_ground_effect_doodad_records(&table).expect("typed records");
     assert_eq!(records.len(), 436);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.terrain_color_grading_ramp_id == 0)
+    );
     let first = *records.first().expect("first record");
     assert_eq!(first.id, 1);
     assert_eq!(first.model_file_data_id, 218_809);

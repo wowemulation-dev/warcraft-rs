@@ -84,6 +84,7 @@ mod schema;
 mod schema_discovery;
 mod schema_loader;
 mod stringblock;
+mod terrain_color_grading_ramp;
 mod terrain_material;
 mod types;
 mod versions;
@@ -139,6 +140,11 @@ pub use weather_db2::{
 };
 pub use lightning_db2::{
     LIGHTNING_FIELD_COUNT, LIGHTNING_LAYOUT_HASH, LightningDb2Record, parse_lightning_records,
+};
+pub use terrain_color_grading_ramp::{
+    TERRAIN_COLOR_GRADING_RAMP_FIELD_COUNT, TERRAIN_COLOR_GRADING_RAMP_LAYOUT_HASH,
+    TerrainColorGradingRampDb2Record, TerrainColorGradingRampTable,
+    parse_terrain_color_grading_ramp_records,
 };
 pub use terrain_material::{
     TERRAIN_MATERIAL_DB2_FIELD_COUNT, TERRAIN_MATERIAL_DB2_LAYOUT_HASH, TerrainMaterialDb2Record,
