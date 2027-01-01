@@ -89,6 +89,47 @@ pub const WMO_RENDERER_BATCH_DIVISOR_TABLE_ADDRESS: usize = 0x143f_ac788;
 pub const WMO_RENDERER_BATCH_SUBTRAHENDS: [u32; 8] = [0, 0, 1, 0, 2, 0, 1, 2];
 /// Pinned divisors indexed by gate-object `+0x4e`.
 pub const WMO_RENDERER_BATCH_DIVISORS: [u32; 8] = [1, 2, 1, 3, 1, 0, 0xc, 0x13];
+/// Device pending-command array pointer offset (`+0x48`).
+pub const WMO_RENDERER_DEVICE_PENDING_ARRAY_OFFSET: usize = 0x48;
+/// Device pending-command count offset (`+0x50`).
+pub const WMO_RENDERER_DEVICE_PENDING_COUNT_OFFSET: usize = 0x50;
+/// Device flush function (`0x1434de7d0`).
+pub const WMO_RENDERER_DEVICE_FLUSH_ADDRESS: usize = 0x1434_de7d0;
+/// Device pending entry stride (`0x18` bytes).
+pub const WMO_RENDERER_FLUSH_ENTRY_SIZE: usize = 0x18;
+/// Device flush output record size (`0x20` bytes).
+pub const WMO_RENDERER_FLUSH_RECORD_SIZE: usize = 0x20;
+/// Command-list flush slot (`+0xd0`) receiving `{count, records}`.
+pub const WMO_RENDERER_COMMAND_FLUSH_SLOT: usize = 0xd0;
+/// Mask selector helper (`0x1434c1a30`).
+pub const WMO_RENDERER_FLUSH_SELECTOR_HELPER: usize = 0x1434_c1a30;
+/// Flush type-to-opcode table base (`0x143fae5a0`).
+pub const WMO_RENDERER_FLUSH_TYPE_TABLE_ADDRESS: usize = 0x143f_ae5a0;
+/// Flush 256-entry lookup table base (`0x143fadeb0`).
+pub const WMO_RENDERER_FLUSH_LOOKUP_TABLE_ADDRESS: usize = 0x143f_adeb0;
+/// Flush context flags table base (`0x14401ccb0`).
+pub const WMO_RENDERER_FLUSH_CONTEXT_FLAGS_ADDRESS: usize = 0x1440_1ccb0;
+/// Pinned type-to-opcode table for command types `0..12`.
+pub const WMO_RENDERER_FLUSH_TYPE_TABLE: [u32; 13] = [0, 1, 2, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0];
+/// Pinned 256-entry lookup table indexed by pending byte fields.
+pub const WMO_RENDERER_FLUSH_LOOKUP_TABLE: [u32; 256] = [
+    0, 2, 1, 1, 512, 128, 64, 192, 2048, 193, 194, 195, 2755, 8, 1024, 256, 2, 3, 1, 1, 0, 1, 3, 2,
+    1, 1, 2, 2, 2, 1, 1, 1, 2, 3, 2, 2, 2, 3, 2, 3, 2, 3, 2, 0, 0, 0, 2, 2, 2, 2, 2, 1, 3, 2, 1, 1,
+    3, 3, 2, 2, 3, 2, 3, 2, 2, 2, 2, 2, 1, 1, 1, 3, 3, 3, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 0, 0, 0, 0, 60, 0, 60, 60, 60, 0, 53, 53, 53, 53, 53, 48, 0, 48, 48, 48, 0, 115,
+    0, 85, 0, 86, 39, 39, 39, 33, 33, 33, 33, 33, 27, 27, 27, 27, 27, 90, 90, 23, 23, 0, 26, 67,
+    15, 15, 15, 9, 9, 9, 9, 9, 5, 5, 5, 1, 1, 1, 70, 70, 73, 73, 76, 76, 79, 79, 82, 82, 94, 94,
+    97, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+/// 256-bit predicate for `(context_flags[context] & 0x20) != 0`.
+pub const WMO_RENDERER_FLUSH_CONTEXT_FLAG_20: [u64; 4] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x7ffb_fffe_7fef_f8f8,
+    0xdf9f_fb7f_f9fe_fffa,
+];
 /// Resource queue default capacity (`0x1000`).
 pub const WMO_RENDERER_RESOURCE_QUEUE_DEFAULT: u32 = 0x1000;
 /// Resource queue capacity growth (`1.5` f32).
@@ -248,6 +289,105 @@ pub struct WmoRendererBatchDrawOutcome {
     pub trace_arg: u8,
     pub tls_guard_cleared: bool,
     pub command: Option<WmoRendererBatchDrawCommand>,
+}
+
+/// Pending-command object referenced by a device flush entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererPendingObject {
+    /// Qword at object `+0x00` (copied into flush records).
+    pub handle: u64,
+    /// Qword at object `+0x10` (case 8 record payload).
+    pub field10: u64,
+    /// Dword at object `+0x14`; high nibble shift drives context byte.
+    pub field14: u32,
+    /// Dword at object `+0x1c`; high nibble shift drives case 8 context.
+    pub field1c: u32,
+    /// Dword at object `+0x24` (case 8 record field).
+    pub field24: u32,
+    /// Optional resource pointer at object `+0x28` (case 8).
+    pub resource28: Option<u64>,
+    /// Optional resource pointer at object `+0x58` (types 0..3, 9..12).
+    pub resource58: Option<u64>,
+    /// Optional resource pointer at object `+0x60` (types 4..7, 9..12).
+    pub resource60: Option<u64>,
+}
+
+/// 24-byte pending device command consumed by `0x1434de7d0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererPendingCommand {
+    /// Object pointer at entry `+0x00`.
+    pub object: Option<WmoRendererPendingObject>,
+    /// Second object pointer at entry `+0x08` (types 9..12).
+    pub second: Option<WmoRendererPendingObject>,
+    /// Command type byte at entry `+0x10` (`0..12`; larger types skip).
+    pub command_type: u8,
+    /// Byte at entry `+0x11` (lookup/selector index).
+    pub selector_a: u8,
+    /// Byte at entry `+0x12` (lookup/state selector).
+    pub selector_b: u8,
+    /// Dword at entry `+0x14` (types 4..6 record field).
+    pub flags: u32,
+}
+
+/// 32-byte record emitted to command-list slot `+0xd0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererFlushRecord {
+    /// Qword at record `+0x00`: kind `1`/`2` or kind `0` with opcode
+    /// packed in the high dword.
+    pub word0: u64,
+    /// Qword at record `+0x08`.
+    pub word8: u64,
+    /// Qword at record `+0x10` (kind `1`/`2`) or packed dwords
+    /// `{dword16, dword20}` (kind `0`).
+    pub word16: u64,
+    /// Dword at record `+0x18`.
+    pub word24: u32,
+    /// Dword at record `+0x1c` (modeled as zero padding).
+    pub word28: u32,
+}
+
+/// Typed result of device pending-command flush `0x1434de7d0`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WmoRendererDeviceFlushOutcome {
+    pub input_count: u32,
+    pub emitted_count: u32,
+    pub skipped_types: u32,
+    pub command_list_slot: usize,
+    pub records: Vec<WmoRendererFlushRecord>,
+    pub queue_items: Vec<u64>,
+    pub queue_capacity: u32,
+    pub queue_grow_count: u32,
+    pub pending_cleared: bool,
+}
+
+/// Pinned selector mask mapping from `0x1434c1a30` / `0x1434de931`.
+#[must_use]
+pub fn pinned_renderer_flush_selector_mask(selector: u8, context: u8) -> u32 {
+    match selector {
+        1 | 3 => 0x80,
+        2 | 4 => 0xa0,
+        5 => 0x40,
+        6 => 0x60,
+        7 | 9 => 0xc0,
+        8 => 0xe0,
+        10 => 0x20,
+        11 | 12 => 0x8,
+        13 | 14 => {
+            let word = usize::from(context) / 64;
+            let bit = 1u64 << (context % 64);
+            if WMO_RENDERER_FLUSH_CONTEXT_FLAG_20[word] & bit != 0 {
+                0x10
+            } else {
+                4
+            }
+        }
+        16 | 17 => 0x400,
+        18 => 0x800,
+        19 => 0x1000,
+        20 => 0x2000,
+        21 => 0x0100_0000,
+        _ => 0,
+    }
 }
 
 /// Mutable renderer command/resource queue state for the pinned internals.
@@ -508,6 +648,143 @@ impl WmoRendererDispatchState {
             stack_arg_6,
             byte_arg_7,
         })
+    }
+
+    /// Reproduce device pending-command flush `0x1434de7d0`: convert
+    /// 24-byte pending entries into 32-byte command records, queue
+    /// optional resources, call command-list slot `+0xd0`, and clear
+    /// device pending count.
+    pub fn flush_device_pending(
+        &mut self,
+        entries: &[WmoRendererPendingCommand],
+    ) -> WmoRendererDeviceFlushOutcome {
+        let mut records = Vec::new();
+        let mut skipped_types = 0u32;
+        let mut queued = Vec::new();
+        for entry in entries {
+            let lookup_a = WMO_RENDERER_FLUSH_LOOKUP_TABLE
+                .get(usize::from(entry.selector_a))
+                .copied()
+                .unwrap_or(0);
+            let lookup_b = WMO_RENDERER_FLUSH_LOOKUP_TABLE
+                .get(usize::from(entry.selector_b))
+                .copied()
+                .unwrap_or(0);
+            match entry.command_type {
+                0..=2 => {
+                    let object = entry.object.unwrap_or_default();
+                    let opcode = WMO_RENDERER_FLUSH_TYPE_TABLE
+                        .get(usize::from(entry.command_type))
+                        .copied()
+                        .unwrap_or(0);
+                    records.push(WmoRendererFlushRecord {
+                        word0: u64::from(opcode) << 32,
+                        word8: object.handle,
+                        word16: 0xffff_ffff | (u64::from(lookup_a) << 32),
+                        word24: lookup_b,
+                        word28: 0,
+                    });
+                    if self.queue_optional_resource(object.resource58) {
+                        queued.push(object.resource58.unwrap_or(0));
+                    }
+                }
+                3 => {
+                    let object = entry.object.unwrap_or_default();
+                    records.push(WmoRendererFlushRecord {
+                        word0: 2,
+                        word8: object.handle,
+                        ..WmoRendererFlushRecord::default()
+                    });
+                    if self.queue_optional_resource(object.resource58) {
+                        queued.push(object.resource58.unwrap_or(0));
+                    }
+                }
+                4..=6 => {
+                    let object = entry.object.unwrap_or_default();
+                    let context = ((object.field14 >> 4) & 0xff) as u8;
+                    let mask_a = pinned_renderer_flush_selector_mask(entry.selector_a, context);
+                    let mask_b = pinned_renderer_flush_selector_mask(entry.selector_b, context);
+                    let opcode = WMO_RENDERER_FLUSH_TYPE_TABLE
+                        .get(usize::from(entry.command_type))
+                        .copied()
+                        .unwrap_or(0);
+                    records.push(WmoRendererFlushRecord {
+                        word0: u64::from(opcode) << 32,
+                        word8: object.handle,
+                        word16: u64::from(entry.flags) | (u64::from(mask_a) << 32),
+                        word24: mask_b,
+                        word28: 0,
+                    });
+                    if self.queue_optional_resource(object.resource60) {
+                        queued.push(object.resource60.unwrap_or(0));
+                    }
+                }
+                7 => {
+                    let object = entry.object.unwrap_or_default();
+                    records.push(WmoRendererFlushRecord {
+                        word0: 2,
+                        word8: object.handle,
+                        ..WmoRendererFlushRecord::default()
+                    });
+                    if self.queue_optional_resource(object.resource60) {
+                        queued.push(object.resource60.unwrap_or(0));
+                    }
+                }
+                8 => {
+                    let object = entry.object.unwrap_or_default();
+                    let context = ((object.field1c >> 4) & 0xff) as u8;
+                    let mask_a = pinned_renderer_flush_selector_mask(entry.selector_a, context);
+                    let mask_b = pinned_renderer_flush_selector_mask(entry.selector_b, context);
+                    records.push(WmoRendererFlushRecord {
+                        word0: 0,
+                        word8: object.field10,
+                        word16: u64::from(object.field24) | (u64::from(mask_a) << 32),
+                        word24: mask_b,
+                        word28: 0,
+                    });
+                    if self.queue_optional_resource(object.resource28) {
+                        queued.push(object.resource28.unwrap_or(0));
+                    }
+                }
+                9..=12 => {
+                    let first = entry.object.unwrap_or_default();
+                    let second = entry.second.unwrap_or_default();
+                    records.push(WmoRendererFlushRecord {
+                        word0: 1,
+                        word8: first.handle,
+                        word16: second.handle,
+                        ..WmoRendererFlushRecord::default()
+                    });
+                    let (first_res, second_res) = match entry.command_type {
+                        9 => (first.resource58, second.resource58),
+                        10 => (first.resource58, second.resource60),
+                        11 => (first.resource60, second.resource58),
+                        _ => (first.resource60, second.resource60),
+                    };
+                    if self.queue_optional_resource(first_res) {
+                        queued.push(first_res.unwrap_or(0));
+                    }
+                    if self.queue_optional_resource(second_res) {
+                        queued.push(second_res.unwrap_or(0));
+                    }
+                }
+                _ => {
+                    skipped_types = skipped_types.wrapping_add(1);
+                }
+            }
+        }
+        self.device_pending_commands = 0;
+        WmoRendererDeviceFlushOutcome {
+            input_count: entries.len() as u32,
+            emitted_count: records.len() as u32,
+            skipped_types,
+            command_list_slot: WMO_RENDERER_COMMAND_FLUSH_SLOT,
+            records,
+            queue_items: self.queue.items.clone(),
+            queue_capacity: self.queue.capacity,
+            queue_grow_count: self.queue.grow_count,
+            pending_cleared: true,
+        }
     }
 
     fn queue_optional_resource(&mut self, token: Option<u64>) -> bool {
@@ -849,5 +1126,150 @@ mod tests {
         assert_eq!(fault.command, None);
         assert_eq!(zero_div.batch_accumulator, 0);
         assert_eq!(zero_div.device_prepare_calls, 0);
+    }
+
+    #[test]
+    fn device_flush_converts_pending_commands_and_queues_resources() {
+        let obj = WmoRendererPendingObject {
+            handle: 0x1111,
+            field10: 0x2222,
+            field14: 0x830,
+            field1c: 0x140,
+            field24: 0x3333,
+            resource28: Some(0x28),
+            resource58: Some(0x58),
+            resource60: Some(0x60),
+        };
+        let second = WmoRendererPendingObject {
+            handle: 0x4444,
+            resource58: Some(0x158),
+            resource60: Some(0x160),
+            ..WmoRendererPendingObject::default()
+        };
+        let entries = [
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: None,
+                command_type: 2,
+                selector_a: 1,
+                selector_b: 0x0e,
+                flags: 0,
+            },
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: None,
+                command_type: 3,
+                selector_a: 0,
+                selector_b: 0,
+                flags: 0,
+            },
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: None,
+                command_type: 5,
+                selector_a: 13,
+                selector_b: 21,
+                flags: 0xabcd,
+            },
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: None,
+                command_type: 7,
+                selector_a: 0,
+                selector_b: 0,
+                flags: 0,
+            },
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: None,
+                command_type: 8,
+                selector_a: 11,
+                selector_b: 19,
+                flags: 0,
+            },
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: Some(second),
+                command_type: 11,
+                selector_a: 0,
+                selector_b: 0,
+                flags: 0,
+            },
+            WmoRendererPendingCommand {
+                object: Some(obj),
+                second: Some(second),
+                command_type: 12,
+                selector_a: 0,
+                selector_b: 0,
+                flags: 0,
+            },
+            WmoRendererPendingCommand {
+                command_type: 13,
+                ..WmoRendererPendingCommand::default()
+            },
+        ];
+        let queue_tokens = [0x28u64, 0x58, 0x60, 0x158, 0x160];
+        let resources = queue_tokens.into_iter().map(|token| (token, true));
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, resources);
+        state.device_pending_commands = 8;
+        let outcome = state.flush_device_pending(&entries);
+        assert_eq!(outcome.input_count, 8);
+        assert_eq!(outcome.emitted_count, 7);
+        assert_eq!(outcome.skipped_types, 1);
+        assert_eq!(outcome.command_list_slot, 0xd0);
+        assert!(outcome.pending_cleared);
+        assert_eq!(state.device_pending_commands, 0);
+        assert_eq!(
+            outcome.records[0],
+            WmoRendererFlushRecord {
+                word0: 2u64 << 32,
+                word8: 0x1111,
+                word16: 0xffff_ffff | (2u64 << 32),
+                word24: 0x400,
+                word28: 0,
+            }
+        );
+        assert_eq!(
+            outcome.records[1],
+            WmoRendererFlushRecord {
+                word0: 2,
+                word8: 0x1111,
+                word16: 0,
+                word24: 0,
+                word28: 0,
+            }
+        );
+        // field14 0x830 >> 4 = 0x83 = 131; context flag bit 0x20 is set
+        // for 131, so selector 13 yields 0x10; selector 21 yields 1<<24.
+        assert_eq!(
+            outcome.records[2],
+            WmoRendererFlushRecord {
+                word0: 1u64 << 32,
+                word8: 0x1111,
+                word16: u64::from(0xabcdu32) | (0x10u64 << 32),
+                word24: 0x0100_0000,
+                word28: 0,
+            }
+        );
+        assert_eq!(outcome.records[3].word0, 2);
+        assert_eq!(outcome.records[3].word8, 0x1111);
+        // field1c 0x140 >> 4 = 0x14 = 20; selector 11 -> 8, 19 -> 0x1000.
+        assert_eq!(
+            outcome.records[4],
+            WmoRendererFlushRecord {
+                word0: 0,
+                word8: 0x2222,
+                word16: 0x3333 | (8u64 << 32),
+                word24: 0x1000,
+                word28: 0,
+            }
+        );
+        assert_eq!(outcome.records[5].word0, 1);
+        assert_eq!(outcome.records[5].word8, 0x1111);
+        assert_eq!(outcome.records[5].word16, 0x4444);
+        assert_eq!(outcome.records[6].word16, 0x4444);
+        // Duplicate resource tokens only queue once due bitset dedupe.
+        assert_eq!(state.queue.items, vec![0x58, 0x60, 0x28, 0x158, 0x160]);
+        assert_eq!(outcome.queue_items, state.queue.items);
     }
 }
