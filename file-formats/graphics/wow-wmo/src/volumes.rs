@@ -895,6 +895,195 @@ pub fn pinned_particulate_select_scene_object(
     }
 }
 
+/// Pinned scene-object model draw-path constants (`0x141c29c60`).
+pub const WMO_MPVD_SCENE_OBJECT_PARENT_PTR_OFFSET: usize = 0x18;
+/// Parent/scene matrix row-0 offset (`+0xe8..+0x118` in `0x141c29c60`).
+pub const WMO_MPVD_SCENE_OBJECT_SCENE_MATRIX_OFFSET: usize = 0xe8;
+/// Model-instance index byte at `+0x1e0`.
+pub const WMO_MPVD_MODEL_INSTANCE_INDEX_OFFSET: usize = 0x1e0;
+/// Model-instance sub-index byte at `+0x1e1`.
+pub const WMO_MPVD_MODEL_INSTANCE_SUB_INDEX_OFFSET: usize = 0x1e1;
+/// Model-instance handle pointer at `+0x1b8`.
+pub const WMO_MPVD_MODEL_INSTANCE_HANDLE_PTR_OFFSET: usize = 0x1b8;
+/// Model-instance material pointer at `+0x1c0`.
+pub const WMO_MPVD_MODEL_INSTANCE_MATERIAL_PTR_OFFSET: usize = 0x1c0;
+/// Model-instance batch array pointer at `+0xc0`.
+pub const WMO_MPVD_MODEL_INSTANCE_BATCH_PTR_OFFSET: usize = 0xc0;
+/// Model-instance batch count at `+0x1a4`.
+pub const WMO_MPVD_MODEL_INSTANCE_BATCH_COUNT_OFFSET: usize = 0x1a4;
+/// Pinned batch-array header before the first record (`0xc` bytes).
+pub const WMO_MPVD_MODEL_BATCH_HEADER_SIZE: usize = 0x0c;
+/// Pinned model batch record stride (`0x18` bytes).
+pub const WMO_MPVD_MODEL_BATCH_STRIDE: usize = 0x18;
+/// Batch dword passed in `r9d` to renderer vtable `+0x1b0`.
+pub const WMO_MPVD_MODEL_BATCH_DWORD_OFFSET: usize = 0x00;
+/// Batch word passed in `edx` to renderer vtable `+0x1b0`.
+pub const WMO_MPVD_MODEL_BATCH_WORD_OFFSET: usize = 0x04;
+/// Identity matrices written after the `+0x1c8` palette call (`8 * 16`).
+pub const WMO_MPVD_MODEL_PALETTE_MATRICES: usize = 8;
+/// Renderer vtable slot used after resolving the model handle (`0xb0`).
+pub const WMO_MPVD_RENDERER_SLOT_MODEL_SELECT: usize = 0xb0;
+/// Renderer vtable slot binding the instance material/sub-index (`0x188`).
+pub const WMO_MPVD_RENDERER_SLOT_MODEL_BIND: usize = 0x188;
+/// Renderer vtable slot submitting the model descriptor (`0x180`).
+pub const WMO_MPVD_RENDERER_SLOT_MODEL_SUBMIT: usize = 0x180;
+/// Renderer vtable slot acquiring the matrix palette (`0x1c8`).
+pub const WMO_MPVD_RENDERER_SLOT_PALETTE_ACQUIRE: usize = 0x1c8;
+/// Renderer vtable slot committing the palette (`0x1d0`).
+pub const WMO_MPVD_RENDERER_SLOT_PALETTE_COMMIT: usize = 0x1d0;
+/// Renderer vtable slot drawing one model batch (`0x1b0`).
+pub const WMO_MPVD_RENDERER_SLOT_BATCH_DRAW: usize = 0x1b0;
+/// `r9d` argument passed to the palette acquire slot (`0x80`).
+pub const WMO_MPVD_RENDERER_PALETTE_RANGE: u32 = 0x80;
+/// Stack argument passed to the palette acquire slot (`-1`).
+pub const WMO_MPVD_RENDERER_PALETTE_INDEX: i32 = -1;
+
+/// One decoded pinned scene-object model batch record (`0x141c29ed0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoSceneObjectModelBatch {
+    /// Dword at batch `+0x00`, passed in `r9d` to vtable `+0x1b0`.
+    pub batch_dword: u32,
+    /// Word at batch `+0x04`, passed in `edx` to vtable `+0x1b0`.
+    pub batch_word: u16,
+}
+
+/// Ordered renderer/helper call represented by `0x141c29c60`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoSceneObjectDrawCall {
+    /// `0x141c28550` resolves the model handle from the index byte.
+    ResolveModelHandle { model_index: u8 },
+    /// Renderer vtable `+0xb0` with the resolved model handle.
+    SelectModel { model_index: u8 },
+    /// Renderer vtable `+0x188` with material state and sub-index.
+    BindModel { sub_index: u8 },
+    /// Renderer vtable `+0x180` with the model descriptor.
+    SubmitModel {
+        model_index: u8,
+        material_state: u32,
+    },
+    /// Store `input * scene` into the pinned model matrix (`0x1448dd8e0`).
+    StoreModelMatrix,
+    /// Renderer vtable `+0x1c8` palette acquire.
+    AcquirePalette,
+    /// Write identity 4x4 matrices into the returned palette.
+    FillIdentityPalette { matrix_count: usize },
+    /// Renderer vtable `+0x1d0` palette commit.
+    CommitPalette,
+    /// Renderer vtable `+0x1b0` batch draw.
+    DrawBatch { batch_word: u16, batch_dword: u32 },
+}
+
+/// Typed plan reconstructed from `0x141c29c60`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoSceneObjectDrawPlan {
+    pub model_index: u8,
+    pub sub_index: u8,
+    pub material_state: u32,
+    /// Pinned row-vector model matrix `input * scene`.
+    pub model_matrix: WmoMatrix4,
+    /// Number of identity 4x4 matrices written after palette acquire.
+    pub palette_identity_matrices: usize,
+    pub batches: Vec<WmoSceneObjectModelBatch>,
+    pub calls: Vec<WmoSceneObjectDrawCall>,
+}
+
+/// Decode the pinned model-instance batch stream.
+///
+/// `raw` starts at the pointer stored at `instance+0xc0`; the first record
+/// begins at byte `0xc` (`WMO_MPVD_MODEL_BATCH_HEADER_SIZE`) and records
+/// use stride `0x18`, with `batch_dword` at `+0x00` and `batch_word` at
+/// `+0x04`. The result is clamped to the bytes available.
+#[must_use]
+pub fn pinned_scene_object_model_batches(
+    raw: &[u8],
+    count: usize,
+) -> Vec<WmoSceneObjectModelBatch> {
+    let mut batches = Vec::new();
+    for index in 0..count {
+        let Some(base) = WMO_MPVD_MODEL_BATCH_HEADER_SIZE
+            .checked_add(index.saturating_mul(WMO_MPVD_MODEL_BATCH_STRIDE))
+        else {
+            break;
+        };
+        let Some(dword_end) = base.checked_add(WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 4) else {
+            break;
+        };
+        let Some(word_end) = base.checked_add(WMO_MPVD_MODEL_BATCH_WORD_OFFSET + 2) else {
+            break;
+        };
+        if word_end > raw.len() || dword_end > raw.len() {
+            break;
+        }
+        let dword = u32::from_le_bytes([
+            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET],
+            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 1],
+            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 2],
+            raw[base + WMO_MPVD_MODEL_BATCH_DWORD_OFFSET + 3],
+        ]);
+        let word = u16::from_le_bytes([
+            raw[base + WMO_MPVD_MODEL_BATCH_WORD_OFFSET],
+            raw[base + WMO_MPVD_MODEL_BATCH_WORD_OFFSET + 1],
+        ]);
+        batches.push(WmoSceneObjectModelBatch {
+            batch_dword: dword,
+            batch_word: word,
+        });
+    }
+    batches
+}
+
+/// Pinned scene-object model matrix product (`input * scene`).
+///
+/// `0x141c29cc1..0x141c29e36` loads the 4x4 scene matrix rows at
+/// `[object+0x18]+0xe8..+0x118` and multiplies the caller matrix rows by
+/// them in row-vector order.
+#[must_use]
+pub fn pinned_scene_object_model_matrix(input: WmoMatrix4, scene: WmoMatrix4) -> WmoMatrix4 {
+    pinned_matrix_multiply(&input, &scene)
+}
+
+/// Build the typed render plan and vtable call order for `0x141c29c60`.
+#[must_use]
+pub fn pinned_scene_object_draw_plan(
+    model_index: u8,
+    sub_index: u8,
+    material_state: u32,
+    input_matrix: WmoMatrix4,
+    scene_matrix: WmoMatrix4,
+    batches: &[WmoSceneObjectModelBatch],
+) -> WmoSceneObjectDrawPlan {
+    let mut calls = vec![
+        WmoSceneObjectDrawCall::ResolveModelHandle { model_index },
+        WmoSceneObjectDrawCall::SelectModel { model_index },
+        WmoSceneObjectDrawCall::BindModel { sub_index },
+        WmoSceneObjectDrawCall::SubmitModel {
+            model_index,
+            material_state,
+        },
+        WmoSceneObjectDrawCall::StoreModelMatrix,
+        WmoSceneObjectDrawCall::AcquirePalette,
+        WmoSceneObjectDrawCall::FillIdentityPalette {
+            matrix_count: WMO_MPVD_MODEL_PALETTE_MATRICES,
+        },
+        WmoSceneObjectDrawCall::CommitPalette,
+    ];
+    for batch in batches {
+        calls.push(WmoSceneObjectDrawCall::DrawBatch {
+            batch_word: batch.batch_word,
+            batch_dword: batch.batch_dword,
+        });
+    }
+    WmoSceneObjectDrawPlan {
+        model_index,
+        sub_index,
+        material_state,
+        model_matrix: pinned_scene_object_model_matrix(input_matrix, scene_matrix),
+        palette_identity_matrices: WMO_MPVD_MODEL_PALETTE_MATRICES,
+        batches: batches.to_vec(),
+        calls,
+    }
+}
+
 /// Pinned `0x141c28610`/`0x141c287f0` weather-record state for a volume.
 ///
 /// The record is created only when raw flags contain any of `0x1c` and
@@ -2283,5 +2472,99 @@ mod tests {
         assert_eq!(fallback.computed_colors[0], [9, 19, 29, 255]);
         assert_eq!(fallback.computed_colors[1], [39, 49, 59, 255]);
         assert_eq!(fallback.computed_colors[2], [69, 79, 89, 255]);
+    }
+
+    #[test]
+    fn scene_object_model_batches_decode_pinned_header_and_stride() {
+        let mut raw = vec![0u8; 0x0c + 2 * 0x18 + 3];
+        raw[0..0x0c].fill(0xaa);
+        raw[0x0c..0x10].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        raw[0x10..0x12].copy_from_slice(&0x9abcu16.to_le_bytes());
+        let second = 0x0c + 0x18;
+        raw[second..second + 4].copy_from_slice(&7u32.to_le_bytes());
+        raw[second + 4..second + 6].copy_from_slice(&3u16.to_le_bytes());
+        let decoded = pinned_scene_object_model_batches(&raw, 2);
+        assert_eq!(
+            decoded,
+            vec![
+                WmoSceneObjectModelBatch {
+                    batch_dword: 0x1234_5678,
+                    batch_word: 0x9abc,
+                },
+                WmoSceneObjectModelBatch {
+                    batch_dword: 7,
+                    batch_word: 3,
+                },
+            ]
+        );
+        assert_eq!(
+            pinned_scene_object_model_batches(&raw[..0x0c + 0x17], 2).len(),
+            1
+        );
+        assert!(pinned_scene_object_model_batches(&raw[..0x0c], 4).is_empty());
+        assert!(pinned_scene_object_model_batches(&raw, 0).is_empty());
+    }
+
+    #[test]
+    fn scene_object_draw_plan_multiplies_input_by_scene_and_lists_pinned_calls() {
+        let input = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        let scene = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [4.0, 5.0, 6.0, 1.0],
+        ];
+        let matrix = pinned_scene_object_model_matrix(input, scene);
+        // Row-vector input * scene: translation is scaled/translated and
+        // the upper 3x3 is composed in input-then-scene order.
+        assert_eq!(matrix[0], [0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(matrix[1], [-1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(matrix[2], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(matrix[3], [2.0, 6.0, 9.0, 1.0]);
+        let batches = [
+            WmoSceneObjectModelBatch {
+                batch_dword: 11,
+                batch_word: 22,
+            },
+            WmoSceneObjectModelBatch {
+                batch_dword: 33,
+                batch_word: 44,
+            },
+        ];
+        let plan = pinned_scene_object_draw_plan(5, 2, 0x100, input, scene, &batches);
+        assert_eq!(plan.model_index, 5);
+        assert_eq!(plan.sub_index, 2);
+        assert_eq!(plan.material_state, 0x100);
+        assert_eq!(plan.model_matrix, matrix);
+        assert_eq!(plan.palette_identity_matrices, 8);
+        assert_eq!(
+            plan.calls,
+            vec![
+                WmoSceneObjectDrawCall::ResolveModelHandle { model_index: 5 },
+                WmoSceneObjectDrawCall::SelectModel { model_index: 5 },
+                WmoSceneObjectDrawCall::BindModel { sub_index: 2 },
+                WmoSceneObjectDrawCall::SubmitModel {
+                    model_index: 5,
+                    material_state: 0x100,
+                },
+                WmoSceneObjectDrawCall::StoreModelMatrix,
+                WmoSceneObjectDrawCall::AcquirePalette,
+                WmoSceneObjectDrawCall::FillIdentityPalette { matrix_count: 8 },
+                WmoSceneObjectDrawCall::CommitPalette,
+                WmoSceneObjectDrawCall::DrawBatch {
+                    batch_word: 22,
+                    batch_dword: 11,
+                },
+                WmoSceneObjectDrawCall::DrawBatch {
+                    batch_word: 44,
+                    batch_dword: 33,
+                },
+            ]
+        );
     }
 }
