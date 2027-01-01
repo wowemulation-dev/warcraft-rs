@@ -1921,4 +1921,67 @@ mod tests {
         assert_eq!(group.mdal_value, Some(u32::MAX));
         assert_eq!(group.mdal_replacement_rgb(), None);
     }
+
+    #[test]
+    fn test_volume_root_chunks_round_trip() {
+        let write = |cursor: &mut Cursor<&mut Vec<u8>>, id: &[u8; 4], body: &[u8]| {
+            let header = ChunkHeader {
+                id: ChunkId::from_bytes(*id),
+                size: body.len() as u32,
+            };
+            header.write(cursor).unwrap();
+            cursor.write_all(body).unwrap();
+        };
+        let mut data = Vec::new();
+        let mut cursor = Cursor::new(&mut data);
+        write(&mut cursor, b"MVER", &17u32.to_le_bytes());
+        write(&mut cursor, b"MOHD", &[0u8; 64]);
+        let mut mavd = vec![0u8; 48];
+        mavd[0..4].copy_from_slice(&1.5f32.to_le_bytes());
+        mavd[0x0c..0x10].copy_from_slice(&2.0f32.to_le_bytes());
+        mavd[0x10..0x14].copy_from_slice(&6.0f32.to_le_bytes());
+        mavd[0x14..0x18].copy_from_slice(&[10, 20, 30, 255]);
+        mavd[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+        mavd[0x24..0x26].copy_from_slice(&3u16.to_le_bytes());
+        write(&mut cursor, b"MAVD", &mavd);
+        write(&mut cursor, b"MAVG", &mavd);
+        let mut mbvd = vec![0u8; 128];
+        mbvd[0x60..0x64].copy_from_slice(&2.5f32.to_le_bytes());
+        mbvd[0x64..0x68].copy_from_slice(&[40, 50, 60, 255]);
+        mbvd[0x74..0x76].copy_from_slice(&7u16.to_le_bytes());
+        write(&mut cursor, b"MBVD", &mbvd);
+        let mut mpvd = vec![0u8; 0x10b0];
+        mpvd[0..4].copy_from_slice(&99u32.to_le_bytes());
+        write(&mut cursor, b"MPVD", &mpvd);
+
+        let mut read_cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut read_cursor).unwrap();
+        read_cursor.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let root = parse_root_file(&mut read_cursor, discovery).unwrap();
+        assert_eq!(root.ambient_volumes.len(), 1);
+        assert_eq!(root.ambient_volumes[0].start, 2.0);
+        assert_eq!(root.ambient_volumes[0].end, 6.0);
+        assert_eq!(root.ambient_volumes[0].filter_id, 3);
+        assert_eq!(root.ambient_group_volumes.len(), 1);
+        assert_eq!(root.box_volumes.len(), 1);
+        assert_eq!(root.box_volumes[0].end, 2.5);
+        assert_eq!(root.box_volumes[0].color1, [40, 50, 60, 255]);
+        assert_eq!(root.box_volumes[0].filter_id, 7);
+        assert_eq!(root.particulate_volumes.len(), 1);
+        assert_eq!(&root.particulate_volumes[0].raw[0..4], &99u32.to_le_bytes());
+
+        let bytes = crate::to_bytes_parsed_root_checked(&root).expect("root roundtrip");
+        let mut reparsed_cursor = Cursor::new(bytes);
+        let reparsed = crate::parse_wmo(&mut reparsed_cursor).unwrap();
+        let crate::ParsedWmo::Root(reparsed) = reparsed else {
+            panic!("expected root");
+        };
+        assert_eq!(reparsed.ambient_volumes, root.ambient_volumes);
+        assert_eq!(reparsed.ambient_group_volumes, root.ambient_group_volumes);
+        assert_eq!(reparsed.box_volumes, root.box_volumes);
+        assert_eq!(reparsed.particulate_volumes, root.particulate_volumes);
+        let diff = crate::compare_wmo_roots(&root, &reparsed);
+        assert!(diff.content_fields_preserved());
+        assert!(diff.ambient_volumes_equal && diff.box_volumes_equal);
+    }
 }

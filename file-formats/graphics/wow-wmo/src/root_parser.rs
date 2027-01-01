@@ -1,9 +1,9 @@
 use crate::chunk_discovery::ChunkDiscovery;
 use crate::chunks::{
-    GfidEntry, McvpEntry, MfedEntry, MfobEntry, MfogEntry, ModdEntry, ModiEntry, ModsEntry,
-    MogiEntry, MoltEntry, MolvEntry, Mom3Entry, MomtEntry, MopeEntry, MoprEntry, MoptEntry,
-    MopvEntry, Mosb, Motx, MouvEntry, MovbEntry, MovvEntry, WmoNodeLayerRecord,
-    WMO_MNLD_RECORD_SIZE,
+    GfidEntry, MavdEntry, MbvdEntry, McvpEntry, MfedEntry, MfobEntry, MfogEntry, ModdEntry,
+    ModiEntry, ModsEntry, MogiEntry, MoltEntry, MolvEntry, Mom3Entry, MomtEntry, MopeEntry,
+    MoprEntry, MoptEntry, MopvEntry, Mosb, Motx, MouvEntry, MovbEntry, MovvEntry, MpvdEntry,
+    WmoNodeLayerRecord, WMO_MNLD_RECORD_SIZE, WMO_MPVD_RECORD_SIZE,
 };
 use binrw::{BinRead, BinReaderExt};
 use std::collections::HashMap;
@@ -627,6 +627,14 @@ pub struct WmoRoot {
     pub fog_volumes: Vec<MfobEntry>,
     /// 1.60.1 fog filters (MFED, 16-byte records)
     pub fog_filters: Vec<MfedEntry>,
+    /// 1.60.1 ambient volumes (MAVD, 48-byte records)
+    pub ambient_volumes: Vec<MavdEntry>,
+    /// 1.60.1 ambient group volumes (MAVG, 48-byte records)
+    pub ambient_group_volumes: Vec<MavdEntry>,
+    /// 1.60.1 box volumes (MBVD, 128-byte records)
+    pub box_volumes: Vec<MbvdEntry>,
+    /// 1.60.1 particulate volumes (MPVD, 0x10b0-byte records)
+    pub particulate_volumes: Vec<MpvdEntry>,
     /// Convex volume planes (MCVP - Cataclysm+)
     pub convex_volume_planes: Vec<McvpEntry>,
     /// UV transformations (MOUV - Legion+)
@@ -751,6 +759,10 @@ pub fn parse_root_file<R: Read + Seek>(
         fogs: Vec::new(),
         fog_volumes: Vec::new(),
         fog_filters: Vec::new(),
+        ambient_volumes: Vec::new(),
+        ambient_group_volumes: Vec::new(),
+        box_volumes: Vec::new(),
+        particulate_volumes: Vec::new(),
         convex_volume_planes: Vec::new(),
         uv_transforms: Vec::new(),
         portal_extras: Vec::new(),
@@ -941,6 +953,38 @@ pub fn parse_root_file<R: Read + Seek>(
                 let count = chunk_info.size / 16;
                 for _ in 0..count {
                     root.fog_filters.push(MfedEntry::read(reader)?);
+                }
+            }
+            "MAVD" => {
+                let count = chunk_info.size / 48;
+                for _ in 0..count {
+                    root.ambient_volumes.push(MavdEntry::read(reader)?);
+                }
+            }
+            "MAVG" => {
+                let count = chunk_info.size / 48;
+                for _ in 0..count {
+                    root.ambient_group_volumes.push(MavdEntry::read(reader)?);
+                }
+            }
+            "MBVD" => {
+                let count = chunk_info.size / 128;
+                for _ in 0..count {
+                    root.box_volumes.push(MbvdEntry::read(reader)?);
+                }
+            }
+            "MPVD" => {
+                let count = chunk_info.size as usize / WMO_MPVD_RECORD_SIZE;
+                for _ in 0..count {
+                    let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
+                    reader.read_exact(&mut raw)?;
+                    root.particulate_volumes.push(MpvdEntry { raw });
+                }
+                let remainder = chunk_info.size as usize % WMO_MPVD_RECORD_SIZE;
+                if remainder != 0 {
+                    let mut tail = vec![0u8; remainder];
+                    reader.read_exact(&mut tail)?;
+                    root.raw_extra_chunks.push(("MPVD_TAIL".to_string(), tail));
                 }
             }
             "MCVP" => {

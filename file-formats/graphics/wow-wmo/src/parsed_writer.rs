@@ -10,6 +10,7 @@ use std::io::{Cursor, Seek, Write};
 use crate::api::{ParsedWmo, parse_wmo};
 use crate::error::{Result, WmoError};
 use crate::group_parser::WmoGroup;
+use crate::chunks::WMO_MPVD_RECORD_SIZE;
 use crate::root_parser::WmoRoot;
 use crate::validator::WmoValidator;
 
@@ -438,6 +439,72 @@ fn write_root_canonical<W: Write + Seek>(writer: &mut W, root: &WmoRoot) -> Resu
             data.extend_from_slice(&filter.reserved);
         }
         write_chunk(writer, b"MFED", &data)?;
+    }
+
+    if !root.ambient_volumes.is_empty() || has_present(&root.present_chunks, "MAVD") {
+        let mut data = Vec::with_capacity(root.ambient_volumes.len() * 48);
+        for volume in &root.ambient_volumes {
+            for value in volume.position {
+                push_f32(&mut data, value);
+            }
+            push_f32(&mut data, volume.start);
+            push_f32(&mut data, volume.end);
+            data.extend_from_slice(&volume.color1);
+            data.extend_from_slice(&volume.color2);
+            data.extend_from_slice(&volume.color3);
+            push_u32(&mut data, volume.flags);
+            push_u16(&mut data, volume.filter_id);
+            data.extend_from_slice(&volume.reserved);
+            debug_assert_eq!(data.len() % 48, 0);
+        }
+        write_chunk(writer, b"MAVD", &data)?;
+    }
+
+    if !root.ambient_group_volumes.is_empty() || has_present(&root.present_chunks, "MAVG") {
+        let mut data = Vec::with_capacity(root.ambient_group_volumes.len() * 48);
+        for volume in &root.ambient_group_volumes {
+            for value in volume.position {
+                push_f32(&mut data, value);
+            }
+            push_f32(&mut data, volume.start);
+            push_f32(&mut data, volume.end);
+            data.extend_from_slice(&volume.color1);
+            data.extend_from_slice(&volume.color2);
+            data.extend_from_slice(&volume.color3);
+            push_u32(&mut data, volume.flags);
+            push_u16(&mut data, volume.filter_id);
+            data.extend_from_slice(&volume.reserved);
+            debug_assert_eq!(data.len() % 48, 0);
+        }
+        write_chunk(writer, b"MAVG", &data)?;
+    }
+
+    if !root.box_volumes.is_empty() || has_present(&root.present_chunks, "MBVD") {
+        let mut data = Vec::with_capacity(root.box_volumes.len() * 128);
+        for volume in &root.box_volumes {
+            for plane in &volume.planes {
+                for value in plane {
+                    push_f32(&mut data, *value);
+                }
+            }
+            push_f32(&mut data, volume.end);
+            data.extend_from_slice(&volume.color1);
+            data.extend_from_slice(&volume.color2);
+            data.extend_from_slice(&volume.color3);
+            push_u32(&mut data, volume.flags);
+            push_u16(&mut data, volume.filter_id);
+            data.extend_from_slice(&volume.reserved);
+            debug_assert_eq!(data.len() % 128, 0);
+        }
+        write_chunk(writer, b"MBVD", &data)?;
+    }
+
+    if !root.particulate_volumes.is_empty() || has_present(&root.present_chunks, "MPVD") {
+        let mut data = Vec::with_capacity(root.particulate_volumes.len() * WMO_MPVD_RECORD_SIZE);
+        for volume in &root.particulate_volumes {
+            data.extend_from_slice(&volume.raw);
+        }
+        write_chunk(writer, b"MPVD", &data)?;
     }
 
     if !root.convex_volume_planes.is_empty() || has_present(&root.present_chunks, "MCVP") {

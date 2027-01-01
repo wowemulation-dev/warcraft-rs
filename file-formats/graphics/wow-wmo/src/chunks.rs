@@ -301,6 +301,54 @@ pub struct MfedEntry {
     pub reserved: [u8; 14],
 }
 
+/// MAVD/MAVG - 48-byte 1.60.1 ambient volume record.
+///
+/// The pinned group `MAVR` consumer (`0x141baf810`) decodes the position at
+/// `+0x00`, inner/outer falloff radii at `+0x0c`/`+0x10`, three BGRA colors
+/// at `+0x14`/`+0x18`/`+0x1c`, flag word at `+0x20` (bit 0 selects the
+/// secondary colors), and the `MFED` scene-mask filter id at `+0x24`.
+#[derive(Debug, Clone, PartialEq, BinRead)]
+#[br(little)]
+pub struct MavdEntry {
+    pub position: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    pub color1: [u8; 4],
+    pub color2: [u8; 4],
+    pub color3: [u8; 4],
+    pub flags: u32,
+    pub filter_id: u16,
+    pub reserved: [u8; 10],
+}
+
+/// MBVD - 128-byte 1.60.1 box volume record.
+///
+/// The pinned group `MBVR` consumer (`0x141bae8f0..0x141bb03da`) evaluates
+/// six clipping planes at `+0x00..+0x60`, compares the minimum plane value
+/// against the `+0x60` outer value, decodes three BGRA colors at
+/// `+0x64`/`+0x68`/`+0x6c`, flags at `+0x70`, and filter id at `+0x74`.
+#[derive(Debug, Clone, PartialEq, BinRead)]
+#[br(little)]
+pub struct MbvdEntry {
+    pub planes: [[f32; 4]; 6],
+    pub end: f32,
+    pub color1: [u8; 4],
+    pub color2: [u8; 4],
+    pub color3: [u8; 4],
+    pub flags: u32,
+    pub filter_id: u16,
+    pub reserved: [u8; 10],
+}
+
+/// Pinned size of one `MPVD` particulate volume record (`0x10b0` bytes).
+pub const WMO_MPVD_RECORD_SIZE: usize = 0x10b0;
+
+/// One opaque 1.60.1 `MPVD` particulate volume record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpvdEntry {
+    pub raw: Vec<u8>,
+}
+
 /// MCVP - Convex volume planes (Cataclysm+)
 #[derive(Debug, Clone, BinRead)]
 #[br(little)]

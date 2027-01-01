@@ -27,6 +27,10 @@ pub struct WmoRootSemanticDiff {
     pub fogs_equal: bool,
     pub fog_volumes_equal: bool,
     pub fog_filters_equal: bool,
+    pub ambient_volumes_equal: bool,
+    pub ambient_group_volumes_equal: bool,
+    pub box_volumes_equal: bool,
+    pub particulate_volumes_equal: bool,
     pub uv_transforms_equal: bool,
     pub portal_extras_equal: bool,
     pub light_extensions_equal: bool,
@@ -57,6 +61,10 @@ impl WmoRootSemanticDiff {
             && self.fogs_equal
             && self.fog_volumes_equal
             && self.fog_filters_equal
+            && self.ambient_volumes_equal
+            && self.ambient_group_volumes_equal
+            && self.box_volumes_equal
+            && self.particulate_volumes_equal
             && self.uv_transforms_equal
             && self.portal_extras_equal
             && self.light_extensions_equal
@@ -149,6 +157,16 @@ pub fn compare_wmo_roots(source: &WmoRoot, target: &WmoRoot) -> WmoRootSemanticD
         fogs_equal: same_debug(&source.fogs, &target.fogs),
         fog_volumes_equal: same_debug(&source.fog_volumes, &target.fog_volumes),
         fog_filters_equal: same_debug(&source.fog_filters, &target.fog_filters),
+        ambient_volumes_equal: same_debug(&source.ambient_volumes, &target.ambient_volumes),
+        ambient_group_volumes_equal: same_debug(
+            &source.ambient_group_volumes,
+            &target.ambient_group_volumes,
+        ),
+        box_volumes_equal: same_debug(&source.box_volumes, &target.box_volumes),
+        particulate_volumes_equal: same_debug(
+            &source.particulate_volumes,
+            &target.particulate_volumes,
+        ),
         uv_transforms_equal: same_debug(&source.uv_transforms, &target.uv_transforms),
         portal_extras_equal: same_debug(&source.portal_extras, &target.portal_extras),
         light_extensions_equal: same_debug(&source.light_extensions, &target.light_extensions),

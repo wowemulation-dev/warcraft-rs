@@ -133,6 +133,7 @@ pub mod types;
 pub mod validator;
 pub mod version;
 pub mod version_detection;
+pub mod volumes;
 pub mod wmo_group_types;
 pub mod wmo_types;
 pub mod worldmem_lighting;
@@ -196,6 +197,11 @@ pub use wmo_types::{
     WmoFlags, WmoGroupInfo, WmoHeader, WmoLight, WmoLightProperties, WmoLightType, WmoMaterial,
     WmoMaterialFlags, WmoPortal, WmoPortalReference, WmoRoot,
 };
+pub use volumes::{
+    WMO_MFBR_CONSUMER_PRESENT, WmoAmbientVolumeBlend, WmoAmbientVolumeSample,
+    WmoAmbientVolumeSource, pinned_evaluate_ambient_volumes, pinned_group_fog_refs,
+    pinned_resolve_volume_refs, pinned_scene_filter_allows,
+};
 pub use worldmem_lighting::{
     WORLDMEM_DEFAULT_DIRECTION, WORLDMEM_DIRECTION_EPSILON_SQ, WORLDMEM_FLAG_BASE_VECTOR,
     WORLDMEM_FLAG_FINAL_DIRECTION, WORLDMEM_FLAG_LIGHT_SAMPLE, WORLDMEM_FLAG_RENDER_2000_0000,
@@ -239,9 +245,10 @@ pub use root_parser::{
     wmo_specular_texture_name,
 };
 pub use chunks::{
-    MOPL_TERRAIN_CLIP_EPSILON, MOPL_TERRAIN_CLIP_PLANE_COUNT, MOPL_TERRAIN_VERTEX_COUNT,
-    WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS, WmoBvhBlockDescriptor, WmoCutPlane,
-    pinned_mopl_terrain_hole_mask, ray_aabb_interval, ray_intersects_aabb,
+    MOPL_TERRAIN_CLIP_EPSILON, MOPL_TERRAIN_CLIP_PLANE_COUNT, MOPL_TERRAIN_VERTEX_COUNT, MavdEntry,
+    MbvdEntry, MpvdEntry, WMO_MOMT_TEXTURE_SLOT_COUNT, WMO_MOMT_TEXTURE_SLOT_OFFSETS,
+    WMO_MPVD_RECORD_SIZE, WmoBvhBlockDescriptor, WmoCutPlane, pinned_mopl_terrain_hole_mask,
+    ray_aabb_interval, ray_intersects_aabb,
 };
 
 // Internal parsers are accessed via the ParsedWmo enum from api module
