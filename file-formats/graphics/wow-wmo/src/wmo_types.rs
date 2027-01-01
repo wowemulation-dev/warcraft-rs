@@ -218,6 +218,120 @@ impl WmoBlendMode {
             Self::BlendAdd => 13,
         }
     }
+
+    /// Pinned 1.60.1 `EGxBlend` fixed-function state.
+    ///
+    /// Derived from the client state converter at `0x1434213a0`, which
+    /// indexes factor tables at `0x143facb48`/`0x143facaf8`/
+    /// `0x143facae0`/`0x143facb10` and the D3D11/D3D12 factor enum at
+    /// `0x143fadcc0`. Modes `0`/`1` disable blending; all others enable it
+    /// with `ADD` ops and RGBA write mask `0xf`.
+    #[must_use]
+    pub const fn pinned_blend_state(self) -> WmoBlendState {
+        use WmoBlendFactor as F;
+        use WmoBlendOp::Add;
+        let (blend_enable, src, dst, alpha_src, alpha_dst) = match self {
+            Self::Opaque => (false, F::One, F::Zero, F::One, F::Zero),
+            Self::AlphaKey => (false, F::One, F::Zero, F::One, F::Zero),
+            Self::Alpha => (true, F::SrcAlpha, F::InvSrcAlpha, F::One, F::InvSrcAlpha),
+            Self::Add => (true, F::SrcAlpha, F::One, F::Zero, F::One),
+            Self::Mod => (true, F::DstColor, F::Zero, F::DstAlpha, F::Zero),
+            Self::Mod2x => (true, F::DstColor, F::SrcColor, F::DstAlpha, F::SrcAlpha),
+            Self::ModAdd => (true, F::DstColor, F::One, F::DstAlpha, F::One),
+            Self::InvSrcAlphaAdd => (true, F::InvSrcAlpha, F::One, F::InvSrcAlpha, F::One),
+            Self::InvSrcAlphaOpaque => (true, F::InvSrcAlpha, F::Zero, F::InvSrcAlpha, F::Zero),
+            Self::SrcAlphaOpaque => (true, F::SrcAlpha, F::Zero, F::SrcAlpha, F::Zero),
+            Self::NoAlphaAdd => (true, F::One, F::One, F::Zero, F::One),
+            Self::ConstantAlpha => (
+                true,
+                F::BlendFactor,
+                F::InvBlendFactor,
+                F::BlendFactor,
+                F::InvBlendFactor,
+            ),
+            Self::Screen => (true, F::InvDstColor, F::One, F::One, F::Zero),
+            Self::BlendAdd => (true, F::One, F::InvSrcAlpha, F::One, F::InvSrcAlpha),
+        };
+        WmoBlendState {
+            blend_enable,
+            src,
+            dst,
+            color_op: Add,
+            alpha_src,
+            alpha_dst,
+            alpha_op: Add,
+            write_mask: 0x0f,
+        }
+    }
+}
+
+/// Fixed-function blend factor identities used by the pinned `EGxBlend`
+/// state table (matching D3D11/D3D12 blend factor values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoBlendFactor {
+    Zero,
+    One,
+    SrcColor,
+    InvSrcColor,
+    SrcAlpha,
+    InvSrcAlpha,
+    DstAlpha,
+    InvDstAlpha,
+    DstColor,
+    InvDstColor,
+    BlendFactor,
+    InvBlendFactor,
+}
+
+impl WmoBlendFactor {
+    /// Pinned D3D11/D3D12 blend factor enum value from `0x143fadcc0`.
+    #[must_use]
+    pub const fn d3d11_value(self) -> u32 {
+        match self {
+            Self::Zero => 1,
+            Self::One => 2,
+            Self::SrcColor => 3,
+            Self::InvSrcColor => 4,
+            Self::SrcAlpha => 5,
+            Self::InvSrcAlpha => 6,
+            Self::DstAlpha => 7,
+            Self::InvDstAlpha => 8,
+            Self::DstColor => 9,
+            Self::InvDstColor => 10,
+            Self::BlendFactor => 14,
+            Self::InvBlendFactor => 15,
+        }
+    }
+}
+
+/// Blend operation identity (pinned table `0x143fadca0` maps index `0` to
+/// D3D11/D3D12 `ADD` = 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoBlendOp {
+    Add,
+}
+
+impl WmoBlendOp {
+    /// Pinned D3D11/D3D12 blend operation enum value.
+    #[must_use]
+    pub const fn d3d11_value(self) -> u32 {
+        match self {
+            Self::Add => 1,
+        }
+    }
+}
+
+/// Pinned fixed-function blend state for one `EGxBlend` material mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoBlendState {
+    pub blend_enable: bool,
+    pub src: WmoBlendFactor,
+    pub dst: WmoBlendFactor,
+    pub color_op: WmoBlendOp,
+    pub alpha_src: WmoBlendFactor,
+    pub alpha_dst: WmoBlendFactor,
+    pub alpha_op: WmoBlendOp,
+    pub write_mask: u8,
 }
 
 /// Represents a WMO material
@@ -654,5 +768,81 @@ mod tests {
         assert!(material.uses_clamp_s());
         assert!(material.uses_clamp_t());
         assert!(!material.is_unlit());
+    }
+
+    #[test]
+    fn wmo_blend_states_match_pinned_egx_blend_tables() {
+        use super::{WmoBlendFactor as F, WmoBlendMode as M, WmoBlendOp::Add};
+        let expected = [
+            (M::Opaque, false, (F::One, F::Zero, F::One, F::Zero)),
+            (M::AlphaKey, false, (F::One, F::Zero, F::One, F::Zero)),
+            (
+                M::Alpha,
+                true,
+                (F::SrcAlpha, F::InvSrcAlpha, F::One, F::InvSrcAlpha),
+            ),
+            (M::Add, true, (F::SrcAlpha, F::One, F::Zero, F::One)),
+            (M::Mod, true, (F::DstColor, F::Zero, F::DstAlpha, F::Zero)),
+            (
+                M::Mod2x,
+                true,
+                (F::DstColor, F::SrcColor, F::DstAlpha, F::SrcAlpha),
+            ),
+            (M::ModAdd, true, (F::DstColor, F::One, F::DstAlpha, F::One)),
+            (
+                M::InvSrcAlphaAdd,
+                true,
+                (F::InvSrcAlpha, F::One, F::InvSrcAlpha, F::One),
+            ),
+            (
+                M::InvSrcAlphaOpaque,
+                true,
+                (F::InvSrcAlpha, F::Zero, F::InvSrcAlpha, F::Zero),
+            ),
+            (
+                M::SrcAlphaOpaque,
+                true,
+                (F::SrcAlpha, F::Zero, F::SrcAlpha, F::Zero),
+            ),
+            (M::NoAlphaAdd, true, (F::One, F::One, F::Zero, F::One)),
+            (
+                M::ConstantAlpha,
+                true,
+                (
+                    F::BlendFactor,
+                    F::InvBlendFactor,
+                    F::BlendFactor,
+                    F::InvBlendFactor,
+                ),
+            ),
+            (M::Screen, true, (F::InvDstColor, F::One, F::One, F::Zero)),
+            (
+                M::BlendAdd,
+                true,
+                (F::One, F::InvSrcAlpha, F::One, F::InvSrcAlpha),
+            ),
+        ];
+        for (mode, enable, (src, dst, alpha_src, alpha_dst)) in expected {
+            let state = mode.pinned_blend_state();
+            assert_eq!(state.blend_enable, enable, "{mode:?}");
+            assert_eq!(state.src, src, "{mode:?}");
+            assert_eq!(state.dst, dst, "{mode:?}");
+            assert_eq!(state.alpha_src, alpha_src, "{mode:?}");
+            assert_eq!(state.alpha_dst, alpha_dst, "{mode:?}");
+            assert_eq!(state.color_op, Add);
+            assert_eq!(state.alpha_op, Add);
+            assert_eq!(state.write_mask, 0x0f);
+        }
+        assert_eq!(F::Zero.d3d11_value(), 1);
+        assert_eq!(F::One.d3d11_value(), 2);
+        assert_eq!(F::SrcAlpha.d3d11_value(), 5);
+        assert_eq!(F::InvSrcAlpha.d3d11_value(), 6);
+        assert_eq!(F::DstAlpha.d3d11_value(), 7);
+        assert_eq!(F::InvDstAlpha.d3d11_value(), 8);
+        assert_eq!(F::DstColor.d3d11_value(), 9);
+        assert_eq!(F::InvDstColor.d3d11_value(), 10);
+        assert_eq!(F::BlendFactor.d3d11_value(), 14);
+        assert_eq!(F::InvBlendFactor.d3d11_value(), 15);
+        assert_eq!(Add.d3d11_value(), 1);
     }
 }

@@ -193,9 +193,10 @@ pub use version::{WmoFeature, WmoVersion};
 pub use visualizer::WmoVisualizer;
 // Re-export all types from wmo_types
 pub use wmo_types::{
-    WmoBlendMode, WmoConvexVolumePlane, WmoConvexVolumePlanes, WmoDoodadDef, WmoDoodadSet,
-    WmoFlags, WmoGroupInfo, WmoHeader, WmoLight, WmoLightProperties, WmoLightType, WmoMaterial,
-    WmoMaterialFlags, WmoPortal, WmoPortalReference, WmoRoot,
+    WmoBlendFactor, WmoBlendMode, WmoBlendOp, WmoBlendState, WmoConvexVolumePlane,
+    WmoConvexVolumePlanes, WmoDoodadDef, WmoDoodadSet, WmoFlags, WmoGroupInfo, WmoHeader, WmoLight,
+    WmoLightProperties, WmoLightType, WmoMaterial, WmoMaterialFlags, WmoPortal, WmoPortalReference,
+    WmoRoot,
 };
 pub use volumes::{
     WMO_MFBR_CONSUMER_PRESENT, WMO_MPVD_DIRECTION_EPSILON, WMO_MPVD_DIRECTION_EPSILON_SQ,
