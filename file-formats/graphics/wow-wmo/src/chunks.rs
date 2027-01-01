@@ -343,7 +343,11 @@ pub struct MbvdEntry {
 /// Pinned size of one `MPVD` particulate volume record (`0x10b0` bytes).
 pub const WMO_MPVD_RECORD_SIZE: usize = 0x10b0;
 
-/// One opaque 1.60.1 `MPVD` particulate volume record.
+/// One 1.60.1 `MPVD` particulate volume record.
+///
+/// The raw bytes are preserved for exact round-trip. Use
+/// `MpvdEntry::pinned_particulate_volume` for the typed header and inline
+/// `WWFParticulateGroup` array decoded from the pinned `0x10b0` layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MpvdEntry {
     pub raw: Vec<u8>,

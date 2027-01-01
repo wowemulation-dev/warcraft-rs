@@ -18,10 +18,19 @@
 //! The helpers below are clean-room scalar transcriptions of the pinned
 //! distance/plane weights, MFED filter gating, and reference resolution.
 
-use crate::chunks::{MavdEntry, MbvdEntry};
+use crate::chunks::{MavdEntry, MbvdEntry, MpvdEntry, WMO_MPVD_RECORD_SIZE};
 
 /// `MFBR` has no recovered consumer in the pinned 1.60.1 image.
 pub const WMO_MFBR_CONSUMER_PRESENT: bool = false;
+
+/// Pinned `MPVD` record header size before the inline group array.
+pub const WMO_MPVD_HEADER_SIZE: usize = 0x30;
+/// Maximum inline `WWFParticulateGroup` records in one `MPVD` record.
+pub const WMO_MPVD_MAX_GROUPS: usize = 5;
+/// Pinned `WWFParticulateGroup` stride in bytes (`0x34c`).
+pub const WMO_MPVD_GROUP_SIZE: usize = 0x34c;
+/// Pinned `MPVD` inline group count offset.
+pub const WMO_MPVD_GROUP_COUNT_OFFSET: usize = 0x10ac;
 
 /// Test an `MFED` filter id against the client `scene + 0x1f0` mask words.
 /// A zero id admits the record; otherwise bit `id & 0x3f` of word
@@ -36,6 +45,176 @@ pub fn pinned_scene_filter_allows(filter_id: u16, scene_mask: &[u64]) -> bool {
         .copied()
         .unwrap_or(0);
     (word >> (filter_id & 0x3f)) & 1 != 0
+}
+
+/// Decoded `MPVD` particulate volume header and inline group records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoParticulateVolume {
+    /// Raw header flags dword at `MPVD + 0x00` (`runtime + 0x08`).
+    pub flags: u32,
+    /// Volume position at `MPVD + 0x08` (`runtime + 0x10`).
+    pub position: [f32; 3],
+    /// Declared group count at `MPVD + 0x10ac`.
+    pub declared_group_count: u32,
+    /// Decoded inline groups, at most [`WMO_MPVD_MAX_GROUPS`].
+    pub groups: Vec<WmoParticulateGroup>,
+}
+
+/// Decoded inline `WWFParticulateGroup` fields used by pinned consumers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoParticulateGroup {
+    pub index: usize,
+    /// Group flags dword at `group + 0x00` (`runtime + 0x38 + i*0x34c`).
+    pub flags: u32,
+    /// Non-zero resource/texture gate at `group + 0x04`, tested by the
+    /// `MPVR` consumer before time/fade activation.
+    pub resource_word: u32,
+    /// Response/update speed at `group + 0x1fc`, used by `0x141c121d0`
+    /// position interpolation.
+    pub update_speed: f32,
+    /// Auxiliary state count at `group + 0x268` (`>= 3` gates runtime
+    /// smoothing-state initialization in `0x141c10f50`).
+    pub state_count: u32,
+    /// Group size at `group + 0x2e0`, maxed by `0x141c151d0` and used for
+    /// the AABB half extent in `0x141c114a0`.
+    pub group_size: f32,
+}
+
+/// One `MPVR` reference resolved to a decoded particulate volume.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WmoParticulateVolumeSelection {
+    pub reference_index: usize,
+    pub volume_index: usize,
+    pub volume: WmoParticulateVolume,
+    pub active_group_count: usize,
+    /// True when at least one group has a non-zero `resource_word`.
+    pub active: bool,
+}
+
+impl MpvdEntry {
+    /// Decode the pinned `0x10b0` `MPVD` record view.
+    #[must_use]
+    pub fn pinned_particulate_volume(&self) -> Option<WmoParticulateVolume> {
+        if self.raw.len() != WMO_MPVD_RECORD_SIZE {
+            return None;
+        }
+        let raw = &self.raw;
+        let read_u32 = |offset: usize| -> u32 {
+            u32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ])
+        };
+        let read_f32 = |offset: usize| -> f32 {
+            f32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ])
+        };
+        let declared_group_count = read_u32(WMO_MPVD_GROUP_COUNT_OFFSET);
+        let group_count = usize::try_from(declared_group_count)
+            .unwrap_or(usize::MAX)
+            .min(WMO_MPVD_MAX_GROUPS);
+        let mut groups = Vec::with_capacity(group_count);
+        for index in 0..group_count {
+            let base = WMO_MPVD_HEADER_SIZE + index * WMO_MPVD_GROUP_SIZE;
+            if base + WMO_MPVD_GROUP_SIZE > raw.len() {
+                return None;
+            }
+            groups.push(WmoParticulateGroup {
+                index,
+                flags: read_u32(base),
+                resource_word: read_u32(base + 0x04),
+                update_speed: read_f32(base + 0x1fc),
+                state_count: read_u32(base + 0x268),
+                group_size: read_f32(base + 0x2e0),
+            });
+        }
+        Some(WmoParticulateVolume {
+            flags: read_u32(0),
+            position: [read_f32(0x08), read_f32(0x0c), read_f32(0x10)],
+            declared_group_count,
+            groups,
+        })
+    }
+}
+
+/// Resolve `MPVR` references into typed particulate volumes.
+///
+/// Returns valid decoded selections in reference order and the count of
+/// out-of-range/invalid references.
+#[must_use]
+pub fn pinned_resolve_particulate_volumes(
+    entries: &[MpvdEntry],
+    refs: &[u16],
+) -> (Vec<WmoParticulateVolumeSelection>, usize) {
+    let mut selections = Vec::new();
+    let mut invalid_refs = 0usize;
+    for (reference_index, &reference) in refs.iter().enumerate() {
+        let volume_index = usize::from(reference);
+        let Some(volume) = entries
+            .get(volume_index)
+            .and_then(MpvdEntry::pinned_particulate_volume)
+        else {
+            invalid_refs += 1;
+            continue;
+        };
+        let active_group_count = volume
+            .groups
+            .iter()
+            .filter(|group| group.resource_word > 0)
+            .count();
+        selections.push(WmoParticulateVolumeSelection {
+            reference_index,
+            volume_index,
+            active: active_group_count > 0,
+            active_group_count,
+            volume,
+        });
+    }
+    (selections, invalid_refs)
+}
+
+/// Pinned `0x141c151d0`/`0x141c114a0` AABB half extent for a decoded
+/// particulate volume: `0.5 * sqrt(3) * max(group.group_size, 0)`.
+#[must_use]
+pub fn pinned_particulate_volume_half_extent(volume: &WmoParticulateVolume) -> f32 {
+    let max_size = volume
+        .groups
+        .iter()
+        .map(|group| group.group_size.max(0.0))
+        .fold(0.0f32, f32::max);
+    0.5 * 3.0f32.sqrt() * max_size
+}
+
+/// Pinned `0x141c114a0` particulate-volume bounds for the
+/// non-static (`flags & 1 == 0`) raw-record path.
+///
+/// When group 0 has flag bit `0x02`, the group size times `0.5` is added
+/// along `look_direction` before the symmetric half-extent box is built.
+#[must_use]
+pub fn pinned_particulate_volume_bounds(
+    volume: &WmoParticulateVolume,
+    look_direction: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let mut center = volume.position;
+    if let Some(first) = volume.groups.first()
+        && first.flags & 0x02 != 0
+    {
+        let offset = first.group_size * 0.5;
+        for axis in 0..3 {
+            center[axis] += look_direction[axis] * offset;
+        }
+    }
+    let half = pinned_particulate_volume_half_extent(volume);
+    (
+        [center[0] - half, center[1] - half, center[2] - half],
+        [center[0] + half, center[1] + half, center[2] + half],
+    )
 }
 
 /// Which volume table produced an ambient-volume sample.
@@ -437,5 +616,66 @@ mod tests {
         assert_eq!(pinned_group_fog_refs(&[0, 9, 4], [2, 0, 7, 1]), vec![9, 4]);
         assert_eq!(pinned_resolve_volume_refs(&[0, 1, 4], 3), (vec![0, 1], 1));
         let _ = WMO_MFBR_CONSUMER_PRESENT;
+    }
+
+    #[test]
+    fn decodes_mpvd_header_groups_and_resolves_mpvr_selections() {
+        let mut raw = vec![0u8; WMO_MPVD_RECORD_SIZE];
+        raw[0] = 0x0c;
+        raw[0x08..0x0c].copy_from_slice(&1.5f32.to_le_bytes());
+        raw[0x0c..0x10].copy_from_slice(&(-2.0f32).to_le_bytes());
+        raw[0x10..0x14].copy_from_slice(&3.25f32.to_le_bytes());
+        raw[WMO_MPVD_GROUP_COUNT_OFFSET..WMO_MPVD_GROUP_COUNT_OFFSET + 4]
+            .copy_from_slice(&2u32.to_le_bytes());
+        let group0 = WMO_MPVD_HEADER_SIZE;
+        raw[group0..group0 + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        raw[group0 + 0x04..group0 + 0x08].copy_from_slice(&777u32.to_le_bytes());
+        raw[group0 + 0x1fc..group0 + 0x200].copy_from_slice(&1.25f32.to_le_bytes());
+        raw[group0 + 0x268..group0 + 0x26c].copy_from_slice(&4u32.to_le_bytes());
+        raw[group0 + 0x2e0..group0 + 0x2e4].copy_from_slice(&2.0f32.to_le_bytes());
+        let group1 = group0 + WMO_MPVD_GROUP_SIZE;
+        raw[group1..group1 + 4].copy_from_slice(&0x01u32.to_le_bytes());
+        raw[group1 + 0x04..group1 + 0x08].copy_from_slice(&0u32.to_le_bytes());
+        raw[group1 + 0x1fc..group1 + 0x200].copy_from_slice(&0.25f32.to_le_bytes());
+        raw[group1 + 0x268..group1 + 0x26c].copy_from_slice(&3u32.to_le_bytes());
+        raw[group1 + 0x2e0..group1 + 0x2e4].copy_from_slice(&4.0f32.to_le_bytes());
+        let entry = MpvdEntry { raw: raw.clone() };
+        let volume = entry.pinned_particulate_volume().expect("decoded MPVD");
+        assert_eq!(volume.flags, 0x0c);
+        assert_eq!(volume.position, [1.5, -2.0, 3.25]);
+        assert_eq!(volume.declared_group_count, 2);
+        assert_eq!(volume.groups.len(), 2);
+        assert_eq!(volume.groups[0].flags, 0x40);
+        assert_eq!(volume.groups[0].resource_word, 777);
+        assert_eq!(volume.groups[0].update_speed, 1.25);
+        assert_eq!(volume.groups[0].state_count, 4);
+        assert_eq!(volume.groups[0].group_size, 2.0);
+        assert_eq!(volume.groups[1].resource_word, 0);
+
+        let mut raw_inactive = raw;
+        raw_inactive[group0 + 0x04..group0 + 0x08].copy_from_slice(&0u32.to_le_bytes());
+        let entries = vec![entry, MpvdEntry { raw: raw_inactive }];
+        let (selections, invalid) = pinned_resolve_particulate_volumes(&entries, &[0, 2, 1]);
+        assert_eq!(invalid, 1);
+        assert_eq!(selections.len(), 2);
+        assert_eq!(selections[0].volume_index, 0);
+        assert_eq!(selections[0].reference_index, 0);
+        assert!(selections[0].active);
+        assert_eq!(selections[0].active_group_count, 1);
+        assert_eq!(selections[1].volume_index, 1);
+        assert_eq!(selections[1].reference_index, 2);
+        assert!(!selections[1].active);
+
+        let half = pinned_particulate_volume_half_extent(&volume);
+        assert!((half - 2.0 * 3.0f32.sqrt()).abs() < 1.0e-5);
+        let (min, max) = pinned_particulate_volume_bounds(&volume, [0.0, 0.0, 0.0]);
+        assert_eq!(min, [1.5 - half, -2.0 - half, 3.25 - half]);
+        assert_eq!(max, [1.5 + half, -2.0 + half, 3.25 + half]);
+        let (min_look, _) = pinned_particulate_volume_bounds(&volume, [0.0, 0.0, 1.0]);
+        assert!((min_look[2] - (3.25 - half)).abs() < 1.0e-5);
+        let mut shifted = volume.clone();
+        shifted.groups[0].flags |= 0x02;
+        let (min_shift, _) = pinned_particulate_volume_bounds(&shifted, [0.0, 0.0, 1.0]);
+        assert!((min_shift[2] - (3.25 - half + 1.0)).abs() < 1.0e-5);
     }
 }

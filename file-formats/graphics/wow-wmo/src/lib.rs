@@ -198,9 +198,12 @@ pub use wmo_types::{
     WmoMaterialFlags, WmoPortal, WmoPortalReference, WmoRoot,
 };
 pub use volumes::{
-    WMO_MFBR_CONSUMER_PRESENT, WmoAmbientVolumeBlend, WmoAmbientVolumeSample,
-    WmoAmbientVolumeSource, pinned_evaluate_ambient_volumes, pinned_group_fog_refs,
-    pinned_resolve_volume_refs, pinned_scene_filter_allows,
+    WMO_MFBR_CONSUMER_PRESENT, WMO_MPVD_GROUP_COUNT_OFFSET, WMO_MPVD_GROUP_SIZE,
+    WMO_MPVD_HEADER_SIZE, WMO_MPVD_MAX_GROUPS, WmoAmbientVolumeBlend, WmoAmbientVolumeSample,
+    WmoAmbientVolumeSource, WmoParticulateGroup, WmoParticulateVolume,
+    WmoParticulateVolumeSelection, pinned_evaluate_ambient_volumes, pinned_group_fog_refs,
+    pinned_particulate_volume_bounds, pinned_particulate_volume_half_extent,
+    pinned_resolve_particulate_volumes, pinned_resolve_volume_refs, pinned_scene_filter_allows,
 };
 pub use worldmem_lighting::{
     WORLDMEM_DEFAULT_DIRECTION, WORLDMEM_DIRECTION_EPSILON_SQ, WORLDMEM_FLAG_BASE_VECTOR,
