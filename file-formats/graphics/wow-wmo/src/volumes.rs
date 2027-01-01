@@ -79,6 +79,26 @@ pub const WMO_MPVD_WEATHER_AUX_TIMER: f32 = 5.0;
 pub const WMO_MPVD_GROUP_SMOOTH_STEP_CAP: f32 = 0.2;
 /// Pinned group-offset smoothing gain (`10.0`, `0x1443e2e34`).
 pub const WMO_MPVD_GROUP_SMOOTH_GAIN: f32 = 10.0;
+/// Raw render flag selecting scene list A (`0x30`, bit `2`).
+pub const WMO_MPVD_RENDER_FLAG_LIST_A: u32 = 0x04;
+/// Raw render flag selecting scene list B (`0x31`, bit `3`).
+pub const WMO_MPVD_RENDER_FLAG_LIST_B: u32 = 0x08;
+/// Raw render flag selecting scene list C (`0x32`, bit `4`).
+pub const WMO_MPVD_RENDER_FLAG_LIST_C: u32 = 0x10;
+/// Scene object flag gate for list A (`0x141c29f4a`).
+pub const WMO_MPVD_SCENE_OBJECT_FLAG_A: u32 = 0x200;
+/// Scene object flag mask for list B (`0x141c2a052`).
+pub const WMO_MPVD_SCENE_OBJECT_FLAG_B_MASK: u32 = 0x18000;
+/// Expanded Z extent for list A/B scene selection (`±64000.0`).
+pub const WMO_MPVD_SCENE_Z_BOUND: f32 = 64000.0;
+
+/// Scene list consumed by the `0x141c28c40` render branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoParticulateSceneList {
+    A,
+    B,
+    C,
+}
 
 /// Row-major 4x4 row-vector transform (`p' = p * M`), matching the
 /// pinned client matrix layout.
@@ -762,6 +782,116 @@ impl WmoParticulateGridBitmap {
             .iter()
             .map(|word| usize::try_from(word.count_ones()).unwrap_or(0))
             .sum()
+    }
+}
+
+/// Engine grid-coordinate projection for a live scene object position.
+///
+/// Cell indices map through the pinned `0x141c28610` scale; multiplying
+/// by 16 produces the `+0xd4`/`+0xd0` high-cell and low-subcell format
+/// consumed by the `0x141c29720` bitmap indexing.
+#[must_use]
+pub fn pinned_particulate_scene_grid_coordinate(position: [f32; 3]) -> [i32; 2] {
+    let scale = WMO_MPVD_WEATHER_GRID_SCALE * 16.0;
+    [
+        ((WMO_MPVD_WEATHER_GRID_ORIGIN - position[0]) * scale) as i32,
+        ((WMO_MPVD_WEATHER_GRID_ORIGIN - position[1]) * scale) as i32,
+    ]
+}
+
+/// Return the enabled render branches from raw root flags bits `2..4`.
+#[must_use]
+pub const fn pinned_particulate_render_branches(flags: u32) -> [bool; 3] {
+    [
+        flags & WMO_MPVD_RENDER_FLAG_LIST_A != 0,
+        flags & WMO_MPVD_RENDER_FLAG_LIST_B != 0,
+        flags & WMO_MPVD_RENDER_FLAG_LIST_C != 0,
+    ]
+}
+
+fn pinned_bounds_contains(
+    volume_min: [f32; 3],
+    volume_max: [f32; 3],
+    object_min: [f32; 3],
+    object_max: [f32; 3],
+) -> bool {
+    (0..3).all(|axis| object_min[axis] >= volume_min[axis] && object_max[axis] <= volume_max[axis])
+}
+
+/// Pinned `0x141c28c40`/`0x141c29720` scene-object selection.
+///
+/// List A requires raw flag bit `2` and object flag `0x200`; list B
+/// requires raw flag bit `3` and object flags `0x18000`; both use the
+/// `±64000` expanded Z bounds and mark/consume one grid bit. List C
+/// requires raw flag bit `4` and uses the unexpanded volume bounds
+/// without bitmap marking.
+#[allow(clippy::too_many_arguments)]
+pub fn pinned_particulate_select_scene_object(
+    volume_flags: u32,
+    volume_bounds_min: [f32; 3],
+    volume_bounds_max: [f32; 3],
+    object_bounds_min: [f32; 3],
+    object_bounds_max: [f32; 3],
+    object_flags: u32,
+    object_grid_coord: [i32; 2],
+    bitmap: &mut WmoParticulateGridBitmap,
+    list: WmoParticulateSceneList,
+) -> bool {
+    let (selection_min, selection_max, flag_required, object_flag) = match list {
+        WmoParticulateSceneList::A => (
+            [
+                volume_bounds_min[0],
+                volume_bounds_min[1],
+                -WMO_MPVD_SCENE_Z_BOUND,
+            ],
+            [
+                volume_bounds_max[0],
+                volume_bounds_max[1],
+                WMO_MPVD_SCENE_Z_BOUND,
+            ],
+            WMO_MPVD_RENDER_FLAG_LIST_A,
+            object_flags & WMO_MPVD_SCENE_OBJECT_FLAG_A != 0,
+        ),
+        WmoParticulateSceneList::B => (
+            [
+                volume_bounds_min[0],
+                volume_bounds_min[1],
+                -WMO_MPVD_SCENE_Z_BOUND,
+            ],
+            [
+                volume_bounds_max[0],
+                volume_bounds_max[1],
+                WMO_MPVD_SCENE_Z_BOUND,
+            ],
+            WMO_MPVD_RENDER_FLAG_LIST_B,
+            object_flags & WMO_MPVD_SCENE_OBJECT_FLAG_B_MASK == WMO_MPVD_SCENE_OBJECT_FLAG_B_MASK,
+        ),
+        WmoParticulateSceneList::C => (
+            volume_bounds_min,
+            volume_bounds_max,
+            WMO_MPVD_RENDER_FLAG_LIST_C,
+            true,
+        ),
+    };
+    if volume_flags & flag_required == 0 || !object_flag {
+        return false;
+    }
+    if !pinned_bounds_contains(
+        selection_min,
+        selection_max,
+        object_bounds_min,
+        object_bounds_max,
+    ) {
+        return false;
+    }
+    match list {
+        WmoParticulateSceneList::A | WmoParticulateSceneList::B => {
+            if bitmap.test_grid_coord(object_grid_coord[0], object_grid_coord[1]) {
+                return false;
+            }
+            bitmap.mark_grid_coord(object_grid_coord[0], object_grid_coord[1])
+        }
+        WmoParticulateSceneList::C => true,
     }
 }
 
@@ -1853,6 +1983,139 @@ mod tests {
         bitmap.reset();
         assert_eq!(bitmap.occupied_bits(), 0);
         assert!(!bitmap.test_grid_coord(x0, y0));
+    }
+
+    #[test]
+    fn particulate_scene_object_selection_matches_render_branches() {
+        let volume = MpvdEntry {
+            raw: raw_mpvd(
+                0x05,
+                0,
+                [10.0, 20.0, 30.0],
+                [600.0, 600.0, 10.0],
+                [0.0; 3],
+                &[(0x40, [0.0, 1.0, 0.0], 1.0)],
+            ),
+        }
+        .pinned_particulate_volume()
+        .expect("decoded MPVD");
+        let record = pinned_particulate_weather_record(&volume, pinned_identity_matrix())
+            .expect("weather record");
+        let mut bitmap = WmoParticulateGridBitmap::new(&record);
+        let bounds_min = [10.0 - 300.0, 20.0 - 300.0, 30.0 - 5.0];
+        let bounds_max = [10.0 + 300.0, 20.0 + 300.0, 30.0 + 5.0];
+        let center = [10.0, 20.0, 30.0];
+        let grid_coord = pinned_particulate_scene_grid_coordinate(center);
+        let object_min = [0.0, 0.0, 0.0];
+        let object_max = [1.0, 1.0, 1.0];
+        assert_eq!(
+            pinned_particulate_render_branches(0x04),
+            [true, false, false]
+        );
+        assert_eq!(
+            pinned_particulate_render_branches(0x18),
+            [false, true, true]
+        );
+
+        // List A requires flag 0x200 and marks a grid bit once.
+        assert!(pinned_particulate_select_scene_object(
+            0x04,
+            bounds_min,
+            bounds_max,
+            object_min,
+            object_max,
+            0x200,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::A,
+        ));
+        assert_eq!(bitmap.occupied_bits(), 1);
+        assert!(!pinned_particulate_select_scene_object(
+            0x04,
+            bounds_min,
+            bounds_max,
+            object_min,
+            object_max,
+            0x200,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::A,
+        ));
+        assert!(!pinned_particulate_select_scene_object(
+            0x04,
+            bounds_min,
+            bounds_max,
+            object_min,
+            object_max,
+            0x0,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::A,
+        ));
+
+        // List B requires both 0x10000 and 0x8000, and uses expanded Z.
+        bitmap.reset();
+        assert!(pinned_particulate_select_scene_object(
+            0x08,
+            bounds_min,
+            bounds_max,
+            object_min,
+            object_max,
+            0x18000,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::B,
+        ));
+        assert!(!pinned_particulate_select_scene_object(
+            0x08,
+            bounds_min,
+            bounds_max,
+            object_min,
+            object_max,
+            0x10000,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::B,
+        ));
+
+        // List C uses exact Z bounds and does not consume the bitmap.
+        let outside_z = [-1.0, -1.0, 100.0];
+        let outside_z_max = [1.0, 1.0, 101.0];
+        assert!(!pinned_particulate_select_scene_object(
+            0x10,
+            bounds_min,
+            bounds_max,
+            outside_z,
+            outside_z_max,
+            0,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::C,
+        ));
+        let inside_min = [10.0, 20.0, 30.0];
+        let inside_max = [11.0, 21.0, 31.0];
+        assert!(pinned_particulate_select_scene_object(
+            0x10,
+            bounds_min,
+            bounds_max,
+            inside_min,
+            inside_max,
+            0,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::C,
+        ));
+        assert!(!pinned_particulate_select_scene_object(
+            0x04,
+            bounds_min,
+            bounds_max,
+            [-400.0, 0.0, 0.0],
+            [-399.0, 1.0, 1.0],
+            0x200,
+            grid_coord,
+            &mut bitmap,
+            WmoParticulateSceneList::A,
+        ));
     }
 
     #[test]
