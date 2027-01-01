@@ -132,6 +132,12 @@ pub enum WmoSceneListError {
     HierarchyContainerOutOfBounds { index: usize, containers: usize },
     /// A branch-A source child referenced a missing target index.
     ActiveTargetOutOfBounds { index: usize, targets: usize },
+    /// A bucket source count exceeds its entry or record array.
+    BucketSourceOutOfBounds {
+        count: usize,
+        entries: usize,
+        records: usize,
+    },
 }
 
 impl fmt::Display for WmoSceneListError {
@@ -152,6 +158,14 @@ impl fmt::Display for WmoSceneListError {
             Self::ActiveTargetOutOfBounds { index, targets } => write!(
                 formatter,
                 "scene-active target index {index} is outside {targets} targets"
+            ),
+            Self::BucketSourceOutOfBounds {
+                count,
+                entries,
+                records,
+            } => write!(
+                formatter,
+                "bucket source count {count} exceeds {entries} entries / {records} records"
             ),
         }
     }

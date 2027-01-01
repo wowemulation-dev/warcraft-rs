@@ -130,6 +130,7 @@ pub mod paths;
 pub mod portal;
 pub mod root_parser;
 pub mod scene_active_target;
+pub mod scene_bucket;
 pub mod scene_hierarchy;
 pub mod scene_list;
 pub mod semantic_diff;
@@ -228,6 +229,21 @@ pub use scene_active_target::{
     WmoSceneActiveTarget, WmoSceneActiveTargetEvent, WmoSceneActiveTargetPair,
     WmoSceneActiveTargetResult, WmoSceneActiveTargetState, pinned_scene_active_falloff_factor,
     pinned_scene_active_pair_reserve,
+};
+pub use scene_bucket::{
+    WMO_SCENE_BUCKET_CAPACITY, WMO_SCENE_BUCKET_COUNT_OFFSET,
+    WMO_SCENE_BUCKET_DEFAULT_PAYLOAD_FLAG, WMO_SCENE_BUCKET_NEXT_OFFSET,
+    WMO_SCENE_BUCKET_RECORD_FLAG_BOUND, WMO_SCENE_BUCKET_SIZE, WMO_SCENE_BUCKET_SLOT_BITSET_OFFSET,
+    WMO_SCENE_BUCKET_SLOT_BITSET_SIZE, WMO_SCENE_BUCKET_SLOT_BOUNDS_OFFSET,
+    WMO_SCENE_BUCKET_SLOT_CONTAINER_OFFSET, WMO_SCENE_BUCKET_SLOT_FLAG_MODE_TWO,
+    WMO_SCENE_BUCKET_SLOT_FLAGS_OFFSET, WMO_SCENE_BUCKET_SLOT_PAYLOAD_OFFSET,
+    WMO_SCENE_BUCKET_SLOT_RECORD_OFFSET, WMO_SCENE_BUCKET_SLOT_RECORD_SIZE,
+    WMO_SCENE_BUCKET_SLOT_SCORE_OFFSET, WMO_SCENE_BUCKET_SLOT_WORD_OFFSET,
+    WMO_SCENE_BUCKET_SOURCE_ENTRY_STRIDE, WMO_SCENE_BUCKET_SOURCE_RECORD_RANGE_FLAG,
+    WMO_SCENE_BUCKET_SOURCE_RECORD_SKIP_FLAG, WMO_SCENE_BUCKET_SOURCE_RECORD_STRIDE,
+    WmoSceneBucket, WmoSceneBucketBuildResult, WmoSceneBucketSlot, WmoSceneBucketSource,
+    WmoSceneBucketSourceEntry, WmoSceneBucketSourceRange, WmoSceneBucketSourceRecord,
+    pinned_scene_bucket_populate,
 };
 pub use scene_hierarchy::{
     WMO_SCENE_HIERARCHY_ACTIVE_CULL_MASK_BITS, WMO_SCENE_HIERARCHY_ACTIVE_MASK_NORMAL,
