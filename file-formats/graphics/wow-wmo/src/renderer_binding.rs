@@ -170,6 +170,25 @@ pub const WMO_RENDERER_MODEL_ARRAY_STATE_TYPE: u8 = 2;
 /// Constant 32-bit outputs written by slot `+0x170` in argument order.
 pub const WMO_RENDERER_DEFAULT_OUTPUT_ZERO: u32 = 0;
 pub const WMO_RENDERER_DEFAULT_OUTPUT_ONE: u32 = 0x3f80_0000;
+/// Renderer vtable slots `+0x140` and `+0x148`: device state-table record
+/// emitters into `device+0x40` via `0x1434ec9d0`.
+pub const WMO_RENDERER_SLOT_DEVICE_STATE_8003: usize = 0x140;
+pub const WMO_RENDERER_SLOT_DEVICE_STATE_8007: usize = 0x148;
+pub const WMO_RENDERER_DEVICE_STATE_8003_FN: usize = 0x1434_81a50;
+pub const WMO_RENDERER_DEVICE_STATE_8007_FN: usize = 0x1434_81ac0;
+pub const WMO_RENDERER_DEVICE_STATE_8003_BYTE10: u8 = 0x03;
+pub const WMO_RENDERER_DEVICE_STATE_8007_BYTE10: u8 = 0x07;
+pub const WMO_RENDERER_DEVICE_STATE_BYTE11: u8 = 0x80;
+pub const WMO_RENDERER_DEVICE_STATE_BYTE12: u8 = 0x80;
+/// Default renderer vtable stub slots `+0x150..+0x168` (`ret 0`).
+pub const WMO_RENDERER_NOOP_SLOT_START: usize = 0x150;
+pub const WMO_RENDERER_NOOP_SLOT_END: usize = 0x168;
+pub const WMO_RENDERER_NOOP_THUNK: usize = 0x1401_e7050;
+/// Device-wrapper queried command-list interfaces at offsets
+/// `+0x68..+0x90`, with pinned IID bytes and last vtable slot.
+pub const WMO_RENDERER_D3D12_INTERFACE_COUNT: usize = 6;
+pub const WMO_RENDERER_D3D12_INTERFACE_OFFSETS: [usize; WMO_RENDERER_D3D12_INTERFACE_COUNT] =
+    [0x68, 0x70, 0x78, 0x80, 0x88, 0x90];
 /// Pinned addresses for slots `+0x170`, `+0x178`, and `+0x190`/`+0x198`.
 pub const WMO_RENDERER_DEFAULT_OUTPUTS: usize = 0x1433_8f60;
 pub const WMO_RENDERER_MODEL_ARRAY_SUBMIT: usize = 0x1434_80f60;
@@ -422,6 +441,83 @@ pub struct WmoRendererStateRecord {
     pub byte11: u8,
     pub byte12: u8,
     pub dword14: u32,
+}
+
+/// One queried D3D12 command-list interface stored in the device wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererD3d12Interface {
+    pub wrapper_offset: usize,
+    pub name: &'static str,
+    pub iid: [u8; 16],
+    pub last_vtable_slot: usize,
+}
+
+/// Pinned device-wrapper command-list interface query map (`+0x68..+0x90`).
+pub const WMO_RENDERER_D3D12_INTERFACES: [WmoRendererD3d12Interface;
+    WMO_RENDERER_D3D12_INTERFACE_COUNT] = [
+    WmoRendererD3d12Interface {
+        wrapper_offset: 0x68,
+        name: "ID3D12GraphicsCommandList1",
+        iid: [
+            0xfb, 0x03, 0x31, 0x55, 0xe7, 0x1f, 0x57, 0x45, 0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e,
+            0x7c, 0xa7,
+        ],
+        last_vtable_slot: 0x208,
+    },
+    WmoRendererD3d12Interface {
+        wrapper_offset: 0x70,
+        name: "ID3D12GraphicsCommandList2",
+        iid: [
+            0x85, 0xe5, 0xc3, 0x38, 0x17, 0xff, 0x2c, 0x41, 0x91, 0x50, 0x4f, 0xc6, 0xf9, 0xd7,
+            0x2a, 0x28,
+        ],
+        last_vtable_slot: 0x210,
+    },
+    WmoRendererD3d12Interface {
+        wrapper_offset: 0x78,
+        name: "ID3D12GraphicsCommandList3",
+        iid: [
+            0xa7, 0x83, 0xda, 0x6f, 0x4c, 0xb8, 0x38, 0x4e, 0x9a, 0xc8, 0xc7, 0xbd, 0x22, 0x01,
+            0x6b, 0x3d,
+        ],
+        last_vtable_slot: 0x218,
+    },
+    WmoRendererD3d12Interface {
+        wrapper_offset: 0x80,
+        name: "ID3D12GraphicsCommandList4",
+        iid: [
+            0x8e, 0x31, 0x54, 0x87, 0xa9, 0xd3, 0x41, 0x45, 0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc,
+            0x48, 0x74,
+        ],
+        last_vtable_slot: 0x260,
+    },
+    WmoRendererD3d12Interface {
+        wrapper_offset: 0x88,
+        name: "ID3D12GraphicsCommandList5",
+        iid: [
+            0x59, 0x08, 0x05, 0x55, 0x24, 0x40, 0x4c, 0x47, 0x87, 0xf5, 0x64, 0x72, 0xea, 0xee,
+            0x44, 0xea,
+        ],
+        last_vtable_slot: 0x270,
+    },
+    WmoRendererD3d12Interface {
+        wrapper_offset: 0x90,
+        name: "ID3D12GraphicsCommandList6",
+        iid: [
+            0x90, 0x78, 0x82, 0xc3, 0x48, 0xe5, 0xfa, 0x4c, 0x96, 0xcf, 0x56, 0x89, 0xa9, 0x37,
+            0x0f, 0x80,
+        ],
+        last_vtable_slot: 0x278,
+    },
+];
+
+/// Typed outcome of renderer vtable slots `+0x140` and `+0x148`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererDeviceStateOutcome {
+    pub slot_8003: usize,
+    pub record_8003: Option<WmoRendererStateRecord>,
+    pub slot_8007: usize,
+    pub record_8007: Option<WmoRendererStateRecord>,
 }
 
 /// Typed result of renderer vtable `+0x190` direct index bind.
@@ -1732,6 +1828,51 @@ impl WmoRendererDispatchState {
                 slot: WMO_RENDERER_D3D12_RSSET_SHADING_RATE_IMAGE_SLOT,
                 resource: command_resource,
             }),
+        }
+    }
+
+    /// Reproduce renderer vtable `+0x140` (`0x143481a50`): emit the
+    /// `0x03/0x80/0x80` state record with key `opt object+0x10` into the
+    /// device `+0x40` table (`0x1434ec9d0`).
+    #[must_use]
+    pub fn record_device_state_8003(&self, key: u64) -> Option<WmoRendererStateRecord> {
+        self.device_present.then_some(WmoRendererStateRecord {
+            key,
+            qword8: 0,
+            byte10: WMO_RENDERER_DEVICE_STATE_8003_BYTE10,
+            byte11: WMO_RENDERER_DEVICE_STATE_BYTE11,
+            byte12: WMO_RENDERER_DEVICE_STATE_BYTE12,
+            dword14: WMO_RENDERER_INDIRECT_STATE_DWORD,
+        })
+    }
+
+    /// Reproduce renderer vtable `+0x148` (`0x143481ac0`): emit the
+    /// `0x07/0x80/0x80` state record with key
+    /// `[[object+0x28]]` into the device `+0x40` table.
+    #[must_use]
+    pub fn record_device_state_8007(&self, key: u64) -> Option<WmoRendererStateRecord> {
+        self.device_present.then_some(WmoRendererStateRecord {
+            key,
+            qword8: 0,
+            byte10: WMO_RENDERER_DEVICE_STATE_8007_BYTE10,
+            byte11: WMO_RENDERER_DEVICE_STATE_BYTE11,
+            byte12: WMO_RENDERER_DEVICE_STATE_BYTE12,
+            dword14: WMO_RENDERER_INDIRECT_STATE_DWORD,
+        })
+    }
+
+    /// Emit both `+0x140`/`+0x148` device state records with supplied keys.
+    #[must_use]
+    pub fn record_device_state_slots(
+        &self,
+        key_8003: u64,
+        key_8007: u64,
+    ) -> WmoRendererDeviceStateOutcome {
+        WmoRendererDeviceStateOutcome {
+            slot_8003: WMO_RENDERER_SLOT_DEVICE_STATE_8003,
+            record_8003: self.record_device_state_8003(key_8003),
+            slot_8007: WMO_RENDERER_SLOT_DEVICE_STATE_8007,
+            record_8007: self.record_device_state_8007(key_8007),
         }
     }
 
@@ -3496,5 +3637,64 @@ mod tests {
         let outcome = disabled.dispatch_model_array_submit_full(0, &entries);
         assert!(!outcome.applied);
         assert!(outcome.records.is_empty());
+    }
+
+    #[test]
+    fn device_state_slots_and_d3d12_command_list_interface_map() {
+        let state = WmoRendererDispatchState::new(false, true, 0, 0, []);
+        let outcome = state.record_device_state_slots(0x1122_3344, 0x5566_7788);
+        assert_eq!(outcome.slot_8003, 0x140);
+        assert_eq!(outcome.slot_8007, 0x148);
+        assert_eq!(
+            outcome.record_8003,
+            Some(WmoRendererStateRecord {
+                key: 0x1122_3344,
+                qword8: 0,
+                byte10: 0x03,
+                byte11: 0x80,
+                byte12: 0x80,
+                dword14: 0xffff_ffff,
+            })
+        );
+        assert_eq!(
+            outcome.record_8007,
+            Some(WmoRendererStateRecord {
+                key: 0x5566_7788,
+                qword8: 0,
+                byte10: 0x07,
+                byte11: 0x80,
+                byte12: 0x80,
+                dword14: 0xffff_ffff,
+            })
+        );
+        let disabled = WmoRendererDispatchState::new(true, false, 0, 0, []);
+        assert_eq!(disabled.record_device_state_8003(1), None);
+        assert_eq!(disabled.record_device_state_8007(2), None);
+        assert_eq!(
+            WMO_RENDERER_D3D12_INTERFACE_OFFSETS,
+            [0x68, 0x70, 0x78, 0x80, 0x88, 0x90]
+        );
+        assert_eq!(
+            WMO_RENDERER_D3D12_INTERFACES
+                .iter()
+                .map(|interface| interface.name)
+                .collect::<Vec<_>>(),
+            vec![
+                "ID3D12GraphicsCommandList1",
+                "ID3D12GraphicsCommandList2",
+                "ID3D12GraphicsCommandList3",
+                "ID3D12GraphicsCommandList4",
+                "ID3D12GraphicsCommandList5",
+                "ID3D12GraphicsCommandList6",
+            ]
+        );
+        assert_eq!(
+            WMO_RENDERER_D3D12_INTERFACES[4].iid,
+            [
+                0x59, 0x08, 0x05, 0x55, 0x24, 0x40, 0x4c, 0x47, 0x87, 0xf5, 0x64, 0x72, 0xea, 0xee,
+                0x44, 0xea,
+            ]
+        );
+        assert_eq!(WMO_RENDERER_D3D12_INTERFACES[5].last_vtable_slot, 0x278);
     }
 }
