@@ -398,6 +398,10 @@ pub use renderer_binding::{
     WmoRendererDescriptorRetryOutcome, WmoRendererFenceSyncInput, WmoRendererFenceSyncOutcome,
     WmoRendererFenceSyncState, WmoRendererReclaimedDescriptorPage,
 };
+pub use renderer_binding::{
+    WMO_RENDERER_DESCRIPTOR_OPAQUE_BYTES, WmoRendererDescriptorByteCopyOutcome,
+    WmoRendererDescriptorByteTable, WmoRendererDescriptorCopyError,
+};
 pub use scene_active_target::{
     WMO_SCENE_ACTIVE_FALLOFF_EPSILON, WMO_SCENE_ACTIVE_PAIR_SMALL_THRESHOLD,
     WMO_SCENE_ACTIVE_PAYLOAD_FACTOR_OFFSET, WMO_SCENE_ACTIVE_SCALE_BYTE_SCALE,

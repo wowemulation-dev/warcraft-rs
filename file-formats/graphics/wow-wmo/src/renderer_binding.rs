@@ -424,6 +424,9 @@ pub const WMO_RENDERER_FENCE_SEQUENCE_OFFSET: usize = 0x50;
 pub const WMO_RENDERER_FENCE_CALLBACK_OFFSET: usize = 0xa0;
 pub const WMO_RENDERER_FENCE_STATUS_HRESULT_OFFSET: usize = 0xa8;
 pub const WMO_RENDERER_FENCE_STATUS_PAYLOAD_OFFSET: usize = 0xb0;
+/// Standard PC `D3D12_DESCRIPTOR_HEAP_TYPE` descriptor byte size used
+/// when a caller does not supply a runtime stride.
+pub const WMO_RENDERER_DESCRIPTOR_OPAQUE_BYTES: u32 = 32;
 /// Prepare-state source CPU-descriptor handle array at `P+0x50`
 /// (qword handles indexed by source start).
 pub const WMO_RENDERER_PREPARE_SOURCE_HANDLES_OFFSET: usize = 0x50;
@@ -1579,6 +1582,114 @@ pub struct WmoRendererDescriptorRetryOutcome {
     pub fatal_called: bool,
     pub final_flush: WmoRendererDescriptorFlush,
     pub source_handle: Option<u64>,
+}
+
+/// Caller-supplied source/destination descriptor byte storage modeling
+/// the opaque descriptor memory referenced by `CopyDescriptors` in
+/// `0x1434e36f0`. Handles live in the `P+0x50` qword array; each handle
+/// selects one `descriptor_stride`-byte descriptor payload.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WmoRendererDescriptorByteTable {
+    pub descriptor_stride: u32,
+    pub source_handles: Vec<u64>,
+    pub source_descriptors: Vec<Vec<u8>>,
+    pub destination_bytes: Vec<u8>,
+}
+
+/// Exact opaque descriptor bytes produced by one successful flush copy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WmoRendererDescriptorByteCopyOutcome {
+    pub source_start_index: u32,
+    pub count: u32,
+    pub descriptor_stride: u32,
+    pub source_byte_offset: u64,
+    pub destination_byte_offset: u64,
+    pub byte_count: u64,
+    pub source_handle: u64,
+    pub destination_handle: u64,
+    pub root_gpu_handle: u64,
+    pub copied_bytes: Vec<u8>,
+}
+
+/// Failure reasons for descriptor byte-copy validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoRendererDescriptorCopyError {
+    FailedFlush,
+    EmptyCopy,
+    SourceHandleOutOfRange,
+    SourceDescriptorMissing,
+    DescriptorLengthMismatch,
+    DestinationOutOfRange,
+    RangeOverflow,
+}
+
+impl WmoRendererDescriptorByteTable {
+    /// Reproduce the opaque `CopyDescriptors` byte effect of a successful
+    /// `flush_descriptor_index` record: validate the contiguous source
+    /// handle/descriptor slice `[source_start, source_start + count)`,
+    /// copy `count * stride` bytes into `destination_bytes`, and return
+    /// the exact byte payload plus destination CPU handle and root GPU
+    /// handle.
+    pub fn copy_flush_bytes(
+        &mut self,
+        flush: &WmoRendererDescriptorFlush,
+        destination_byte_offset: u64,
+    ) -> Result<WmoRendererDescriptorByteCopyOutcome, WmoRendererDescriptorCopyError> {
+        if flush.failed || flush.skipped {
+            return Err(WmoRendererDescriptorCopyError::FailedFlush);
+        }
+        if flush.count == 0 || self.descriptor_stride == 0 {
+            return Err(WmoRendererDescriptorCopyError::EmptyCopy);
+        }
+        let start = usize::try_from(flush.source_start_index)
+            .map_err(|_| WmoRendererDescriptorCopyError::RangeOverflow)?;
+        let count = usize::try_from(flush.count)
+            .map_err(|_| WmoRendererDescriptorCopyError::RangeOverflow)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(WmoRendererDescriptorCopyError::RangeOverflow)?;
+        if end > self.source_handles.len() || end > self.source_descriptors.len() {
+            return Err(WmoRendererDescriptorCopyError::SourceHandleOutOfRange);
+        }
+        let stride = usize::try_from(self.descriptor_stride)
+            .map_err(|_| WmoRendererDescriptorCopyError::RangeOverflow)?;
+        let mut copied = Vec::with_capacity(count.saturating_mul(stride));
+        for descriptor in &self.source_descriptors[start..end] {
+            if descriptor.is_empty() {
+                return Err(WmoRendererDescriptorCopyError::SourceDescriptorMissing);
+            }
+            if descriptor.len() != stride {
+                return Err(WmoRendererDescriptorCopyError::DescriptorLengthMismatch);
+            }
+            copied.extend_from_slice(descriptor);
+        }
+        let byte_count = u64::try_from(copied.len())
+            .map_err(|_| WmoRendererDescriptorCopyError::RangeOverflow)?;
+        let destination_end = destination_byte_offset
+            .checked_add(byte_count)
+            .ok_or(WmoRendererDescriptorCopyError::RangeOverflow)?;
+        let destination_end_usize = usize::try_from(destination_end)
+            .map_err(|_| WmoRendererDescriptorCopyError::RangeOverflow)?;
+        if destination_end_usize > self.destination_bytes.len() {
+            return Err(WmoRendererDescriptorCopyError::DestinationOutOfRange);
+        }
+        let destination_offset_usize = usize::try_from(destination_byte_offset)
+            .map_err(|_| WmoRendererDescriptorCopyError::RangeOverflow)?;
+        self.destination_bytes[destination_offset_usize..destination_end_usize]
+            .copy_from_slice(&copied);
+        Ok(WmoRendererDescriptorByteCopyOutcome {
+            source_start_index: flush.source_start_index,
+            count: flush.count,
+            descriptor_stride: self.descriptor_stride,
+            source_byte_offset: u64::try_from(start.saturating_mul(stride)).unwrap_or(u64::MAX),
+            destination_byte_offset,
+            byte_count,
+            source_handle: self.source_handles[start],
+            destination_handle: flush.copy_descriptors.dst_cpu_handle,
+            root_gpu_handle: flush.set_root_descriptor_table.gpu_handle,
+            copied_bytes: copied,
+        })
+    }
 }
 
 /// Typed `D3D12_RESOURCE_BARRIER` (`+0xd0`).
@@ -5453,5 +5564,78 @@ mod tests {
         assert_eq!(retry.final_flush.copy_descriptors.slot, 0xb8);
         assert_eq!(retry.final_flush.set_root_descriptor_table.slot, 0x100);
         assert_eq!(retry.source_handle, Some(0xbb));
+    }
+
+    #[test]
+    fn descriptor_flush_copies_exact_opaque_descriptor_bytes() {
+        let mut table = WmoRendererDescriptorByteTable {
+            descriptor_stride: 32,
+            source_handles: vec![0x1000, 0x2000, 0x3000, 0x4000],
+            source_descriptors: (0..4u8)
+                .map(|index| {
+                    (0..32u8)
+                        .map(|byte| index.wrapping_mul(17).wrapping_add(byte))
+                        .collect()
+                })
+                .collect(),
+            destination_bytes: vec![0u8; 128],
+        };
+        let flush = WmoRendererDescriptorFlush {
+            index: 2,
+            ring: 0,
+            count: 2,
+            source_start_index: 1,
+            copy_descriptors: WmoRendererCopyDescriptors {
+                slot: WMO_RENDERER_D3D12_COPY_DESCRIPTORS_SLOT,
+                dst_range_count: 1,
+                dst_cpu_handle: 0x5000,
+                dst_range_size: 2,
+                src_range_count: 2,
+                source_start_index: 1,
+                heap_type: 1,
+                descriptor_stride: 32,
+            },
+            set_root_descriptor_table: WmoRendererSetGraphicsRootDescriptorTable {
+                slot: WMO_RENDERER_D3D12_SET_ROOT_DESCRIPTOR_TABLE_SLOT,
+                root_index: 2,
+                gpu_handle: 0x6000,
+            },
+            skipped: false,
+            failed: false,
+        };
+        let outcome = table.copy_flush_bytes(&flush, 64).expect("copy");
+        assert_eq!(outcome.source_start_index, 1);
+        assert_eq!(outcome.count, 2);
+        assert_eq!(outcome.descriptor_stride, 32);
+        assert_eq!(outcome.source_byte_offset, 32);
+        assert_eq!(outcome.destination_byte_offset, 64);
+        assert_eq!(outcome.byte_count, 64);
+        assert_eq!(outcome.source_handle, 0x2000);
+        assert_eq!(outcome.destination_handle, 0x5000);
+        assert_eq!(outcome.root_gpu_handle, 0x6000);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&table.source_descriptors[1]);
+        expected.extend_from_slice(&table.source_descriptors[2]);
+        assert_eq!(outcome.copied_bytes, expected);
+        assert_eq!(&table.destination_bytes[64..128], expected.as_slice());
+        let mut short = WmoRendererDescriptorByteTable {
+            descriptor_stride: 16,
+            source_handles: vec![1],
+            source_descriptors: vec![vec![9; 15]],
+            destination_bytes: vec![0; 32],
+        };
+        let mut short_flush = flush;
+        short_flush.source_start_index = 0;
+        short_flush.count = 1;
+        assert_eq!(
+            short.copy_flush_bytes(&short_flush, 0),
+            Err(WmoRendererDescriptorCopyError::DescriptorLengthMismatch)
+        );
+        let mut failed = flush;
+        failed.failed = true;
+        assert_eq!(
+            table.copy_flush_bytes(&failed, 0),
+            Err(WmoRendererDescriptorCopyError::FailedFlush)
+        );
     }
 }
