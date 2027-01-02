@@ -405,6 +405,29 @@ pub const WMO_RENDERER_DEVICE_WRAPPER_PARENT_OFFSET: usize = 0x28;
 pub const WMO_RENDERER_PARENT_D3D12_DEVICE_OFFSET: usize = 0x88;
 /// Parent command-allocator pointer offset (`+0x978`).
 pub const WMO_RENDERER_PARENT_COMMAND_ALLOCATOR_OFFSET: usize = 0x978;
+/// Descriptor queue flush/fence sync helpers (`0x1434e2360` /
+/// `0x1434e2610`) and their command-queue/fence call slots.
+pub const WMO_RENDERER_FENCE_PREPARE_FN: usize = 0x1434_e2360;
+pub const WMO_RENDERER_FENCE_SYNC_FN: usize = 0x1434_e2610;
+pub const WMO_RENDERER_FENCE_POOL_RELEASE_FN: usize = 0x1434_c29f0;
+pub const WMO_RENDERER_QUEUE_SIGNAL_SLOT: usize = 0x70;
+pub const WMO_RENDERER_FENCE_GET_COMPLETED_SLOT: usize = 0x40;
+pub const WMO_RENDERER_FENCE_SET_EVENT_SLOT: usize = 0x48;
+pub const WMO_RENDERER_FENCE_WAIT_TIMEOUT_INFINITE: u32 = 0xffff_ffff;
+/// Fence sync object layout anchored at `[context+0x3d8]`.
+pub const WMO_RENDERER_FENCE_CONTEXT_OFFSET: usize = 0x3d8;
+pub const WMO_RENDERER_FENCE_RELEASE_POOL_OFFSET: usize = 0x998;
+pub const WMO_RENDERER_FENCE_QUEUE_OFFSET: usize = 0x30;
+pub const WMO_RENDERER_FENCE_OBJECT_OFFSET: usize = 0x40;
+pub const WMO_RENDERER_FENCE_EVENT_OFFSET: usize = 0x48;
+pub const WMO_RENDERER_FENCE_SEQUENCE_OFFSET: usize = 0x50;
+pub const WMO_RENDERER_FENCE_CALLBACK_OFFSET: usize = 0xa0;
+pub const WMO_RENDERER_FENCE_STATUS_HRESULT_OFFSET: usize = 0xa8;
+pub const WMO_RENDERER_FENCE_STATUS_PAYLOAD_OFFSET: usize = 0xb0;
+/// Prepare-state source CPU-descriptor handle array at `P+0x50`
+/// (qword handles indexed by source start).
+pub const WMO_RENDERER_PREPARE_SOURCE_HANDLES_OFFSET: usize = 0x50;
+pub const WMO_RENDERER_PREPARE_SOURCE_HANDLE_STRIDE: usize = 8;
 /// Device descriptor-prepare function (`0x1434e2e00`).
 pub const WMO_RENDERER_DEVICE_DESCRIPTOR_PREPARE: usize = 0x1434_e2e00;
 /// Descriptor-ring commit helper (`0x1434c2830`).
@@ -1478,6 +1501,84 @@ pub struct WmoRendererDevicePrepareOutcome {
     pub flags_after: u8,
     pub descriptor_heap_flag_set: bool,
     pub descriptor_heap_flag_cleared: bool,
+}
+
+/// Mutable state of the descriptor queue fence-sync object
+/// (`context+0x3d8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererFenceSyncState {
+    pub status_hresult: i32,
+    pub status_payload: u64,
+    pub sequence: u64,
+    pub callback_pending: bool,
+}
+
+/// Inputs forwarded to fence sync `0x1434e2610`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererFenceSyncInput {
+    pub completed_value: u64,
+    pub signal_hresult: i32,
+    pub fence_hresult: i32,
+    pub device_removed_reason: Option<i32>,
+    pub event_handle: u64,
+}
+
+/// Typed outcome of descriptor queue fence sync `0x1434e2610`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererFenceSyncOutcome {
+    pub function: usize,
+    pub prepare_function: usize,
+    pub precheck_called: bool,
+    pub precheck_result_code: u16,
+    pub precheck_hresult: i32,
+    pub sequence_before: u64,
+    pub sequence_after: u64,
+    pub callback_sequence: Option<u64>,
+    pub completed_value: u64,
+    pub pool_release_completed_called: bool,
+    pub pool_release_completed_value: u64,
+    pub signal_slot: usize,
+    pub signal_called: bool,
+    pub signal_value: u64,
+    pub fence_slot: usize,
+    pub set_event_called: bool,
+    pub event_wait_called: bool,
+    pub event_handle: u64,
+    pub wait_timeout: u32,
+    pub pool_release_sequence_called: bool,
+    pub pool_release_sequence_value: u64,
+    pub device_removed_reason_queried: bool,
+    pub result_code: u16,
+    pub hresult: i32,
+    pub success: bool,
+}
+
+/// Reclaimed descriptor page installed after fence sync before the
+/// single flush retry (typed abstraction of page reuse in
+/// `0x1434e36f0`/`0x1434c20f0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererReclaimedDescriptorPage {
+    pub present: bool,
+    pub capacity: u32,
+    pub page_offset: u32,
+    pub page_cpu_base: u64,
+    pub page_gpu_base: u64,
+    pub heap_type: u32,
+    pub descriptor_stride: u32,
+}
+
+/// Typed outcome of descriptor flush helper retry path
+/// (`0x1434e36f0` first failure -> `0x1434e2610` fence sync -> one
+/// retry).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WmoRendererDescriptorRetryOutcome {
+    pub first_failed: bool,
+    pub fence_sync: Option<WmoRendererFenceSyncOutcome>,
+    pub reclaimed_page_applied: bool,
+    pub retry_failed: bool,
+    pub fatal_called: bool,
+    pub final_flush: WmoRendererDescriptorFlush,
+    pub source_handle: Option<u64>,
 }
 
 /// Typed `D3D12_RESOURCE_BARRIER` (`+0xd0`).
@@ -3320,6 +3421,81 @@ impl WmoRendererDispatchState {
     }
 }
 
+impl WmoRendererFenceSyncState {
+    /// Reproduce `0x1434e2610`: pre-check through `0x1434e2360`,
+    /// increment sequence, notify callback slot, read completed value,
+    /// release pool entry, `ID3D12CommandQueue::Signal` (`+0x70`),
+    /// `ID3D12Fence::SetEventOnCompletion` (`+0x48`), event wait with
+    /// `INFINITE`, and second pool release.
+    #[must_use]
+    pub fn sync(&mut self, input: WmoRendererFenceSyncInput) -> WmoRendererFenceSyncOutcome {
+        let sequence_before = self.sequence;
+        let mut outcome = WmoRendererFenceSyncOutcome {
+            function: WMO_RENDERER_FENCE_SYNC_FN,
+            prepare_function: WMO_RENDERER_FENCE_PREPARE_FN,
+            precheck_called: true,
+            sequence_before,
+            sequence_after: sequence_before,
+            completed_value: input.completed_value,
+            signal_slot: WMO_RENDERER_QUEUE_SIGNAL_SLOT,
+            fence_slot: WMO_RENDERER_FENCE_SET_EVENT_SLOT,
+            event_handle: input.event_handle,
+            wait_timeout: WMO_RENDERER_FENCE_WAIT_TIMEOUT_INFINITE,
+            ..WmoRendererFenceSyncOutcome::default()
+        };
+        if self.status_hresult < 0 {
+            let (code, effective, queried) = pinned_renderer_resource_error_code(
+                self.status_hresult,
+                input.device_removed_reason,
+            );
+            outcome.precheck_result_code = code;
+            outcome.precheck_hresult = effective;
+            outcome.result_code = code;
+            outcome.hresult = effective;
+            outcome.device_removed_reason_queried = queried;
+            return outcome;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let sequence = self.sequence;
+        outcome.sequence_after = sequence;
+        if self.callback_pending {
+            outcome.callback_sequence = Some(sequence);
+        }
+        outcome.pool_release_completed_called = true;
+        outcome.pool_release_completed_value = input.completed_value;
+        outcome.signal_called = true;
+        outcome.signal_value = sequence;
+        if input.signal_hresult < 0 {
+            let (code, effective, queried) = pinned_renderer_resource_error_code(
+                input.signal_hresult,
+                input.device_removed_reason,
+            );
+            outcome.result_code = code;
+            outcome.hresult = effective;
+            outcome.device_removed_reason_queried = queried;
+            return outcome;
+        }
+        outcome.set_event_called = true;
+        if input.fence_hresult < 0 {
+            let (code, effective, queried) = pinned_renderer_resource_error_code(
+                input.fence_hresult,
+                input.device_removed_reason,
+            );
+            outcome.result_code = code;
+            outcome.hresult = effective;
+            outcome.device_removed_reason_queried = queried;
+            return outcome;
+        }
+        outcome.event_wait_called = true;
+        outcome.pool_release_sequence_called = true;
+        outcome.pool_release_sequence_value = sequence;
+        outcome.success = true;
+        outcome.result_code = 0;
+        outcome.hresult = 0;
+        outcome
+    }
+}
+
 impl WmoRendererDevicePrepareState {
     fn mask_metrics(&self, mask: u64) -> (u32, u32) {
         let mut sum = 0u32;
@@ -3460,6 +3636,70 @@ impl WmoRendererDevicePrepareState {
             },
             skipped: false,
             failed: false,
+        }
+    }
+
+    /// Reproduce the descriptor flush failure/retry path: first
+    /// `flush_descriptor_index` attempt; on failure call fence sync
+    /// `0x1434e2610`, optionally install a reclaimed page, and retry the
+    /// flush exactly once. A second failure records the fatal path
+    /// (`0x1434e38c0`). Source handle lookup uses the `P+0x50` qword
+    /// handle array indexed by the flush source start.
+    #[must_use]
+    pub fn flush_descriptor_index_with_fence(
+        &mut self,
+        index: u32,
+        fence: &mut WmoRendererFenceSyncState,
+        input: WmoRendererFenceSyncInput,
+        source_handles: &[u64],
+        reclaimed_page: WmoRendererReclaimedDescriptorPage,
+    ) -> WmoRendererDescriptorRetryOutcome {
+        let first = self.flush_descriptor_index(index);
+        if !first.failed {
+            let source_handle = source_handles
+                .get(first.source_start_index as usize)
+                .copied();
+            return WmoRendererDescriptorRetryOutcome {
+                first_failed: false,
+                fence_sync: None,
+                reclaimed_page_applied: false,
+                retry_failed: false,
+                fatal_called: false,
+                final_flush: first,
+                source_handle,
+            };
+        }
+        let sync = fence.sync(input);
+        let mut reclaimed_page_applied = false;
+        if sync.success && reclaimed_page.present {
+            let ring = &mut self.rings[first.ring as usize];
+            ring.page_present = true;
+            ring.page_capacity = reclaimed_page.capacity;
+            ring.page_used = 0;
+            ring.page_offset = reclaimed_page.page_offset;
+            ring.page_cpu_base = reclaimed_page.page_cpu_base;
+            ring.page_gpu_base = reclaimed_page.page_gpu_base;
+            ring.heap_type = reclaimed_page.heap_type;
+            ring.descriptor_stride = reclaimed_page.descriptor_stride;
+            ring.dirty = true;
+            reclaimed_page_applied = true;
+        }
+        let retry = self.flush_descriptor_index(index);
+        let source_handle = if retry.failed {
+            None
+        } else {
+            source_handles
+                .get(retry.source_start_index as usize)
+                .copied()
+        };
+        WmoRendererDescriptorRetryOutcome {
+            first_failed: true,
+            fence_sync: Some(sync),
+            reclaimed_page_applied,
+            retry_failed: retry.failed,
+            fatal_called: retry.failed,
+            final_flush: retry,
+            source_handle,
         }
     }
 
@@ -5102,5 +5342,116 @@ mod tests {
         assert_eq!(failed.result_code, 0x402);
         assert_eq!(failed.hresult, WMO_RENDERER_HRESULT_OUT_OF_MEMORY);
         assert_eq!(failed.handle, None);
+    }
+
+    #[test]
+    fn fence_sync_and_descriptor_flush_retry() {
+        let mut fence = WmoRendererFenceSyncState {
+            status_hresult: 0,
+            status_payload: 0,
+            sequence: 5,
+            callback_pending: true,
+        };
+        let sync = fence.sync(WmoRendererFenceSyncInput {
+            completed_value: 3,
+            signal_hresult: 0,
+            fence_hresult: 0,
+            device_removed_reason: None,
+            event_handle: 0xe1,
+        });
+        assert!(sync.success);
+        assert_eq!(sync.sequence_before, 5);
+        assert_eq!(sync.sequence_after, 6);
+        assert_eq!(sync.callback_sequence, Some(6));
+        assert_eq!(sync.signal_slot, 0x70);
+        assert_eq!(sync.signal_value, 6);
+        assert_eq!(sync.fence_slot, 0x48);
+        assert!(sync.set_event_called);
+        assert!(sync.event_wait_called);
+        assert_eq!(sync.event_handle, 0xe1);
+        assert_eq!(sync.wait_timeout, 0xffff_ffff);
+        assert_eq!(sync.pool_release_completed_value, 3);
+        assert_eq!(sync.pool_release_sequence_value, 6);
+
+        let mut failed_fence = WmoRendererFenceSyncState {
+            status_hresult: 0,
+            status_payload: 0,
+            sequence: 0,
+            callback_pending: false,
+        };
+        let signal_fail = failed_fence.sync(WmoRendererFenceSyncInput {
+            completed_value: 0,
+            signal_hresult: WMO_RENDERER_HRESULT_FAIL,
+            fence_hresult: 0,
+            device_removed_reason: Some(WMO_RENDERER_HRESULT_DEVICE_HUNG),
+            event_handle: 0,
+        });
+        assert!(!signal_fail.success);
+        assert_eq!(signal_fail.result_code, 0x403);
+        assert_eq!(signal_fail.hresult, WMO_RENDERER_HRESULT_DEVICE_HUNG);
+        assert!(signal_fail.device_removed_reason_queried);
+        assert!(!signal_fail.set_event_called);
+        assert!(!signal_fail.event_wait_called);
+
+        let mut precheck_fence = WmoRendererFenceSyncState {
+            status_hresult: WMO_RENDERER_HRESULT_OUT_OF_MEMORY,
+            status_payload: 9,
+            sequence: 11,
+            callback_pending: true,
+        };
+        let precheck_fail = precheck_fence.sync(WmoRendererFenceSyncInput::default());
+        assert!(!precheck_fail.success);
+        assert_eq!(precheck_fail.precheck_result_code, 0x402);
+        assert_eq!(precheck_fail.sequence_after, 11);
+        assert!(!precheck_fail.signal_called);
+
+        let mut prepare = WmoRendererDevicePrepareState {
+            entries: vec![WmoRendererPrepareEntry {
+                descriptor_count: 2,
+                source_base_index: 1,
+                ring_selector: 3,
+                table_indexed: false,
+            }],
+            rings: [WmoRendererDescriptorRing::default(); 2],
+            ..WmoRendererDevicePrepareState::default()
+        };
+        let mut retry_fence = WmoRendererFenceSyncState {
+            status_hresult: 0,
+            status_payload: 0,
+            sequence: 20,
+            callback_pending: false,
+        };
+        let retry = prepare.flush_descriptor_index_with_fence(
+            0,
+            &mut retry_fence,
+            WmoRendererFenceSyncInput {
+                completed_value: 7,
+                signal_hresult: 0,
+                fence_hresult: 0,
+                device_removed_reason: None,
+                event_handle: 0x55,
+            },
+            &[0xaa, 0xbb, 0xcc],
+            WmoRendererReclaimedDescriptorPage {
+                present: true,
+                capacity: 4,
+                page_offset: 0,
+                page_cpu_base: 0x1000,
+                page_gpu_base: 0x2000,
+                heap_type: 1,
+                descriptor_stride: 0x20,
+            },
+        );
+        assert!(retry.first_failed);
+        assert!(retry.fence_sync.expect("sync").success);
+        assert!(retry.reclaimed_page_applied);
+        assert!(!retry.retry_failed);
+        assert!(!retry.fatal_called);
+        assert_eq!(retry.final_flush.count, 2);
+        assert_eq!(retry.final_flush.source_start_index, 1);
+        assert_eq!(retry.final_flush.copy_descriptors.dst_cpu_handle, 0x1000);
+        assert_eq!(retry.final_flush.copy_descriptors.slot, 0xb8);
+        assert_eq!(retry.final_flush.set_root_descriptor_table.slot, 0x100);
+        assert_eq!(retry.source_handle, Some(0xbb));
     }
 }
