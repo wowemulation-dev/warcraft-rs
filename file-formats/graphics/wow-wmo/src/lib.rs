@@ -354,6 +354,23 @@ pub use renderer_binding::{
     pinned_renderer_resource_format_code, pinned_renderer_resource_pack_desc,
     pinned_renderer_resource_sample_count_log2,
 };
+pub use renderer_binding::{
+    WMO_RENDERER_D3D12_CREATE_PLACED_RESOURCE_SLOT, WMO_RENDERER_PLACED_CONVERT_FN,
+    WMO_RENDERER_PLACED_FORMAT_TABLE_CLEAR_ADDRESS, WMO_RENDERER_PLACED_FORMAT_TABLE_DEFAULT,
+    WMO_RENDERER_PLACED_FORMAT_TABLE_DEFAULT_ADDRESS, WMO_RENDERER_PLACED_FORMAT_TABLE_LEN,
+    WMO_RENDERER_PLACED_FORMAT_TABLE_SELECTED, WMO_RENDERER_PLACED_FORMAT_TABLE_SELECTED_ADDRESS,
+    WMO_RENDERER_PLACED_LAYOUT_TABLE, WMO_RENDERER_PLACED_LAYOUT_TABLE0_ADDRESS,
+    WMO_RENDERER_PLACED_LAYOUT_TABLE0_LEN, WMO_RENDERER_PLACED_LAYOUT_TABLE1_LEN,
+    WMO_RENDERER_PLACED_LAYOUT_TABLE_ADDRESS, WMO_RENDERER_PLACED_PACK_FN,
+    WMO_RENDERER_RESOURCE_PLACED_FN, WMO_RENDERER_RESOURCE_PLACED_VTABLE_ENTRY,
+    WmoRendererClearValue, WmoRendererClearValueKind, WmoRendererD3d12ResourceDesc,
+    WmoRendererDescConversion, WmoRendererGameResourceDesc, WmoRendererPlacedResourceOutcome,
+    pinned_renderer_format_has_depth_stencil, pinned_renderer_placed_convert,
+    pinned_renderer_placed_dimension, pinned_renderer_placed_format_clear,
+    pinned_renderer_placed_format_default, pinned_renderer_placed_format_selected,
+    pinned_renderer_placed_layout, pinned_renderer_placed_pack,
+    pinned_renderer_resource_error_code,
+};
 pub use scene_active_target::{
     WMO_SCENE_ACTIVE_FALLOFF_EPSILON, WMO_SCENE_ACTIVE_PAIR_SMALL_THRESHOLD,
     WMO_SCENE_ACTIVE_PAYLOAD_FACTOR_OFFSET, WMO_SCENE_ACTIVE_SCALE_BYTE_SCALE,

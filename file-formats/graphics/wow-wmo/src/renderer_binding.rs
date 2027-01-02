@@ -264,6 +264,53 @@ pub const WMO_RENDERER_RESOURCE_CODE_OK_400: u16 = 0x400;
 pub const WMO_RENDERER_RESOURCE_CODE_FAIL: u16 = 0x401;
 pub const WMO_RENDERER_RESOURCE_CODE_OUT_OF_MEMORY: u16 = 0x402;
 pub const WMO_RENDERER_RESOURCE_CODE_DEVICE_LOST: u16 = 0x403;
+/// Placed-resource wrapper vtable entry and function.
+pub const WMO_RENDERER_RESOURCE_PLACED_VTABLE_ENTRY: usize = 0x1443_2ee18;
+pub const WMO_RENDERER_RESOURCE_PLACED_FN: usize = 0x1434_cd400;
+/// Descriptor pack helper `0x1434a58f0` and converter `0x1434c1880`.
+pub const WMO_RENDERER_PLACED_PACK_FN: usize = 0x1434_a58f0;
+pub const WMO_RENDERER_PLACED_CONVERT_FN: usize = 0x1434_c1880;
+/// `ID3D12Device::CreatePlacedResource` slot (`+0xe8`).
+pub const WMO_RENDERER_D3D12_CREATE_PLACED_RESOURCE_SLOT: usize = 0xe8;
+/// Layout tables at `0x143faddb0` (selector non-zero, 26 entries) and
+/// `0x143faddb8` (selector zero, 24 entries overlapping entries 2..25).
+pub const WMO_RENDERER_PLACED_LAYOUT_TABLE_ADDRESS: usize = 0x143f_addb0;
+pub const WMO_RENDERER_PLACED_LAYOUT_TABLE0_ADDRESS: usize = 0x143f_addb8;
+pub const WMO_RENDERER_PLACED_LAYOUT_TABLE1_LEN: usize = 26;
+pub const WMO_RENDERER_PLACED_LAYOUT_TABLE0_LEN: usize = 24;
+/// DXGI format tables for placed conversion: default (`0x143fad800`),
+/// depth/byte-3c selected (`0x143fad5d0`), and clear value
+/// (`0x143fae360`, identical to the default table for 0..=0x88).
+pub const WMO_RENDERER_PLACED_FORMAT_TABLE_DEFAULT_ADDRESS: usize = 0x143f_ad800;
+pub const WMO_RENDERER_PLACED_FORMAT_TABLE_SELECTED_ADDRESS: usize = 0x143f_ad5d0;
+pub const WMO_RENDERER_PLACED_FORMAT_TABLE_CLEAR_ADDRESS: usize = 0x143f_ae360;
+pub const WMO_RENDERER_PLACED_FORMAT_TABLE_LEN: usize = 0x89;
+pub const WMO_RENDERER_PLACED_LAYOUT_TABLE: [u32; 26] = [
+    0x02, 0x03, 0x00, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x04, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02,
+    0x03, 0x04, 0x05, 0x00, 0x03, 0x00, 0x01, 0x02, 0x00, 0x01,
+];
+pub const WMO_RENDERER_PLACED_FORMAT_TABLE_DEFAULT: [u32; 0x89] = [
+    0x00, 0x3d, 0x00, 0x3f, 0x3e, 0x40, 0x41, 0x38, 0x3a, 0x39, 0x3b, 0x36, 0x31, 0x00, 0x33, 0x32,
+    0x34, 0x00, 0x73, 0x00, 0x55, 0x00, 0x56, 0x2a, 0x2b, 0x29, 0x23, 0x25, 0x24, 0x26, 0x22, 0x1c,
+    0x1d, 0x1f, 0x1e, 0x20, 0x57, 0x5b, 0x18, 0x19, 0x00, 0x1a, 0x43, 0x11, 0x12, 0x10, 0x0b, 0x0d,
+    0x0c, 0x0e, 0x0a, 0x07, 0x08, 0x06, 0x03, 0x04, 0x02, 0x47, 0x48, 0x4a, 0x4b, 0x4d, 0x4e, 0x50,
+    0x51, 0x53, 0x54, 0x60, 0x5f, 0x62, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x37, 0x28, 0x2d, 0x2d, 0x14, 0x67,
+];
+pub const WMO_RENDERER_PLACED_FORMAT_TABLE_SELECTED: [u32; 0x89] = [
+    0x00, 0x3c, 0x00, 0x3c, 0x3c, 0x3c, 0x00, 0x35, 0x35, 0x35, 0x35, 0x35, 0x30, 0x00, 0x30, 0x30,
+    0x30, 0x00, 0x73, 0x00, 0x55, 0x00, 0x56, 0x27, 0x27, 0x27, 0x21, 0x21, 0x21, 0x21, 0x21, 0x1b,
+    0x1b, 0x1b, 0x1b, 0x1b, 0x5a, 0x5a, 0x17, 0x17, 0x00, 0x1a, 0x43, 0x0f, 0x0f, 0x0f, 0x09, 0x09,
+    0x09, 0x09, 0x09, 0x05, 0x05, 0x05, 0x01, 0x01, 0x01, 0x46, 0x46, 0x49, 0x49, 0x4c, 0x4c, 0x4f,
+    0x4f, 0x52, 0x52, 0x5e, 0x5e, 0x61, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x35, 0x27, 0x2c, 0x2c, 0x13, 0x00,
+];
 /// Pinned addresses for slots `+0x170`, `+0x178`, and `+0x190`/`+0x198`.
 pub const WMO_RENDERER_DEFAULT_OUTPUTS: usize = 0x1433_8f60;
 pub const WMO_RENDERER_MODEL_ARRAY_SUBMIT: usize = 0x1434_80f60;
@@ -622,6 +669,8 @@ pub struct WmoRendererResourceEntry {
     pub flags_mask: u32,
     pub allocation_size: u64,
     pub list_index: u8,
+    pub layout_index: u8,
+    pub heap_pointer: u64,
 }
 
 /// Why a resource registration request was rejected before insertion.
@@ -629,6 +678,9 @@ pub struct WmoRendererResourceEntry {
 pub enum WmoRendererResourceFailure {
     NullResource,
     UnsupportedDimension(u32),
+    UnsupportedDimensionCode(u8),
+    UnsupportedFormatCode(u8),
+    UnsupportedLayoutIndex(u8),
 }
 
 /// Typed outcome of resource registration `0x1434cfd40`.
@@ -660,6 +712,103 @@ pub struct WmoRendererResourceOpenOutcome {
     pub device_removed_reason: Option<i32>,
     pub release_opened_called: bool,
     pub registration: Option<WmoRendererResourceRegisterOutcome>,
+}
+
+/// Game-side resource description consumed by placed-resource wrapper
+/// `0x1434cd400` and conversion helpers `0x1434a58f0`/`0x1434c1880`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererGameResourceDesc {
+    pub dimension_code: u8,
+    pub flags: u32,
+    pub format_code: u8,
+    /// Input bytes `+0x09..+0x11`; byte `1` (`+0x0a`) is the layout index.
+    pub extra: [u8; 9],
+    pub width: u32,
+    pub height: u32,
+    pub depth: u16,
+    pub array_size: u16,
+    pub mip_levels: u16,
+    pub sample_log2: u8,
+    /// Input bytes `+0x2c..+0x3b` (color[4] or depth/stencil payload).
+    pub clear_data: [u8; 16],
+    pub byte_3c: u8,
+    pub byte_3d: u8,
+    pub byte_3e: u8,
+    pub layout_selector: u8,
+}
+
+impl WmoRendererGameResourceDesc {
+    #[must_use]
+    pub const fn layout_index(&self) -> u8 {
+        self.extra[1]
+    }
+}
+
+/// `D3D12_RESOURCE_DESC` emitted by conversion helper `0x1434c1880`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererD3d12ResourceDesc {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+}
+
+/// Typed output of conversion helper `0x1434c1880`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererDescConversion {
+    pub desc: WmoRendererD3d12ResourceDesc,
+    /// Extra output qword from input bytes `+0x09..+0x10`.
+    pub extra_qword: u64,
+    /// Extra output byte from input byte `+0x11`.
+    pub extra_byte: u8,
+}
+
+/// Clear-value union kind selected by `D3D12_CLEAR_VALUE` support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoRendererClearValueKind {
+    Color,
+    DepthStencil,
+}
+
+/// Optimized clear value emitted by placed-resource wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmoRendererClearValue {
+    pub format: u32,
+    pub kind: WmoRendererClearValueKind,
+    /// Union payload bytes at `D3D12_CLEAR_VALUE+4`; unwritten bytes
+    /// are zero-filled in the typed model.
+    pub data: [u8; 16],
+}
+
+/// Typed outcome of placed-resource wrapper `0x1434cd400`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoRendererPlacedResourceOutcome {
+    pub function: usize,
+    pub vtable_entry: usize,
+    pub create_placed_slot: usize,
+    pub result_code: u16,
+    pub hresult: i32,
+    pub created: bool,
+    pub cleanup_called: bool,
+    pub handle: Option<u64>,
+    pub entry: Option<WmoRendererResourceEntry>,
+    pub packed: Option<WmoRendererPackedResourceDesc>,
+    pub conversion: Option<WmoRendererDescConversion>,
+    pub initial_state: u32,
+    pub clear_value: Option<WmoRendererClearValue>,
+    pub heap_com: u64,
+    pub heap_offset: u64,
+    pub heap_pointer: u64,
+    pub device_removed_reason_queried: bool,
+    pub device_removed_reason: Option<i32>,
+    pub failure: Option<WmoRendererResourceFailure>,
 }
 
 /// Map a DXGI format to the client engine format code (`0x14349a290`).
@@ -737,10 +886,159 @@ pub fn pinned_renderer_resource_pack_desc(
     })
 }
 
-/// Reproduce `0x1434cd1c0` HRESULT classification.
+/// Map a placed-resource dimension code (`0..=8`) to
+/// `D3D12_RESOURCE_DIMENSION`.
+#[must_use]
+pub fn pinned_renderer_placed_dimension(code: u8) -> Option<u32> {
+    match code {
+        0 | 1 => Some(2),
+        2..=7 => Some(3),
+        8 => Some(4),
+        _ => None,
+    }
+}
+
+/// Depth/stencil support predicate from format support table
+/// `0x14401ccb0` bit `0x20`.
+#[must_use]
+pub fn pinned_renderer_format_has_depth_stencil(code: u8) -> bool {
+    let index = usize::from(code);
+    let word = WMO_RENDERER_FLUSH_CONTEXT_FLAG_20[index / 64];
+    (word & (1u64 << (index % 64))) != 0
+}
+
+/// Map engine layout index through the selector-selected layout tables.
+#[must_use]
+pub fn pinned_renderer_placed_layout(selector: u8, layout_index: u8) -> Option<u32> {
+    let index = usize::from(layout_index);
+    if selector == 0 {
+        if index < WMO_RENDERER_PLACED_LAYOUT_TABLE0_LEN {
+            WMO_RENDERER_PLACED_LAYOUT_TABLE.get(index + 2).copied()
+        } else {
+            None
+        }
+    } else if index < WMO_RENDERER_PLACED_LAYOUT_TABLE1_LEN {
+        WMO_RENDERER_PLACED_LAYOUT_TABLE.get(index).copied()
+    } else {
+        None
+    }
+}
+
+/// Engine format code to DXGI format using table `0x143fad800`.
+#[must_use]
+pub fn pinned_renderer_placed_format_default(code: u8) -> Option<u32> {
+    WMO_RENDERER_PLACED_FORMAT_TABLE_DEFAULT
+        .get(usize::from(code))
+        .copied()
+}
+
+/// Engine format code to DXGI format using table `0x143fad5d0`.
+#[must_use]
+pub fn pinned_renderer_placed_format_selected(code: u8) -> Option<u32> {
+    WMO_RENDERER_PLACED_FORMAT_TABLE_SELECTED
+        .get(usize::from(code))
+        .copied()
+}
+
+/// Engine format code to clear-value DXGI format using table
+/// `0x143fae360` (identical to the default table for `0..=0x88`).
+#[must_use]
+pub fn pinned_renderer_placed_format_clear(code: u8) -> Option<u32> {
+    pinned_renderer_placed_format_default(code)
+}
+
+/// Reproduce pack helper `0x1434a58f0`.
+#[must_use]
+pub fn pinned_renderer_placed_pack(
+    desc: &WmoRendererGameResourceDesc,
+) -> WmoRendererPackedResourceDesc {
+    let size_field = if desc.dimension_code == 8 {
+        u32::from(desc.depth)
+    } else {
+        u32::from(desc.array_size)
+    };
+    let packed = (u32::from(desc.dimension_code) & 0xf)
+        | (u32::from(desc.format_code) << 4)
+        | ((size_field.wrapping_sub(1) & 0x7ff) << 12)
+        | ((u32::from(desc.mip_levels).wrapping_sub(1) & 0xf) << 23)
+        | ((u32::from(desc.sample_log2) & 0x7) << 27)
+        | (u32::from(desc.byte_3c & 1) << 31)
+        | (u32::from(desc.byte_3d & 1) << 30);
+    let flags_mask = (desc.flags & 0x7f) | (u32::from(desc.byte_3e & 1) << 7);
+    WmoRendererPackedResourceDesc {
+        width_m1: (desc.width as u16).wrapping_sub(1),
+        height_m1: (desc.height as u16).wrapping_sub(1),
+        packed,
+        format_code: desc.format_code,
+        flags_mask,
+    }
+}
+
+/// Reproduce descriptor conversion helper `0x1434c1880`.
+#[must_use]
+pub fn pinned_renderer_placed_convert(
+    desc: &WmoRendererGameResourceDesc,
+) -> Option<WmoRendererDescConversion> {
+    let dimension = pinned_renderer_placed_dimension(desc.dimension_code)?;
+    if usize::from(desc.format_code) >= WMO_RENDERER_PLACED_FORMAT_TABLE_LEN {
+        return None;
+    }
+    let layout = pinned_renderer_placed_layout(desc.layout_selector, desc.layout_index())?;
+    let has_depth = pinned_renderer_format_has_depth_stencil(desc.format_code);
+    let format = if desc.byte_3c != 0 || (has_depth && (desc.flags & 1) != 0) {
+        pinned_renderer_placed_format_selected(desc.format_code)?
+    } else {
+        pinned_renderer_placed_format_default(desc.format_code)?
+    };
+    let depth_or_array_size = match desc.dimension_code {
+        6 | 7 => desc.array_size.wrapping_mul(6),
+        8 => desc.depth,
+        _ => desc.array_size,
+    };
+    let sample_count = 1u32 << (desc.sample_log2 & 31);
+    let mut flags = 0u32;
+    if desc.flags & 2 != 0 {
+        flags |= 4;
+    }
+    if desc.flags & 4 != 0 {
+        if has_depth {
+            if desc.flags & 1 == 0 {
+                flags |= 8;
+            }
+            flags |= 2;
+        } else {
+            flags |= 1;
+        }
+    }
+    if desc.flags & 0x40 != 0 {
+        flags |= 0x20;
+    }
+    let mut extra_bytes = [0u8; 8];
+    extra_bytes.copy_from_slice(&desc.extra[..8]);
+    Some(WmoRendererDescConversion {
+        desc: WmoRendererD3d12ResourceDesc {
+            dimension,
+            alignment: 0,
+            width: u64::from(desc.width),
+            height: desc.height,
+            depth_or_array_size,
+            mip_levels: desc.mip_levels,
+            format,
+            sample_count,
+            sample_quality: 0,
+            layout,
+            flags,
+        },
+        extra_qword: u64::from_le_bytes(extra_bytes),
+        extra_byte: desc.extra[8],
+    })
+}
+
+/// Reproduce the common resource error classification
+/// (`0x1434cd1c0` and `0x1434cd400`).
 /// Returns `(result_code, effective_hresult, device_removed_reason_queried)`.
 #[must_use]
-pub fn pinned_renderer_open_shared_error_code(
+pub fn pinned_renderer_resource_error_code(
     hresult: i32,
     device_removed_reason: Option<i32>,
 ) -> (u16, i32, bool) {
@@ -777,6 +1075,16 @@ pub fn pinned_renderer_open_shared_error_code(
         (WMO_RENDERER_RESOURCE_CODE_FAIL, effective)
     };
     (code, out, queried)
+}
+
+/// Reproduce `0x1434cd1c0` HRESULT classification.
+/// Returns `(result_code, effective_hresult, device_removed_reason_queried)`.
+#[must_use]
+pub fn pinned_renderer_open_shared_error_code(
+    hresult: i32,
+    device_removed_reason: Option<i32>,
+) -> (u16, i32, bool) {
+    pinned_renderer_resource_error_code(hresult, device_removed_reason)
 }
 
 /// Typed outcome of renderer vtable slots `+0x140` and `+0x148`.
@@ -1435,6 +1743,7 @@ pub struct WmoRendererDispatchState {
     pub next_resource_handle: u64,
     pub resource_open_calls: u32,
     pub resource_register_calls: u32,
+    pub placed_resource_calls: u32,
 }
 
 impl WmoRendererDispatchState {
@@ -1493,6 +1802,7 @@ impl WmoRendererDispatchState {
             next_resource_handle: WMO_RENDERER_RESOURCE_HANDLE_BASE,
             resource_open_calls: 0,
             resource_register_calls: 0,
+            placed_resource_calls: 0,
         }
     }
 
@@ -2160,6 +2470,8 @@ impl WmoRendererDispatchState {
             flags_mask: packed.flags_mask,
             allocation_size,
             list_index,
+            layout_index: 0,
+            heap_pointer: 0,
         };
         self.resource_entries.insert(handle, entry);
         if list_index == 0 {
@@ -2255,6 +2567,124 @@ impl WmoRendererDispatchState {
                 }
             }
         }
+    }
+
+    /// Reproduce placed-resource wrapper `0x1434cd400`:
+    /// allocate an entry, pack the compact key (`0x1434a58f0`), convert
+    /// the descriptor (`0x1434c1880`), derive the initial resource state
+    /// (`0x1434c1a30`), build the optional `D3D12_CLEAR_VALUE`, call
+    /// `ID3D12Device::CreatePlacedResource` (`+0xe8`), and store the
+    /// resulting COM pointer, layout index, and heap allocator pointer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_placed_resource(
+        &mut self,
+        desc: WmoRendererGameResourceDesc,
+        initial_state_selector: u8,
+        heap_com: u64,
+        heap_offset: u64,
+        heap_reference: u64,
+        create_result: Result<u64, i32>,
+        device_removed_reason: Option<i32>,
+    ) -> WmoRendererPlacedResourceOutcome {
+        self.placed_resource_calls = self.placed_resource_calls.wrapping_add(1);
+        let packed = pinned_renderer_placed_pack(&desc);
+        let conversion = pinned_renderer_placed_convert(&desc);
+        let initial_state =
+            pinned_renderer_flush_selector_mask(initial_state_selector, desc.format_code);
+        let failure = if desc.dimension_code > 8 {
+            Some(WmoRendererResourceFailure::UnsupportedDimensionCode(
+                desc.dimension_code,
+            ))
+        } else if usize::from(desc.format_code) >= WMO_RENDERER_PLACED_FORMAT_TABLE_LEN {
+            Some(WmoRendererResourceFailure::UnsupportedFormatCode(
+                desc.format_code,
+            ))
+        } else if conversion.is_none() {
+            Some(WmoRendererResourceFailure::UnsupportedLayoutIndex(
+                desc.layout_index(),
+            ))
+        } else {
+            None
+        };
+        let clear_value = if failure.is_none() && desc.flags & 4 != 0 {
+            pinned_renderer_placed_format_clear(desc.format_code).map(|format| {
+                if pinned_renderer_format_has_depth_stencil(desc.format_code) {
+                    let mut data = [0u8; 16];
+                    data[..4].copy_from_slice(&desc.clear_data[..4]);
+                    data[4] = desc.clear_data[4];
+                    WmoRendererClearValue {
+                        format,
+                        kind: WmoRendererClearValueKind::DepthStencil,
+                        data,
+                    }
+                } else {
+                    WmoRendererClearValue {
+                        format,
+                        kind: WmoRendererClearValueKind::Color,
+                        data: desc.clear_data,
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let mut outcome = WmoRendererPlacedResourceOutcome {
+            function: WMO_RENDERER_RESOURCE_PLACED_FN,
+            vtable_entry: WMO_RENDERER_RESOURCE_PLACED_VTABLE_ENTRY,
+            create_placed_slot: WMO_RENDERER_D3D12_CREATE_PLACED_RESOURCE_SLOT,
+            result_code: 0,
+            hresult: 0,
+            created: false,
+            cleanup_called: false,
+            handle: None,
+            entry: None,
+            packed: Some(packed),
+            conversion,
+            initial_state,
+            clear_value,
+            heap_com,
+            heap_offset,
+            heap_pointer: heap_reference.wrapping_add(0x18),
+            device_removed_reason_queried: false,
+            device_removed_reason: None,
+            failure,
+        };
+        if outcome.failure.is_some() {
+            return outcome;
+        }
+        match create_result {
+            Ok(com_resource) => {
+                let handle = self.next_resource_handle;
+                self.next_resource_handle = self.next_resource_handle.wrapping_add(1);
+                let entry = WmoRendererResourceEntry {
+                    handle,
+                    com_resource,
+                    width_m1: packed.width_m1,
+                    height_m1: packed.height_m1,
+                    packed_desc: packed.packed,
+                    format_code: packed.format_code,
+                    flags_mask: packed.flags_mask,
+                    allocation_size: 0,
+                    list_index: 0,
+                    layout_index: desc.layout_index(),
+                    heap_pointer: outcome.heap_pointer,
+                };
+                self.resource_entries.insert(handle, entry);
+                outcome.created = true;
+                outcome.handle = Some(handle);
+                outcome.entry = Some(entry);
+            }
+            Err(hresult) => {
+                let (code, effective, queried) =
+                    pinned_renderer_resource_error_code(hresult, device_removed_reason);
+                outcome.result_code = code;
+                outcome.hresult = effective;
+                outcome.cleanup_called = (code & 0xff) != 0;
+                outcome.device_removed_reason_queried = queried;
+                outcome.device_removed_reason = if queried { device_removed_reason } else { None };
+            }
+        }
+        outcome
     }
 
     /// Reproduce renderer vtable `+0x140` (`0x143481a50`): emit the
@@ -4212,5 +4642,92 @@ mod tests {
             unsupported.failure,
             Some(WmoRendererResourceFailure::UnsupportedDimension(1))
         );
+    }
+
+    #[test]
+    fn placed_resource_converts_descriptor_and_forwards_clear_value() {
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        let mut extra = [0u8; 9];
+        extra[0] = 0x41;
+        extra[1] = 0x03;
+        extra[8] = 0x5a;
+        let mut clear_data = [0u8; 16];
+        clear_data[..4].copy_from_slice(&1.0f32.to_le_bytes());
+        clear_data[4] = 0x77;
+        let desc = WmoRendererGameResourceDesc {
+            dimension_code: 6,
+            flags: 0x47,
+            format_code: 28,
+            extra,
+            width: 1024,
+            height: 512,
+            depth: 7,
+            array_size: 3,
+            mip_levels: 5,
+            sample_log2: 2,
+            clear_data,
+            byte_3c: 1,
+            byte_3d: 1,
+            byte_3e: 1,
+            layout_selector: 0,
+        };
+        assert_eq!(pinned_renderer_placed_dimension(0), Some(2));
+        assert_eq!(pinned_renderer_placed_dimension(7), Some(3));
+        assert_eq!(pinned_renderer_placed_dimension(8), Some(4));
+        assert_eq!(pinned_renderer_placed_dimension(9), None);
+        assert!(pinned_renderer_format_has_depth_stencil(0x87));
+        assert!(!pinned_renderer_format_has_depth_stencil(28));
+        assert_eq!(pinned_renderer_placed_layout(0, 0), Some(0));
+        assert_eq!(pinned_renderer_placed_layout(1, 0), Some(2));
+        assert_eq!(pinned_renderer_placed_format_default(28), Some(0x24));
+        assert_eq!(pinned_renderer_placed_format_selected(28), Some(0x21));
+        let packed = pinned_renderer_placed_pack(&desc);
+        assert_eq!(packed.width_m1, 1023);
+        assert_eq!(packed.height_m1, 511);
+        assert_eq!(packed.format_code, 28);
+        assert_eq!(packed.flags_mask, 0xc7);
+        let conversion = pinned_renderer_placed_convert(&desc).expect("conversion");
+        assert_eq!(conversion.desc.dimension, 3);
+        assert_eq!(conversion.desc.width, 1024);
+        assert_eq!(conversion.desc.height, 512);
+        assert_eq!(conversion.desc.depth_or_array_size, 18);
+        assert_eq!(conversion.desc.mip_levels, 5);
+        assert_eq!(conversion.desc.format, 0x21);
+        assert_eq!(conversion.desc.sample_count, 4);
+        assert_eq!(conversion.desc.sample_quality, 0);
+        assert_eq!(conversion.desc.flags, 0x25);
+        assert_eq!(conversion.extra_byte, 0x5a);
+
+        let outcome =
+            state.create_placed_resource(desc, 4, 0x7001, 0x9000, 0x8000, Ok(0x9101), None);
+        assert!(outcome.created);
+        assert!(!outcome.cleanup_called);
+        assert_eq!(outcome.result_code, 0);
+        assert_eq!(outcome.handle, Some(0x1000));
+        assert_eq!(outcome.initial_state, 0xa0);
+        assert_eq!(outcome.heap_pointer, 0x8018);
+        assert_eq!(outcome.entry.expect("entry").heap_pointer, 0x8018);
+        let clear = outcome.clear_value.expect("clear");
+        assert_eq!(clear.format, 0x24);
+        assert_eq!(clear.kind, WmoRendererClearValueKind::Color);
+        assert_eq!(clear.data, clear_data);
+        assert!(state.resource_list0.is_empty());
+        assert_eq!(state.resource_total_bytes, 0);
+
+        let failed = state.create_placed_resource(
+            desc,
+            4,
+            0x7001,
+            0x9000,
+            0x8000,
+            Err(WMO_RENDERER_HRESULT_DEVICE_HUNG),
+            Some(WMO_RENDERER_HRESULT_DEVICE_RESET),
+        );
+        assert!(!failed.created);
+        assert!(failed.cleanup_called);
+        assert_eq!(failed.result_code, 0x403);
+        assert_eq!(failed.hresult, WMO_RENDERER_HRESULT_DEVICE_HUNG);
+        assert!(!failed.device_removed_reason_queried);
+        assert_eq!(failed.handle, None);
     }
 }
