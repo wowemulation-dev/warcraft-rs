@@ -267,6 +267,36 @@ pub const WMO_RENDERER_RESOURCE_CODE_DEVICE_LOST: u16 = 0x403;
 /// Placed-resource wrapper vtable entry and function.
 pub const WMO_RENDERER_RESOURCE_PLACED_VTABLE_ENTRY: usize = 0x1443_2ee18;
 pub const WMO_RENDERER_RESOURCE_PLACED_FN: usize = 0x1434_cd400;
+/// Companion resource registration vtable entry and wrapper/body.
+pub const WMO_RENDERER_RESOURCE_COMPANION_VTABLE_ENTRY: usize = 0x1443_2ee20;
+pub const WMO_RENDERER_RESOURCE_COMPANION_FN: usize = 0x1434_cd340;
+pub const WMO_RENDERER_RESOURCE_COMPANION_BODY_FN: usize = 0x1434_cffd0;
+/// `ID3D12Device::CreateCommittedResource` (`+0xd8`) and
+/// `CreateReservedResource` (`+0xf0`).
+pub const WMO_RENDERER_D3D12_CREATE_COMMITTED_RESOURCE_SLOT: usize = 0xd8;
+pub const WMO_RENDERER_D3D12_CREATE_RESERVED_RESOURCE_SLOT: usize = 0xf0;
+/// Optional view registration slot +0x170 and manager fields.
+pub const WMO_RENDERER_COMPANION_VIEW_SLOT: usize = 0x170;
+pub const WMO_RENDERER_COMPANION_VIEW_OBJECT_OFFSET: usize = 0x90;
+pub const WMO_RENDERER_COMPANION_HEAP_FLAG_FIELD_OFFSET: usize = 0xc0;
+pub const WMO_RENDERER_COMPANION_VECTOR8_GROW_FN: usize = 0x1434_e29b0;
+pub const WMO_RENDERER_COMPANION_VECTOR4_GROW_FN: usize = 0x1434_e6750;
+pub const WMO_RENDERER_COMPANION_VIEW_TABLE_ADDRESS: usize = 0x143f_ae720;
+pub const WMO_RENDERER_COMPANION_VIEW_TABLE_LEN: usize = 9;
+pub const WMO_RENDERER_COMPANION_VIEW_TABLE: [u32; 9] = [
+    0x2800_0000,
+    0x5000_0000,
+    0x7800_0000,
+    0xa001_0000,
+    0xc800_0000,
+    0,
+    1,
+    2,
+    4,
+];
+pub const WMO_RENDERER_D3D12_HEAP_TYPE_DEFAULT: u32 = 1;
+pub const WMO_RENDERER_D3D12_HEAP_FLAG_SHARED: u32 = 1;
+pub const WMO_RENDERER_D3D12_HEAP_FLAG_CREATE_NOT_ZEROED: u32 = 0x1000;
 /// Descriptor pack helper `0x1434a58f0` and converter `0x1434c1880`.
 pub const WMO_RENDERER_PLACED_PACK_FN: usize = 0x1434_a58f0;
 pub const WMO_RENDERER_PLACED_CONVERT_FN: usize = 0x1434_c1880;
@@ -681,6 +711,7 @@ pub enum WmoRendererResourceFailure {
     UnsupportedDimensionCode(u8),
     UnsupportedFormatCode(u8),
     UnsupportedLayoutIndex(u8),
+    UnsupportedViewIndex(u8),
 }
 
 /// Typed outcome of resource registration `0x1434cfd40`.
@@ -719,6 +750,7 @@ pub struct WmoRendererResourceOpenOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WmoRendererGameResourceDesc {
     pub dimension_code: u8,
+    pub byte_1: u8,
     pub flags: u32,
     pub format_code: u8,
     /// Input bytes `+0x09..+0x11`; byte `1` (`+0x0a`) is the layout index.
@@ -806,6 +838,56 @@ pub struct WmoRendererPlacedResourceOutcome {
     pub heap_com: u64,
     pub heap_offset: u64,
     pub heap_pointer: u64,
+    pub device_removed_reason_queried: bool,
+    pub device_removed_reason: Option<i32>,
+    pub failure: Option<WmoRendererResourceFailure>,
+}
+
+/// `D3D12_HEAP_PROPERTIES` built for `CreateCommittedResource`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererHeapProperties {
+    pub heap_type: u32,
+    pub cpu_page_property: u32,
+    pub memory_pool_preference: u32,
+    pub creation_node_mask: u32,
+    pub visible_node_mask: u32,
+}
+
+/// Companion registration creation path selected by input byte `+0x40`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoRendererResourceCreationPath {
+    Committed,
+    Reserved,
+}
+
+/// Typed outcome of companion wrapper `0x1434cd340` and body
+/// `0x1434cffd0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoRendererCompanionResourceOutcome {
+    pub function: usize,
+    pub body_function: usize,
+    pub vtable_entry: usize,
+    pub creation_path: WmoRendererResourceCreationPath,
+    pub creation_slot: usize,
+    pub heap_properties: Option<WmoRendererHeapProperties>,
+    pub heap_flags: u32,
+    pub result_code: u16,
+    pub hresult: i32,
+    pub created: bool,
+    pub cleanup_called: bool,
+    pub handle: Option<u64>,
+    pub entry: Option<WmoRendererResourceEntry>,
+    pub packed: Option<WmoRendererPackedResourceDesc>,
+    pub conversion: Option<WmoRendererDescConversion>,
+    pub initial_state: u32,
+    pub clear_value: Option<WmoRendererClearValue>,
+    pub allocation_size: u64,
+    pub allocation_info_slot: usize,
+    pub view_index: u8,
+    pub view_table_value: u32,
+    pub view_object_present: bool,
+    pub view_registration_called: bool,
+    pub view_slot: usize,
     pub device_removed_reason_queried: bool,
     pub device_removed_reason: Option<i32>,
     pub failure: Option<WmoRendererResourceFailure>,
@@ -1032,6 +1114,25 @@ pub fn pinned_renderer_placed_convert(
         extra_qword: u64::from_le_bytes(extra_bytes),
         extra_byte: desc.extra[8],
     })
+}
+
+/// Lookup in the optional view table `0x143fae720` (valid indices 0..=8).
+#[must_use]
+pub fn pinned_renderer_companion_view_value(index: u8) -> Option<u32> {
+    WMO_RENDERER_COMPANION_VIEW_TABLE
+        .get(usize::from(index))
+        .copied()
+}
+
+/// Compute committed-resource heap flags from input flags bit 6 and
+/// manager `+0xc0` state.
+#[must_use]
+pub fn pinned_renderer_companion_heap_flags(input_flags: u32, manager_c0_nonzero: bool) -> u32 {
+    let mut value = (input_flags >> 6) & 1;
+    if manager_c0_nonzero {
+        value |= WMO_RENDERER_D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    }
+    value
 }
 
 /// Reproduce the common resource error classification
@@ -1744,6 +1845,9 @@ pub struct WmoRendererDispatchState {
     pub resource_open_calls: u32,
     pub resource_register_calls: u32,
     pub placed_resource_calls: u32,
+    pub companion_resource_calls: u32,
+    pub manager_c0_nonzero: bool,
+    pub view_object_present: bool,
 }
 
 impl WmoRendererDispatchState {
@@ -1803,6 +1907,9 @@ impl WmoRendererDispatchState {
             resource_open_calls: 0,
             resource_register_calls: 0,
             placed_resource_calls: 0,
+            companion_resource_calls: 0,
+            manager_c0_nonzero: false,
+            view_object_present: false,
         }
     }
 
@@ -2673,6 +2780,168 @@ impl WmoRendererDispatchState {
                 outcome.created = true;
                 outcome.handle = Some(handle);
                 outcome.entry = Some(entry);
+            }
+            Err(hresult) => {
+                let (code, effective, queried) =
+                    pinned_renderer_resource_error_code(hresult, device_removed_reason);
+                outcome.result_code = code;
+                outcome.hresult = effective;
+                outcome.cleanup_called = (code & 0xff) != 0;
+                outcome.device_removed_reason_queried = queried;
+                outcome.device_removed_reason = if queried { device_removed_reason } else { None };
+            }
+        }
+        outcome
+    }
+
+    /// Reproduce companion resource registration `0x1434cd340` /
+    /// `0x1434cffd0`: pack the game descriptor, convert it, derive
+    /// initial state and clear value, create a committed resource
+    /// (`+0xd8`) when input byte `+0x40 == 0` or a reserved resource
+    /// (`+0xf0`) otherwise, optionally register the resource/view table
+    /// entry through manager `+0x90` slot `+0x170`, query allocation
+    /// size (`+0xc8`), and insert the allocation node into registry
+    /// `+0x788` list 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_companion_resource(
+        &mut self,
+        desc: WmoRendererGameResourceDesc,
+        initial_state_selector: u8,
+        allocation_size: u64,
+        create_result: Result<u64, i32>,
+        device_removed_reason: Option<i32>,
+    ) -> WmoRendererCompanionResourceOutcome {
+        self.companion_resource_calls = self.companion_resource_calls.wrapping_add(1);
+        let packed = pinned_renderer_placed_pack(&desc);
+        let conversion = pinned_renderer_placed_convert(&desc);
+        let initial_state =
+            pinned_renderer_flush_selector_mask(initial_state_selector, desc.format_code);
+        let creation_path = if desc.layout_selector == 0 {
+            WmoRendererResourceCreationPath::Committed
+        } else {
+            WmoRendererResourceCreationPath::Reserved
+        };
+        let creation_slot = match creation_path {
+            WmoRendererResourceCreationPath::Committed => {
+                WMO_RENDERER_D3D12_CREATE_COMMITTED_RESOURCE_SLOT
+            }
+            WmoRendererResourceCreationPath::Reserved => {
+                WMO_RENDERER_D3D12_CREATE_RESERVED_RESOURCE_SLOT
+            }
+        };
+        let heap_properties = match creation_path {
+            WmoRendererResourceCreationPath::Committed => Some(WmoRendererHeapProperties {
+                heap_type: WMO_RENDERER_D3D12_HEAP_TYPE_DEFAULT,
+                cpu_page_property: 0,
+                memory_pool_preference: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            }),
+            WmoRendererResourceCreationPath::Reserved => None,
+        };
+        let heap_flags = if matches!(creation_path, WmoRendererResourceCreationPath::Committed) {
+            pinned_renderer_companion_heap_flags(desc.flags, self.manager_c0_nonzero)
+        } else {
+            0
+        };
+        let failure = if desc.dimension_code > 8 {
+            Some(WmoRendererResourceFailure::UnsupportedDimensionCode(
+                desc.dimension_code,
+            ))
+        } else if usize::from(desc.format_code) >= WMO_RENDERER_PLACED_FORMAT_TABLE_LEN {
+            Some(WmoRendererResourceFailure::UnsupportedFormatCode(
+                desc.format_code,
+            ))
+        } else if conversion.is_none() {
+            Some(WmoRendererResourceFailure::UnsupportedLayoutIndex(
+                desc.layout_index(),
+            ))
+        } else if desc.byte_1 >= WMO_RENDERER_COMPANION_VIEW_TABLE_LEN as u8 {
+            Some(WmoRendererResourceFailure::UnsupportedViewIndex(
+                desc.byte_1,
+            ))
+        } else {
+            None
+        };
+        let clear_value = if failure.is_none() && desc.flags & 4 != 0 {
+            pinned_renderer_placed_format_clear(desc.format_code).map(|format| {
+                if pinned_renderer_format_has_depth_stencil(desc.format_code) {
+                    let mut data = [0u8; 16];
+                    data[..4].copy_from_slice(&desc.clear_data[..4]);
+                    data[4] = desc.clear_data[4];
+                    WmoRendererClearValue {
+                        format,
+                        kind: WmoRendererClearValueKind::DepthStencil,
+                        data,
+                    }
+                } else {
+                    WmoRendererClearValue {
+                        format,
+                        kind: WmoRendererClearValueKind::Color,
+                        data: desc.clear_data,
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let view_table_value = pinned_renderer_companion_view_value(desc.byte_1).unwrap_or(0);
+        let mut outcome = WmoRendererCompanionResourceOutcome {
+            function: WMO_RENDERER_RESOURCE_COMPANION_FN,
+            body_function: WMO_RENDERER_RESOURCE_COMPANION_BODY_FN,
+            vtable_entry: WMO_RENDERER_RESOURCE_COMPANION_VTABLE_ENTRY,
+            creation_path,
+            creation_slot,
+            heap_properties,
+            heap_flags,
+            result_code: 0,
+            hresult: 0,
+            created: false,
+            cleanup_called: false,
+            handle: None,
+            entry: None,
+            packed: Some(packed),
+            conversion,
+            initial_state,
+            clear_value,
+            allocation_size,
+            allocation_info_slot: WMO_RENDERER_D3D12_GET_RESOURCE_ALLOCATION_INFO_SLOT,
+            view_index: desc.byte_1,
+            view_table_value,
+            view_object_present: self.view_object_present,
+            view_registration_called: false,
+            view_slot: WMO_RENDERER_COMPANION_VIEW_SLOT,
+            device_removed_reason_queried: false,
+            device_removed_reason: None,
+            failure,
+        };
+        if outcome.failure.is_some() {
+            return outcome;
+        }
+        match create_result {
+            Ok(com_resource) => {
+                let handle = self.next_resource_handle;
+                self.next_resource_handle = self.next_resource_handle.wrapping_add(1);
+                let entry = WmoRendererResourceEntry {
+                    handle,
+                    com_resource,
+                    width_m1: packed.width_m1,
+                    height_m1: packed.height_m1,
+                    packed_desc: packed.packed,
+                    format_code: packed.format_code,
+                    flags_mask: packed.flags_mask,
+                    allocation_size,
+                    list_index: 0,
+                    layout_index: desc.layout_index(),
+                    heap_pointer: handle.wrapping_add(0x20),
+                };
+                self.resource_entries.insert(handle, entry);
+                self.resource_list0.insert(0, handle);
+                self.resource_total_bytes = self.resource_total_bytes.wrapping_add(allocation_size);
+                outcome.created = true;
+                outcome.handle = Some(handle);
+                outcome.entry = Some(entry);
+                outcome.view_registration_called = desc.byte_1 != 5 && self.view_object_present;
             }
             Err(hresult) => {
                 let (code, effective, queried) =
@@ -4656,6 +4925,7 @@ mod tests {
         clear_data[4] = 0x77;
         let desc = WmoRendererGameResourceDesc {
             dimension_code: 6,
+            byte_1: 0,
             flags: 0x47,
             format_code: 28,
             extra,
@@ -4728,6 +4998,109 @@ mod tests {
         assert_eq!(failed.result_code, 0x403);
         assert_eq!(failed.hresult, WMO_RENDERER_HRESULT_DEVICE_HUNG);
         assert!(!failed.device_removed_reason_queried);
+        assert_eq!(failed.handle, None);
+    }
+
+    #[test]
+    fn companion_resource_creates_committed_and_reserved_with_registry_insert() {
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        state.manager_c0_nonzero = true;
+        state.view_object_present = true;
+        let mut extra = [0u8; 9];
+        extra[1] = 0x04;
+        let clear_data = [0x11u8; 16];
+        let desc = WmoRendererGameResourceDesc {
+            dimension_code: 8,
+            byte_1: 2,
+            flags: 0x40,
+            format_code: 0x84,
+            extra,
+            width: 256,
+            height: 128,
+            depth: 4,
+            array_size: 1,
+            mip_levels: 6,
+            sample_log2: 1,
+            clear_data,
+            byte_3c: 0,
+            byte_3d: 0,
+            byte_3e: 0,
+            layout_selector: 0,
+        };
+        assert_eq!(pinned_renderer_companion_view_value(0), Some(0x2800_0000));
+        assert_eq!(pinned_renderer_companion_view_value(5), Some(0));
+        assert_eq!(pinned_renderer_companion_view_value(6), Some(1));
+        assert_eq!(pinned_renderer_companion_view_value(9), None);
+        assert_eq!(
+            pinned_renderer_companion_heap_flags(0x40, false),
+            WMO_RENDERER_D3D12_HEAP_FLAG_SHARED
+        );
+        assert_eq!(
+            pinned_renderer_companion_heap_flags(0x40, true),
+            WMO_RENDERER_D3D12_HEAP_FLAG_SHARED | WMO_RENDERER_D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        );
+
+        let outcome = state.create_companion_resource(desc, 5, 0x4000, Ok(0x9301), None);
+        assert_eq!(
+            outcome.creation_path,
+            WmoRendererResourceCreationPath::Committed
+        );
+        assert_eq!(outcome.creation_slot, 0xd8);
+        assert_eq!(outcome.heap_flags, 0x1001);
+        assert_eq!(
+            outcome.heap_properties,
+            Some(WmoRendererHeapProperties {
+                heap_type: 1,
+                cpu_page_property: 0,
+                memory_pool_preference: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            })
+        );
+        assert!(outcome.created);
+        assert_eq!(outcome.handle, Some(0x1000));
+        assert!(outcome.view_registration_called);
+        assert_eq!(outcome.view_index, 2);
+        assert_eq!(outcome.view_table_value, 0x7800_0000);
+        assert_eq!(outcome.initial_state, 0x40);
+        assert_eq!(outcome.entry.expect("entry").heap_pointer, 0x1020);
+        assert_eq!(state.resource_list0, vec![0x1000]);
+        assert_eq!(state.resource_total_bytes, 0x4000);
+
+        let reserved = state.create_companion_resource(
+            WmoRendererGameResourceDesc {
+                layout_selector: 1,
+                byte_1: 5,
+                ..desc
+            },
+            16,
+            0x2000,
+            Ok(0x9302),
+            None,
+        );
+        assert_eq!(
+            reserved.creation_path,
+            WmoRendererResourceCreationPath::Reserved
+        );
+        assert_eq!(reserved.creation_slot, 0xf0);
+        assert_eq!(reserved.heap_properties, None);
+        assert_eq!(reserved.heap_flags, 0);
+        assert!(!reserved.view_registration_called);
+        assert_eq!(reserved.handle, Some(0x1001));
+        assert_eq!(state.resource_list0, vec![0x1001, 0x1000]);
+        assert_eq!(state.resource_total_bytes, 0x6000);
+
+        let failed = state.create_companion_resource(
+            desc,
+            5,
+            0,
+            Err(WMO_RENDERER_HRESULT_OUT_OF_MEMORY),
+            None,
+        );
+        assert!(!failed.created);
+        assert!(failed.cleanup_called);
+        assert_eq!(failed.result_code, 0x402);
+        assert_eq!(failed.hresult, WMO_RENDERER_HRESULT_OUT_OF_MEMORY);
         assert_eq!(failed.handle, None);
     }
 }
