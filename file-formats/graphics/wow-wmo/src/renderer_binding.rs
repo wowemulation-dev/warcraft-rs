@@ -189,6 +189,81 @@ pub const WMO_RENDERER_NOOP_THUNK: usize = 0x1401_e7050;
 pub const WMO_RENDERER_D3D12_INTERFACE_COUNT: usize = 6;
 pub const WMO_RENDERER_D3D12_INTERFACE_OFFSETS: [usize; WMO_RENDERER_D3D12_INTERFACE_COUNT] =
     [0x68, 0x70, 0x78, 0x80, 0x88, 0x90];
+/// Resource registry vtable slots: `+0x00` registers an existing
+/// `ID3D12Resource*` (`0x1434cd320`), `+0x08` opens a shared handle
+/// (`0x1434cd1c0`); both call the common registration body
+/// `0x1434cfd40`.
+pub const WMO_RENDERER_RESOURCE_VTABLE_ENTRY: usize = 0x1443_2ee28;
+pub const WMO_RENDERER_RESOURCE_REGISTER_EXISTING_FN: usize = 0x1434_cd320;
+pub const WMO_RENDERER_RESOURCE_OPEN_SHARED_FN: usize = 0x1434_cd1c0;
+pub const WMO_RENDERER_RESOURCE_REGISTER_FN: usize = 0x1434_cfd40;
+pub const WMO_RENDERER_RESOURCE_FORMAT_CODE_FN: usize = 0x1434_9a290;
+pub const WMO_RENDERER_RESOURCE_IID_ADDRESS: usize = 0x1443_20490;
+pub const WMO_RENDERER_RESOURCE_IID: [u8; 16] = [
+    0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad,
+];
+/// `ID3D12Device::OpenSharedHandle` slot (`+0x100`).
+pub const WMO_RENDERER_D3D12_OPEN_SHARED_HANDLE_SLOT: usize = 0x100;
+/// `ID3D12Device::GetResourceAllocationInfo` slot (`+0xc8`).
+pub const WMO_RENDERER_D3D12_GET_RESOURCE_ALLOCATION_INFO_SLOT: usize = 0xc8;
+/// `ID3D12Device::GetDeviceRemovedReason` slot (`+0x128`).
+pub const WMO_RENDERER_D3D12_GET_DEVICE_REMOVED_REASON_SLOT: usize = 0x128;
+/// `ID3D12Resource::GetDesc` slot (`+0x50`).
+pub const WMO_RENDERER_D3D12_RESOURCE_GET_DESC_SLOT: usize = 0x50;
+/// `ID3D12Device*` pointer offset in the resource manager (`+0x88`).
+pub const WMO_RENDERER_RESOURCE_MANAGER_DEVICE_OFFSET: usize = 0x88;
+/// Resource allocation registry base offset (`+0x788`).
+pub const WMO_RENDERER_RESOURCE_REGISTRY_OFFSET: usize = 0x788;
+/// Resource entry size (`0x68` bytes).
+pub const WMO_RENDERER_RESOURCE_ENTRY_SIZE: usize = 0x68;
+pub const WMO_RENDERER_RESOURCE_ENTRY_COM_OFFSET: usize = 0x00;
+pub const WMO_RENDERER_RESOURCE_ENTRY_WIDTH_OFFSET: usize = 0x10;
+pub const WMO_RENDERER_RESOURCE_ENTRY_HEIGHT_OFFSET: usize = 0x12;
+pub const WMO_RENDERER_RESOURCE_ENTRY_PACKED_OFFSET: usize = 0x14;
+pub const WMO_RENDERER_RESOURCE_ENTRY_FLAGS_OFFSET: usize = 0x18;
+pub const WMO_RENDERER_RESOURCE_ENTRY_NODE_OFFSET: usize = 0x20;
+pub const WMO_RENDERER_RESOURCE_ENTRY_ALLOCATION_SIZE_OFFSET: usize = 0x30;
+pub const WMO_RENDERER_RESOURCE_ENTRY_LIST_OFFSET: usize = 0x50;
+pub const WMO_RENDERER_RESOURCE_ENTRY_NODE_SELF_OFFSET: usize = 0x60;
+pub const WMO_RENDERER_RESOURCE_REGISTRY_LIST0_OFFSET: usize = 0x100;
+pub const WMO_RENDERER_RESOURCE_REGISTRY_LIST1_OFFSET: usize = 0x110;
+pub const WMO_RENDERER_RESOURCE_REGISTRY_COUNT0_OFFSET: usize = 0x120;
+pub const WMO_RENDERER_RESOURCE_REGISTRY_COUNT1_OFFSET: usize = 0x124;
+pub const WMO_RENDERER_RESOURCE_REGISTRY_BYTES_OFFSET: usize = 0x128;
+pub const WMO_RENDERER_RESOURCE_REGISTRY_LOCK_OFFSET: usize = 0x130;
+/// Highest DXGI format index accepted by the format-code helper.
+pub const WMO_RENDERER_RESOURCE_FORMAT_MAX: u32 = 0x73;
+/// Pinned DXGI format to engine format-code table (`0x14349a290`).
+pub const WMO_RENDERER_RESOURCE_FORMAT_CODES: [u8; 0x74] = [
+    0x00, 0x00, 0x38, 0x36, 0x37, 0x00, 0x35, 0x33, 0x34, 0x00, 0x32, 0x2e, 0x30, 0x2f, 0x31, 0x00,
+    0x2d, 0x2b, 0x2c, 0x00, 0x87, 0x00, 0x00, 0x00, 0x26, 0x27, 0x29, 0x00, 0x1f, 0x20, 0x22, 0x21,
+    0x23, 0x00, 0x1e, 0x1a, 0x1c, 0x1b, 0x1d, 0x00, 0x84, 0x19, 0x17, 0x18, 0x00, 0x86, 0x00, 0x00,
+    0x00, 0x0c, 0x0f, 0x0e, 0x10, 0x00, 0x0b, 0x83, 0x07, 0x09, 0x08, 0x0a, 0x00, 0x01, 0x04, 0x03,
+    0x05, 0x06, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x39, 0x3a, 0x00, 0x3b, 0x3c, 0x00, 0x3d, 0x3e, 0x00,
+    0x3f, 0x40, 0x00, 0x41, 0x42, 0x14, 0x16, 0x24, 0x00, 0x00, 0x00, 0x25, 0x00, 0x00, 0x00, 0x44,
+    0x43, 0x00, 0x45, 0x46, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x12,
+];
+/// First surrogate handle assigned to a typed resource entry.
+pub const WMO_RENDERER_RESOURCE_HANDLE_BASE: u64 = 0x1000;
+/// `GetResourceAllocationInfo` query uses first subresource `0`.
+pub const WMO_RENDERER_RESOURCE_ALLOCATION_FIRST_SUBRESOURCE: u32 = 0;
+/// `GetResourceAllocationInfo` query uses one subresource.
+pub const WMO_RENDERER_RESOURCE_ALLOCATION_NUM_SUBRESOURCES: u32 = 1;
+/// HRESULT values classified by `0x1434cd1c0`.
+pub const WMO_RENDERER_HRESULT_DEVICE_REMOVED: i32 = 0x887a_0005u32 as i32;
+pub const WMO_RENDERER_HRESULT_DEVICE_HUNG: i32 = 0x887a_0006u32 as i32;
+pub const WMO_RENDERER_HRESULT_DEVICE_RESET: i32 = 0x887a_0007u32 as i32;
+pub const WMO_RENDERER_HRESULT_DRIVER_INTERNAL_ERROR: i32 = 0x887a_0020u32 as i32;
+pub const WMO_RENDERER_HRESULT_INVALID_CALL: i32 = 0x887a_0001u32 as i32;
+pub const WMO_RENDERER_HRESULT_OUT_OF_MEMORY: i32 = 0x8007_000eu32 as i32;
+pub const WMO_RENDERER_HRESULT_FAIL: i32 = 0x8000_4005u32 as i32;
+pub const WMO_RENDERER_HRESULT_ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
+/// Result codes written by `0x1434cd1c0` error classification.
+pub const WMO_RENDERER_RESOURCE_CODE_OK_400: u16 = 0x400;
+pub const WMO_RENDERER_RESOURCE_CODE_FAIL: u16 = 0x401;
+pub const WMO_RENDERER_RESOURCE_CODE_OUT_OF_MEMORY: u16 = 0x402;
+pub const WMO_RENDERER_RESOURCE_CODE_DEVICE_LOST: u16 = 0x403;
 /// Pinned addresses for slots `+0x170`, `+0x178`, and `+0x190`/`+0x198`.
 pub const WMO_RENDERER_DEFAULT_OUTPUTS: usize = 0x1433_8f60;
 pub const WMO_RENDERER_MODEL_ARRAY_SUBMIT: usize = 0x1434_80f60;
@@ -510,6 +585,199 @@ pub const WMO_RENDERER_D3D12_INTERFACES: [WmoRendererD3d12Interface;
         last_vtable_slot: 0x278,
     },
 ];
+
+/// `D3D12_RESOURCE_DESC` fields consumed by resource registration
+/// `0x1434cfd40`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererResourceDesc {
+    pub dimension: u32,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub flags: u32,
+}
+
+/// Compact resource key packed into an entry at offsets `+0x10..+0x18`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererPackedResourceDesc {
+    pub width_m1: u16,
+    pub height_m1: u16,
+    pub packed: u32,
+    pub format_code: u8,
+    pub flags_mask: u32,
+}
+
+/// Registered internal resource handle entry (`0x68` bytes in the client).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WmoRendererResourceEntry {
+    pub handle: u64,
+    pub com_resource: u64,
+    pub width_m1: u16,
+    pub height_m1: u16,
+    pub packed_desc: u32,
+    pub format_code: u8,
+    pub flags_mask: u32,
+    pub allocation_size: u64,
+    pub list_index: u8,
+}
+
+/// Why a resource registration request was rejected before insertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoRendererResourceFailure {
+    NullResource,
+    UnsupportedDimension(u32),
+}
+
+/// Typed outcome of resource registration `0x1434cfd40`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoRendererResourceRegisterOutcome {
+    pub function: usize,
+    pub registered: bool,
+    pub handle: Option<u64>,
+    pub entry: Option<WmoRendererResourceEntry>,
+    pub addref_retained: bool,
+    pub get_desc_slot: usize,
+    pub allocation_info_slot: usize,
+    pub allocation_first_subresource: u32,
+    pub allocation_num_subresources: u32,
+    pub failure: Option<WmoRendererResourceFailure>,
+}
+
+/// Typed outcome of shared-handle open `0x1434cd1c0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoRendererResourceOpenOutcome {
+    pub function: usize,
+    pub result_code: u16,
+    pub hresult: i32,
+    pub shared_handle: u64,
+    pub handle: Option<u64>,
+    pub entry: Option<WmoRendererResourceEntry>,
+    pub open_handle_slot: usize,
+    pub device_removed_reason_queried: bool,
+    pub device_removed_reason: Option<i32>,
+    pub release_opened_called: bool,
+    pub registration: Option<WmoRendererResourceRegisterOutcome>,
+}
+
+/// Map a DXGI format to the client engine format code (`0x14349a290`).
+#[must_use]
+pub fn pinned_renderer_resource_format_code(format: u32) -> u8 {
+    WMO_RENDERER_RESOURCE_FORMAT_CODES
+        .get(format as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Map `D3D12_RESOURCE_DIMENSION` to the low-nibble tag used by
+/// registration (`TEXTURE1D=2 -> 0`, `TEXTURE2D=3 -> 2`,
+/// `TEXTURE3D=4 -> 8`).
+#[must_use]
+pub fn pinned_renderer_resource_dimension_tag(dimension: u32) -> Option<u32> {
+    match dimension {
+        2 => Some(0),
+        3 => Some(2),
+        4 => Some(8),
+        _ => None,
+    }
+}
+
+/// Map `DXGI_SAMPLE_DESC.Count` to its packed 3-bit bucket.
+#[must_use]
+pub fn pinned_renderer_resource_sample_count_log2(sample_count: u32) -> u32 {
+    if sample_count >= 16 {
+        4
+    } else if sample_count >= 8 {
+        3
+    } else if sample_count >= 4 {
+        2
+    } else if sample_count >= 2 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Reproduce the 7-bit flags mask at entry `+0x18`.
+#[must_use]
+pub fn pinned_renderer_resource_flags_mask(flags: u32) -> u32 {
+    let mut value = ((flags & 4) | 0x32) >> 1;
+    if flags & 3 != 0 {
+        value |= 4;
+    }
+    if flags & 8 != 0 {
+        value &= !1;
+    }
+    value & 0x7f
+}
+
+/// Pack the exact resource key fields stored in the client entry.
+#[must_use]
+pub fn pinned_renderer_resource_pack_desc(
+    desc: &WmoRendererResourceDesc,
+) -> Option<WmoRendererPackedResourceDesc> {
+    let tag = pinned_renderer_resource_dimension_tag(desc.dimension)?;
+    let format_code = pinned_renderer_resource_format_code(desc.format);
+    let sample_log2 = pinned_renderer_resource_sample_count_log2(desc.sample_count);
+    let depth = (u32::from(desc.depth_or_array_size).wrapping_sub(1) & 0x7ff) << 12;
+    let mips = (u32::from(desc.mip_levels).wrapping_sub(1) & 0xf) << 23;
+    let packed = (tag & 0xf)
+        | ((u32::from(format_code) & 0xff) << 4)
+        | depth
+        | mips
+        | ((sample_log2 & 0x7) << 27);
+    Some(WmoRendererPackedResourceDesc {
+        width_m1: (desc.width as u16).wrapping_sub(1),
+        height_m1: (desc.height as u16).wrapping_sub(1),
+        packed,
+        format_code,
+        flags_mask: pinned_renderer_resource_flags_mask(desc.flags),
+    })
+}
+
+/// Reproduce `0x1434cd1c0` HRESULT classification.
+/// Returns `(result_code, effective_hresult, device_removed_reason_queried)`.
+#[must_use]
+pub fn pinned_renderer_open_shared_error_code(
+    hresult: i32,
+    device_removed_reason: Option<i32>,
+) -> (u16, i32, bool) {
+    let queried = matches!(
+        hresult,
+        WMO_RENDERER_HRESULT_DEVICE_REMOVED
+            | WMO_RENDERER_HRESULT_FAIL
+            | WMO_RENDERER_HRESULT_ACCESS_DENIED
+    );
+    let mut effective = hresult;
+    if queried
+        && let Some(reason) = device_removed_reason
+        && reason < 0
+    {
+        effective = reason;
+    }
+    let (code, out) = if effective == 0 {
+        (WMO_RENDERER_RESOURCE_CODE_OK_400, 0)
+    } else if matches!(
+        effective,
+        WMO_RENDERER_HRESULT_DEVICE_HUNG
+            | WMO_RENDERER_HRESULT_DEVICE_RESET
+            | WMO_RENDERER_HRESULT_DRIVER_INTERNAL_ERROR
+            | WMO_RENDERER_HRESULT_DEVICE_REMOVED
+            | WMO_RENDERER_HRESULT_INVALID_CALL
+    ) {
+        (WMO_RENDERER_RESOURCE_CODE_DEVICE_LOST, effective)
+    } else if effective == WMO_RENDERER_HRESULT_OUT_OF_MEMORY {
+        (
+            WMO_RENDERER_RESOURCE_CODE_OUT_OF_MEMORY,
+            WMO_RENDERER_HRESULT_OUT_OF_MEMORY,
+        )
+    } else {
+        (WMO_RENDERER_RESOURCE_CODE_FAIL, effective)
+    };
+    (code, out, queried)
+}
 
 /// Typed outcome of renderer vtable slots `+0x140` and `+0x148`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1160,6 +1428,13 @@ pub struct WmoRendererDispatchState {
     pub shading_rate_enabled: bool,
     pub shading_resources: BTreeMap<u64, u64>,
     pub shading_entries: BTreeMap<u64, WmoRendererStateEntry>,
+    pub resource_entries: BTreeMap<u64, WmoRendererResourceEntry>,
+    pub resource_list0: Vec<u64>,
+    pub resource_list1: Vec<u64>,
+    pub resource_total_bytes: u64,
+    pub next_resource_handle: u64,
+    pub resource_open_calls: u32,
+    pub resource_register_calls: u32,
 }
 
 impl WmoRendererDispatchState {
@@ -1211,6 +1486,13 @@ impl WmoRendererDispatchState {
             shading_rate_enabled: false,
             shading_resources: BTreeMap::new(),
             shading_entries: BTreeMap::new(),
+            resource_entries: BTreeMap::new(),
+            resource_list0: Vec::new(),
+            resource_list1: Vec::new(),
+            resource_total_bytes: 0,
+            next_resource_handle: WMO_RENDERER_RESOURCE_HANDLE_BASE,
+            resource_open_calls: 0,
+            resource_register_calls: 0,
         }
     }
 
@@ -1828,6 +2110,150 @@ impl WmoRendererDispatchState {
                 slot: WMO_RENDERER_D3D12_RSSET_SHADING_RATE_IMAGE_SLOT,
                 resource: command_resource,
             }),
+        }
+    }
+
+    /// Reproduce resource registration `0x1434cfd40` after the caller
+    /// has resolved a COM `ID3D12Resource*`. Packs `GetDesc` fields and
+    /// inserts an allocation node into the registry list selected by
+    /// `node_status` (`0` -> list 0, non-zero -> list 1).
+    pub fn register_resource(
+        &mut self,
+        com_resource: u64,
+        desc: WmoRendererResourceDesc,
+        allocation_size: u64,
+        node_status: u8,
+    ) -> WmoRendererResourceRegisterOutcome {
+        self.resource_register_calls = self.resource_register_calls.wrapping_add(1);
+        let mut outcome = WmoRendererResourceRegisterOutcome {
+            function: WMO_RENDERER_RESOURCE_REGISTER_FN,
+            registered: false,
+            handle: None,
+            entry: None,
+            addref_retained: false,
+            get_desc_slot: WMO_RENDERER_D3D12_RESOURCE_GET_DESC_SLOT,
+            allocation_info_slot: WMO_RENDERER_D3D12_GET_RESOURCE_ALLOCATION_INFO_SLOT,
+            allocation_first_subresource: WMO_RENDERER_RESOURCE_ALLOCATION_FIRST_SUBRESOURCE,
+            allocation_num_subresources: WMO_RENDERER_RESOURCE_ALLOCATION_NUM_SUBRESOURCES,
+            failure: None,
+        };
+        if com_resource == 0 {
+            outcome.failure = Some(WmoRendererResourceFailure::NullResource);
+            return outcome;
+        }
+        let Some(packed) = pinned_renderer_resource_pack_desc(&desc) else {
+            outcome.failure = Some(WmoRendererResourceFailure::UnsupportedDimension(
+                desc.dimension,
+            ));
+            return outcome;
+        };
+        let handle = self.next_resource_handle;
+        self.next_resource_handle = self.next_resource_handle.wrapping_add(1);
+        let list_index = u8::from(node_status != 0);
+        let entry = WmoRendererResourceEntry {
+            handle,
+            com_resource,
+            width_m1: packed.width_m1,
+            height_m1: packed.height_m1,
+            packed_desc: packed.packed,
+            format_code: packed.format_code,
+            flags_mask: packed.flags_mask,
+            allocation_size,
+            list_index,
+        };
+        self.resource_entries.insert(handle, entry);
+        if list_index == 0 {
+            self.resource_list0.insert(0, handle);
+        } else {
+            self.resource_list1.insert(0, handle);
+        }
+        self.resource_total_bytes = self.resource_total_bytes.wrapping_add(allocation_size);
+        outcome.registered = true;
+        outcome.handle = Some(handle);
+        outcome.entry = Some(entry);
+        outcome.addref_retained = true;
+        outcome
+    }
+
+    /// Reproduce resource registry vtable slot `+0x00` (`0x1434cd320`)
+    /// which registers an already-open COM resource pointer.
+    pub fn register_existing_resource(
+        &mut self,
+        com_resource: u64,
+        desc: WmoRendererResourceDesc,
+        allocation_size: u64,
+        node_status: u8,
+    ) -> WmoRendererResourceRegisterOutcome {
+        let mut outcome = self.register_resource(com_resource, desc, allocation_size, node_status);
+        outcome.function = WMO_RENDERER_RESOURCE_REGISTER_EXISTING_FN;
+        outcome
+    }
+
+    /// Reproduce resource registry vtable slot `+0x08` (`0x1434cd1c0`):
+    /// `ID3D12Device::OpenSharedHandle` (`+0x100`) with the pinned
+    /// `ID3D12Resource` IID, common registration, and release of the
+    /// newly opened COM reference. Failure HRESULTs follow the pinned
+    /// `GetDeviceRemovedReason` (`+0x128`) override and result-code
+    /// classification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_shared_resource(
+        &mut self,
+        shared_handle: u64,
+        open_result: Result<u64, i32>,
+        desc: Option<WmoRendererResourceDesc>,
+        allocation_size: u64,
+        node_status: u8,
+        device_removed_reason: Option<i32>,
+    ) -> WmoRendererResourceOpenOutcome {
+        self.resource_open_calls = self.resource_open_calls.wrapping_add(1);
+        match open_result {
+            Ok(com_resource) => {
+                let registration = self.register_resource(
+                    com_resource,
+                    desc.unwrap_or_default(),
+                    allocation_size,
+                    node_status,
+                );
+                let registered = registration.registered;
+                WmoRendererResourceOpenOutcome {
+                    function: WMO_RENDERER_RESOURCE_OPEN_SHARED_FN,
+                    result_code: if registered {
+                        0
+                    } else {
+                        WMO_RENDERER_RESOURCE_CODE_FAIL
+                    },
+                    hresult: if registered {
+                        0
+                    } else {
+                        WMO_RENDERER_HRESULT_FAIL
+                    },
+                    shared_handle,
+                    handle: registration.handle,
+                    entry: registration.entry,
+                    open_handle_slot: WMO_RENDERER_D3D12_OPEN_SHARED_HANDLE_SLOT,
+                    device_removed_reason_queried: false,
+                    device_removed_reason: None,
+                    release_opened_called: true,
+                    registration: Some(registration),
+                }
+            }
+            Err(hresult) => {
+                let (code, effective, queried) =
+                    pinned_renderer_open_shared_error_code(hresult, device_removed_reason);
+                WmoRendererResourceOpenOutcome {
+                    function: WMO_RENDERER_RESOURCE_OPEN_SHARED_FN,
+                    result_code: code,
+                    hresult: effective,
+                    shared_handle,
+                    handle: None,
+                    entry: None,
+                    open_handle_slot: WMO_RENDERER_D3D12_OPEN_SHARED_HANDLE_SLOT,
+                    device_removed_reason_queried: queried,
+                    device_removed_reason: if queried { device_removed_reason } else { None },
+                    release_opened_called: false,
+                    registration: None,
+                }
+            }
         }
     }
 
@@ -3696,5 +4122,95 @@ mod tests {
             ]
         );
         assert_eq!(WMO_RENDERER_D3D12_INTERFACES[5].last_vtable_slot, 0x278);
+    }
+
+    #[test]
+    fn resource_handle_registration_packs_desc_and_maps_shared_handle() {
+        let mut state = WmoRendererDispatchState::new(true, true, 0, 0, []);
+        let desc = WmoRendererResourceDesc {
+            dimension: 3,
+            width: 1024,
+            height: 512,
+            depth_or_array_size: 5,
+            mip_levels: 11,
+            format: 28,
+            sample_count: 4,
+            flags: 1,
+        };
+        let packed = pinned_renderer_resource_pack_desc(&desc).expect("packed");
+        assert_eq!(packed.width_m1, 1023);
+        assert_eq!(packed.height_m1, 511);
+        assert_eq!(packed.format_code, 0x1f);
+        assert_eq!(packed.flags_mask, 0x1d);
+        assert_eq!(
+            packed.packed,
+            0x0000_0002 | (0x1f << 4) | (4 << 12) | (10 << 23) | (2 << 27)
+        );
+        assert_eq!(pinned_renderer_resource_dimension_tag(1), None);
+        assert_eq!(pinned_renderer_resource_dimension_tag(2), Some(0));
+        assert_eq!(pinned_renderer_resource_dimension_tag(3), Some(2));
+        assert_eq!(pinned_renderer_resource_dimension_tag(4), Some(8));
+        assert_eq!(pinned_renderer_resource_format_code(0x73), 0x12);
+        assert_eq!(pinned_renderer_resource_format_code(0x74), 0);
+        assert_eq!(pinned_renderer_resource_sample_count_log2(1), 0);
+        assert_eq!(pinned_renderer_resource_sample_count_log2(16), 4);
+        assert_eq!(pinned_renderer_resource_flags_mask(8), 0x18);
+        assert_eq!(pinned_renderer_resource_flags_mask(4), 0x1b);
+
+        let opened = state.open_shared_resource(0xabc, Ok(0x9001), Some(desc), 0x20000, 0, None);
+        assert_eq!(opened.result_code, 0);
+        assert_eq!(opened.hresult, 0);
+        assert_eq!(opened.handle, Some(0x1000));
+        assert!(opened.release_opened_called);
+        assert_eq!(opened.open_handle_slot, 0x100);
+        let entry = opened.entry.expect("entry");
+        assert_eq!(entry.com_resource, 0x9001);
+        assert_eq!(entry.allocation_size, 0x20000);
+        assert_eq!(state.resource_list0, vec![0x1000]);
+        assert_eq!(state.resource_total_bytes, 0x20000);
+
+        let existing = state.register_existing_resource(0x9002, desc, 0x1000, 1);
+        assert_eq!(
+            existing.function,
+            WMO_RENDERER_RESOURCE_REGISTER_EXISTING_FN
+        );
+        assert_eq!(existing.handle, Some(0x1001));
+        assert_eq!(state.resource_list1, vec![0x1001]);
+        assert_eq!(state.resource_total_bytes, 0x21000);
+
+        let failure = state.open_shared_resource(
+            0xabc,
+            Err(WMO_RENDERER_HRESULT_DEVICE_REMOVED),
+            Some(desc),
+            0,
+            0,
+            Some(WMO_RENDERER_HRESULT_DEVICE_HUNG),
+        );
+        assert_eq!(failure.result_code, 0x403);
+        assert_eq!(failure.hresult, WMO_RENDERER_HRESULT_DEVICE_HUNG);
+        assert!(failure.device_removed_reason_queried);
+        assert_eq!(failure.handle, None);
+        assert!(!failure.release_opened_called);
+
+        let oom = pinned_renderer_open_shared_error_code(WMO_RENDERER_HRESULT_OUT_OF_MEMORY, None);
+        assert_eq!(oom, (0x402, WMO_RENDERER_HRESULT_OUT_OF_MEMORY, false));
+        let failed = pinned_renderer_open_shared_error_code(WMO_RENDERER_HRESULT_FAIL, Some(0));
+        assert_eq!(failed, (0x401, WMO_RENDERER_HRESULT_FAIL, true));
+        let ok = pinned_renderer_open_shared_error_code(0, None);
+        assert_eq!(ok, (0x400, 0, false));
+        let unsupported = state.register_resource(
+            0x9003,
+            WmoRendererResourceDesc {
+                dimension: 1,
+                ..desc
+            },
+            0,
+            0,
+        );
+        assert!(!unsupported.registered);
+        assert_eq!(
+            unsupported.failure,
+            Some(WmoRendererResourceFailure::UnsupportedDimension(1))
+        );
     }
 }
