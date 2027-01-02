@@ -22,6 +22,9 @@
 //! `[root+0x30]` and a signed dword offset at `[root+0x20]` to advance.
 //! The typed API models the resulting ordered node list directly.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
 use crate::scene_active_payload::WmoSceneActivePayloadRuntime;
 use crate::scene_active_target::{
     WmoSceneActiveFalloffEntry, WmoSceneActiveTarget, WmoSceneActiveTargetResult,
@@ -136,6 +139,94 @@ pub const WMO_SCENE_HIERARCHY_WORKER_ACTIVE_COUNT_OFFSET: usize = 0x3f8;
 pub const WMO_SCENE_HIERARCHY_WORKER_ACTIVE_PTR_OFFSET: usize = 0x400;
 /// Worker frame version offset (`+0x374`).
 pub const WMO_SCENE_HIERARCHY_WORKER_FRAME_VERSION_OFFSET: usize = 0x374;
+/// Signed dword offset from the hierarchy root (`root+0x20`).
+pub const WMO_SCENE_HIERARCHY_ROOT_NEXT_OFFSET: usize = 0x20;
+/// Tagged first-node pointer field on the hierarchy root (`root+0x30`).
+pub const WMO_SCENE_HIERARCHY_ROOT_TAGGED_POINTER_OFFSET: usize = 0x30;
+/// Node next-link base offset before adding the root signed offset.
+pub const WMO_SCENE_HIERARCHY_NODE_NEXT_LINK_OFFSET: usize = 0x08;
+/// Low tag bit marking a terminal tagged pointer (`test al/dl,1`).
+pub const WMO_SCENE_HIERARCHY_TAGGED_POINTER_TERMINAL_BIT: u64 = 0x1;
+
+/// Typed result/error for the root tagged-pointer chain iteration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmoSceneHierarchyTaggedChain {
+    pub chain: Vec<u64>,
+    pub terminal_pointer: u64,
+}
+
+/// Error from tagged-pointer hierarchy chain traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmoSceneHierarchyTaggedError {
+    /// The node next-link address was absent from typed memory.
+    MissingNextLink { address: u64 },
+    /// A cycle repeated a node pointer.
+    Cycle { pointer: u64 },
+}
+
+impl fmt::Display for WmoSceneHierarchyTaggedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingNextLink { address } => {
+                write!(
+                    formatter,
+                    "hierarchy tagged next link missing at {address:#x}"
+                )
+            }
+            Self::Cycle { pointer } => {
+                write!(formatter, "hierarchy tagged pointer cycle at {pointer:#x}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WmoSceneHierarchyTaggedError {}
+
+/// Terminal test from `0x141c5c156`/`0x141c5c175`: null or low-bit-tagged.
+#[must_use]
+pub const fn pinned_scene_hierarchy_tagged_pointer_terminal(pointer: u64) -> bool {
+    pointer == 0 || (pointer & WMO_SCENE_HIERARCHY_TAGGED_POINTER_TERMINAL_BIT) != 0
+}
+
+/// Compute the node next-link address `node + sign_extend(root+0x20) + 8`.
+#[must_use]
+pub fn pinned_scene_hierarchy_tagged_next_address(node_pointer: u64, root_offset: i32) -> u64 {
+    let node_signed = i64::from_ne_bytes(node_pointer.to_ne_bytes());
+    let address = node_signed
+        .wrapping_add(i64::from(root_offset))
+        .wrapping_add(i64::try_from(WMO_SCENE_HIERARCHY_NODE_NEXT_LINK_OFFSET).unwrap_or(0));
+    u64::from_ne_bytes(address.to_ne_bytes())
+}
+
+/// Reproduce root tagged-pointer node iteration from
+/// `0x141c5c12d..0x141c5c1a8`.
+pub fn pinned_scene_hierarchy_tagged_chain(
+    root_offset: i32,
+    first_pointer: u64,
+    qwords: &BTreeMap<u64, u64>,
+) -> Result<WmoSceneHierarchyTaggedChain, WmoSceneHierarchyTaggedError> {
+    let mut chain = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut current = first_pointer;
+    let mut terminal_pointer = first_pointer;
+    while !pinned_scene_hierarchy_tagged_pointer_terminal(current) {
+        if !visited.insert(current) {
+            return Err(WmoSceneHierarchyTaggedError::Cycle { pointer: current });
+        }
+        chain.push(current);
+        let address = pinned_scene_hierarchy_tagged_next_address(current, root_offset);
+        let next = qwords
+            .get(&address)
+            .copied()
+            .ok_or(WmoSceneHierarchyTaggedError::MissingNextLink { address })?;
+        terminal_pointer = next;
+        current = next;
+    }
+    Ok(WmoSceneHierarchyTaggedChain {
+        chain,
+        terminal_pointer,
+    })
+}
 
 /// Query-box volume gate from `0x141c5aed0`.
 #[must_use]
@@ -245,6 +336,10 @@ pub struct WmoSceneHierarchyResult {
     pub reserve_growths: usize,
     pub frame_stamp: u32,
     pub query_volume_positive: bool,
+    pub tagged_root_offset: Option<i32>,
+    pub tagged_first_pointer: u64,
+    pub tagged_chain: Vec<u64>,
+    pub tagged_terminal_pointer: u64,
     pub nodes_considered: usize,
     pub nodes_rejected_flag: usize,
     pub nodes_rejected_bounds: usize,
@@ -269,6 +364,10 @@ fn result_with_stamps(
         reserve_growths: 0,
         frame_stamp: 0,
         query_volume_positive,
+        tagged_root_offset: None,
+        tagged_first_pointer: 0,
+        tagged_chain: Vec::new(),
+        tagged_terminal_pointer: 0,
         nodes_considered: 0,
         nodes_rejected_flag: 0,
         nodes_rejected_bounds: 0,
@@ -1650,5 +1749,67 @@ mod tests {
         assert_eq!(next.children[0].word_stamp, 2);
         assert_eq!(nodes[0].source_objects[0].children[0].word_target, 0);
         assert_eq!(same.children[0].word, 0x0100);
+    }
+
+    #[test]
+    fn tagged_pointer_root_chain_tracks_offset_tagged_terminals_and_errors() {
+        assert_eq!(
+            pinned_scene_hierarchy_tagged_next_address(0x2000, -0x20),
+            0x1fe8
+        );
+        assert_eq!(
+            pinned_scene_hierarchy_tagged_next_address(0x2000, 0x40),
+            0x2048
+        );
+        assert!(pinned_scene_hierarchy_tagged_pointer_terminal(0));
+        assert!(pinned_scene_hierarchy_tagged_pointer_terminal(0x1235));
+        assert!(!pinned_scene_hierarchy_tagged_pointer_terminal(0x1234));
+
+        let mut memory = BTreeMap::new();
+        let root_offset = -0x20;
+        memory.insert(
+            pinned_scene_hierarchy_tagged_next_address(0x101000, root_offset),
+            0x103000,
+        );
+        memory.insert(
+            pinned_scene_hierarchy_tagged_next_address(0x103000, root_offset),
+            0x102001,
+        );
+        let chain = pinned_scene_hierarchy_tagged_chain(root_offset, 0x101000, &memory)
+            .expect("chain decodes");
+        assert_eq!(chain.chain, vec![0x101000, 0x103000]);
+        assert_eq!(chain.terminal_pointer, 0x102001);
+        assert!(
+            pinned_scene_hierarchy_tagged_chain(root_offset, 0x1, &memory)
+                .expect("terminal first")
+                .chain
+                .is_empty()
+        );
+        assert!(
+            pinned_scene_hierarchy_tagged_chain(root_offset, 0, &memory)
+                .expect("null first")
+                .chain
+                .is_empty()
+        );
+
+        let mut cycle_memory = BTreeMap::new();
+        cycle_memory.insert(
+            pinned_scene_hierarchy_tagged_next_address(0x1000, root_offset),
+            0x2000,
+        );
+        cycle_memory.insert(
+            pinned_scene_hierarchy_tagged_next_address(0x2000, root_offset),
+            0x1000,
+        );
+        assert_eq!(
+            pinned_scene_hierarchy_tagged_chain(root_offset, 0x1000, &cycle_memory),
+            Err(WmoSceneHierarchyTaggedError::Cycle { pointer: 0x1000 })
+        );
+        assert_eq!(
+            pinned_scene_hierarchy_tagged_chain(root_offset, 0x3000, &memory),
+            Err(WmoSceneHierarchyTaggedError::MissingNextLink {
+                address: pinned_scene_hierarchy_tagged_next_address(0x3000, root_offset)
+            })
+        );
     }
 }
