@@ -2,8 +2,8 @@
 
 use crate::{
     WdtFile,
-    chunks::{MaidChunk, MphdFlags, MwmoChunk},
-    error::Result,
+    chunks::{MaidChunk, Mai2Chunk, MphdFlags, MwmoChunk},
+    error::{Error, Result},
     version::WowVersion,
 };
 
@@ -37,6 +37,14 @@ pub fn convert_wdt(
         convert_bfa_to_pre_bfa(wdt)?;
     }
 
+    // Handle Forever+ MAI2 conversion
+    if from_version < WowVersion::Forever && to_version >= WowVersion::Forever {
+        convert_to_forever(wdt)?;
+    }
+    if from_version >= WowVersion::Forever && to_version < WowVersion::Forever {
+        convert_from_forever(wdt)?;
+    }
+
     // Update version config
     wdt.version_config = crate::version::VersionConfig::new(to_version);
 
@@ -60,6 +68,29 @@ pub fn convert_wdt(
     update_flags_for_version(wdt, to_version);
 
     Ok(())
+}
+
+/// Convert a WDT to native Forever with caller-supplied `MAID`/`MAI2` tables.
+///
+/// The regular conversion establishes the Forever chunk layout; the supplied
+/// tables then replace the empty placeholders and are validated against `MAIN`
+/// presence before writing.
+pub fn convert_wdt_with_forever_tables(
+    wdt: &mut WdtFile,
+    from_version: WowVersion,
+    to_version: WowVersion,
+    maid: MaidChunk,
+    mai2: Option<Mai2Chunk>,
+) -> Result<()> {
+    if to_version != WowVersion::Forever {
+        return Err(Error::ConversionError {
+            from: from_version.to_string(),
+            to: to_version.to_string(),
+            reason: "native MAID/MAI2 tables require the Forever target".to_string(),
+        });
+    }
+    convert_wdt(wdt, from_version, to_version)?;
+    wdt.configure_forever_file_data_ids(maid, mai2)
 }
 
 /// Convert pre-Cataclysm format to Cataclysm+ format
@@ -123,6 +154,24 @@ fn convert_bfa_to_pre_bfa(wdt: &mut WdtFile) -> Result<()> {
         wdt.mphd.clear_file_data_ids();
     }
 
+    Ok(())
+}
+
+/// Convert to Forever+: ensure MAID and MAI2 tables exist.
+fn convert_to_forever(wdt: &mut WdtFile) -> Result<()> {
+    if wdt.maid.is_none() {
+        wdt.maid = Some(MaidChunk::new());
+        wdt.mphd.flags |= MphdFlags::WDT_HAS_MAID;
+    }
+    if wdt.mai2.is_none() {
+        wdt.mai2 = Some(Mai2Chunk::new());
+    }
+    Ok(())
+}
+
+/// Convert from Forever+: remove the MAI2 table.
+fn convert_from_forever(wdt: &mut WdtFile) -> Result<()> {
+    wdt.mai2 = None;
     Ok(())
 }
 
@@ -198,6 +247,14 @@ pub fn get_conversion_summary(
         changes.push("Clear FileDataID fields in MPHD".to_string());
     }
 
+    // Forever+ MAI2 transitions
+    if from_version < WowVersion::Forever && to_version >= WowVersion::Forever {
+        changes.push("Add MAI2 extended FileDataID chunk (populate liquid-flow IDs)".to_string());
+    }
+    if from_version >= WowVersion::Forever && to_version < WowVersion::Forever {
+        changes.push("Remove MAI2 chunk".to_string());
+    }
+
     // MODF changes
     if from_version.expected_modf_scale() != to_version.expected_modf_scale() {
         changes.push(format!(
@@ -252,6 +309,58 @@ mod tests {
 
         assert!(wdt.maid.is_some());
         assert!(wdt.mphd.flags.contains(MphdFlags::WDT_HAS_MAID));
+    }
+
+    #[test]
+    fn test_forever_conversion_with_native_tables() {
+        use crate::chunks::maid::MaidSection;
+
+        let mut wdt = WdtFile::new(WowVersion::Classic);
+        wdt.main.get_mut(32, 48).unwrap().set_has_adt(true);
+        wdt.main.get_mut(32, 48).unwrap().area_id = 9;
+        let mut maid = MaidChunk::new();
+        maid.set(MaidSection::RootAdt, 32, 48, 778027).unwrap();
+        maid.set(MaidSection::Tex0Adt, 32, 48, 778030).unwrap();
+        let mut mai2 = Mai2Chunk::new();
+        mai2.set_liquid_flow_texture(32, 48, 7_771_414).unwrap();
+
+        convert_wdt_with_forever_tables(
+            &mut wdt,
+            WowVersion::Classic,
+            WowVersion::Forever,
+            maid.clone(),
+            Some(mai2.clone()),
+        )
+        .unwrap();
+        assert_eq!(wdt.maid.as_ref(), Some(&maid));
+        assert_eq!(wdt.mai2.as_ref(), Some(&mai2));
+        assert!(wdt.mphd.flags.contains(MphdFlags::WDT_HAS_MAID));
+        wdt.validate_forever_file_data_ids().unwrap();
+
+        let mut wrong_target = WdtFile::new(WowVersion::Classic);
+        assert!(
+            convert_wdt_with_forever_tables(
+                &mut wrong_target,
+                WowVersion::Classic,
+                WowVersion::BfA,
+                MaidChunk::new(),
+                None,
+            )
+            .is_err()
+        );
+
+        let mut missing_root = WdtFile::new(WowVersion::Classic);
+        missing_root.main.get_mut(32, 48).unwrap().set_has_adt(true);
+        assert!(
+            convert_wdt_with_forever_tables(
+                &mut missing_root,
+                WowVersion::Classic,
+                WowVersion::Forever,
+                MaidChunk::new(),
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

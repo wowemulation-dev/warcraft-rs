@@ -18,6 +18,9 @@ pub enum WmoVersion {
     /// Mists of Pandaria (5.4.8) - Version 17 + MCVP chunk, group MOCV support
     Mop,
 
+    /// WoW Forever (1.60.x) - Version 17 with 1.60.1 MFOB/MFED/GFID/MODI chunks
+    Forever,
+
     /// Warlords of Draenor (6.x) - Theoretical post-MoP versions
     Wod,
 
@@ -63,6 +66,11 @@ impl WmoVersion {
             (17, exp) if exp.contains("wotlk") || exp.contains("wrath") => Some(Self::Wotlk),
             (17, exp) if exp.contains("cata") || exp.contains("cataclysm") => Some(Self::Cataclysm),
             (17, exp) if exp.contains("mop") || exp.contains("pandaria") => Some(Self::Mop),
+            (17, exp)
+                if exp.contains("forever") || exp.contains("wowf") || exp.contains("1.60") =>
+            {
+                Some(Self::Forever)
+            }
             (17, _) => Some(Self::Classic), // Default to Classic for unknown v17
             _ => Self::from_raw(raw),       // Delegate to standard method for other versions
         }
@@ -73,7 +81,12 @@ impl WmoVersion {
     pub fn to_raw(self) -> u32 {
         match self {
             // Empirically verified: all these use version 17
-            Self::Classic | Self::Tbc | Self::Wotlk | Self::Cataclysm | Self::Mop => 17,
+            Self::Classic
+            | Self::Tbc
+            | Self::Wotlk
+            | Self::Cataclysm
+            | Self::Mop
+            | Self::Forever => 17,
             // Theoretical post-MoP versions
             Self::Wod => 18,
             Self::Legion => 19,
@@ -92,6 +105,7 @@ impl WmoVersion {
             Self::Wotlk => "Wrath of the Lich King",
             Self::Cataclysm => "Cataclysm",
             Self::Mop => "Mists of Pandaria",
+            Self::Forever => "WoW Forever",
             Self::Wod => "Warlords of Draenor",
             Self::Legion => "Legion",
             Self::Bfa => "Battle for Azeroth",
@@ -131,6 +145,35 @@ impl WmoVersion {
             "sl" | "shadowlands" => Some(Self::Shadowlands),
             "df" | "dragonflight" => Some(Self::Dragonflight),
             "tww" | "warwithin" | "the_war_within" | "thewarwithin" => Some(Self::WarWithin),
+            "forever" | "wowf" | "1.60" | "1.60.1" => Some(Self::Forever),
+            _ => Self::from_numeric_version(s),
+        }
+    }
+
+    fn from_numeric_version(value: &str) -> Option<Self> {
+        let parts: Vec<&str> = value.split('.').collect();
+        let major = parts.first()?.parse::<u32>().ok()?;
+        let minor = parts
+            .get(1)
+            .map(|part| {
+                part.trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                    .parse::<u32>()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        match (major, minor) {
+            (1, 13..) => Some(Self::Forever),
+            (1, _) => Some(Self::Classic),
+            (2, _) => Some(Self::Tbc),
+            (3, _) => Some(Self::Wotlk),
+            (4, _) => Some(Self::Cataclysm),
+            (5, _) => Some(Self::Mop),
+            (6, _) => Some(Self::Wod),
+            (7, _) => Some(Self::Legion),
+            (8, _) => Some(Self::Bfa),
+            (9, _) => Some(Self::Shadowlands),
+            (10, _) => Some(Self::Dragonflight),
+            (11, _) => Some(Self::WarWithin),
             _ => None,
         }
     }

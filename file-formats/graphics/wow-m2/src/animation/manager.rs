@@ -6,6 +6,7 @@
 use super::interpolation::interpolate_with_blend;
 use super::state::{AnimationState, LcgRng};
 use super::types::{Lerp, Quat, ResolvedTrack, Vec3};
+use crate::anim::AnimFile;
 use crate::chunks::animation::M2AnimationBlock;
 use crate::chunks::color_animation::M2Color;
 use crate::chunks::light::M2LightType;
@@ -40,6 +41,10 @@ pub struct AnimSequence {
     pub variation_next: i16,
     /// Index of aliased animation
     pub alias_next: u16,
+    /// Offset added to sequence-local playback time before sampling tracks.
+    /// Pre-WotLK tracks store timestamps on an absolute timeline, so this is
+    /// the sequence start timestamp; WotLK+ tracks start at zero.
+    pub timeline_offset: u32,
 }
 
 impl AnimSequence {
@@ -418,6 +423,115 @@ impl AnimationManager {
         }
     }
 
+    /// Overlay a legacy external `.anim` file onto one sequence.
+    ///
+    /// Cataclysm-era models store some bone animation tracks in separate
+    /// `<model><anim_id>-<sub_id>.anim` files. The owning M2 still contains
+    /// the per-sequence track descriptors; [`AnimFile::parse_legacy_with_model`]
+    /// resolves them against the `.anim` payload. This method installs the
+    /// decoded bone keyframes for `sequence_index` so animation sampling uses
+    /// the external data instead of the empty inline tracks.
+    pub fn apply_external_animation(
+        &mut self,
+        model: &crate::M2Model,
+        sequence_index: usize,
+        animation: &AnimFile,
+    ) -> crate::Result<()> {
+        if sequence_index >= self.sequences.len() {
+            return Err(crate::M2Error::ValidationError(format!(
+                "Sequence index {sequence_index} out of range (model has {} sequences)",
+                self.sequences.len()
+            )));
+        }
+        if !animation.is_legacy_format() {
+            return Err(crate::M2Error::ValidationError(
+                "only legacy external .anim files can overlay M2 bone tracks".to_string(),
+            ));
+        }
+        let section = animation.sections.first().ok_or_else(|| {
+            crate::M2Error::ValidationError(
+                "legacy .anim file has no decoded animation section".to_string(),
+            )
+        })?;
+        if model.bones.len() != self.bones.len() {
+            return Err(crate::M2Error::ValidationError(
+                "external animation bone count does not match model skeleton".to_string(),
+            ));
+        }
+        fn ensure_sequence<T>(
+            timestamps: &mut Vec<Vec<u32>>,
+            values: &mut Vec<Vec<T>>,
+            len: usize,
+        ) {
+            timestamps.resize_with(len, Vec::new);
+            values.resize_with(len, Vec::new);
+        }
+        for (index, bone) in self.bones.iter_mut().enumerate() {
+            let source = section.bone_animations.get(index);
+            ensure_sequence(
+                &mut bone.translation.timestamps,
+                &mut bone.translation.values,
+                sequence_index + 1,
+            );
+            ensure_sequence(
+                &mut bone.rotation.timestamps,
+                &mut bone.rotation.values,
+                sequence_index + 1,
+            );
+            ensure_sequence(
+                &mut bone.scale.timestamps,
+                &mut bone.scale.values,
+                sequence_index + 1,
+            );
+            let (translation_times, translation_values) = source
+                .and_then(|bone| bone.translation.as_ref())
+                .map(|track| {
+                    (
+                        track.timestamps.clone(),
+                        track
+                            .translations
+                            .iter()
+                            .map(|v| Vec3::new(v.x, v.y, v.z))
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            bone.translation.timestamps[sequence_index] = translation_times;
+            bone.translation.values[sequence_index] = translation_values;
+            let (rotation_times, rotation_values) = source
+                .and_then(|bone| bone.rotation.as_ref())
+                .map(|track| {
+                    (
+                        track.timestamps.clone(),
+                        track
+                            .rotations
+                            .iter()
+                            .map(|q| Quat::new(q.x, q.y, q.z, q.w).normalize())
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            bone.rotation.timestamps[sequence_index] = rotation_times;
+            bone.rotation.values[sequence_index] = rotation_values;
+            let (scale_times, scale_values) = source
+                .and_then(|bone| bone.scaling.as_ref())
+                .map(|track| {
+                    (
+                        track.timestamps.clone(),
+                        track
+                            .scalings
+                            .iter()
+                            .map(|v| Vec3::new(v.x, v.y, v.z))
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            bone.scale.timestamps[sequence_index] = scale_times;
+            bone.scale.values[sequence_index] = scale_values;
+        }
+        Ok(())
+    }
+
     /// Get available animation IDs
     pub fn get_animation_ids(&self) -> Vec<u16> {
         self.sequences.iter().map(|s| s.id).collect()
@@ -458,12 +572,28 @@ impl AnimationManager {
             return default;
         };
 
+        let track_offset = |idx: usize| -> f64 {
+            if track.uses_global_sequence() {
+                0.0
+            } else {
+                self.sequences
+                    .get(idx)
+                    .map(|sequence| sequence.timeline_offset as f64)
+                    .unwrap_or(0.0)
+            }
+        };
+        let current_time = self.current_animation.animation_time + track_offset(current_idx);
+        let next_time = self
+            .next_animation
+            .animation_index
+            .map(|idx| (idx, self.next_animation.animation_time + track_offset(idx)));
+
         interpolate_with_blend(
             track,
             current_idx,
-            self.current_animation.animation_time,
-            self.next_animation.animation_index,
-            self.next_animation.animation_time,
+            current_time,
+            next_time.map(|(idx, _)| idx),
+            next_time.map(|(_, time)| time).unwrap_or(0.0),
             self.blend_factor,
             &self.global_sequence_times,
             default,
@@ -492,6 +622,52 @@ impl AnimationManager {
             return Vec3::ONE;
         }
         self.get_current_value_with_default(&self.bones[bone_index].scale, Vec3::ONE)
+    }
+
+    /// Per-channel track activity `(translation, rotation, scale)` for the
+    /// current (and optional next blend) animation state.
+    #[must_use]
+    pub fn bone_active_tracks(&self, bone_index: usize) -> (bool, bool, bool) {
+        let Some(current_index) = self.current_animation.animation_index else {
+            return (false, false, false);
+        };
+        let Some(bone) = self.bones.get(bone_index) else {
+            return (false, false, false);
+        };
+        let next_index = self.next_animation.animation_index;
+        let track_active = |timestamps: &[Vec<u32>], global: bool| {
+            let slot_for = |index: usize| if global { 0 } else { index };
+            let current_has = timestamps
+                .get(slot_for(current_index))
+                .is_some_and(|stamps| !stamps.is_empty());
+            if current_has {
+                return true;
+            }
+            next_index.is_some_and(|next| {
+                timestamps
+                    .get(slot_for(next))
+                    .is_some_and(|stamps| !stamps.is_empty())
+            })
+        };
+        (
+            track_active(
+                &bone.translation.timestamps,
+                bone.translation.uses_global_sequence(),
+            ),
+            track_active(
+                &bone.rotation.timestamps,
+                bone.rotation.uses_global_sequence(),
+            ),
+            track_active(&bone.scale.timestamps, bone.scale.uses_global_sequence()),
+        )
+    }
+
+    /// Whether the current animation state references any keyed track for this
+    /// bone. Tracks with global sequence indices use slot zero.
+    #[must_use]
+    pub fn bone_has_active_track(&self, bone_index: usize) -> bool {
+        let (translation, rotation, scale) = self.bone_active_tracks(bone_index);
+        translation || rotation || scale
     }
 
     /// Get bone data (for computing transforms)
@@ -784,6 +960,11 @@ impl AnimationManagerBuilder {
                     blend_time: seq.blend_time,
                     variation_next: seq.next_animation.unwrap_or(-1),
                     alias_next: seq.aliasing.unwrap_or(0),
+                    timeline_offset: if seq.end_timestamp.is_some() {
+                        seq.start_timestamp
+                    } else {
+                        0
+                    },
                 }
             })
             .collect();
@@ -908,7 +1089,7 @@ impl AnimationManagerBuilder {
                     &mut cursor,
                     num_sequences,
                     model.header.version,
-                    |alpha: f32| alpha,
+                    |alpha: u16| alpha as f32 / 32767.0,
                 )?,
                 height_above: Self::resolve_animation_track(
                     &ribbon.height_above_animation,
@@ -1312,9 +1493,10 @@ impl AnimationManagerBuilder {
                     let start = ranges[range_idx] as usize;
                     let end = ranges[range_idx + 1] as usize;
 
-                    if start <= end && end <= timestamps_flat.len() && end <= values_flat.len() {
-                        timestamps.push(timestamps_flat[start..end].to_vec());
-                        values.push(values_flat[start..end].to_vec());
+                    // Ranges are inclusive [first, last] key indices.
+                    if start <= end && end < timestamps_flat.len() && end < values_flat.len() {
+                        timestamps.push(timestamps_flat[start..=end].to_vec());
+                        values.push(values_flat[start..=end].to_vec());
                     } else {
                         timestamps.push(Vec::new());
                         values.push(Vec::new());
@@ -1365,6 +1547,7 @@ mod tests {
             blend_time: 0,
             variation_next: -1,
             alias_next: 0,
+            timeline_offset: 0,
         }
     }
 
@@ -1468,6 +1651,143 @@ mod tests {
         manager.update(50.0);
         let trans = manager.get_bone_translation(0);
         assert!((trans.x - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_classic_absolute_timeline_offset() {
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: 1,
+                global_sequence: -1,
+                timestamps: vec![vec![3333, 3433]],
+                values: vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::ZERO,
+        };
+        let mut sequence = create_test_sequence(0, 100);
+        sequence.timeline_offset = 3333;
+        let mut manager = AnimationManager::new(vec![], vec![sequence], vec![bone]);
+
+        manager.update(50.0);
+        let trans = manager.get_bone_translation(0);
+        assert!((trans.x - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_apply_external_animation_overlays_bone_keyframes() {
+        use crate::anim::{
+            AnimBoneAnimation, AnimFile, AnimFormat, AnimMetadata, AnimSection, AnimSectionHeader,
+            AnimTranslation, LegacyStructureHints,
+        };
+        use crate::chunks::animation::M2InterpolationType;
+        use crate::chunks::bone::{M2Bone, M2BoneFlags};
+        use crate::chunks::m2_track::{M2TrackBase, M2TrackQuat, M2TrackVec3};
+        use crate::common::{C3Vector, M2Array};
+
+        let mut model = crate::M2Model::default();
+        model.bones.push(M2Bone {
+            bone_id: 0,
+            flags: M2BoneFlags::empty(),
+            parent_bone: -1,
+            submesh_id: 0,
+            unknown: [0, 0],
+            bone_name_crc: None,
+            translation: M2TrackVec3::default(),
+            rotation: M2TrackQuat {
+                base: M2TrackBase {
+                    interpolation_type: M2InterpolationType::Linear,
+                    global_sequence: 0xFFFF,
+                },
+                ranges: None,
+                timestamps: M2Array::new(0, 0),
+                values: M2Array::new(0, 0),
+            },
+            scale: M2TrackVec3::default(),
+            pivot: C3Vector::default(),
+        });
+        let bone = ResolvedBone {
+            bone_id: 0,
+            flags: 0,
+            parent_bone: -1,
+            translation: ResolvedTrack {
+                interpolation_type: M2InterpolationType::Linear as u16,
+                global_sequence: -1,
+                timestamps: vec![Vec::new()],
+                values: vec![Vec::new()],
+            },
+            rotation: ResolvedTrack::empty(),
+            scale: ResolvedTrack::empty(),
+            pivot: Vec3::ZERO,
+        };
+        let mut manager =
+            AnimationManager::new(Vec::new(), vec![create_test_sequence(60, 1000)], vec![bone]);
+        let animation = AnimFile {
+            format: AnimFormat::Legacy,
+            sections: vec![AnimSection {
+                header: AnimSectionHeader {
+                    magic: *b"AFID",
+                    id: 60,
+                    start: 0,
+                    end: 1000,
+                },
+                bone_animations: vec![AnimBoneAnimation {
+                    bone_id: 0,
+                    translation: Some(AnimTranslation {
+                        timestamps: vec![0, 100],
+                        translations: vec![
+                            C3Vector {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                            },
+                            C3Vector {
+                                x: 10.0,
+                                y: 0.0,
+                                z: 0.0,
+                            },
+                        ],
+                    }),
+                    rotation: None,
+                    scaling: None,
+                }],
+            }],
+            metadata: AnimMetadata::Legacy {
+                file_size: 0,
+                animation_count: 1,
+                structure_hints: LegacyStructureHints {
+                    appears_valid: true,
+                    estimated_blocks: 0,
+                    has_timestamps: true,
+                },
+                raw_data: Vec::new(),
+            },
+        };
+        manager.set_animation_index(0);
+        manager
+            .apply_external_animation(&model, 0, &animation)
+            .unwrap();
+        manager.update(50.0);
+        let translation = manager.get_bone_translation(0);
+        assert!((translation.x - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_split_by_ranges_includes_last_key() {
+        let timestamps_flat = vec![100, 200, 300, 400];
+        let values_flat = vec![1u32, 2, 3, 4];
+        let (timestamps, values) = AnimationManagerBuilder::split_by_ranges(
+            timestamps_flat,
+            values_flat,
+            Some(&[1, 2]),
+            1,
+        );
+        assert_eq!(timestamps, vec![vec![200, 300]]);
+        assert_eq!(values, vec![vec![2, 3]]);
     }
 
     fn put_u32(data: &mut [u8], offset: usize, value: u32) {

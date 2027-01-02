@@ -80,6 +80,12 @@ impl ChunkId {
     /// Texture amplitude/scale (Cataclysm 4.0+)
     pub const MAMP: Self = Self(*b"PMAM");
 
+    /// Texture FileDataIDs (modern split texture file, 1.60.1/retail)
+    pub const MDID: Self = Self(*b"DIDM");
+
+    /// Height texture FileDataIDs (modern split texture file, 1.60.1/retail)
+    pub const MHID: Self = Self(*b"DIHM");
+
     /// Texture parameters (MoP 5.0+) - advanced texture properties
     pub const MTXP: Self = Self(*b"PXTM");
 
@@ -139,8 +145,62 @@ impl ChunkId {
     /// Blend batches - triangle batches for blend mesh (MoP+)
     pub const MCBB: Self = Self(*b"BBCM");
 
+    /// Cataclysm per-MCNK blend mesh indices
+    pub const MCBI: Self = Self(*b"IBCM");
+
+    /// Cataclysm per-MCNK blend mesh vertices
+    pub const MCBV: Self = Self(*b"VBCM");
+
     /// Sound emitters - ambient sound placement
     pub const MCSE: Self = Self(*b"ESCM");
+
+    // _lod.adt chunks (Legion+)
+
+    /// LOD header and bounding values
+    pub const MLHD: Self = Self(*b"DHLM");
+    /// LOD heightmap vertices
+    pub const MLVH: Self = Self(*b"HVLM");
+    /// LOD terrain indices
+    pub const MLVI: Self = Self(*b"IVLM");
+    /// LOD level table
+    pub const MLLL: Self = Self(*b"LLLM");
+    /// LOD quadtree nodes
+    pub const MLND: Self = Self(*b"DNLM");
+    /// LOD skirt/thickness indices
+    pub const MLSI: Self = Self(*b"ISLM");
+    /// LOD compressed liquid tile data
+    pub const MLLD: Self = Self(*b"DLLM");
+    /// LOD liquid header
+    pub const MLLN: Self = Self(*b"NLLM");
+    /// LOD liquid indices
+    pub const MLLI: Self = Self(*b"ILLM");
+    /// LOD liquid vertices
+    pub const MLLV: Self = Self(*b"VLLM");
+    /// LOD blend mesh batches
+    pub const MBMB: Self = Self(*b"BMBM");
+    /// LOD liquid patch table (WoW Forever+)
+    pub const MALP: Self = Self(*b"PLAM");
+    /// LOD liquid shore distance field (WoW Forever+)
+    pub const MASD: Self = Self(*b"DSAM");
+
+    // _obj1.adt LOD chunks (Legion+)
+
+    /// Low-resolution M2 doodad placements
+    pub const MLDD: Self = Self(*b"DDLM");
+    /// Low-resolution M2 visibility extents
+    pub const MLDX: Self = Self(*b"XDLM");
+    /// Low-resolution WMO placements
+    pub const MLMD: Self = Self(*b"DMLM");
+    /// Low-resolution WMO visibility extents
+    pub const MLMX: Self = Self(*b"XMLM");
+    /// Per-WMO placement LOD flags (BfA+)
+    pub const MLMB: Self = Self(*b"BMLM");
+    /// LOD doodad batches (Shadowlands+)
+    pub const MLDB: Self = Self(*b"BDLM");
+    /// LOD doodad liquid heights
+    pub const MLDL: Self = Self(*b"LDLM");
+    /// LOD object level ranges
+    pub const MLFD: Self = Self(*b"DFLM");
 
     /// Convert to human-readable string.
     ///

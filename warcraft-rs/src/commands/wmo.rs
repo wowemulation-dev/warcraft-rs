@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use wow_wmo::{
-    ParsedWmo, WmoVersion, WmoValidator, parse_wmo_with_metadata, write_parsed_group,
-    write_parsed_root,
+    ParsedWmo, WmoForeverTables, WmoVersion, WmoValidator, parse_wmo_with_metadata,
+    write_parsed_group, write_parsed_root,
 };
 
 #[derive(Subcommand)]
@@ -45,9 +45,22 @@ pub enum WmoCommands {
         /// Output WMO file
         output: String,
 
-        /// Target version (e.g., "WotLK", "Cataclysm", "MoP")
+        /// Target version (e.g., "WotLK", "Cataclysm", "MoP", "Forever")
         #[arg(long)]
         version: String,
+
+        /// JSON table of native Forever GFID/MOMT/MODI FileDataIDs
+        #[arg(long)]
+        forever_tables: Option<std::path::PathBuf>,
+    },
+
+    /// Compare semantic content of two WMO files (root or group)
+    Compare {
+        /// Source WMO file
+        source: String,
+
+        /// Target WMO file
+        target: String,
     },
 
     /// Export WMO data
@@ -139,7 +152,9 @@ pub fn execute(command: WmoCommands) -> Result<()> {
             input,
             output,
             version,
-        } => convert(&input, &output, &version),
+            forever_tables,
+        } => convert(&input, &output, &version, forever_tables.as_deref()),
+        WmoCommands::Compare { source, target } => compare(&source, &target),
         WmoCommands::Export { .. } => {
             anyhow::bail!("WMO export functionality not yet implemented");
         }
@@ -165,6 +180,91 @@ pub fn execute(command: WmoCommands) -> Result<()> {
             detailed,
         ),
     }
+}
+
+fn compare(source_path: &str, target_path: &str) -> Result<()> {
+    let source_file = File::open(source_path)
+        .with_context(|| format!("Failed to open source WMO: {source_path}"))?;
+    let source = parse_wmo_with_metadata(&mut BufReader::new(source_file))
+        .with_context(|| format!("Failed to parse source WMO: {source_path}"))?
+        .wmo;
+    let target_file = File::open(target_path)
+        .with_context(|| format!("Failed to open target WMO: {target_path}"))?;
+    let target = parse_wmo_with_metadata(&mut BufReader::new(target_file))
+        .with_context(|| format!("Failed to parse target WMO: {target_path}"))?
+        .wmo;
+
+    println!("WMO Semantic Diff");
+    println!("=================");
+    match (source, target) {
+        (ParsedWmo::Root(source), ParsedWmo::Root(target)) => {
+            let diff = wow_wmo::compare_wmo_roots(&source, &target);
+            println!("file_type: root");
+            println!(
+                "content_fields_preserved: {}",
+                diff.content_fields_preserved()
+            );
+            println!("content_preserved: {}", diff.content_preserved());
+            println!("source_materials: {}", diff.source_materials);
+            println!("target_materials: {}", diff.target_materials);
+            println!("source_groups: {}", diff.source_groups);
+            println!("target_groups: {}", diff.target_groups);
+            println!("materials_equal: {}", diff.materials_equal);
+            println!("groups_equal: {}", diff.groups_equal);
+            println!("portals_equal: {}", diff.portals_equal);
+            println!("portal_references_equal: {}", diff.portal_references_equal);
+            println!("visible_blocks_equal: {}", diff.visible_blocks_equal);
+            println!("lights_equal: {}", diff.lights_equal);
+            println!("doodad_defs_equal: {}", diff.doodad_defs_equal);
+            println!("doodad_sets_equal: {}", diff.doodad_sets_equal);
+            println!("doodad_names_equal: {}", diff.doodad_names_equal);
+            println!("textures_equal: {}", diff.textures_equal);
+            println!("fogs_equal: {}", diff.fogs_equal);
+            println!("fog_volumes_equal: {}", diff.fog_volumes_equal);
+            println!("fog_filters_equal: {}", diff.fog_filters_equal);
+            println!("uv_transforms_equal: {}", diff.uv_transforms_equal);
+            println!("portal_extras_equal: {}", diff.portal_extras_equal);
+            println!("light_extensions_equal: {}", diff.light_extensions_equal);
+            println!("doodad_ids_equal: {}", diff.doodad_ids_equal);
+            println!("new_materials_equal: {}", diff.new_materials_equal);
+            println!("group_file_ids_equal: {}", diff.group_file_ids_equal);
+            println!("raw_extra_chunks_equal: {}", diff.raw_extra_chunks_equal);
+            println!("present_chunks_equal: {}", diff.present_chunks_equal);
+            println!("bounding_box_equal: {}", diff.bounding_box_equal);
+            println!("skybox_equal: {}", diff.skybox_equal);
+            println!("convex_volume_equal: {}", diff.convex_volume_equal);
+            println!("header_flags_equal: {}", diff.header_flags_equal);
+        }
+        (ParsedWmo::Group(source), ParsedWmo::Group(target)) => {
+            let diff = wow_wmo::compare_wmo_groups(&source, &target);
+            println!("file_type: group");
+            println!(
+                "content_fields_preserved: {}",
+                diff.content_fields_preserved()
+            );
+            println!("content_preserved: {}", diff.content_preserved());
+            println!("source_vertices: {}", diff.source_vertices);
+            println!("target_vertices: {}", diff.target_vertices);
+            println!("source_indices: {}", diff.source_indices);
+            println!("target_indices: {}", diff.target_indices);
+            println!("source_batches: {}", diff.source_batches);
+            println!("target_batches: {}", diff.target_batches);
+            println!("header_flags_equal: {}", diff.header_flags_equal);
+            println!("materials_equal: {}", diff.materials_equal);
+            println!("vertices_equal: {}", diff.vertices_equal);
+            println!("normals_equal: {}", diff.normals_equal);
+            println!("tex_coords_equal: {}", diff.tex_coords_equal);
+            println!("batches_equal: {}", diff.batches_equal);
+            println!("indices_equal: {}", diff.indices_equal);
+            println!("vertex_colors_equal: {}", diff.vertex_colors_equal);
+            println!("bsp_nodes_equal: {}", diff.bsp_nodes_equal);
+            println!("liquid_equal: {}", diff.liquid_equal);
+            println!("doodad_refs_equal: {}", diff.doodad_refs_equal);
+            println!("light_refs_equal: {}", diff.light_refs_equal);
+        }
+        _ => anyhow::bail!("Cannot compare different WMO file types (root vs group)"),
+    }
+    Ok(())
 }
 
 fn info(path: &str, detailed: bool) -> Result<()> {
@@ -512,11 +612,65 @@ fn validate(path: &str, show_warnings: bool, detailed: bool) -> Result<()> {
     Ok(())
 }
 
-fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmoForeverTablesFile {
+    group_file_ids: Vec<u32>,
+    #[serde(default)]
+    textures: Vec<WmoForeverTextureEntry>,
+    #[serde(default)]
+    doodads: Vec<WmoForeverDoodadEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmoForeverTextureEntry {
+    texture: String,
+    fdid: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WmoForeverDoodadEntry {
+    name: String,
+    fdid: u32,
+}
+
+fn load_wmo_forever_tables(path: &Path) -> Result<WmoForeverTables> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read Forever WMO tables {}", path.display()))?;
+    let parsed: WmoForeverTablesFile = serde_json::from_str(&text)
+        .with_context(|| format!("parse Forever WMO tables {}", path.display()))?;
+    let mut tables = WmoForeverTables {
+        group_file_ids: parsed.group_file_ids,
+        ..WmoForeverTables::default()
+    };
+    for entry in parsed.textures {
+        tables
+            .insert_texture(&entry.texture, entry.fdid)
+            .with_context(|| format!("invalid texture table entry '{}'", entry.texture))?;
+    }
+    for entry in parsed.doodads {
+        tables
+            .insert_doodad(&entry.name, entry.fdid)
+            .with_context(|| format!("invalid doodad table entry '{}'", entry.name))?;
+    }
+    Ok(tables)
+}
+
+fn convert(
+    input_path: &str,
+    output_path: &str,
+    version_str: &str,
+    forever_tables_path: Option<&Path>,
+) -> Result<()> {
     println!("Loading WMO file: {}", input_path);
 
     let target_version = WmoVersion::from_expansion_name(version_str)
         .with_context(|| format!("Invalid target version: {}", version_str))?;
+    if forever_tables_path.is_some() && target_version != WmoVersion::Forever {
+        anyhow::bail!("--forever-tables requires --version Forever");
+    }
 
     println!(
         "Target version: {} ({})",
@@ -530,6 +684,18 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
     let parsed = parse_wmo_with_metadata(&mut reader)
         .with_context(|| format!("Failed to parse WMO file: {}", input_path))?
         .wmo;
+    let validator = WmoValidator::new();
+    let report = match &parsed {
+        ParsedWmo::Root(root) => validator.validate_parsed_root(root)?,
+        ParsedWmo::Group(group) => validator.validate_parsed_group(group)?,
+    };
+    if report.has_errors() {
+        anyhow::bail!(
+            "Invalid source WMO file '{}': {} validation error(s)",
+            input_path,
+            report.errors.len()
+        );
+    }
 
     let output_file = File::create(output_path)
         .with_context(|| format!("Failed to create output file: {}", output_path))?;
@@ -544,6 +710,17 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
                 target_version.expansion_name(),
                 target_version.to_raw()
             );
+            if let Some(tables_path) = forever_tables_path {
+                let tables = load_wmo_forever_tables(tables_path)?;
+                root.configure_forever_file_data_ids(&tables)
+                    .with_context(|| "Failed to configure native Forever WMO FileDataIDs")?;
+                println!(
+                    "  Native Forever tables: GFID={} MODI={} materials={}",
+                    root.group_file_ids.len(),
+                    root.doodad_ids.len(),
+                    root.materials.len()
+                );
+            }
             root.version = target_version.to_raw();
             write_parsed_root(&mut output_writer, &root)
                 .with_context(|| "Failed to write converted WMO root")?;
@@ -553,6 +730,9 @@ fn convert(input_path: &str, output_path: &str, version_str: &str) -> Result<()>
             println!("  Doodad sets: {}", root.doodad_sets.len());
         }
         ParsedWmo::Group(mut group) => {
+            if forever_tables_path.is_some() {
+                anyhow::bail!("--forever-tables requires a WMO root input file");
+            }
             let source_version = group.version;
             println!(
                 "Converting group WMO from raw version {} to {} ({})",

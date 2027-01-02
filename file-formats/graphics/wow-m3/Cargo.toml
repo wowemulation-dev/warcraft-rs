@@ -1,0 +1,19 @@
+[package]
+name = "wow-m3"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/wow-m3"
+description = "Parser for World of Warcraft M3/Model3 model containers"
+keywords = ["wow", "warcraft", "m3", "models", "gamedev"]
+categories = ["game-development", "parser-implementations"]
+
+[dependencies]
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

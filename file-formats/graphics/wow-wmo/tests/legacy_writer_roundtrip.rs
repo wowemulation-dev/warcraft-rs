@@ -357,7 +357,10 @@ fn test_legacy_writer_group_roundtrip() {
         header: WmoGroupHeader {
             flags: WmoGroupFlags::INDOOR
                 | WmoGroupFlags::HAS_WATER
-                | WmoGroupFlags::HAS_VERTEX_COLORS,
+                | WmoGroupFlags::HAS_VERTEX_COLORS
+                // Pinned group dispatcher routes MOCV to the primary stream
+                // when group flag bit 0x04 is set.
+                | WmoGroupFlags::HAS_NORMALS,
             bounding_box: BoundingBox {
                 min: Vec3 {
                     x: -1.0,

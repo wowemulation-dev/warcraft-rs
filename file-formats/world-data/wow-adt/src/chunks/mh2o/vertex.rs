@@ -71,9 +71,10 @@ pub struct UvMapEntry {
 }
 
 impl UvMapEntry {
-    /// Convert to normalized UV coordinates [0.0, 1.0].
+    /// Convert to normalized UV coordinates by dividing by `255.0`.
     ///
-    /// ✅ FIXED: Now correctly divides by 255.0 for u16 values.
+    /// Values above `255` intentionally produce coordinates above `1.0`,
+    /// which tiling shaders wrap (matches Noggit's `mh2o_uv` handling).
     ///
     /// # Returns
     ///
@@ -214,13 +215,7 @@ impl HeightUvVertex {
         self.height
     }
 
-    /// Get normalized UV coordinates.
-    ///
-    /// ⚠️ **BUG**: Returns incorrect values due to UvMapEntry using wrong normalization factor.
-    ///
-    /// # Returns
-    ///
-    /// Tuple of (u, v) coordinates normalized for shader use
+    /// Get normalized UV coordinates (`u16 / 255.0`, matching Noggit).
     pub fn normalized_uv(self) -> (f32, f32) {
         self.uv.to_normalized()
     }
@@ -313,13 +308,7 @@ impl HeightUvDepthVertex {
         self.height
     }
 
-    /// Get normalized UV coordinates.
-    ///
-    /// ⚠️ **BUG**: Returns incorrect values due to UvMapEntry using wrong normalization factor.
-    ///
-    /// # Returns
-    ///
-    /// Tuple of (u, v) coordinates normalized for shader use
+    /// Get normalized UV coordinates (`u16 / 255.0`, matching Noggit).
     pub fn normalized_uv(self) -> (f32, f32) {
         self.uv.to_normalized()
     }

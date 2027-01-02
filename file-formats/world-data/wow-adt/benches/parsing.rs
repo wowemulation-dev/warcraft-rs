@@ -72,6 +72,7 @@ fn create_test_adt(version: AdtVersion, num_mcnk: usize) -> Vec<u8> {
             liquid: None,
             doodad_disable: None,
             blend_batches: None,
+            cataclysm_blend: None,
             extra_subchunks: Vec::new(),
             subchunk_order: Vec::new(),
         };

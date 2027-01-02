@@ -88,6 +88,7 @@ pub mod chunks {
     pub const MOBN: ChunkId = ChunkId::from_str("MOBN");
     pub const MOBR: ChunkId = ChunkId::from_str("MOBR");
     pub const MOCV: ChunkId = ChunkId::from_str("MOCV");
+    pub const MOC2: ChunkId = ChunkId::from_str("MOC2");
     pub const MLIQ: ChunkId = ChunkId::from_str("MLIQ");
     pub const MORI: ChunkId = ChunkId::from_str("MORI");
     pub const MORB: ChunkId = ChunkId::from_str("MORB");

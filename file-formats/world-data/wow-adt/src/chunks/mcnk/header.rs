@@ -344,6 +344,19 @@ impl McnkHeader {
         }
     }
 
+    /// Set the low-resolution 4x4 hole mask (16 bits).
+    pub fn set_holes_low_res(&mut self, holes: u16) {
+        self.holes_low_res = holes;
+    }
+
+    /// Set the high-resolution 8x8 hole mask (MoP 5.3+ layout).
+    ///
+    /// This writes the 64-bit bitmap into `multipurpose_field`. Callers must
+    /// ensure the chunk has the `high_res_holes` flag set.
+    pub fn set_holes_high_res(&mut self, holes: u64) {
+        self.multipurpose_field = holes.to_le_bytes();
+    }
+
     /// Check if MCVT (height) subchunk offset is present and valid in header.
     ///
     /// Returns false for:

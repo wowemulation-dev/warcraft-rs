@@ -141,9 +141,11 @@
 pub mod anim;
 pub mod animation;
 pub mod chunks;
+pub mod collision;
 pub mod common;
 pub mod converter;
 pub mod coordinate;
+pub mod effect_sim;
 pub mod effects;
 pub mod embedded_skin;
 pub mod error;
@@ -154,6 +156,8 @@ pub mod model;
 pub mod model_animation_resolver;
 pub mod model_enhanced;
 pub mod particles;
+pub mod paths;
+pub mod semantic_diff;
 pub mod skin;
 pub mod skinning;
 pub mod version;
@@ -161,20 +165,57 @@ pub mod version;
 // Re-export common types
 pub use anim::{AnimFile, AnimFormat, AnimMetadata, AnimSection, MemoryUsage};
 pub use animation::{
-    AnimSequence, AnimationManager, AnimationManagerBuilder, AnimationState, BoneFlags,
-    BoneTransformComputer, ComputedBone, Fixedi16, Lerp, Mat4 as AnimMat4, Quat, ResolvedBone,
-    ResolvedTrack, Vec3 as AnimVec3,
+    AnimSequence, AnimationLayer, AnimationManager, AnimationManagerBuilder, AnimationSkinner,
+    AnimationState, BONE_POST_UPDATE_FLAGS, BillboardInfluence, BillboardMode, BoneFlags,
+    BonePoseRetention, BoneTransformComputer, ComputedBone, Fixedi16, Lerp, Mat4 as AnimMat4, Quat,
+    ResolvedBone, ResolvedTrack, SkinnedBillboardVertex, SkinnedVertex, Vec3 as AnimVec3,
+    apply_set_bone_flags, bone_post_pass_updates, bone_post_pass_updated_bones,
+    resolve_bone_mask_weights, weighted_additive_rotation, weighted_additive_scale,
+    weighted_additive_translation,
 };
-pub use chunks::particle_emitter::{M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags};
+pub use chunks::event::{M2Event, M2EventType, ResolvedM2EventTrack};
+pub use chunks::rendering_enhancements::{
+    DETL_RECORD_BYTES, ParentEventData, ParentEventTrack, ResolvedParentEventTrack,
+};
+pub use chunks::particle_emitter::{
+    M2_PARTICLE_BONE_PARENT_BLEND, M2_PARTICLE_CLAMP_TAIL_TO_AGE, M2_PARTICLE_HEAD_STYLE,
+    M2_PARTICLE_MULTITEX_USE_3_COLORS, M2_PARTICLE_MULTITEX_USE_MODX4, M2_PARTICLE_MULTI_TEXTURE,
+    M2_PARTICLE_TAIL_STYLE, M2ParticleEmitter, M2ParticleEmitterType, M2ParticleFlags,
+    particle_texture_slots,
+};
 pub use chunks::vertex::ValidationMode;
+pub use collision::{M2CollisionMesh, decode_collision_mesh};
 pub use converter::M2Converter;
+pub use semantic_diff::{M2SemanticDiff, M2SkinSemanticDiff, compare_m2};
 pub use coordinate::{
     CoordinateSystem, CoordinateTransformer, transform_position, transform_quaternion,
 };
+pub use effect_sim::{
+    M2EffectSimulator, PINNED_EFFECT_SUBSTEP_SECONDS, PINNED_RIBBON_ARC_SQRT_EPSILON,
+    PINNED_RIBBON_DRAW_LOD_DISTANCE, PINNED_RIBBON_DRAW_LOD_FAR_SCALE,
+    PINNED_RIBBON_DRAW_LOD_PER_LEVEL, PINNED_RIBBON_DRAW_MIN_LENGTH,
+    PINNED_RIBBON_DRAW_TERMINAL_EPSILON, PINNED_RIBBON_EDGE_CAPACITY,
+    PINNED_RIBBON_GRAVITY_EPSILON, PINNED_RIBBON_GRAVITY_TIME_SCALE, PINNED_RIBBON_MIN_LIFETIME,
+    M2_INSTANCE_FLAG_MODE4, PINNED_SPAWN_RATE_EPSILON, RibbonControlPoints, SceneWindHook,
+    SceneWindSample, emitter_follow_vector, high_force_velocity_delta, motion_kill_dot,
+    particle_spawn_fade, pinned_basis_quaternion, pinned_decode_multi_tex_scale,
+    pinned_fixed_6_9_to_f32, pinned_lifetime_seed, pinned_particle_lifetime,
+    pinned_scene_wind_matrix_transform, pinned_spawn_age, pinned_spawn_mode1_aux,
+    pinned_spawn_mode2_aux, pinned_spawn_speed, pinned_spherical_direction, pinned_spline_sample,
+    ribbon_bezier_coefficients, ribbon_bezier_point, ribbon_control_points,
+    ribbon_curve_arc_length, ribbon_curve_length, ribbon_draw_gravity_offset,
+    ribbon_draw_lod_scale, ribbon_draw_pack_colors, ribbon_draw_segments,
+    ribbon_draw_shader_family, ribbon_draw_terminal_scale, ribbon_draw_u_parameters,
+    ribbon_draw_unpack_color, ribbon_edge_center, ribbon_edge_offset,
+    ribbon_gravity_bounds_extension, ribbon_smoothing_factor, ribbon_tessellation_segments,
+    ribbon_visibility_collapse, runtime_particle_flags, runtime_particle_mode,
+    scene_wind_velocity_delta, scene_wind_velocity_delta_with_matrix,
+};
 pub use effects::{
-    BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonSample,
-    TextureMapping, UvTransform, combine_samples, lookup_uv_transform, resolve_batch,
-    sample_particles, sample_ribbons, sphere_map_uv,
+    BlendOp, CombinerOp, ParticleSample, ResolvedBatch, ResolvedBatchLayer, RibbonCurve,
+    RibbonSample, TextureMapping, UvTransform, combine_samples, lookup_uv_transform, resolve_batch,
+    sample_particles, sample_particles_animated, sample_particles_animated_with_rate_driver,
+    sample_ribbons, scale_particle_spawn_rate, sphere_map_uv,
 };
 pub use error::{M2Error, Result};
 pub use file_resolver::{FileResolver, ListfileResolver, PathResolver};
@@ -184,6 +225,7 @@ pub use model_enhanced::{
     AnimationInfo, BoneInfo, BoundingBox, EnhancedModelData, MaterialInfo, ModelStats, TextureInfo,
 };
 pub use particles::{EmissionType, EmitterParams, Particle, ParticleEmitter, TEXELS_PER_PARTICLE};
+pub use paths::{model_path_candidates, skin_model_stem, skin_path_for_model};
 pub use skin::{OldSkin, Skin, SkinFile, load_skin, parse_skin};
 pub use skinning::{BoneTransform, M2Skinner, SkinningOptions};
 pub use version::M2Version;

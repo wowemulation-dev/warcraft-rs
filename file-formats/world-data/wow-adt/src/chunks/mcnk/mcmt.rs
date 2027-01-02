@@ -77,6 +77,30 @@ impl McmtChunk {
     /// Fixed size in bytes.
     pub const SIZE_BYTES: usize = 4;
 
+    /// Cataclysm `CMapChunk::m_materialId` value.
+    ///
+    /// Cataclysm's `CMapChunk::ProcessIffChunks` reads the four-byte payload as
+    /// one little-endian `u32` record ID into `CMapChunk::m_materialId`.
+    /// Observed 4.3.4 payloads are `[id, 0, 0, 0]`, which also yields `id` for
+    /// layer 0 through [`Self::get_material`].
+    #[must_use]
+    pub fn record_id(&self) -> u32 {
+        u32::from_le_bytes(self.material_ids)
+    }
+
+    /// Build an `MCMT` chunk from one little-endian 32-bit material record ID.
+    #[must_use]
+    pub const fn from_record_id(record_id: u32) -> Self {
+        Self {
+            material_ids: record_id.to_le_bytes(),
+        }
+    }
+
+    /// Replace the stored 32-bit material record ID.
+    pub fn set_record_id(&mut self, record_id: u32) {
+        self.material_ids = record_id.to_le_bytes();
+    }
+
     /// Get material ID for a specific layer.
     ///
     /// # Arguments
@@ -183,6 +207,17 @@ mod tests {
     }
 
     #[test]
+    fn test_mcmt_record_id_roundtrip() {
+        let chunk = McmtChunk::from_record_id(0x0102_0304);
+        assert_eq!(chunk.material_ids, [0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(chunk.record_id(), 0x0102_0304);
+        let mut mutable = chunk;
+        mutable.set_record_id(256);
+        assert_eq!(mutable.material_ids, [0, 1, 0, 0]);
+        assert_eq!(mutable.record_id(), 256);
+    }
+
+    #[test]
     fn test_mcmt_material_count() {
         let mcmt1 = McmtChunk {
             material_ids: [1, 2, 3, 4],
@@ -230,5 +265,18 @@ mod tests {
         assert!(mcmt.has_material(1));
         assert!(!mcmt.has_material(2));
         assert!(!mcmt.has_material(3));
+    }
+
+    #[test]
+    fn test_mcmt_cataclysm_record_id() {
+        let mcmt = McmtChunk {
+            material_ids: [33, 0, 0, 0],
+        };
+        assert_eq!(mcmt.record_id(), 33);
+        assert_eq!(mcmt.get_material(0), Some(33));
+        let multi = McmtChunk {
+            material_ids: [1, 2, 3, 4],
+        };
+        assert_eq!(multi.record_id(), 0x0403_0201);
     }
 }

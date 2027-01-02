@@ -46,9 +46,38 @@ pub enum AdtCommands {
         /// Output ADT file
         output: String,
 
-        /// Target WoW version (classic, tbc, wotlk, cataclysm)
+        /// Target WoW version (classic, tbc, wotlk, cataclysm, mop, forever)
         #[arg(short, long)]
         to: String,
+
+        /// Texture FileDataIDs for the Forever MDID chunk (repeatable or comma-separated)
+        #[arg(long = "texture-fdid", value_delimiter = ',')]
+        texture_fdid: Vec<u32>,
+
+        /// Height-texture FileDataIDs for the Forever MHID chunk (repeatable or comma-separated; zero allowed)
+        #[arg(long = "height-fdid", value_delimiter = ',')]
+        height_fdid: Vec<u32>,
+
+        /// Emit the native 1.60.1 tex0 layout (MAMP/MDID/MHID only; no MTEX/MTXF)
+        #[arg(long)]
+        native_tex0: bool,
+    },
+
+    /// Compare semantic content of two root ADT files (split sets merged)
+    Compare {
+        /// Source ADT file
+        source: String,
+
+        /// Target ADT file
+        target: String,
+
+        /// Optional source profile version hint (classic, tbc, wotlk, cataclysm, mop, forever)
+        #[arg(long)]
+        source_version: Option<String>,
+
+        /// Optional target profile version hint (classic, tbc, wotlk, cataclysm, mop, forever)
+        #[arg(long)]
+        target_version: Option<String>,
     },
 
     /// Extract data from ADT files
@@ -140,7 +169,25 @@ pub fn execute(command: AdtCommands) -> Result<()> {
             level,
             warnings,
         } => execute_validate(&file, &level, warnings),
-        AdtCommands::Convert { input, output, to } => execute_convert(&input, &output, &to),
+        AdtCommands::Convert {
+            input,
+            output,
+            to,
+            texture_fdid,
+            height_fdid,
+            native_tex0,
+        } => execute_convert(&input, &output, &to, texture_fdid, height_fdid, native_tex0),
+        AdtCommands::Compare {
+            source,
+            target,
+            source_version,
+            target_version,
+        } => execute_compare(
+            &source,
+            &target,
+            source_version.as_deref(),
+            target_version.as_deref(),
+        ),
         #[cfg(feature = "extract")]
         AdtCommands::Extract {
             file,
@@ -285,6 +332,27 @@ fn execute_info(file: &str, detailed: bool) -> Result<()> {
                     println!("  Indices: {}", indices.indices.len());
                 }
             }
+
+            // Cataclysm per-MCNK blend mesh chunks
+            let cataclysm_blends: Vec<_> = root
+                .mcnk_chunks
+                .iter()
+                .filter_map(|chunk| chunk.cataclysm_blend.as_ref())
+                .collect();
+            if !cataclysm_blends.is_empty() {
+                let vertices: usize = cataclysm_blends
+                    .iter()
+                    .map(|blend| blend.vertices.len())
+                    .sum();
+                let indices: usize = cataclysm_blends
+                    .iter()
+                    .map(|blend| blend.indices.len())
+                    .sum();
+                println!("\nCataclysm Blend Meshes:");
+                println!("  Chunks: {}", cataclysm_blends.len());
+                println!("  Vertices: {}", vertices);
+                println!("  Indices: {}", indices);
+            }
         }
         ParsedAdt::Tex0(tex) | ParsedAdt::Tex1(tex) => {
             println!("\nTexture File Information:");
@@ -332,9 +400,42 @@ fn execute_info(file: &str, detailed: bool) -> Result<()> {
                 }
             }
         }
-        ParsedAdt::Lod(_) => {
+        ParsedAdt::Lod(lod) => {
             println!("\nLOD File Information:");
-            println!("  Level-of-detail file (Cataclysm+)");
+            println!("  Level-of-detail file (Legion+)");
+            println!("  Chunks: {}", lod.chunks.len());
+            if let Some(header) = &lod.header {
+                println!("  Bounds: {:?}", header.bounds);
+            }
+            if let Some(heights) = &lod.heights {
+                println!(
+                    "  Heights: {} ({} outer, {} inner, {} skirt)",
+                    heights.heights.len(),
+                    heights.outer_heights().map_or(0, <[f32]>::len),
+                    heights.inner_heights().map_or(0, <[f32]>::len),
+                    heights.skirt_heights().len()
+                );
+            }
+            if let Some(indices) = &lod.indices {
+                println!("  Terrain indices: {}", indices.indices.len());
+            }
+            if let Some(levels) = &lod.lod_levels {
+                println!("  LOD levels: {}", levels.entries.len());
+            }
+            if let Some(tree) = &lod.quad_tree {
+                println!("  Quadtree nodes: {}", tree.entries.len());
+            }
+            if let Some(skirts) = &lod.skirt_indices {
+                println!("  Skirt indices: {}", skirts.indices.len());
+            }
+            if !lod.liquid_headers.is_empty() {
+                println!(
+                    "  LOD liquids: {} headers, {} index arrays, {} vertex arrays",
+                    lod.liquid_headers.len(),
+                    lod.liquid_indices.len(),
+                    lod.liquid_vertices.len()
+                );
+            }
         }
     }
 
@@ -494,6 +595,9 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
                             if let Some(obj) = &set.object_lod1 {
                                 errors.extend(obj.validate());
                             }
+                            if let Some(lod) = &set.object_lod {
+                                errors.extend(lod.validate());
+                            }
                             match set.merge_primary() {
                                 Ok(merged) => {
                                     println!(
@@ -534,7 +638,9 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
             ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => {
                 errors.extend(obj.validate());
             }
-            ParsedAdt::Lod(_) => {}
+            ParsedAdt::Lod(lod) => {
+                errors.extend(lod.validate());
+            }
         }
     }
 
@@ -574,14 +680,131 @@ fn execute_validate(file: &str, level: &str, show_warnings: bool) -> Result<()> 
     Ok(())
 }
 
-fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
+fn execute_compare(
+    source_path: &str,
+    target_path: &str,
+    source_version: Option<&str>,
+    target_version: Option<&str>,
+) -> Result<()> {
+    let parse_hint = |label: &str, value: Option<&str>| -> Result<Option<AdtVersion>> {
+        value
+            .map(|name| {
+                AdtVersion::from_expansion_name(name).with_context(|| {
+                    format!(
+                        "Invalid {label} version hint '{name}'. Valid options: classic, tbc, wotlk, cataclysm, mop, forever"
+                    )
+                })
+            })
+            .transpose()
+    };
+    let source_version = parse_hint("source", source_version)?;
+    let target_version = parse_hint("target", target_version)?;
+    let source = AdtSet::load_from_path_with_version(source_path, source_version)
+        .with_context(|| format!("Failed to load source ADT: {source_path}"))?
+        .merge_primary()
+        .with_context(|| format!("Failed to merge source ADT set: {source_path}"))?;
+    let target = AdtSet::load_from_path_with_version(target_path, target_version)
+        .with_context(|| format!("Failed to load target ADT: {target_path}"))?
+        .merge_primary()
+        .with_context(|| format!("Failed to merge target ADT set: {target_path}"))?;
+    let diff = wow_adt::compare_root_adt(&source, &target);
+
+    println!("ADT Semantic Diff");
+    println!("=================");
+    println!("source_version: {}", diff.source_version);
+    println!("target_version: {}", diff.target_version);
+    println!("chunks: {}/{}", diff.source_chunks, diff.target_chunks);
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("chunks_equal: {}", diff.chunks_equal);
+    println!("textures_equal: {}", diff.textures_equal);
+    println!("models_equal: {}", diff.models_equal);
+    println!("wmos_equal: {}", diff.wmos_equal);
+    println!("doodad_placements_equal: {}", diff.doodad_placements_equal);
+    println!("wmo_placements_equal: {}", diff.wmo_placements_equal);
+    println!("positions_differing: {}", diff.positions_differing);
+    println!("header_flags_differing: {}", diff.header_flags_differing);
+    println!("area_ids_differing: {}", diff.area_ids_differing);
+    println!("holes_differing: {}", diff.holes_differing);
+    println!("heights_differing: {}", diff.heights_differing);
+    println!("normals_differing: {}", diff.normals_differing);
+    println!("layer_counts_differing: {}", diff.layer_counts_differing);
+    println!(
+        "layer_texture_ids_differing: {}",
+        diff.layer_texture_ids_differing
+    );
+    println!("layer_flags_differing: {}", diff.layer_flags_differing);
+    println!("layer_offsets_differing: {}", diff.layer_offsets_differing);
+    println!("alpha_maps_differing: {}", diff.alpha_maps_differing);
+    println!("shadows_differing: {}", diff.shadows_differing);
+    println!("vertex_colors_differing: {}", diff.vertex_colors_differing);
+    println!(
+        "vertex_lighting_differing: {}",
+        diff.vertex_lighting_differing
+    );
+    println!("materials_differing: {}", diff.materials_differing);
+    println!("liquid_differing: {}", diff.liquid_differing);
+    println!("object_refs_differing: {}", diff.object_refs_differing);
+    println!(
+        "sound_emitters_differing: {}",
+        diff.sound_emitters_differing
+    );
+    println!(
+        "lost_fields: {}",
+        if diff.lost_fields.is_empty() {
+            "none".to_string()
+        } else {
+            diff.lost_fields.join(",")
+        }
+    );
+    println!(
+        "changed_fields: {}",
+        if diff.changed_fields.is_empty() {
+            "none".to_string()
+        } else {
+            diff.changed_fields.join(",")
+        }
+    );
+    println!(
+        "added_fields: {}",
+        if diff.added_fields.is_empty() {
+            "none".to_string()
+        } else {
+            diff.added_fields.join(",")
+        }
+    );
+    Ok(())
+}
+
+fn execute_convert(
+    input: &str,
+    output: &str,
+    to_version: &str,
+    texture_fdid: Vec<u32>,
+    height_fdid: Vec<u32>,
+    native_tex0: bool,
+) -> Result<()> {
     // Parse target version from expansion name
     let target_version = AdtVersion::from_expansion_name(to_version).with_context(|| {
         format!(
-            "Invalid target version '{}'. Valid options: classic, tbc, wotlk, cataclysm, mop",
+            "Invalid target version '{}'. Valid options: classic, tbc, wotlk, cataclysm, mop, forever",
             to_version
         )
     })?;
+    if (!texture_fdid.is_empty() || !height_fdid.is_empty())
+        && target_version != AdtVersion::Forever
+    {
+        anyhow::bail!("--texture-fdid/--height-fdid require the Forever target version");
+    }
+    if !height_fdid.is_empty() && texture_fdid.is_empty() {
+        anyhow::bail!("--height-fdid requires --texture-fdid entries");
+    }
+    if native_tex0 && (target_version != AdtVersion::Forever || texture_fdid.is_empty()) {
+        anyhow::bail!("--native-tex0 requires the Forever target and --texture-fdid entries");
+    }
 
     println!("ADT Conversion");
     println!("==============");
@@ -632,7 +855,7 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
         if set.texture_lod1.is_some() {
             secondary.push("_tex1.adt");
         }
-        if set.object_lod1.is_some() {
+        if set.object_lod1.is_some() || set.object_lod.is_some() {
             secondary.push("_obj1.adt");
         }
         if set.lod.is_some() {
@@ -659,7 +882,27 @@ fn execute_convert(input: &str, output: &str, to_version: &str) -> Result<()> {
     println!();
 
     // Convert RootAdt to BuiltAdt with target version
-    let built = BuiltAdt::from_root_adt(root, Some(target_version));
+    let mut built = BuiltAdt::from_root_adt(root, Some(target_version));
+    if !texture_fdid.is_empty() {
+        let height_ids = if height_fdid.is_empty() {
+            vec![0; built.textures().len()]
+        } else {
+            height_fdid
+        };
+        built
+            .set_texture_file_data_ids(texture_fdid, height_ids)
+            .with_context(|| "Failed to configure Forever texture FileDataIDs")?;
+        if native_tex0 {
+            built
+                .set_native_forever_texture_layout(true)
+                .with_context(|| "Failed to enable native Forever tex0 layout")?;
+        }
+        println!(
+            "Texture FileDataIDs: MDID={:?} MHID={:?} native_tex0={native_tex0}",
+            built.texture_file_data_ids(),
+            built.height_file_data_ids()
+        );
+    }
 
     if target_version >= AdtVersion::Cataclysm {
         let files = built
@@ -760,9 +1003,22 @@ fn execute_tree(
         ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => {
             root = build_obj_adt_tree(root, &obj, show_refs, no_metadata, compact);
         }
-        ParsedAdt::Lod(_) => {
+        ParsedAdt::Lod(lod) => {
             root = root.add_child(TreeNode::new(
-                "LOD file (minimal structure)".to_string(),
+                format!(
+                    "LOD file ({} chunks, {} heights, {} indices, {} M2 placements, {} M2 visibility, {} WMO placements, {} WMO visibility)",
+                    lod.chunks.len(),
+                    lod.heights
+                        .as_ref()
+                        .map_or(0, |heights| heights.heights.len()),
+                    lod.indices
+                        .as_ref()
+                        .map_or(0, |indices| indices.indices.len()),
+                    lod.m2_placements.len(),
+                    lod.m2_visibility.len(),
+                    lod.wmo_placements.len(),
+                    lod.wmo_visibility.len()
+                ),
                 NodeType::Data,
             ));
         }
@@ -912,6 +1168,11 @@ fn build_root_adt_tree(
                 }
                 if chunk.blend_batches.is_some() {
                     subchunks.push("MCBB");
+                }
+                if chunk.cataclysm_blend.is_some() {
+                    subchunks.push("MCBB");
+                    subchunks.push("MCBI");
+                    subchunks.push("MCBV");
                 }
 
                 if !subchunks.is_empty() {
@@ -1592,6 +1853,7 @@ fn format_version(version: &AdtVersion) -> &'static str {
         AdtVersion::WotLK => "Wrath of the Lich King (3.x)",
         AdtVersion::Cataclysm => "Cataclysm (4.x)",
         AdtVersion::MoP => "Mists of Pandaria (5.x)",
+        AdtVersion::Forever => "WoW Forever (1.60.x)",
     }
 }
 

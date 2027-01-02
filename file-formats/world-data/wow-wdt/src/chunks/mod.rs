@@ -3,11 +3,13 @@
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
 
+pub mod mai2;
 pub mod maid;
 pub mod mphd;
 
 // Re-export chunk types
 pub use maid::MaidChunk;
+pub use mai2::{MAI2_RESERVED_WORD_COUNT, Mai2Chunk, Mai2Entry};
 pub use mphd::{MphdChunk, MphdFlags};
 
 /// WDT file version (always 18)
@@ -348,6 +350,19 @@ pub struct ModfEntry {
 }
 
 impl ModfEntry {
+    /// Build the placement transform for this WDT global WMO.
+    #[must_use]
+    pub fn placement_transform(&self) -> wow_adt::PlacementTransform {
+        let scale = if self.scale == 0 {
+            1.0
+        } else {
+            f32::from(self.scale) / 1024.0
+        };
+        wow_adt::PlacementTransform::new(self.position, self.rotation, scale)
+    }
+}
+
+impl ModfEntry {
     pub fn new() -> Self {
         Self {
             id: 0,
@@ -360,6 +375,15 @@ impl ModfEntry {
             doodad_set: 0,
             name_set: 0,
             scale: 0, // 0 in early versions, 1024 (1.0) in later
+        }
+    }
+
+    /// Create a placement with the version-specific padding defaults.
+    pub fn for_version(version: crate::version::WowVersion) -> Self {
+        Self {
+            unique_id: version.expected_modf_unique_id(),
+            scale: version.expected_modf_scale(),
+            ..Self::new()
         }
     }
 }

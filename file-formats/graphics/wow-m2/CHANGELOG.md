@@ -12,6 +12,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional particle, light, and texture-animation chunks now degrade to an empty list (with a
   warning) instead of aborting the whole model parse. Classic (v256) models with malformed cosmetic
   chunks still load their geometry, skin, and textures (#57, closes #56)
+- Parse the complete legacy MD20 model inside the MD21 chunk using chunk-relative offsets instead
+  of returning a stub model
+- `.phys` parsing now decodes the `PHYS` version and `BOXS`, `SPHS`, `CAPS`, `SHAP`, `BODY`,
+  `WELJ`, and `JOIN` chunks with byte-identical round-trip serialization and verbatim preservation
+  of unknown chunks. `PhysicsData` exposes the parsed chunks instead of placeholder
+  collision/material fields (BREAKING)
+- Legacy `.anim` files are now stored as their exact raw payload instead of a synthetic `AFID`
+  section and written back byte-identically. `AnimFile::parse_legacy_with_model` decodes bone
+  translation, rotation, and scaling tracks through the owning M2 model's sequence descriptors.
+  `AnimMetadata::Legacy` gains `raw_data`; the invented legacy writer layout and structure
+  heuristics are removed (BREAKING)
+- Advanced M2 chunk parsers now follow the documented wowdev.wiki layouts: `EXPT`/`EXP2`,
+  `TXAC`, `PGD1`, `PABC`, `PADC`, `PSBC`, `PEDC`, `EDGF`, `NERF`, `DETL`, `PCOL`, `PFDC`,
+  and raw preservation for undocumented payloads (`WFV1`-`WFV3`, `DBOC`, `AFRA`, `DPIV`).
+  M2Array offsets inside chunks are honored, `PFDC` reuses the `.phys` parser, and the `PCOL`
+  writer emits offsets matching its output arrays. Placeholder nested-emitter and waterfall
+  parameter structures were removed (BREAKING)
+- `.skel` parsing now decodes the `SKL1`, `SKS1`, `SKB1`, `SKA1`, `SKPD`, `AFID`, and
+  `BFID` chunk stream, including `M2CompBone` records, key bone lookups, animation sequences,
+  attachments, and the parent skeleton reference. `.bone` parsing now decodes the `BIDA` bone
+  IDs and `BOMT` 4x4 offset matrices. The fabricated `BoneNode`, `AnimationTrack`,
+  `InterpolationType`, and synthetic `.bone` keyframe structures were removed (BREAKING)
 
 ## [0.8.0] - 2026-11-30
 

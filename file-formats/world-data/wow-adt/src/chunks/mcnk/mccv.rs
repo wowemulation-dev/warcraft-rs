@@ -96,7 +96,7 @@ impl VertexColor {
 /// - **MoP (5.4.8)**: ✅ Present
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCCV_sub-chunk>
-#[derive(Debug, Clone, BinRead, BinWrite)]
+#[derive(Debug, Clone, PartialEq, BinRead, BinWrite)]
 #[brw(little)]
 pub struct MccvChunk {
     /// Vertex colors (145 BGRA entries)
@@ -149,6 +149,31 @@ impl MccvChunk {
     /// Set all vertices to neutral color.
     pub fn set_all_neutral(&mut self) {
         self.colors.fill(VertexColor::neutral());
+    }
+
+    /// Map a MCVT/MCCV vertex index to its local 17x17 logical grid position.
+    ///
+    /// Returns `(x, y)` where even rows hold outer vertices at even columns
+    /// (9 entries) and odd rows hold inner vertices at odd columns (8 entries),
+    /// matching the 145-vertex MCVT/MCCV layout.
+    #[must_use]
+    pub fn grid_position_for_index(index: usize) -> Option<(u8, u8)> {
+        let mut cursor = 0usize;
+        for y in 0u8..=16 {
+            let count = if y % 2 == 0 { 9 } else { 8 };
+            if index < cursor + count {
+                let offset = index - cursor;
+                let x = u8::try_from(if y % 2 == 0 {
+                    offset * 2
+                } else {
+                    offset * 2 + 1
+                })
+                .ok()?;
+                return Some((x, y));
+            }
+            cursor += count;
+        }
+        None
     }
 }
 
@@ -312,6 +337,27 @@ mod tests {
         assert_eq!(chunk.get_inner_color(7, 0).unwrap(), chunk.colors[16]);
         assert_eq!(chunk.get_inner_color(0, 7).unwrap(), chunk.colors[128]);
         assert_eq!(chunk.get_inner_color(7, 7).unwrap(), chunk.colors[135]);
+    }
+
+    #[test]
+    fn mccv_grid_position_maps_outer_and_inner_rows() {
+        assert_eq!(MccvChunk::grid_position_for_index(0), Some((0, 0)));
+        assert_eq!(MccvChunk::grid_position_for_index(8), Some((16, 0)));
+        assert_eq!(MccvChunk::grid_position_for_index(9), Some((1, 1)));
+        assert_eq!(MccvChunk::grid_position_for_index(16), Some((15, 1)));
+        assert_eq!(MccvChunk::grid_position_for_index(17), Some((0, 2)));
+        assert_eq!(MccvChunk::grid_position_for_index(144), Some((16, 16)));
+        assert_eq!(MccvChunk::grid_position_for_index(145), None);
+        let chunk = MccvChunk::default();
+        for index in 0..MccvChunk::COLOR_COUNT {
+            let (x, y) = MccvChunk::grid_position_for_index(index).expect("grid position");
+            let expected = if y % 2 == 0 {
+                chunk.get_outer_color((x / 2) as usize, (y / 2) as usize)
+            } else {
+                chunk.get_inner_color((x / 2) as usize, (y / 2) as usize)
+            };
+            assert_eq!(expected, Some(chunk.colors[index]));
+        }
     }
 
     #[test]

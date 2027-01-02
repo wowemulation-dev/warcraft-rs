@@ -18,6 +18,31 @@ fn create_test_archive(dir: &Path, name: &str, files: &[(&str, &[u8])]) -> PathB
 }
 
 #[test]
+fn test_listfile_reachable_when_not_listed_inside_listfile() {
+    let temp = TempDir::new().unwrap();
+    let listfile = temp.path().join("external.txt");
+    std::fs::write(&listfile, "file1.txt\r\n").unwrap();
+    let archive_path = temp.path().join("archive.mpq");
+    ArchiveBuilder::new()
+        .listfile_option(ListfileOption::External(listfile))
+        .add_file_data(b"data".to_vec(), "file1.txt")
+        .build(&archive_path)
+        .unwrap();
+
+    let mut chain = PatchChain::new();
+    chain.add_archive(&archive_path, 0).unwrap();
+
+    assert!(chain.find_file_archive("(listfile)").is_some());
+    assert!(
+        chain
+            .read_file("(listfile)")
+            .unwrap()
+            .starts_with(b"file1.txt")
+    );
+    assert!(chain.list().unwrap().iter().any(|f| f.name == "(listfile)"));
+}
+
+#[test]
 fn test_wow_loading_order() {
     // Test that our patch chain correctly implements WoW's loading order
     let temp = TempDir::new().unwrap();

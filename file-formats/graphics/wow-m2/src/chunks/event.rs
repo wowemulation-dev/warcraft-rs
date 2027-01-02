@@ -49,6 +49,53 @@ impl M2EventType {
     }
 }
 
+/// Resolved timestamp-only event track for one M2 event.
+///
+/// Each sequence holds the event trigger timestamps in sequence-local time.
+/// Pre-WotLK tracks slice one global timestamp array through per-sequence
+/// interpolation ranges; WotLK+ tracks store one timestamp array per sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedM2EventTrack {
+    /// Index into the model event table.
+    pub index: usize,
+    /// Raw four-byte event identifier tag.
+    pub identifier: [u8; 4],
+    /// Event payload (sound/spell identifier, ...).
+    pub data: u32,
+    /// Bone the event position hangs off.
+    pub bone_index: i16,
+    /// Position relative to the bone.
+    pub local_position: [f32; 3],
+    /// Track interpolation type field.
+    pub interpolation_type: u16,
+    /// Loop/global-sequence index; -1 means per-sequence playback.
+    pub loop_index: i16,
+    /// Trigger timestamps in milliseconds per sequence index.
+    pub sequence_times: Vec<Vec<u32>>,
+}
+
+impl ResolvedM2EventTrack {
+    /// Event identifier as a lossy UTF-8 string.
+    #[must_use]
+    pub fn identifier_str(&self) -> String {
+        String::from_utf8_lossy(&self.identifier).into_owned()
+    }
+
+    /// Trigger timestamps for one sequence.
+    ///
+    /// A track with a loop index (`!= -1`) uses timeline slot 0 for every
+    /// sequence, matching the client event callback path.
+    #[must_use]
+    pub fn timestamps_for_sequence(&self, sequence_index: usize) -> &[u32] {
+        let slot = if self.loop_index != -1 {
+            0
+        } else {
+            sequence_index
+        };
+        self.sequence_times.get(slot).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Represents an event in an M2 model
 ///
 /// Event structure (44 bytes):

@@ -69,18 +69,27 @@
 //! }
 //! ```
 
+mod daynight_db2;
 mod error;
 #[cfg(any(feature = "serde", feature = "csv_export"))]
 mod export;
 mod field_parser;
+mod ground_effect_doodad;
 mod header;
+mod lightning_db2;
+mod liquid_db2;
+mod liquid_type;
 mod parser;
 mod schema;
 mod schema_discovery;
 mod schema_loader;
 mod stringblock;
+mod terrain_color_grading_ramp;
+mod terrain_material;
 mod types;
 mod versions;
+mod wdc5;
+mod weather_db2;
 mod writer;
 
 #[cfg(feature = "mmap")]
@@ -97,7 +106,51 @@ pub mod dbd;
 pub use error::Error;
 pub use header::DbcHeader;
 pub use lazy::{LazyDbcParser, LazyRecordIterator};
+pub use liquid_db2::{
+    LIQUID_MATERIAL_FIELD_COUNT, LIQUID_MATERIAL_LAYOUT_HASH, LIQUID_OBJECT_FIELD_COUNT,
+    LIQUID_OBJECT_LAYOUT_HASH, LIQUID_TYPE_FIELD_COUNT, LIQUID_TYPE_LAYOUT_HASH,
+    LiquidMaterialDb2Record, LiquidObjectDb2Record, LiquidTypeDb2Record,
+    parse_liquid_material_records, parse_liquid_object_records, parse_liquid_type_records,
+};
+pub use ground_effect_doodad::{
+    GROUND_EFFECT_DOODAD_DB2_FIELD_COUNT, GROUND_EFFECT_DOODAD_DB2_LAYOUT_HASH,
+    GroundEffectDoodadDb2Record, GroundEffectDoodadTable, parse_ground_effect_doodad_records,
+};
+pub use liquid_type::{
+    LiquidTypeRecord, LiquidTypeTable, MAX_LIQUID_ANIMATION_FRAMES, expand_texture_template,
+};
 pub use parser::{DbcParser, Record, RecordSet, Value};
+pub use daynight_db2::{
+    DayNightLightDataRecord, DayNightLightParamsLightShaftRecord, DayNightLightParamsRecord,
+    DayNightLightShaftRecord, DayNightLightWorldShadowRecord, DayNightSsaoSettingsRecord,
+    DayNightWorldShadowRecord, LIGHT_DATA_FIELD_COUNT, LIGHT_DATA_LAYOUT_HASH,
+    LIGHT_PARAMS_FIELD_COUNT, LIGHT_PARAMS_LAYOUT_HASH, LIGHT_PARAMS_LIGHT_SHAFT_FIELD_COUNT,
+    LIGHT_PARAMS_LIGHT_SHAFT_LAYOUT_HASH, LIGHT_SHAFT_FIELD_COUNT, LIGHT_SHAFT_LAYOUT_HASH,
+    LIGHT_WORLD_SHADOW_FIELD_COUNT, LIGHT_WORLD_SHADOW_LAYOUT_HASH,
+    LIGHT_WORLD_SHADOW_LEGACY_FIELD_COUNT, LIGHT_WORLD_SHADOW_LEGACY_LAYOUT_HASH,
+    SSAO_SETTINGS_FIELD_COUNT, SSAO_SETTINGS_LAYOUT_HASH, WORLD_SHADOW_FIELD_COUNT,
+    WORLD_SHADOW_LAYOUT_HASH, parse_light_data_records, parse_light_params_light_shaft_records,
+    parse_light_params_records, parse_light_shaft_records, parse_light_world_shadow_records,
+    parse_ssao_settings_records, parse_world_shadow_records,
+};
+pub use weather_db2::{
+    WEATHER_FIELD_COUNT, WEATHER_LAYOUT_HASH, WEATHER_X_PARTICULATE_FIELD_COUNT,
+    WEATHER_X_PARTICULATE_LAYOUT_HASH, WeatherDb2Record, WeatherXParticulateDb2Record,
+    parse_weather_records, parse_weather_x_particulate_records,
+};
+pub use lightning_db2::{
+    LIGHTNING_FIELD_COUNT, LIGHTNING_LAYOUT_HASH, LightningDb2Record, parse_lightning_records,
+};
+pub use terrain_color_grading_ramp::{
+    TERRAIN_COLOR_GRADING_RAMP_FALLBACK_SCALE, TERRAIN_COLOR_GRADING_RAMP_FIELD_COUNT,
+    TERRAIN_COLOR_GRADING_RAMP_LAYOUT_HASH, TERRAIN_COLOR_GRADING_RAMP_MIN_FIELD,
+    TerrainColorGradingRampDb2Record, TerrainColorGradingRampTable,
+    parse_terrain_color_grading_ramp_records,
+};
+pub use terrain_material::{
+    TERRAIN_MATERIAL_DB2_FIELD_COUNT, TERRAIN_MATERIAL_DB2_LAYOUT_HASH, TerrainMaterialDb2Record,
+    TerrainMaterialRecord, TerrainMaterialTable, parse_terrain_material_records,
+};
 pub use schema::{FieldType, Schema, SchemaField};
 pub use schema_discovery::{Confidence, DiscoveredField, DiscoveredSchema, SchemaDiscoverer};
 pub use stringblock::{CachedStringBlock, StringBlock};
@@ -119,6 +172,13 @@ pub use mmap::MmapDbcFile;
 pub use parallel::parse_records_parallel;
 
 pub use versions::{DbcVersion, Wdb2Header, Wdb5Header};
+pub use wdc5::{
+    WDC5_COLUMN_META_SIZE, WDC5_FIELD_ENTRY_SIZE, WDC5_HEADER_SIZE, WDC5_MAGIC,
+    WDC5_SECTION_HEADER_SIZE, WDC5_VERSION, Wdc5ColumnCompression, Wdc5ColumnMeta,
+    Wdc5EncryptedSection, Wdc5EncryptedSectionState, Wdc5FieldEntry, Wdc5FieldSchema,
+    Wdc5FieldType, Wdc5Header, Wdc5ImmediateMeta, Wdc5PalletMeta, Wdc5RelationshipBlock,
+    Wdc5SectionHeader, Wdc5Table,
+};
 pub use writer::{DbcWriter, Wdb2WriteOptions, Wdb5WriteOptions};
 
 /// Result type used throughout the library

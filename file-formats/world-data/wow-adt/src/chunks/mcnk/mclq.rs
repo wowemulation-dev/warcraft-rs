@@ -6,7 +6,7 @@
 //! ## Structure
 //!
 //! ```text
-//! MCLQ (minimum 720 bytes)
+//! MCLQ (minimum 720 bytes; full 1.60.1 record 804 bytes = 0xc9 dwords)
 //! ├─ Header (8 bytes)
 //! │  ├─ min_height: f32
 //! │  └─ max_height: f32
@@ -14,8 +14,13 @@
 //! │  └─ 9×9 vertex grid
 //! │     ├─ Water/Ocean/Slime: 4 bytes (depth, flow, flags) + 4 bytes (height)
 //! │     └─ Magma: 4 bytes (s, t UVs) + 4 bytes (height)
-//! └─ Tile Flags (64 bytes = 8×8 grid)
+//! ├─ Tile Flags (64 bytes = 8×8 grid)
+//! └─ Flow vectors (4-byte count + up to 2 × 40-byte `SWFlowv`)
 //! ```
+//!
+//! 1.60.1 `FUN_143a4d9e0` advances `0xc9` dwords per MCLQ record, pointing
+//! vertices at `+8` and tile flags at `+0x290`. `FUN_143a4de50` treats a
+//! tile as rendered when its low nibble is not `0xf`.
 //!
 //! ## Liquid Type Detection
 //!
@@ -63,6 +68,55 @@ impl LiquidType {
             Self::Slime
         } else {
             Self::Water
+        }
+    }
+
+    /// Convert a normalized LiquidType.dbc kind (`0` water, `1` ocean,
+    /// `2` magma, `3` slime) into a liquid type. Unknown values default to
+    /// water.
+    #[must_use]
+    pub fn from_kind(value: u8) -> Self {
+        match value {
+            1 => Self::Ocean,
+            2 => Self::Magma,
+            3 => Self::Slime,
+            _ => Self::Water,
+        }
+    }
+
+    /// MCNK header flag bit used for this legacy liquid type.
+    #[must_use]
+    pub const fn mcnk_flag(self) -> u32 {
+        match self {
+            Self::Water => 0x04,
+            Self::Ocean => 0x08,
+            Self::Magma => 0x10,
+            Self::Slime => 0x20,
+        }
+    }
+
+    /// Default `LiquidType.dbc` record id for this liquid kind.
+    #[must_use]
+    pub const fn default_dbc_id(self) -> u16 {
+        match self {
+            Self::Water => 13,
+            Self::Ocean => 14,
+            Self::Magma => 19,
+            Self::Slime => 20,
+        }
+    }
+
+    /// Classify an MH2O LiquidType.dbc id into a basic liquid kind.
+    ///
+    /// The DBC `Type` column classifies records as water (0), ocean (1),
+    /// magma (2), or slime (3) across WotLK, Cataclysm, and MoP.
+    #[must_use]
+    pub fn from_liquid_type_id(liquid_type: u16) -> Self {
+        match liquid_type {
+            2 | 6 | 10 | 14 | 100 | 101 | 321 | 324 | 350 | 412 => Self::Ocean,
+            3 | 7 | 11 | 15 | 19 | 121 | 141 | 302 | 303 | 397 | 404 | 671 | 739 => Self::Magma,
+            4 | 8 | 12 | 20 | 21 => Self::Slime,
+            _ => Self::Water,
         }
     }
 }
@@ -116,6 +170,26 @@ impl LiquidVertex {
     pub fn relative_depth(&self, base_height: f32) -> f32 {
         self.height - base_height
     }
+}
+
+/// Typed MCLQ flow vector from the trailing `SWFlowv` array.
+///
+/// The legacy chunk stores `nFlowvs` followed by two 40-byte records. The
+/// original bytes remain available in [`MclqChunk::extra`] for round-trips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MclqFlowVector {
+    /// Sphere center in chunk-local coordinates.
+    pub position: [f32; 3],
+    /// Sphere radius.
+    pub radius: f32,
+    /// Flow direction vector.
+    pub direction: [f32; 3],
+    /// Flow velocity.
+    pub velocity: f32,
+    /// Wave amplitude.
+    pub amplitude: f32,
+    /// Wave frequency.
+    pub frequency: f32,
 }
 
 /// MCLQ chunk - Legacy liquid data (pre-WotLK).
@@ -187,6 +261,19 @@ impl MclqChunk {
     /// Minimum valid chunk size: 8 (header) + 648 (vertices) + 64 (tiles) = 720 bytes
     pub const MIN_SIZE: usize = 8 + (Self::VERTEX_COUNT * 8) + Self::TILE_COUNT;
 
+    /// Full 1.60.1 MCLQ record size: minimum payload plus flow count and two
+    /// 40-byte flow vectors (804 bytes / `0xc9` dwords).
+    pub const RECORD_SIZE: usize = Self::MIN_SIZE + 4 + 2 * 40;
+
+    /// Whether a 1.60.1 MCLQ tile flag byte renders liquid for its cell.
+    ///
+    /// The client tests the low nibble against `0xf`; bit 3 is part of the
+    /// saved tile type data and must not be treated as a don't-render flag.
+    #[must_use]
+    pub const fn tile_is_rendered(flag: u8) -> bool {
+        (flag & 0x0f) != 0x0f
+    }
+
     /// Vertex grid width
     pub const GRID_WIDTH: usize = 9;
 
@@ -233,6 +320,53 @@ impl MclqChunk {
         }
         let index = y * 8 + x;
         self.tile_flags.get(index).copied()
+    }
+
+    /// Count MCLQ tiles rendered under the 1.60.1 low-nibble rule.
+    #[must_use]
+    pub fn rendered_tile_count(&self) -> usize {
+        self.tile_flags
+            .iter()
+            .filter(|&&flag| Self::tile_is_rendered(flag))
+            .count()
+    }
+
+    /// Parse the trailing MCLQ flow vectors from [`Self::extra`].
+    ///
+    /// Returns at most the two records defined by the format. Missing or
+    /// truncated trailing data yields an empty vector.
+    #[must_use]
+    pub fn flow_vectors(&self) -> Vec<MclqFlowVector> {
+        const RECORD_SIZE: usize = 40;
+        let extra = &self.extra;
+        if extra.len() < 4 + RECORD_SIZE {
+            return Vec::new();
+        }
+        let declared = u32::from_le_bytes([extra[0], extra[1], extra[2], extra[3]]) as usize;
+        let available = (extra.len() - 4) / RECORD_SIZE;
+        let count = declared.min(2).min(available);
+        let read = |data: &[u8], offset: usize| -> f32 {
+            let bytes = [
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ];
+            f32::from_le_bytes(bytes)
+        };
+        let mut vectors = Vec::with_capacity(count);
+        for index in 0..count {
+            let record = &extra[4 + index * RECORD_SIZE..4 + (index + 1) * RECORD_SIZE];
+            vectors.push(MclqFlowVector {
+                position: [read(record, 0), read(record, 4), read(record, 8)],
+                radius: read(record, 12),
+                direction: [read(record, 16), read(record, 20), read(record, 24)],
+                velocity: read(record, 28),
+                amplitude: read(record, 32),
+                frequency: read(record, 36),
+            });
+        }
+        vectors
     }
 }
 
@@ -435,5 +569,89 @@ mod tests {
         assert_eq!(MclqChunk::MIN_SIZE, 720);
         assert_eq!(MclqChunk::GRID_WIDTH, 9);
         assert_eq!(MclqChunk::GRID_HEIGHT, 9);
+    }
+
+    #[test]
+    fn mclq_tile_visibility_uses_low_nibble() {
+        assert!(MclqChunk::tile_is_rendered(0x04));
+        assert!(MclqChunk::tile_is_rendered(0x08));
+        assert!(MclqChunk::tile_is_rendered(0x0c));
+        assert!(MclqChunk::tile_is_rendered(0x44));
+        assert!(!MclqChunk::tile_is_rendered(0x0f));
+        assert!(!MclqChunk::tile_is_rendered(0xff));
+    }
+
+    #[test]
+    fn parses_full_1_60_1_mclq_record() {
+        assert_eq!(MclqChunk::RECORD_SIZE, 804);
+        assert_eq!(MclqChunk::RECORD_SIZE, 0xc9 * 4);
+        let mut bytes = Vec::with_capacity(MclqChunk::RECORD_SIZE);
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.extend_from_slice(&3.0f32.to_le_bytes());
+        for index in 0..MclqChunk::VERTEX_COUNT {
+            let depth = u8::try_from(index % 256).expect("byte");
+            bytes.extend_from_slice(&[depth, 128, 64, 0]);
+            bytes.extend_from_slice(&(2.5f32 + index as f32).to_le_bytes());
+        }
+        let mut flags = [0x0fu8; MclqChunk::TILE_COUNT];
+        flags[0] = 0x04;
+        flags[1] = 0x0c;
+        flags[63] = 0x44;
+        bytes.extend_from_slice(&flags);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for value in 0..20u32 {
+            bytes.extend_from_slice(&(value as f32).to_le_bytes());
+        }
+        assert_eq!(bytes.len(), MclqChunk::RECORD_SIZE);
+        let chunk =
+            MclqChunk::read_le_args(&mut std::io::Cursor::new(bytes), 0x04).expect("parse MCLQ");
+        assert_eq!(chunk.min_height, 1.0);
+        assert_eq!(chunk.max_height, 3.0);
+        assert_eq!(chunk.vertices.len(), MclqChunk::VERTEX_COUNT);
+        assert_eq!(chunk.vertices[0].height, 2.5);
+        assert_eq!(chunk.vertices[80].height, 82.5);
+        assert_eq!(chunk.vertices[1].depth_byte(), 1);
+        assert_eq!(chunk.tile_flags[0], 0x04);
+        assert_eq!(chunk.tile_flags[1], 0x0c);
+        assert_eq!(chunk.tile_flags[63], 0x44);
+        assert_eq!(chunk.rendered_tile_count(), 3);
+        assert_eq!(chunk.extra.len(), 4 + 40 * 2);
+        let flows = chunk.flow_vectors();
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].position, [0.0, 1.0, 2.0]);
+        assert_eq!(flows[0].frequency, 9.0);
+        assert_eq!(flows[1].position, [10.0, 11.0, 12.0]);
+        assert_eq!(flows[1].frequency, 19.0);
+    }
+
+    #[test]
+    fn parses_trailing_flow_vectors() {
+        let mut extra = vec![0u8; 4 + 40 * 2];
+        extra[..4].copy_from_slice(&2u32.to_le_bytes());
+        for (base, value) in [(4usize, 1.0f32), (44usize, 2.0f32)] {
+            for index in 0..10 {
+                let offset = base + index * 4;
+                extra[offset..offset + 4].copy_from_slice(&(value + index as f32).to_le_bytes());
+            }
+        }
+        let chunk = MclqChunk {
+            extra,
+            ..MclqChunk::default()
+        };
+        let flows = chunk.flow_vectors();
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(flows[0].radius, 4.0);
+        assert_eq!(flows[0].direction, [5.0, 6.0, 7.0]);
+        assert_eq!(flows[0].velocity, 8.0);
+        assert_eq!(flows[0].amplitude, 9.0);
+        assert_eq!(flows[0].frequency, 10.0);
+        assert_eq!(flows[1].position, [2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn flow_vectors_ignore_missing_extra() {
+        let chunk = MclqChunk::default();
+        assert!(chunk.flow_vectors().is_empty());
     }
 }

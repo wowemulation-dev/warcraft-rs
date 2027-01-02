@@ -148,6 +148,14 @@ impl MaidChunk {
             .count()
     }
 
+    /// Check whether every FileDataID in the table is zero.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|entry| entry.iter().all(|&value| value == 0))
+    }
+
     /// Get the number of sections in this MAID chunk
     pub fn section_count(&self) -> usize {
         self.entries.first().map_or(0, Vec::len)

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Compression::Raw3Duplicate` for BLP2 color encoding 4 (`COLOR_ARGB8888_2`),
+  decoded as uncompressed BGRA while preserving the raw encoding byte
+- BLP2 mipmap flag helpers: `BlpFlags::is_atlasable()` and
+  `BlpHeader::is_atlasable()` for bit `0x10`
+- Regression tests for BLP2 encoding 4, alpha-depth flags, mipmap flags, cube-map
+  mip counts, and DXT/non-DXT preferred-format handling
 - Regression test for the BLP palette RGB/BGR channel order (issue #54), using the real-world
   `yellowaura.blp` yellow aura texture. Decoding now asserts the aura renders yellow (R ≥ B)
   rather than cyan. Also wires up the missing `tests/lib.rs` entry point so the integration
@@ -16,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- BLP2 `has_mipmaps()` now reads only the low nibble of the field, and cube-map
+  mip counts use the face size instead of the six-face strip width
+- BLP2 alpha bit depth is masked to six bits (so `0x48` reports and decodes as
+  8-bit alpha), and uncompressed Raw3 reports 8-bit alpha
 - `parse_blp` no longer panics on a BLP mip whose `offset + size` overflows `u32` (issue #72).
   `check_bounds` now computes the end offset in `u64` and returns `Error::OutOfBounds`
   instead. This covers the RAW1, RAW3 and JPEG content paths

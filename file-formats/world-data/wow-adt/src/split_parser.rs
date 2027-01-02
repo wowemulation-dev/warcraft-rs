@@ -37,7 +37,7 @@ use crate::chunk_id::ChunkId;
 use crate::chunks::mcnk::{McmtChunk, McrdChunk, McrwChunk};
 use crate::chunks::{
     MampChunk, McalChunk, MclyChunk, McshChunk, MddfChunk, MmdxChunk, MmidChunk, ModfChunk,
-    MtexChunk, MtxpChunk, MwidChunk, MwmoChunk,
+    MtexChunk, MtxfChunk, MtxpChunk, MwidChunk, MwmoChunk,
 };
 use crate::error::Result;
 use crate::version::AdtVersion;
@@ -45,8 +45,36 @@ use crate::version::AdtVersion;
 fn is_known_tex_chunk(id: ChunkId) -> bool {
     matches!(
         id,
-        ChunkId::MVER | ChunkId::MAMP | ChunkId::MTEX | ChunkId::MTXP | ChunkId::MCNK
+        ChunkId::MVER
+            | ChunkId::MAMP
+            | ChunkId::MDID
+            | ChunkId::MHID
+            | ChunkId::MTEX
+            | ChunkId::MTXP
+            | ChunkId::MTXF
+            | ChunkId::MCNK
     )
+}
+
+fn parse_u32_chunk<R: Read + Seek>(
+    reader: &mut R,
+    discovery: &ChunkDiscovery,
+    id: ChunkId,
+) -> Result<Vec<u32>> {
+    let Some(chunks) = discovery.get_chunks(id) else {
+        return Ok(Vec::new());
+    };
+    let Some(chunk_info) = chunks.first() else {
+        return Ok(Vec::new());
+    };
+    reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+    let mut data = vec![0u8; chunk_info.size as usize];
+    reader.read_exact(&mut data)?;
+    let (chunks, _) = data.as_chunks::<4>();
+    Ok(chunks
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect())
 }
 
 fn is_known_obj_chunk(id: ChunkId) -> bool {
@@ -126,6 +154,10 @@ pub fn parse_tex_adt<R: Read + Seek>(
         Vec::new()
     };
 
+    // Parse MDID/MHID FileDataID tables (modern split texture files).
+    let texture_file_data_ids = parse_u32_chunk(reader, discovery, ChunkId::MDID)?;
+    let height_file_data_ids = parse_u32_chunk(reader, discovery, ChunkId::MHID)?;
+
     // Parse MAMP chunk (texture amplifier, Cataclysm+)
     let texture_amplifier = if let Some(chunks) = discovery.get_chunks(ChunkId::MAMP) {
         if let Some(chunk_info) = chunks.first() {
@@ -142,7 +174,7 @@ pub fn parse_tex_adt<R: Read + Seek>(
     };
 
     // Parse MTXP chunk (texture parameters, MoP+)
-    let texture_params = if matches!(version, AdtVersion::MoP) {
+    let texture_params = if matches!(version, AdtVersion::MoP | AdtVersion::Forever) {
         if let Some(chunks) = discovery.get_chunks(ChunkId::MTXP) {
             if let Some(chunk_info) = chunks.first() {
                 reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
@@ -162,6 +194,21 @@ pub fn parse_tex_adt<R: Read + Seek>(
         None
     };
 
+    // Parse MTXF chunk (texture flags, Cataclysm+ split texture files)
+    let texture_flags = if let Some(chunks) = discovery.get_chunks(ChunkId::MTXF) {
+        if let Some(chunk_info) = chunks.first() {
+            reader.seek(SeekFrom::Start(chunk_info.offset + 8))?;
+            let mut chunk_data = vec![0u8; chunk_info.size as usize];
+            reader.read_exact(&mut chunk_data)?;
+            let mut cursor = Cursor::new(chunk_data);
+            Some(MtxfChunk::read_le(&mut cursor)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Parse MCNK chunks (texture layers and alpha maps)
     let mcnk_textures = parse_mcnk_texture_chunks(reader, discovery)?;
 
@@ -170,8 +217,11 @@ pub fn parse_tex_adt<R: Read + Seek>(
     let tex = Tex0Adt {
         version,
         textures,
+        texture_file_data_ids,
+        height_file_data_ids,
         texture_amplifier,
         texture_params,
+        texture_flags,
         mcnk_textures,
         extra_chunks,
         chunk_order,
@@ -331,8 +381,10 @@ pub fn parse_obj_adt<R: Read + Seek>(
 
 /// Parse Cataclysm+ LOD file (_lod.adt).
 ///
-/// LOD files contain simplified geometry for distant terrain rendering.
-/// This format is minimally documented and this is a stub implementation.
+/// LOD files contain simplified geometry for distant terrain rendering. Known
+/// chunks (`MLHD`, `MLVH`, `MLVI`, `MLLL`, `MLND`, `MLSI`, `MLLN`, `MLLI`,
+/// `MLLV`, `MALP`, `MASD`) are decoded into typed structures. All chunks,
+/// including unknown/newer ones, stay in `chunks` for lossless round-tripping.
 ///
 /// # Arguments
 ///
@@ -349,6 +401,13 @@ pub fn parse_lod_adt<R: Read + Seek>(
     version: AdtVersion,
 ) -> Result<(LodAdt, Vec<String>)> {
     use crate::api::LodChunk;
+    use crate::chunks::lod::{
+        MalpChunk, MasdChunk, MlllChunk, MlliChunk, MllnChunk, MllvChunk, MlhdChunk, MlndChunk,
+        MlsiChunk, MlviChunk, MlvhChunk,
+    };
+    use crate::chunks::{
+        Obj1LiquidHeights, Obj1LodLevels, Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement,
+    };
 
     reader.seek(SeekFrom::Start(0))?;
     let mut chunks = Vec::new();
@@ -369,7 +428,180 @@ pub fn parse_lod_adt<R: Read + Seek>(
         });
     }
 
-    Ok((LodAdt { version, chunks }, Vec::new()))
+    let mut warnings = Vec::new();
+    let mut header = None;
+    let mut heights = None;
+    let mut indices = None;
+    let mut lod_levels = None;
+    let mut quad_tree = None;
+    let mut skirt_indices = None;
+    let mut liquid_headers = Vec::new();
+    let mut liquid_indices = Vec::new();
+    let mut liquid_vertices = Vec::new();
+    let mut liquid_patches = None;
+    let mut shore_distance = None;
+    let mut object_lod_levels = None;
+    let mut m2_liquid_heights = None;
+    let mut m2_placements = Vec::new();
+    let mut m2_visibility = Vec::new();
+    let mut wmo_placements = Vec::new();
+    let mut wmo_visibility = Vec::new();
+
+    for chunk in &chunks {
+        let data = chunk.data.as_slice();
+        match chunk.id {
+            ChunkId::MLHD => match MlhdChunk::parse(data) {
+                Some(value) => header = Some(value),
+                None => warnings.push(format!(
+                    "MLHD chunk has unexpected size {} (expected 28)",
+                    data.len()
+                )),
+            },
+            ChunkId::MLVH => match MlvhChunk::parse(data) {
+                Some(value) => heights = Some(value),
+                None => warnings.push(format!(
+                    "MLVH chunk size {} is not a multiple of 4",
+                    data.len()
+                )),
+            },
+            ChunkId::MLVI => match MlviChunk::parse(data) {
+                Some(value) => indices = Some(value),
+                None => warnings.push(format!(
+                    "MLVI chunk size {} is not a multiple of 2",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLL => match MlllChunk::parse(data) {
+                Some(value) => lod_levels = Some(value),
+                None => warnings.push(format!(
+                    "MLLL chunk size {} is not a valid entry stride",
+                    data.len()
+                )),
+            },
+            ChunkId::MLND => match MlndChunk::parse(data) {
+                Some(value) => quad_tree = Some(value),
+                None => warnings.push(format!(
+                    "MLND chunk size {} is not a multiple of 24",
+                    data.len()
+                )),
+            },
+            ChunkId::MLSI => match MlsiChunk::parse(data) {
+                Some(value) => skirt_indices = Some(value),
+                None => warnings.push(format!(
+                    "MLSI chunk size {} is not a multiple of 2",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLN => match MllnChunk::parse(data) {
+                Some(value) => liquid_headers.push(value),
+                None => warnings.push(format!(
+                    "MLLN chunk has unexpected size {} (expected 24)",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLI => match MlliChunk::parse(data) {
+                Some(value) => liquid_indices.push(value),
+                None => warnings.push(format!(
+                    "MLLI chunk size {} is not a multiple of 6",
+                    data.len()
+                )),
+            },
+            ChunkId::MLLV => match MllvChunk::parse(data) {
+                Some(value) => liquid_vertices.push(value),
+                None => warnings.push(format!(
+                    "MLLV chunk size {} is not a multiple of 12",
+                    data.len()
+                )),
+            },
+            ChunkId::MALP => match MalpChunk::parse(data) {
+                Some(value) => liquid_patches = Some(value),
+                None => warnings.push(format!(
+                    "MALP chunk size {} is not a multiple of 32",
+                    data.len()
+                )),
+            },
+            ChunkId::MASD => match MasdChunk::parse(data) {
+                Some(value) => shore_distance = Some(value),
+                None => warnings.push(format!(
+                    "MASD chunk size {} is not a multiple of 8",
+                    data.len()
+                )),
+            },
+            ChunkId::MLFD => match Obj1LodLevels::parse(data) {
+                Some(value) => object_lod_levels = Some(Box::new(value)),
+                None => warnings.push(format!(
+                    "MLFD chunk has unexpected size {} (expected {})",
+                    data.len(),
+                    Obj1LodLevels::SIZE
+                )),
+            },
+            ChunkId::MLDL => match Obj1LiquidHeights::parse(data) {
+                Some(value) => m2_liquid_heights = Some(Box::new(value)),
+                None => warnings.push(format!(
+                    "MLDL chunk size {} is not a multiple of 4",
+                    data.len()
+                )),
+            },
+            ChunkId::MLDD => match Obj1M2Placement::parse_all(data) {
+                Some(value) => m2_placements = value,
+                None => warnings.push(format!(
+                    "MLDD chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1M2Placement::SIZE
+                )),
+            },
+            ChunkId::MLDX => match Obj1VisibilityInfo::parse_all(data) {
+                Some(value) => m2_visibility = value,
+                None => warnings.push(format!(
+                    "MLDX chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1VisibilityInfo::SIZE
+                )),
+            },
+            ChunkId::MLMD => match Obj1WmoPlacement::parse_all(data) {
+                Some(value) => wmo_placements = value,
+                None => warnings.push(format!(
+                    "MLMD chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1WmoPlacement::SIZE
+                )),
+            },
+            ChunkId::MLMX => match Obj1VisibilityInfo::parse_all(data) {
+                Some(value) => wmo_visibility = value,
+                None => warnings.push(format!(
+                    "MLMX chunk size {} is not a multiple of {}",
+                    data.len(),
+                    Obj1VisibilityInfo::SIZE
+                )),
+            },
+            _ => {}
+        }
+    }
+
+    Ok((
+        LodAdt {
+            version,
+            header,
+            heights,
+            indices,
+            lod_levels,
+            quad_tree,
+            skirt_indices,
+            liquid_headers,
+            liquid_indices,
+            liquid_vertices,
+            liquid_patches,
+            shore_distance,
+            object_lod_levels,
+            m2_liquid_heights,
+            m2_placements,
+            m2_visibility,
+            wmo_placements,
+            wmo_visibility,
+            chunks,
+        },
+        warnings,
+    ))
 }
 
 /// Parse MCNK chunks from texture file to extract texture layers and alpha maps.
@@ -641,6 +873,79 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes());
 
         data
+    }
+
+    #[test]
+    fn test_parse_modern_tex_adt_mdid_mhid() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+
+        data.extend_from_slice(&ChunkId::MAMP.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        data.extend_from_slice(&ChunkId::MDID.0);
+        data.extend_from_slice(&12u32.to_le_bytes());
+        for id in [187138u32, 187115, 187127] {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+
+        data.extend_from_slice(&ChunkId::MHID.0);
+        data.extend_from_slice(&8u32.to_le_bytes());
+        for id in [0u32, 0] {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+
+        let mut cursor = Cursor::new(data.clone());
+        let (parsed, metadata) = crate::api::parse_adt_with_metadata(&mut cursor).unwrap();
+        assert_eq!(metadata.file_type, crate::file_type::AdtFileType::Tex0);
+        let crate::api::ParsedAdt::Tex0(tex) = parsed else {
+            panic!("expected tex0");
+        };
+        assert!(tex.textures.is_empty());
+        assert_eq!(tex.texture_file_data_ids, vec![187138, 187115, 187127]);
+        assert_eq!(tex.height_file_data_ids, vec![0, 0]);
+        assert!(tex.extra_chunks.is_empty());
+        assert_eq!(tex.to_bytes().unwrap(), data);
+    }
+
+    #[test]
+    fn test_parse_tex_adt_with_mtxf() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+
+        data.extend_from_slice(&ChunkId::MTEX.0);
+        let texture = b"Tileset\\Terrain.blp\0";
+        data.extend_from_slice(&(texture.len() as u32).to_le_bytes());
+        data.extend_from_slice(texture);
+
+        data.extend_from_slice(&ChunkId::MTXF.0);
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&0x30u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut cursor = Cursor::new(data);
+        let discovery = discover_chunks(&mut cursor).unwrap();
+        cursor.set_position(0);
+        let (tex, warnings) =
+            parse_tex_adt(&mut cursor, &discovery, AdtVersion::Cataclysm).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(tex.texture_flags.as_ref().unwrap().flags, vec![0x30, 0]);
+        assert!(
+            !tex.extra_chunks.iter().any(|(id, _)| *id == ChunkId::MTXF),
+            "MTXF must be typed, not raw"
+        );
+        let bytes = tex.to_bytes().unwrap();
+        let crate::api::ParsedAdt::Tex0(reparsed) =
+            crate::api::parse_adt(&mut Cursor::new(bytes)).unwrap()
+        else {
+            panic!("expected tex0");
+        };
+        assert_eq!(reparsed.texture_flags.unwrap().flags, vec![0x30u32, 0]);
     }
 
     #[test]
@@ -960,5 +1265,92 @@ mod tests {
         assert_eq!(tex.mcnk_textures[0].index, 0);
         assert!(tex.mcnk_textures[0].layers.is_none());
         assert!(tex.mcnk_textures[0].alpha_maps.is_none());
+    }
+
+    #[test]
+    fn test_parse_obj1_typed_object_lod_chunks() {
+        use crate::chunks::{
+            Obj1LiquidHeights, Obj1LodLevels, Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement,
+        };
+        let mut data = Vec::new();
+        data.extend_from_slice(&ChunkId::MVER.0);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&18u32.to_le_bytes());
+
+        let levels_value = Obj1LodLevels {
+            m2_lod_offset: [0, 0, 0],
+            m2_lod_length: [1, 0, 0],
+            wmo_lod_offset: [0, 0, 1],
+            wmo_lod_length: [1, 0, 1],
+        };
+        let levels = levels_value.to_bytes();
+        data.extend_from_slice(&ChunkId::MLFD.0);
+        data.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+        data.extend_from_slice(&levels);
+
+        let liquid_value = Obj1LiquidHeights {
+            heights: vec![70.201_01],
+        };
+        let liquid = liquid_value.to_bytes();
+        data.extend_from_slice(&ChunkId::MLDL.0);
+        data.extend_from_slice(&(liquid.len() as u32).to_le_bytes());
+        data.extend_from_slice(&liquid);
+
+        let m2 = Obj1M2Placement {
+            m2_id: 7549691,
+            id: 10508,
+            position: [17241.5, 78.15, 26078.11],
+            rotation: [0.0, 232.0, 0.0],
+            scale: 1244,
+            flags: 608,
+        }
+        .to_bytes();
+        data.extend_from_slice(&ChunkId::MLDD.0);
+        data.extend_from_slice(&(m2.len() as u32).to_le_bytes());
+        data.extend_from_slice(&m2);
+
+        let visibility = Obj1VisibilityInfo {
+            bounds_min: [1.0, 2.0, 3.0],
+            bounds_max: [4.0, 5.0, 6.0],
+            radius: 7.0,
+        }
+        .to_bytes();
+        data.extend_from_slice(&ChunkId::MLDX.0);
+        data.extend_from_slice(&(visibility.len() as u32).to_le_bytes());
+        data.extend_from_slice(&visibility);
+
+        let wmo = Obj1WmoPlacement {
+            wmo_id: 108104,
+            id: 10544,
+            position: [17110.6, 87.93, 26123.3],
+            rotation: [0.0, 352.0, 0.0],
+            flags: 12,
+            doodad_set: 0,
+            name_set: 0,
+            scale: 1024,
+        }
+        .to_bytes();
+        data.extend_from_slice(&ChunkId::MLMD.0);
+        data.extend_from_slice(&(wmo.len() as u32).to_le_bytes());
+        data.extend_from_slice(&wmo);
+
+        data.extend_from_slice(&ChunkId::MLMX.0);
+        data.extend_from_slice(&(visibility.len() as u32).to_le_bytes());
+        data.extend_from_slice(&visibility);
+
+        let original = data.clone();
+        let parsed = crate::parse_adt(&mut Cursor::new(data)).unwrap();
+        let crate::ParsedAdt::Lod(lod) = parsed else {
+            panic!("expected object-LOD file to classify as Lod");
+        };
+        assert_eq!(lod.object_lod_levels.as_deref(), Some(&levels_value));
+        assert_eq!(lod.m2_liquid_heights.as_deref(), Some(&liquid_value));
+        assert_eq!(lod.m2_placements.len(), 1);
+        assert_eq!(lod.m2_visibility.len(), 1);
+        assert_eq!(lod.wmo_placements.len(), 1);
+        assert_eq!(lod.wmo_visibility.len(), 1);
+        assert_eq!(lod.m2_placements[0].m2_id, 7549691);
+        assert_eq!(lod.wmo_placements[0].wmo_id, 108104);
+        assert_eq!(lod.to_bytes().unwrap(), original);
     }
 }

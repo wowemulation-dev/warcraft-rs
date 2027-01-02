@@ -26,6 +26,8 @@ pub enum WowVersion {
     Shadowlands,
     /// Dragonflight (10.x)
     Dragonflight,
+    /// WoW Forever / modern 1.x line (1.13+/1.60.x); MAID + MAI2 tables
+    Forever,
 }
 
 impl WowVersion {
@@ -41,8 +43,18 @@ impl WowVersion {
         let major = parts[0]
             .parse::<u32>()
             .map_err(|_| Error::ValidationError(format!("Invalid major version: {}", parts[0])))?;
+        let minor = parts
+            .get(1)
+            .map(|value| {
+                value
+                    .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                    .parse::<u32>()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
 
         Ok(match major {
+            1 if minor >= 13 => WowVersion::Forever,
             1 => WowVersion::Classic,
             2 => WowVersion::TBC,
             3 => WowVersion::WotLK,
@@ -76,6 +88,7 @@ impl WowVersion {
             "bfa" | "bfazeroth" | "battle_for_azeroth" | "battleforazeroth" => Ok(WowVersion::BfA),
             "sl" | "shadowlands" => Ok(WowVersion::Shadowlands),
             "df" | "dragonflight" => Ok(WowVersion::Dragonflight),
+            "forever" | "wowf" => Ok(WowVersion::Forever),
             _ => {
                 // If it's not a short name, try parsing as a numeric version
                 Self::from_string(s)
@@ -93,6 +106,11 @@ impl WowVersion {
     pub fn has_maid_chunk(&self) -> bool {
         // MAID was introduced in BfA 8.1.0
         *self >= WowVersion::BfA
+    }
+
+    /// Check if this version supports MAI2 extended FileDataID table
+    pub fn has_mai2_chunk(&self) -> bool {
+        *self >= WowVersion::Forever
     }
 
     /// Check if this version has auxiliary WDT files
@@ -155,6 +173,7 @@ impl WowVersion {
             WowVersion::BfA => "Battle for Azeroth",
             WowVersion::Shadowlands => "Shadowlands",
             WowVersion::Dragonflight => "Dragonflight",
+            WowVersion::Forever => "Forever",
         }
     }
 }
@@ -213,6 +232,7 @@ impl VersionConfig {
             }
             "MODF" => is_wmo_only, // Only WMO-only maps have MODF
             "MAID" => self.version.has_maid_chunk(), // BfA+ only
+            "MAI2" => self.version.has_mai2_chunk(), // Forever+
             _ => false,
         }
     }

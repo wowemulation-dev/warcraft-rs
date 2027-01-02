@@ -87,6 +87,7 @@ fn create_multi_mcnk_adt(num_chunks: usize, version: AdtVersion) -> Vec<u8> {
             liquid: None,
             doodad_disable: None,
             blend_batches: None,
+            cataclysm_blend: None,
             extra_subchunks: Vec::new(),
             subchunk_order: Vec::new(),
         };

@@ -86,7 +86,10 @@ fn test_split_root_serialization_roundtrip() {
 #[test]
 fn test_tex0_serialization_roundtrip() {
     let tex = Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
+        texture_flags: None,
         textures: vec![
             "terrain/grass.blp".to_string(),
             "terrain/dirt.blp".to_string(),
@@ -247,6 +250,23 @@ fn test_lod_adt_chunk_roundtrip() {
     ];
     let lod = wow_adt::LodAdt {
         version: AdtVersion::VanillaEarly,
+        header: None,
+        heights: None,
+        indices: None,
+        lod_levels: None,
+        quad_tree: None,
+        skirt_indices: None,
+        liquid_headers: Vec::new(),
+        liquid_indices: Vec::new(),
+        liquid_vertices: Vec::new(),
+        liquid_patches: None,
+        shore_distance: None,
+        object_lod_levels: None,
+        m2_liquid_heights: None,
+        m2_placements: Vec::new(),
+        m2_visibility: Vec::new(),
+        wmo_placements: Vec::new(),
+        wmo_visibility: Vec::new(),
         chunks: chunks.clone(),
     };
     let bytes = lod.to_bytes().unwrap();
@@ -405,7 +425,10 @@ fn test_mcnk_edge_subchunks_and_unknown_preservation() {
 #[test]
 fn test_tex1_short_mcsh_roundtrip() {
     let tex = Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
+        texture_flags: None,
         textures: vec!["terrain/lod.blp".to_string()],
         texture_amplifier: None,
         texture_params: Some(MtxpChunk {
@@ -541,7 +564,10 @@ fn test_adt_set_to_files_preserves_secondary_split_files() {
         .unwrap();
 
     let make_tex = |name: &str, shadow: u8, params: bool| Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
+        texture_flags: None,
         textures: vec![name.to_string()],
         texture_amplifier: None,
         texture_params: if params {
@@ -691,7 +717,10 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
     use wow_adt::chunks::{DoodadPlacement, McalChunk, McshChunk, McvtChunk};
 
     let make_tex = |texture_name: &str| Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
+        texture_flags: None,
         textures: vec![texture_name.to_string()],
         texture_amplifier: None,
         texture_params: None,
@@ -773,6 +802,7 @@ fn test_adt_set_mutation_preserves_secondary_and_validates() {
         texture_lod1: Some(make_tex("secondary.blp")),
         object: Some(make_obj("tree.m2", 10.0)),
         object_lod1: Some(make_obj("rock.m2", 20.0)),
+        object_lod: None,
         lod: None,
     };
     assert!(set.validate().is_empty(), "{:?}", set.validate());
@@ -1080,7 +1110,10 @@ fn test_adt_validation_rejects_invalid_references() {
     }
 
     let tex = Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::MoP,
+        texture_flags: None,
         textures: vec!["terrain/grass.blp".to_string()],
         texture_amplifier: None,
         texture_params: None,
@@ -1151,7 +1184,10 @@ fn test_adt_set_write_removes_stale_companions_and_preserves_target_on_error() {
     use wow_adt::chunks::McnkChunk;
 
     let make_tex = || Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::Cataclysm,
+        texture_flags: None,
         textures: vec!["base.blp".to_string()],
         texture_amplifier: None,
         texture_params: None,
@@ -1212,6 +1248,7 @@ fn test_adt_set_write_removes_stale_companions_and_preserves_target_on_error() {
         texture_lod1: Some(make_tex()),
         object: Some(make_obj()),
         object_lod1: Some(make_obj()),
+        object_lod: None,
         lod: None,
     };
     assert!(set.validate().is_empty(), "{:?}", set.validate());
@@ -1263,7 +1300,10 @@ fn test_adt_set_mcnk_count_mutation_requires_matching_companions() {
     use wow_adt::chunks::McnkChunk;
 
     let make_tex = |count: usize| Tex0Adt {
+        texture_file_data_ids: Vec::new(),
+        height_file_data_ids: Vec::new(),
         version: AdtVersion::Cataclysm,
+        texture_flags: None,
         textures: vec!["base.blp".to_string()],
         texture_amplifier: None,
         texture_params: None,
@@ -1333,6 +1373,7 @@ fn test_adt_set_mcnk_count_mutation_requires_matching_companions() {
         texture_lod1: None,
         object: Some(make_obj(1)),
         object_lod1: None,
+        object_lod: None,
         lod: None,
     };
 
@@ -1452,6 +1493,7 @@ fn test_mcnk_mutation_updates_declared_sizes_and_duplicate_extras() {
         texture_lod1: None,
         object: None,
         object_lod1: None,
+        object_lod: None,
         lod: None,
     };
     assert!(set.validate().is_empty(), "{:?}", set.validate());
@@ -1498,4 +1540,345 @@ fn test_mcnk_mutation_updates_declared_sizes_and_duplicate_extras() {
         edited_chunk.extra_subchunks,
         vec![(duplicate_id, vec![1, 2]), (duplicate_id, vec![3, 4]),]
     );
+}
+
+#[test]
+fn test_cataclysm_mcnk_blend_chunks_roundtrip() {
+    use wow_adt::BuiltAdt;
+    use wow_adt::chunks::mcnk::{
+        CataclysmBlendBatch, CataclysmBlendChunk, CataclysmBlendVertex, McnkChunk, McvtChunk,
+    };
+
+    let blend = CataclysmBlendChunk {
+        batch: CataclysmBlendBatch {
+            map_object_id: 5_906_737,
+            count: 3,
+        },
+        indices: vec![0, 1, 2],
+        vertices: vec![
+            CataclysmBlendVertex {
+                position: [-67.5, 4.25, 4.75],
+                normal: [-0.04, 0.99, -0.14],
+                weight: 1.0,
+                color: [124, 125, 125, 0],
+                lighting: [0, 0, 0, 0],
+            },
+            CataclysmBlendVertex {
+                position: [-67.4, 4.3, 4.8],
+                normal: [-0.04, 0.99, -0.13],
+                weight: 0.5,
+                color: [7, 5, 12, 0],
+                lighting: [148, 148, 148, 0],
+            },
+            CataclysmBlendVertex {
+                position: [-67.3, 4.35, 4.85],
+                normal: [-0.05, 0.99, -0.12],
+                weight: 0.0,
+                color: [36, 34, 40, 0],
+                lighting: [2, 2, 2, 0],
+            },
+        ],
+    };
+    let root = RootAdt {
+        version: AdtVersion::Cataclysm,
+        mhdr: Default::default(),
+        mcin: McinChunk { entries: vec![] },
+        textures: vec![],
+        models: vec![],
+        model_indices: vec![],
+        wmos: vec![],
+        wmo_indices: vec![],
+        doodad_placements: vec![],
+        wmo_placements: vec![],
+        mcnk_chunks: vec![McnkChunk {
+            heights: Some(McvtChunk {
+                heights: vec![0.0; 145],
+            }),
+            cataclysm_blend: Some(blend.clone()),
+            ..Default::default()
+        }],
+        flight_bounds: None,
+        water_data: None,
+        texture_flags: None,
+        texture_amplifier: None,
+        texture_params: None,
+        blend_mesh_headers: None,
+        blend_mesh_bounds: None,
+        blend_mesh_vertices: None,
+        blend_mesh_indices: None,
+        extra_chunks: Vec::new(),
+        chunk_order: Vec::new(),
+    };
+    let bytes = BuiltAdt::from_root_adt(root, Some(AdtVersion::Cataclysm))
+        .to_bytes()
+        .unwrap();
+    let ParsedAdt::Root(reparsed) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected split root");
+    };
+    let parsed_blend = reparsed.mcnk_chunks[0]
+        .cataclysm_blend
+        .as_ref()
+        .expect("typed Cataclysm blend chunks");
+    assert_eq!(parsed_blend, &blend);
+    assert!(reparsed.mcnk_chunks[0].extra_subchunks.is_empty());
+    let instances = reparsed.cataclysm_blend_mesh_instances();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].map_object_id, 5_906_737);
+    assert_eq!(instances[0].triangles, vec![[0, 1, 2]]);
+    assert_eq!(instances[0].vertices[0].position, [4.75, -67.5, 4.25]);
+    let rewritten = BuiltAdt::from_root_adt(*reparsed, Some(AdtVersion::Cataclysm))
+        .to_bytes()
+        .unwrap();
+    assert_eq!(rewritten, bytes);
+}
+
+#[test]
+fn test_lod_adt_typed_chunks_roundtrip() {
+    use wow_adt::ChunkId;
+    use wow_adt::chunks::lod::{MLVH_BASE_HEIGHT_COUNT, MalpEntry, MlllEntry, MlndEntry};
+    use wow_adt::parse_adt;
+
+    let mut bytes = Vec::new();
+    let mut push = |id: ChunkId, data: &[u8]| {
+        bytes.extend_from_slice(&id.0);
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(data);
+    };
+    push(ChunkId::MVER, &18u32.to_le_bytes());
+    push(
+        ChunkId::MLHD,
+        &wow_adt::chunks::lod::MlhdChunk {
+            unknown: 7,
+            bounds: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        }
+        .to_bytes(),
+    );
+    let mut heights = vec![1.5_f32; MLVH_BASE_HEIGHT_COUNT];
+    heights.push(-32.0);
+    push(
+        ChunkId::MLVH,
+        &wow_adt::chunks::lod::MlvhChunk {
+            heights: heights.clone(),
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MLVI,
+        &wow_adt::chunks::lod::MlviChunk {
+            indices: vec![0, 1, 2, 2, 1, 3],
+        }
+        .to_bytes(),
+    );
+    let mlll = wow_adt::chunks::lod::MlllChunk {
+        entries: vec![
+            MlllEntry {
+                lod: 32.0,
+                height_index: 0,
+                height_length: 6,
+                map_area_low_length: 0,
+                map_area_low_index: 0,
+                trailing: Vec::new(),
+            },
+            MlllEntry {
+                lod: 2.0,
+                height_index: 0,
+                height_length: 6,
+                map_area_low_length: 6,
+                map_area_low_index: 0,
+                trailing: Vec::new(),
+            },
+        ],
+    };
+    push(ChunkId::MLLL, &mlll.to_bytes());
+    push(
+        ChunkId::MLND,
+        &wow_adt::chunks::lod::MlndChunk {
+            entries: vec![MlndEntry {
+                index: 0,
+                length: 6,
+                unknown_2: 0,
+                unknown_3: 0,
+                children: [1, 2, 3, 4],
+            }],
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MLSI,
+        &wow_adt::chunks::lod::MlsiChunk {
+            indices: vec![0, 1, 2],
+        }
+        .to_bytes(),
+    );
+    let mlln = wow_adt::chunks::lod::MllnChunk {
+        unknown_0: 0,
+        num_indices: 3,
+        unknown_2: 0,
+        unknown_3a: 0,
+        unknown_3b: 0,
+        unknown_4: 0,
+        unknown_5: 0,
+    };
+    push(ChunkId::MLLN, &mlln.to_bytes());
+    push(
+        ChunkId::MLLI,
+        &wow_adt::chunks::lod::MlliChunk {
+            indices: vec![[0, 1, 2]],
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MLLV,
+        &wow_adt::chunks::lod::MllvChunk {
+            vertices: vec![[1.0, 2.0, 3.0]],
+        }
+        .to_bytes(),
+    );
+    let malp = MalpEntry {
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 1,
+        liquid_type: 1,
+        liquid_object: 4,
+        lod: [1, 2, 3, 4, 5, 6, 7, 8],
+        min_height: 1.0,
+        max_height: 2.0,
+        zero: [0; 8],
+    };
+    push(
+        ChunkId::MALP,
+        &wow_adt::chunks::lod::MalpChunk {
+            entries: vec![malp],
+        }
+        .to_bytes(),
+    );
+    push(
+        ChunkId::MASD,
+        &wow_adt::chunks::lod::MasdChunk {
+            samples: vec![wow_adt::MasdSample([1, 2, 3, 4])],
+        }
+        .to_bytes(),
+    );
+    // Unknown/newer chunk remains raw and ordered.
+    push(ChunkId::MLLD, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    let ParsedAdt::Lod(lod) = parse_adt(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected LOD ADT");
+    };
+    assert_eq!(lod.header.as_ref().unwrap().unknown, 7);
+    assert_eq!(lod.heights.as_ref().unwrap().heights, heights);
+    assert_eq!(
+        lod.indices.as_ref().unwrap().indices,
+        vec![0, 1, 2, 2, 1, 3]
+    );
+    assert_eq!(lod.lod_levels.as_ref().unwrap(), &mlll);
+    assert_eq!(lod.quad_tree.as_ref().unwrap().entries.len(), 1);
+    assert_eq!(lod.skirt_indices.as_ref().unwrap().indices, vec![0, 1, 2]);
+    assert_eq!(lod.liquid_headers, vec![mlln]);
+    assert_eq!(lod.liquid_indices.len(), 1);
+    assert_eq!(lod.liquid_vertices.len(), 1);
+    assert_eq!(lod.liquid_patches.as_ref().unwrap().entries[0], malp);
+    assert_eq!(lod.shore_distance.as_ref().unwrap().samples.len(), 1);
+    assert_eq!(
+        lod.chunk_data(ChunkId::MLLD),
+        Some(&[0xDE, 0xAD, 0xBE, 0xEF][..])
+    );
+    assert_eq!(lod.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn test_lod_adt_malformed_chunk_warns_and_preserves_raw() {
+    use wow_adt::ChunkId;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&ChunkId::MVER.0);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&18u32.to_le_bytes());
+    bytes.extend_from_slice(&ChunkId::MLHD.0);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+
+    let (adt, metadata) = wow_adt::parse_adt_with_metadata(&mut Cursor::new(&bytes)).unwrap();
+    let ParsedAdt::Lod(lod) = adt else {
+        panic!("expected LOD ADT");
+    };
+    assert!(lod.header.is_none());
+    assert!(metadata.warnings.iter().any(|w| w.contains("MLHD")));
+    assert_eq!(lod.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn test_adt_set_from_split_root_creates_cataclysm_and_mop_companions() {
+    use wow_adt::adt_set::AdtSet;
+    use wow_adt::chunks::McnkChunk;
+
+    for (version, expect_mop) in [(AdtVersion::Cataclysm, false), (AdtVersion::MoP, true)] {
+        let root = RootAdt {
+            version,
+            mhdr: Default::default(),
+            mcin: McinChunk { entries: vec![] },
+            textures: vec!["terrain/grass.blp".to_string()],
+            models: vec!["doodad/tree.m2".to_string()],
+            model_indices: vec![0],
+            wmos: vec![],
+            wmo_indices: vec![],
+            doodad_placements: vec![],
+            wmo_placements: vec![],
+            mcnk_chunks: vec![McnkChunk::default(); 256],
+            flight_bounds: None,
+            water_data: None,
+            texture_flags: None,
+            texture_amplifier: Some(MampChunk { amplifier: 0 }),
+            texture_params: if expect_mop {
+                Some(MtxpChunk { entries: vec![] })
+            } else {
+                None
+            },
+            blend_mesh_headers: None,
+            blend_mesh_bounds: None,
+            blend_mesh_vertices: None,
+            blend_mesh_indices: None,
+            extra_chunks: Vec::new(),
+            chunk_order: Vec::new(),
+        };
+        let mut set = AdtSet::from_split_root(root, version).unwrap();
+        assert_eq!(set.version(), version);
+        let tex0 = set.texture.as_ref().unwrap();
+        assert_eq!(tex0.textures, vec!["terrain/grass.blp".to_string()]);
+        assert_eq!(tex0.mcnk_textures.len(), 256);
+        assert_eq!(tex0.texture_amplifier.unwrap().amplifier, 0);
+        assert_eq!(tex0.texture_params.is_some(), expect_mop);
+        let obj0 = set.object.as_ref().unwrap();
+        assert_eq!(obj0.models, vec!["doodad/tree.m2".to_string()]);
+        assert_eq!(obj0.mcnk_objects.len(), 256);
+
+        let base_files = set.to_files_checked().unwrap();
+        let base_root = base_files.root.clone();
+        let base_obj = base_files.object.clone().unwrap();
+
+        set.texture.as_mut().unwrap().textures[0] = "terrain/dirt.blp".to_string();
+        set.texture.as_mut().unwrap().texture_amplifier = Some(MampChunk { amplifier: 1 });
+        set.object.as_mut().unwrap().models[0] = "doodad/rock.m2".to_string();
+        let files = set.to_files_checked().unwrap();
+        assert_eq!(files.root, base_root, "root must stay byte-identical");
+        assert_ne!(files.object.as_ref().unwrap(), &base_obj);
+        assert_ne!(
+            files.texture.as_ref().unwrap(),
+            &base_files.texture.unwrap()
+        );
+        let ParsedAdt::Tex0(reparsed) =
+            parse_adt(&mut Cursor::new(files.texture.unwrap())).unwrap()
+        else {
+            panic!("expected tex0 companion");
+        };
+        assert_eq!(reparsed.textures, vec!["terrain/dirt.blp".to_string()]);
+        assert_eq!(reparsed.texture_amplifier.unwrap().amplifier, 1);
+        let ParsedAdt::Obj0(reparsed_obj) =
+            parse_adt(&mut Cursor::new(files.object.unwrap())).unwrap()
+        else {
+            panic!("expected obj0 companion");
+        };
+        assert_eq!(reparsed_obj.models, vec!["doodad/rock.m2".to_string()]);
+    }
 }

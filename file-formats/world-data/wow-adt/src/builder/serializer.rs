@@ -234,7 +234,10 @@ pub fn serialize_to_writer<W: Write + Seek>(adt: &BuiltAdt, writer: &mut W) -> R
     // rebuilds where the source did not contain an MTXF chunk.
     if matches!(
         adt.version(),
-        crate::AdtVersion::WotLK | crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+        crate::AdtVersion::WotLK
+            | crate::AdtVersion::Cataclysm
+            | crate::AdtVersion::MoP
+            | crate::AdtVersion::Forever
     ) && adt.emit_mtxf()
     {
         let mtxf = adt.texture_flags().cloned().unwrap_or_else(|| {
@@ -532,7 +535,7 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
     let mcnr = McnrChunk::default(); // All normals pointing up
     let mcnr_padding: &[u8] = if matches!(
         version,
-        crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+        crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP | crate::AdtVersion::Forever
     ) {
         &mcnr.padding
     } else {
@@ -562,7 +565,10 @@ fn write_minimal_mcnk_chunk<W: Write + Seek>(
     // Write MCCV sub-chunk (vertex colors, WotLK+)
     let mccv_offset = if matches!(
         version,
-        crate::AdtVersion::WotLK | crate::AdtVersion::Cataclysm | crate::AdtVersion::MoP
+        crate::AdtVersion::WotLK
+            | crate::AdtVersion::Cataclysm
+            | crate::AdtVersion::MoP
+            | crate::AdtVersion::Forever
     ) {
         let offset = (writer.stream_position()? - mcnk_start) as u32;
         let mccv = MccvChunk::default(); // Neutral colors (127, 127, 127, 127)
@@ -700,6 +706,11 @@ fn canonical_mcnk_order(mcnk: &McnkChunk, split_root: bool) -> Vec<ChunkId> {
     if mcnk.blend_batches.is_some() {
         order.push(ChunkId::MCBB);
     }
+    if mcnk.cataclysm_blend.is_some() {
+        order.push(ChunkId::MCBB);
+        order.push(ChunkId::MCBI);
+        order.push(ChunkId::MCBV);
+    }
     order
 }
 
@@ -771,7 +782,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
         header.n_snd_emitters = 0;
         header.flags.value &= !(0x01 | 0x40);
     }
-    if !preserve_layout {
+    if !preserve_layout && !header.flags.high_res_holes() {
         header.multipurpose_field = [0u8; 8]; // ofs_height and ofs_normal will be set when written
     }
     if split_root {
@@ -811,7 +822,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     let offset = (writer.stream_position()? - mcnk_start) as u32;
-                    if !preserve_layout {
+                    if !header.flags.high_res_holes() {
                         header.multipurpose_field[0..4].copy_from_slice(&offset.to_le_bytes());
                     }
                     writer.write_all(&ChunkId::MCVT.0)?;
@@ -851,7 +862,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     let offset = (writer.stream_position()? - mcnk_start) as u32;
-                    if !preserve_layout {
+                    if !header.flags.high_res_holes() {
                         header.multipurpose_field[4..8].copy_from_slice(&offset.to_le_bytes());
                     }
                     let mcnr_padding: &[u8] = &mcnr.padding;
@@ -972,7 +983,7 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     header.ofs_snd_emitters = (writer.stream_position()? - mcnk_start) as u32;
-                    header.n_snd_emitters = mcse.emitters.len() as u32;
+                    header.n_snd_emitters = mcse.count() as u32;
                     write_chunk(writer, ChunkId::MCSE, mcse)?;
                 }
             }
@@ -1015,6 +1026,42 @@ fn write_mcnk_chunk<W: Write + Seek>(
                     && emitted.insert(id)
                 {
                     write_chunk(writer, ChunkId::MCBB, mcbb)?;
+                } else if let Some(blend) = &mcnk.cataclysm_blend
+                    && emitted.insert(id)
+                {
+                    write_chunk(writer, ChunkId::MCBB, &blend.batch)?;
+                } else {
+                    write_extra_mcnk_subchunk(
+                        writer,
+                        mcnk,
+                        mcnk_start,
+                        &mut header,
+                        id,
+                        &mut extra_used,
+                    )?;
+                }
+            }
+            ChunkId::MCBI => {
+                if let Some(blend) = &mcnk.cataclysm_blend
+                    && emitted.insert(id)
+                {
+                    write_chunk_bytes(writer, ChunkId::MCBI, &blend.mcbi_bytes())?;
+                } else {
+                    write_extra_mcnk_subchunk(
+                        writer,
+                        mcnk,
+                        mcnk_start,
+                        &mut header,
+                        id,
+                        &mut extra_used,
+                    )?;
+                }
+            }
+            ChunkId::MCBV => {
+                if let Some(blend) = &mcnk.cataclysm_blend
+                    && emitted.insert(id)
+                {
+                    write_chunk_bytes(writer, ChunkId::MCBV, &blend.mcbv_bytes())?;
                 } else {
                     write_extra_mcnk_subchunk(
                         writer,
@@ -1165,6 +1212,17 @@ fn calculate_mcin_entries(positions: &ChunkPositions) -> McinChunk {
 /// Write chunk header and data.
 ///
 /// Writes 8-byte header (4-byte magic + 4-byte size) followed by chunk data.
+fn write_chunk_bytes<W: Write + Seek>(
+    writer: &mut W,
+    chunk_id: ChunkId,
+    data: &[u8],
+) -> Result<()> {
+    writer.write_all(&chunk_id.0)?;
+    writer.write_all(&(data.len() as u32).to_le_bytes())?;
+    writer.write_all(data)?;
+    Ok(())
+}
+
 fn write_chunk<W: Write + Seek, T: BinWrite>(
     writer: &mut W,
     chunk_id: ChunkId,
@@ -1520,6 +1578,7 @@ mod tests {
             liquid: None,
             doodad_disable: None,
             blend_batches: None,
+            cataclysm_blend: None,
             extra_subchunks: Vec::new(),
             subchunk_order: Vec::new(),
         }

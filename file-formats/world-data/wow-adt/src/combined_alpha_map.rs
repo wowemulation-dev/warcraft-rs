@@ -45,6 +45,41 @@ impl CombinedAlphaMap {
         s
     }
 
+    /// Build the combined alpha map for a chunk using its stored layer layout.
+    ///
+    /// Detects whether uncompressed alpha maps use the 8-bit (big) layout and
+    /// applies the pre-Cataclysm 63×63 alpha fixup when required.
+    #[must_use]
+    pub fn for_chunk(chunk: &McnkChunk) -> Self {
+        let mut has_big_alpha = false;
+        if let (Some(layers), Some(mcal)) = (&chunk.layers, &chunk.alpha) {
+            for (index, layer) in layers.layers.iter().enumerate().skip(1) {
+                if !layer.flags.use_alpha_map() {
+                    continue;
+                }
+                if layer.flags.alpha_map_compressed() {
+                    has_big_alpha = true;
+                    break;
+                }
+                let offset = layer.offset_in_mcal as usize;
+                let next = layers
+                    .layers
+                    .iter()
+                    .skip(index + 1)
+                    .map(|next| next.offset_in_mcal as usize)
+                    .filter(|&next| next > offset)
+                    .min()
+                    .unwrap_or(mcal.data.len());
+                if next.saturating_sub(offset) >= 4096 {
+                    has_big_alpha = true;
+                    break;
+                }
+            }
+        }
+        let fix_alpha = !has_big_alpha && !chunk.header.flags.do_not_fix_alpha_map();
+        Self::new(chunk, has_big_alpha, fix_alpha)
+    }
+
     /// Ingest all (up to 3) alpha layers for a single ADT terrain chunk into this combined map.
     ///
     /// High-level overview:
@@ -233,6 +268,18 @@ impl CombinedAlphaMap {
         self.current_y < 64
     }
 
+    /// Whether the source alpha maps use the 8-bit (big) weight layout.
+    #[must_use]
+    pub fn has_big_alpha(&self) -> bool {
+        self.has_big_alpha
+    }
+
+    /// Whether the small-alpha 63×63 edge fixup was applied.
+    #[must_use]
+    pub fn fix_alpha(&self) -> bool {
+        self.fix_alpha
+    }
+
     /// View underlying RGBA bytes.
     pub fn as_slice(&self) -> &[u8] {
         unsafe {
@@ -244,8 +291,263 @@ impl CombinedAlphaMap {
     }
 }
 
+/// A single decoded terrain blend-layer alpha plane (`64 x 64` bytes).
+pub type AlphaPlane = Vec<u8>;
+
+/// Decoded per-layer alpha planes for a terrain chunk.
+///
+/// Unlike [`CombinedAlphaMap`], which packs up to three blend layers into
+/// RGB channels for legacy 4-layer terrain, this keeps one independent 64x64
+/// plane per blend layer so 1.60.1 chunks with up to eight MCLY records
+/// (`7` blend layers) are represented without channel-packing loss.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChunkAlphaPlanes {
+    /// Whether uncompressed alpha planes use 8-bit weights.
+    pub has_big_alpha: bool,
+    /// Whether the small-alpha 63x63 edge fixup was applied.
+    pub fix_alpha: bool,
+    /// One 64x64 plane per blend layer (MCLY layers `1..=7`, capped at 7).
+    pub planes: Vec<AlphaPlane>,
+}
+
+fn chunk_has_big_alpha(chunk: &McnkChunk) -> bool {
+    let (Some(layers), Some(mcal)) = (&chunk.layers, &chunk.alpha) else {
+        return false;
+    };
+    for (index, layer) in layers.layers.iter().enumerate().skip(1) {
+        if !layer.flags.use_alpha_map() {
+            continue;
+        }
+        if layer.flags.alpha_map_compressed() {
+            return true;
+        }
+        let offset = layer.offset_in_mcal as usize;
+        let next = layers
+            .layers
+            .iter()
+            .skip(index + 1)
+            .map(|next| next.offset_in_mcal as usize)
+            .filter(|&next| next > offset)
+            .min()
+            .unwrap_or(mcal.data.len());
+        if next.saturating_sub(offset) >= 4096 {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_rle_plane(raw: &[u8], mut offset: usize) -> [u8; 4096] {
+    let mut output = Vec::with_capacity(4096);
+    while output.len() < 4096 {
+        if offset >= raw.len() {
+            break;
+        }
+        let token = raw[offset];
+        offset += 1;
+        let fill = token & 0x80 != 0;
+        let count = usize::from(token & 0x7f);
+        if count == 0 {
+            continue;
+        }
+        if fill {
+            if offset >= raw.len() {
+                break;
+            }
+            let value = raw[offset];
+            offset += 1;
+            for _ in 0..count {
+                if output.len() >= 4096 {
+                    break;
+                }
+                output.push(value);
+            }
+        } else {
+            for _ in 0..count {
+                if offset >= raw.len() || output.len() >= 4096 {
+                    break;
+                }
+                output.push(raw[offset]);
+                offset += 1;
+            }
+        }
+    }
+    output.resize(4096, 0);
+    let mut plane = [0u8; 4096];
+    plane.copy_from_slice(&output);
+    plane
+}
+
+fn decode_big_plane(raw: &[u8], offset: usize) -> [u8; 4096] {
+    let mut plane = [0u8; 4096];
+    if let Some(source) = raw.get(offset..offset.saturating_add(4096)) {
+        plane.copy_from_slice(source);
+    }
+    plane
+}
+
+fn decode_small_plane(raw: &[u8], offset: usize) -> [u8; 4096] {
+    let mut plane = [0u8; 4096];
+    let Some(source) = raw.get(offset..offset.saturating_add(2048)) else {
+        return plane;
+    };
+    let mut index = 0usize;
+    for packed in source {
+        plane[index] = (packed & 0x0f) * 16;
+        plane[index + 1] = ((packed >> 4) & 0x0f) * 16;
+        index += 2;
+    }
+    plane
+}
+
+fn apply_alpha_fixup(plane: &mut [u8; 4096]) {
+    for y in 0..64 {
+        for x in 0..64 {
+            if x == 63 {
+                plane[y * 64 + x] = plane[y * 64 + 62];
+            }
+            if y == 63 {
+                plane[y * 64 + x] = plane[62 * 64 + x];
+            }
+        }
+    }
+}
+
+impl ChunkAlphaPlanes {
+    /// Decode all blend-layer alpha planes for `chunk` (up to seven).
+    ///
+    /// Uses the same RLE/big/small decoding and 63x63 edge fixup rules as
+    /// [`CombinedAlphaMap::for_chunk`].
+    #[must_use]
+    pub fn for_chunk(chunk: &McnkChunk) -> Self {
+        let has_big_alpha = chunk_has_big_alpha(chunk);
+        let fix_alpha = !has_big_alpha && !chunk.header.flags.do_not_fix_alpha_map();
+        let (Some(layers), Some(mcal)) = (&chunk.layers, &chunk.alpha) else {
+            return Self {
+                has_big_alpha,
+                fix_alpha,
+                planes: Vec::new(),
+            };
+        };
+        let mut planes = Vec::new();
+        for layer in layers.layers.iter().skip(1).take(7) {
+            let offset = layer.offset_in_mcal as usize;
+            let mut plane = if layer.flags.alpha_map_compressed() {
+                decode_rle_plane(&mcal.data, offset)
+            } else if has_big_alpha {
+                decode_big_plane(&mcal.data, offset)
+            } else {
+                decode_small_plane(&mcal.data, offset)
+            };
+            if fix_alpha {
+                apply_alpha_fixup(&mut plane);
+            }
+            planes.push(plane.to_vec());
+        }
+        Self {
+            has_big_alpha,
+            fix_alpha,
+            planes,
+        }
+    }
+
+    /// Number of decoded blend-layer planes (`MCLY` layers `1..`).
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.planes.len()
+    }
+}
+
 // Tests for CombinedAlphaMap are integrated into the main mcal.rs tests.
 // The RLE decompression algorithm is thoroughly tested in:
 //   - file-formats/world-data/wow-adt/src/chunks/mcnk/mcal.rs
 // The layer flags (compression bit) are tested in:
 //   - file-formats/world-data/wow-adt/src/chunks/mcnk/mcly.rs
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunks::{McalChunk, MclyChunk, MclyFlags, MclyLayer};
+
+    #[test]
+    fn for_chunk_detects_big_alpha_layout() {
+        let chunk = McnkChunk {
+            layers: Some(MclyChunk {
+                layers: vec![
+                    MclyLayer::default(),
+                    MclyLayer {
+                        flags: MclyFlags { value: 0x100 },
+                        ..MclyLayer::default()
+                    },
+                ],
+            }),
+            alpha: Some(McalChunk::new(vec![128; 4096])),
+            ..Default::default()
+        };
+        let combined = CombinedAlphaMap::for_chunk(&chunk);
+        assert!(combined.has_big_alpha());
+        assert!(!combined.fix_alpha());
+        assert_eq!(&combined.as_slice()[..4], &[128, 0, 0, 255]);
+    }
+    #[test]
+    fn chunk_alpha_planes_decodes_seven_blend_layers() {
+        let mut data = vec![0u8; 7 * 4096];
+        for layer in 0..7 {
+            let value = (layer as u8 + 1) * 32;
+            data[layer * 4096..(layer + 1) * 4096].fill(value);
+        }
+        let layers = (0..8)
+            .map(|index| {
+                if index == 0 {
+                    MclyLayer::default()
+                } else {
+                    MclyLayer {
+                        texture_id: index as u32,
+                        flags: MclyFlags { value: 0x100 },
+                        offset_in_mcal: ((index - 1) * 4096) as u32,
+                        effect_id: 0,
+                    }
+                }
+            })
+            .collect();
+        let chunk = McnkChunk {
+            layers: Some(MclyChunk { layers }),
+            alpha: Some(McalChunk::new(data)),
+            ..Default::default()
+        };
+        let planes = ChunkAlphaPlanes::for_chunk(&chunk);
+        assert!(planes.has_big_alpha);
+        assert!(!planes.fix_alpha);
+        assert_eq!(planes.layer_count(), 7);
+        for (index, plane) in planes.planes.iter().enumerate() {
+            assert_eq!(plane.len(), 4096);
+            assert!(plane.iter().all(|&value| value == (index as u8 + 1) * 32));
+        }
+    }
+
+    #[test]
+    fn chunk_alpha_planes_handles_small_alpha_fixup() {
+        let mut data = vec![0u8; 2048];
+        // 64x64 nibbles: mostly value 1, last row/column ignored by fixup.
+        data.fill(0x11);
+        let layers = vec![
+            MclyLayer::default(),
+            MclyLayer {
+                texture_id: 1,
+                flags: MclyFlags { value: 0x100 },
+                offset_in_mcal: 0,
+                effect_id: 0,
+            },
+        ];
+        let chunk = McnkChunk {
+            layers: Some(MclyChunk { layers }),
+            alpha: Some(McalChunk::new(data)),
+            ..Default::default()
+        };
+        let planes = ChunkAlphaPlanes::for_chunk(&chunk);
+        assert!(!planes.has_big_alpha);
+        assert!(planes.fix_alpha);
+        assert_eq!(planes.layer_count(), 1);
+        assert!(planes.planes[0].iter().all(|&value| value == 16));
+    }
+}

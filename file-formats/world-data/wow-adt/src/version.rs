@@ -49,6 +49,14 @@ pub enum AdtVersion {
     ///
     /// Added texture parameter chunk for advanced texture blending.
     MoP,
+
+    /// WoW Forever 1.60.x - Split v18 ADT set with modern companions.
+    ///
+    /// Uses the same split root/texture/object layout as Cataclysm+ with
+    /// MDID/MHID FileDataID texture references and modern `_obj1`/`_lod`
+    /// companions. The MVER value remains 18, so this variant is an explicit
+    /// conversion target rather than an auto-detected version.
+    Forever,
 }
 
 impl AdtVersion {
@@ -97,7 +105,9 @@ impl AdtVersion {
         let has_mcin = chunks.contains_key(&ChunkId::MCIN);
         let is_split_root = has_mcnk && !has_mcin;
 
-        if chunks.contains_key(&ChunkId::MTXP)
+        if chunks.contains_key(&ChunkId::MDID) || chunks.contains_key(&ChunkId::MHID) {
+            Self::Forever
+        } else if chunks.contains_key(&ChunkId::MTXP)
             || chunks.contains_key(&ChunkId::MBMH)
             || chunks.contains_key(&ChunkId::MBBB)
             || chunks.contains_key(&ChunkId::MBNV)
@@ -172,6 +182,7 @@ impl AdtVersion {
             Self::WotLK => "Wrath of the Lich King 3.x",
             Self::Cataclysm => "Cataclysm 4.x",
             Self::MoP => "Mists of Pandaria 5.x",
+            Self::Forever => "WoW Forever 1.60.x",
         }
     }
 
@@ -196,6 +207,7 @@ impl AdtVersion {
             Self::WotLK => "3.0.0 - 3.3.5a",
             Self::Cataclysm => "4.0.0 - 4.3.4",
             Self::MoP => "5.0.0 - 5.4.8",
+            Self::Forever => "1.60.0 - 1.60.1",
         }
     }
 }
@@ -224,6 +236,7 @@ impl AdtVersion {
             "wotlk" | "wrath" | "lichking" | "lich_king" | "wlk" => Some(Self::WotLK),
             "cata" | "cataclysm" => Some(Self::Cataclysm),
             "mop" | "pandaria" | "mists" | "mists_of_pandaria" => Some(Self::MoP),
+            "forever" | "wowf" | "1.60" | "1.60.1" => Some(Self::Forever),
             _ => None,
         }
     }
@@ -240,6 +253,7 @@ impl AdtVersion {
             Self::WotLK => "Wrath of the Lich King",
             Self::Cataclysm => "Cataclysm",
             Self::MoP => "Mists of Pandaria",
+            Self::Forever => "WoW Forever",
         }
     }
 }
@@ -429,6 +443,46 @@ mod tests {
         let version = AdtVersion::from_discovery(&discovery);
         // Should detect as MoP (most recent)
         assert_eq!(version, AdtVersion::MoP);
+    }
+
+    #[test]
+    fn detects_forever_from_file_data_id_chunks() {
+        let mut chunks = HashMap::new();
+        chunks.insert(
+            ChunkId::MDID,
+            vec![ChunkLocation {
+                offset: 0x1000,
+                size: 28,
+            }],
+        );
+        chunks.insert(
+            ChunkId::MAMP,
+            vec![ChunkLocation {
+                offset: 0x2000,
+                size: 4,
+            }],
+        );
+
+        let version = AdtVersion::detect_from_chunks(&chunks);
+        assert_eq!(version, AdtVersion::Forever);
+    }
+
+    #[test]
+    fn forever_name_and_metadata_are_explicit() {
+        for name in ["forever", "wowf", "1.60", "1.60.1"] {
+            assert_eq!(
+                AdtVersion::from_expansion_name(name),
+                Some(AdtVersion::Forever),
+                "{name}"
+            );
+        }
+        assert_eq!(AdtVersion::Forever.as_str(), "WoW Forever 1.60.x");
+        assert_eq!(AdtVersion::Forever.version_range(), "1.60.0 - 1.60.1");
+        assert_eq!(AdtVersion::Forever.expansion_name(), "WoW Forever");
+        assert_eq!(
+            AdtVersion::VanillaLate.max(AdtVersion::Forever),
+            AdtVersion::Forever
+        );
     }
 
     #[test]

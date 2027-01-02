@@ -39,10 +39,12 @@ bitflags::bitflags! {
         const UNKNOWN_0x8000 = 0x00008000;
         /// Unknown, used in the character display window
         const UNKNOWN_0x10000 = 0x00010000;
-        /// Random spawn position
-        const RANDOM_SPAWN_POSITION = 0x00020000;
-        /// Particles stretch based on particle size
-        const PINNED = 0x00040000;
+        /// Head-style particle: camera-facing quad (`0x0002_0000`).
+        const HEAD_STYLE = 0x00020000;
+        /// Tail-style particle: streak along velocity (`0x0004_0000`).
+        const TAIL_STYLE = 0x00040000;
+        /// Clamp tail-style streak length to particle age (`0x0000_0400`).
+        const CLAMP_TAIL_TO_AGE = 0x00000400;
         /// Use XYZ rotation instead of just Z
         const XYZ_ROTATION = 0x00080000;
         /// Unknown, was added in WoD (6.x)
@@ -51,7 +53,64 @@ bitflags::bitflags! {
         const PHYSICS = 0x00200000;
         /// Pinned on the Y axis instead of both XY
         const FIXED_Y = 0x00400000;
+        /// Route through the multi-texture particle path; `texture_index`
+        /// packs three 5-bit texture indices.
+        const MULTI_TEXTURE = 0x10000000;
+        /// Multi-texture combiner uses Modx4 instead of Modx2.
+        const MULTITEX_USE_MODX4 = 0x20000000;
+        /// Multi-texture combiner uses three colors instead of two.
+        const MULTITEX_USE_3_COLORS = 0x40000000;
     }
+}
+
+/// Pinned particle flag values used by the Forever runtime init
+/// (`0x14195aa89`): head/tail style, multi-texture routing, and combiner mode.
+pub const M2_PARTICLE_HEAD_STYLE: u32 = 0x0002_0000;
+/// Tail-style particle streak flag.
+pub const M2_PARTICLE_TAIL_STYLE: u32 = 0x0004_0000;
+/// Clamp tail-style streak length to particle age.
+pub const M2_PARTICLE_CLAMP_TAIL_TO_AGE: u32 = 0x0000_0400;
+/// Multi-texture particle flag; `texture_index` packs three 5-bit indices.
+pub const M2_PARTICLE_MULTI_TEXTURE: u32 = 0x1000_0000;
+/// Multi-texture combiner uses Modx4 instead of Modx2.
+pub const M2_PARTICLE_MULTITEX_USE_MODX4: u32 = 0x2000_0000;
+/// Multi-texture combiner uses three color layers instead of two.
+pub const M2_PARTICLE_MULTITEX_USE_3_COLORS: u32 = 0x4000_0000;
+/// Bone-shape spawn variant (`0x0100_0000`) that blends child and parent
+/// bone pivots at the sampled geometry point (`0x141a199f0`).
+pub const M2_PARTICLE_BONE_PARENT_BLEND: u32 = 0x0100_0000;
+
+/// Resolve the three texture slots selected by an emitter record.
+///
+/// When [`M2_PARTICLE_MULTI_TEXTURE`] is set, `texture_index` is decoded as
+/// three 5-bit texture indices (`bits 0..4`, `5..9`, `10..14`) as pinned by
+/// `0x14195b8e6..0x14195b96e`; otherwise only slot `0` uses the direct
+/// `texture_index`. Out-of-range indices become `None`.
+#[must_use]
+pub fn particle_texture_slots(
+    flags: u32,
+    texture_index: u16,
+    texture_count: usize,
+) -> [Option<usize>; 3] {
+    let mut slots = [None; 3];
+    let multi_texture = flags & M2_PARTICLE_MULTI_TEXTURE != 0;
+    let raw = if multi_texture {
+        [
+            texture_index & 0x1f,
+            (texture_index >> 5) & 0x1f,
+            (texture_index >> 10) & 0x1f,
+        ]
+    } else {
+        [texture_index, 0, 0]
+    };
+    let count = if multi_texture { 3 } else { 1 };
+    for (slot, raw_index) in slots.iter_mut().zip(raw.iter()).take(count) {
+        let index = usize::from(*raw_index);
+        if index < texture_count {
+            *slot = Some(index);
+        }
+    }
+    slots
 }
 
 /// Particle emitter type enum

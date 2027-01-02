@@ -56,7 +56,7 @@ where
                     .map_err(|e| e.with_context("raw1 format"))?;
                     Ok(BlpContent::Raw1(BlpRaw1 { cmap, images }))
                 }
-                Compression::Raw3 => {
+                Compression::Raw3 | Compression::Raw3Duplicate => {
                     let mut images = vec![];
                     parse_raw3(
                         // Actually the same at parsing level

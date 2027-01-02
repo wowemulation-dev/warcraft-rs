@@ -841,12 +841,15 @@ impl Archive {
             }
         }
 
-        // Load attributes if present
-        match self.load_attributes() {
-            Ok(()) => {}
-            Err(e) => {
-                log::warn!("Failed to load attributes: {e:?}");
-                // Continue without attributes
+        // Load attributes if present (only when at least one table loaded,
+        // avoiding recursive lazy loading on corrupt/empty archives).
+        if self.hash_table.is_some() || self.het_table.is_some() {
+            match self.load_attributes() {
+                Ok(()) => {}
+                Err(e) => {
+                    log::warn!("Failed to load attributes: {e:?}");
+                    // Continue without attributes
+                }
             }
         }
 
@@ -1269,8 +1272,52 @@ impl Archive {
         (file_info.hash_index, Some(file_info.block_index))
     }
 
+    /// Ensure tables are loaded for operations that need them when the
+    /// archive was opened with `OpenOptions::load_tables(false)`.
+    fn ensure_tables_loaded(&mut self) -> Result<()> {
+        if self.hash_table.is_some() || self.het_table.is_some() {
+            return Ok(());
+        }
+        let has_classic = self.header.hash_table_size > 0 || self.header.block_table_size > 0;
+        let has_extended = self.should_use_extended_tables()
+            && (self.header.het_table_pos.unwrap_or(0) != 0
+                || self.header.bet_table_pos.unwrap_or(0) != 0);
+        if has_classic || has_extended {
+            self.load_tables()?;
+        }
+        Ok(())
+    }
+
     /// Find a file in the archive
     pub fn find_file(&self, filename: &str) -> Result<Option<FileInfo>> {
+        // Support lazy table loading without requiring `&mut self`: open a
+        // short-lived eager view of the same archive. Direct reads and
+        // listings load tables in place first.
+        if self.hash_table.is_none() && self.het_table.is_none() {
+            let has_classic = self.header.hash_table_size > 0 || self.header.block_table_size > 0;
+            let has_extended = self.should_use_extended_tables()
+                && (self.header.het_table_pos.unwrap_or(0) != 0
+                    || self.header.bet_table_pos.unwrap_or(0) != 0);
+            if !has_classic && !has_extended {
+                return Ok(None);
+            }
+            let fresh = Archive::open_with_options(
+                &self.path,
+                OpenOptions {
+                    load_tables: true,
+                    version: None,
+                    open_flags: self.open_flags,
+                },
+            )?;
+            if fresh.hash_table.is_none() && fresh.het_table.is_none() {
+                return Ok(None);
+            }
+            return fresh.find_file(filename);
+        }
+        self.find_file_loaded(filename)
+    }
+
+    fn find_file_loaded(&self, filename: &str) -> Result<Option<FileInfo>> {
         // Check if this is a special file that should be searched in both table types
         let is_special_file = matches!(
             filename,
@@ -1388,6 +1435,7 @@ impl Archive {
 
     /// List files in the archive
     pub fn list(&mut self) -> Result<Vec<FileEntry>> {
+        self.ensure_tables_loaded()?;
         // Try to find and read (listfile)
         if let Some(_listfile_info) = self.find_file("(listfile)")? {
             // Try to read the listfile
@@ -1506,6 +1554,7 @@ impl Archive {
     /// List all files in the archive by enumerating tables
     /// This shows all entries, using generic names for files not in listfile
     pub fn list_all(&mut self) -> Result<Vec<FileEntry>> {
+        self.ensure_tables_loaded()?;
         let mut entries = Vec::new();
 
         // For v3+ archives, prioritize HET/BET tables if they exist and are valid
@@ -1599,6 +1648,7 @@ impl Archive {
 
     /// List all files in the archive by enumerating tables with hash information
     pub fn list_all_with_hashes(&mut self) -> Result<Vec<FileEntry>> {
+        self.ensure_tables_loaded()?;
         let mut entries = Vec::new();
 
         // For v3+ archives, use HET/BET tables
@@ -1675,6 +1725,7 @@ impl Archive {
 
     /// Read a file from the archive
     pub fn read_file(&mut self, name: &str) -> Result<Vec<u8>> {
+        self.ensure_tables_loaded()?;
         let file_info = self
             .find_file(name)?
             .ok_or_else(|| Error::FileNotFound(name.to_string()))?;
@@ -1933,55 +1984,67 @@ impl Archive {
         // The actual decompressed size is patch_data_size, not file_info.file_size!
         let actual_patch_size = patch_data_size as usize;
 
-        // After TPatchInfo, check if file is sectored or single-unit
-        // Patch files can be sectored despite lacking the SINGLE_UNIT flag
-        let is_single_unit = file_info.is_single_unit();
+        if patch_info_length < 28 {
+            return Err(Error::invalid_format(format!(
+                "Invalid TPatchInfo length {patch_info_length} for patch file '{name}'"
+            )));
+        }
 
-        if is_single_unit {
-            log::debug!("Patch file is stored as single unit");
-            let compressed_data_size =
-                file_info.compressed_size as usize - patch_info_length as usize;
+        // Position the reader at the payload after the TPatchInfo header.
+        let payload_pos = file_info.file_pos + patch_info_length as u64;
+        self.reader.seek(SeekFrom::Start(payload_pos))?;
 
-            let mut data = vec![0u8; compressed_data_size];
+        if file_info.is_single_unit() || !file_info.is_compressed() {
+            let payload_size = file_info
+                .compressed_size
+                .checked_sub(patch_info_length as u64)
+                .ok_or_else(|| {
+                    Error::invalid_format(format!(
+                        "Invalid patch file size {} < TPatchInfo length {patch_info_length}",
+                        file_info.compressed_size
+                    ))
+                })? as usize;
+
+            let mut data = vec![0u8; payload_size];
             self.reader.read_exact(&mut data)?;
 
-            log::debug!(
-                "Read {} bytes of compressed patch data (single unit)",
-                data.len()
-            );
-            log::debug!("First 32 bytes: {:02X?}", &data[..32.min(data.len())]);
-
-            // Decrypt if needed (though patch files are typically not encrypted)
             if file_info.is_encrypted() {
-                log::debug!(
-                    "Decrypting patch file data: key=0x{:08X}, size={}",
-                    key,
-                    data.len()
-                );
-                decrypt_file_data(&mut data, key);
+                if file_info.is_single_unit() {
+                    decrypt_file_data(&mut data, key);
+                } else {
+                    decrypt_file_sectors(&mut data, key, self.header.sector_size());
+                }
             }
 
-            // Decompress if needed
-            if file_info.is_compressed() {
-                let compression_type = data[0];
-                let compressed_data = &data[1..];
-
-                log::debug!(
-                    "Decompressing patch file (single unit): method=0x{:02X}, compressed={} bytes → {} bytes",
-                    compression_type,
-                    compressed_data.len(),
-                    actual_patch_size
-                );
-
-                compression::decompress(compressed_data, compression_type, actual_patch_size)
-            } else {
-                Ok(data)
+            if !file_info.is_compressed() {
+                return Ok(data);
             }
+
+            if data.is_empty() {
+                return Err(Error::compression(format!(
+                    "Patch file '{name}' has no compressed data"
+                )));
+            }
+
+            // Some archives set COMPRESS on a single-unit patch that is
+            // actually stored raw (payload length equals TPatchInfo data size).
+            if data.len() == actual_patch_size {
+                return Ok(data);
+            }
+
+            let compression_type = data[0];
+            let compressed_data = &data[1..];
+            log::debug!(
+                "Decompressing patch file (single unit): method=0x{:02X}, compressed={} bytes -> {} bytes",
+                compression_type,
+                compressed_data.len(),
+                actual_patch_size
+            );
+            compression::decompress(compressed_data, compression_type, actual_patch_size)
         } else {
-            // Sectored patch file - read using sector table
+            // Sectored compressed patch file - read using the sector table.
             log::debug!("Patch file is sectored, reading with modified sector handling");
 
-            // Calculate sector count based on patch_data_size, not file_size
             let sector_size = self.header.sector_size();
             let sector_count = (patch_data_size as usize).div_ceil(sector_size);
 
@@ -1992,18 +2055,14 @@ impl Archive {
                 sector_count
             );
 
-            // Read sector offset table
             let offset_table_size = (sector_count + 1) * 4;
             let mut offset_data = vec![0u8; offset_table_size];
             self.reader.read_exact(&mut offset_data)?;
 
-            log::debug!(
-                "Read sector offset table: {} bytes for {} sectors",
-                offset_table_size,
-                sector_count
-            );
+            if file_info.is_encrypted() {
+                decrypt_file_data(&mut offset_data, key.wrapping_sub(1));
+            }
 
-            // Parse sector offsets
             let mut sector_offsets = Vec::with_capacity(sector_count + 1);
             let mut cursor = std::io::Cursor::new(&offset_data);
             for _ in 0..=sector_count {
@@ -2012,13 +2071,16 @@ impl Archive {
 
             log::debug!("Sector offsets: {:?}", sector_offsets);
 
-            // Read and decompress each sector
             let mut decompressed_data = Vec::with_capacity(patch_data_size as usize);
 
             for i in 0..sector_count {
                 let sector_start = sector_offsets[i] as usize;
                 let sector_end = sector_offsets[i + 1] as usize;
-                let sector_compressed_size = sector_end - sector_start;
+                let sector_compressed_size = sector_end.checked_sub(sector_start).ok_or_else(|| {
+                    Error::invalid_format(format!(
+                        "Invalid patch sector offsets in '{name}': sector {i} start {sector_start} end {sector_end}"
+                    ))
+                })?;
 
                 log::debug!(
                     "Reading sector {}: offset={}, size={} bytes",
@@ -2027,15 +2089,15 @@ impl Archive {
                     sector_compressed_size
                 );
 
-                // Sector offsets are relative to the START of the offset table, NOT after it
-                // So we need to seek to: file_pos + TPatchInfo + sector_offset
-                let sector_file_pos =
-                    file_info.file_pos + patch_info_length as u64 + sector_start as u64;
-
+                let sector_file_pos = payload_pos + sector_start as u64;
                 self.reader.seek(SeekFrom::Start(sector_file_pos))?;
 
                 let mut sector_data = vec![0u8; sector_compressed_size];
                 self.reader.read_exact(&mut sector_data)?;
+
+                if file_info.is_encrypted() {
+                    decrypt_file_data(&mut sector_data, key.wrapping_add(i as u32));
+                }
 
                 log::debug!(
                     "Sector {} data first 16 bytes: {:02X?}",
@@ -2043,12 +2105,14 @@ impl Archive {
                     &sector_data[..16.min(sector_data.len())]
                 );
 
-                // Patch file sectors use standard MPQ compression (Zlib/BZip2/etc)
-                // when smaller than the expected sector size. A sector stored at
-                // full size is uncompressed and has no compression method byte.
-                let expected_size =
-                    sector_size.min(patch_data_size as usize - decompressed_data.len());
+                let remaining = patch_data_size as usize - decompressed_data.len();
+                let expected_size = sector_size.min(remaining);
                 let sector_decompressed = if sector_compressed_size < expected_size {
+                    if sector_data.is_empty() {
+                        return Err(Error::compression(format!(
+                            "Patch sector {i} in '{name}' is empty"
+                        )));
+                    }
                     let compression_method = sector_data[0];
                     log::debug!(
                         "Decompressing sector {} with method 0x{:02X} ({} bytes compressed)",
@@ -2095,6 +2159,7 @@ impl Archive {
         hash_index: usize,
         block_index: Option<usize>,
     ) -> Result<Vec<u8>> {
+        self.ensure_tables_loaded()?;
         let file_info = if let Some(block_idx) = block_index {
             // Classic hash/block table access
             let hash_table = self

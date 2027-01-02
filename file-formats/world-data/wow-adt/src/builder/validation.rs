@@ -149,7 +149,11 @@ pub fn validate_version_chunk_compatibility(version: AdtVersion, chunk: ChunkId)
         ChunkId::MFBO => {
             if !matches!(
                 version,
-                AdtVersion::TBC | AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP
+                AdtVersion::TBC
+                    | AdtVersion::WotLK
+                    | AdtVersion::Cataclysm
+                    | AdtVersion::MoP
+                    | AdtVersion::Forever
             ) {
                 return Err(AdtError::ChunkParseError {
                     chunk: ChunkId::MFBO,
@@ -164,7 +168,7 @@ pub fn validate_version_chunk_compatibility(version: AdtVersion, chunk: ChunkId)
         ChunkId::MH2O => {
             if !matches!(
                 version,
-                AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP
+                AdtVersion::WotLK | AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever
             ) {
                 return Err(AdtError::ChunkParseError {
                     chunk: ChunkId::MH2O,
@@ -177,7 +181,10 @@ pub fn validate_version_chunk_compatibility(version: AdtVersion, chunk: ChunkId)
             }
         }
         ChunkId::MAMP => {
-            if !matches!(version, AdtVersion::Cataclysm | AdtVersion::MoP) {
+            if !matches!(
+                version,
+                AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever
+            ) {
                 return Err(AdtError::ChunkParseError {
                     chunk: ChunkId::MAMP,
                     offset: 0,
@@ -189,7 +196,7 @@ pub fn validate_version_chunk_compatibility(version: AdtVersion, chunk: ChunkId)
             }
         }
         ChunkId::MTXP | ChunkId::MBMH | ChunkId::MBBB | ChunkId::MBNV | ChunkId::MBMI
-            if version != AdtVersion::MoP =>
+            if !matches!(version, AdtVersion::MoP | AdtVersion::Forever) =>
         {
             let chunk_name = match chunk {
                 ChunkId::MTXP => "MTXP (texture parameters)",

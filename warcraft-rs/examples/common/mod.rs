@@ -1,5 +1,10 @@
 //! Shared software rasterizer for the PNG model/WMO inspection examples.
 
+#[allow(dead_code)]
+pub mod m2_scene;
+#[allow(dead_code)]
+pub mod nav;
+#[allow(dead_code)]
 pub mod textured;
 
 use image::{Rgb, RgbImage};

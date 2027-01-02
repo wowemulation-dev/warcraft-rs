@@ -336,46 +336,6 @@ impl DebugContext {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_hex_dump() {
-        let data = b"Hello, World!\x00\x01\x02\x03";
-        let dump = hex_dump(data, &HexDumpConfig::default());
-        assert!(dump.contains("48 65 6C 6C 6F 2C 20 57"));
-        assert!(dump.contains("|Hello, World!"));
-    }
-
-    #[test]
-    fn test_table_formatter() {
-        let mut table = TableFormatter::new(vec!["ID", "Name", "Size"]);
-        table.add_row(vec![
-            "1".to_string(),
-            "test.txt".to_string(),
-            "1024".to_string(),
-        ]);
-        table.add_row(vec![
-            "2".to_string(),
-            "data.bin".to_string(),
-            "2048".to_string(),
-        ]);
-
-        let output = table.format();
-        assert!(output.contains("test.txt"));
-        assert!(output.contains("1024"));
-    }
-
-    #[test]
-    fn test_format_size() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1024), "1.00 KB");
-        assert_eq!(format_size(1536), "1.50 KB");
-        assert_eq!(format_size(1048576), "1.00 MB");
-    }
-}
-
 /// Format a hash table for display
 pub fn format_hash_table(entries: &[HashEntry]) -> String {
     let mut table = TableFormatter::new(vec![
@@ -1037,4 +997,44 @@ pub fn format_bet_table(bet: &crate::tables::BetTable) -> String {
     output.push_str(&format!("  Flag Count: {flag_count}\n"));
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hex_dump() {
+        let data = b"Hello, World!\x00\x01\x02\x03";
+        let dump = hex_dump(data, &HexDumpConfig::default());
+        assert!(dump.contains("48 65 6C 6C 6F 2C 20 57"));
+        assert!(dump.contains("|Hello, World!"));
+    }
+
+    #[test]
+    fn test_table_formatter() {
+        let mut table = TableFormatter::new(vec!["ID", "Name", "Size"]);
+        table.add_row(vec![
+            "1".to_string(),
+            "test.txt".to_string(),
+            "1024".to_string(),
+        ]);
+        table.add_row(vec![
+            "2".to_string(),
+            "data.bin".to_string(),
+            "2048".to_string(),
+        ]);
+
+        let output = table.format();
+        assert!(output.contains("test.txt"));
+        assert!(output.contains("1024"));
+    }
+
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1024), "1.00 KB");
+        assert_eq!(format_size(1536), "1.50 KB");
+        assert_eq!(format_size(1048576), "1.00 MB");
+    }
 }

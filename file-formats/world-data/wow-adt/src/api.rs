@@ -50,7 +50,7 @@ use crate::chunks::{
     DoodadPlacement, MampChunk, MbbbChunk, MbmhChunk, MbmiChunk, MbnvChunk, McalChunk, McinChunk,
     MclyChunk, McnkChunk, McshChunk, MfboChunk, MhdrChunk, MtxfChunk, MtxpChunk, WmoPlacement,
 };
-use crate::error::Result;
+use crate::error::{AdtError, Result};
 use crate::file_type::AdtFileType;
 use crate::version::AdtVersion;
 
@@ -186,7 +186,34 @@ pub struct RootAdt {
     pub chunk_order: Vec<crate::chunk_id::ChunkId>,
 }
 
+/// Resolve an ADT name-table id through the associated offset table.
+#[must_use]
+pub fn resolve_name<'a>(names: &'a [String], offsets: &[u32], name_id: u32) -> Option<&'a str> {
+    if let Some(&offset) = offsets.get(name_id as usize) {
+        let mut cumulative = 0u32;
+        for name in names {
+            if cumulative == offset {
+                return Some(name.as_str());
+            }
+            cumulative += name.len() as u32 + 1;
+        }
+    }
+    names.get(name_id as usize).map(String::as_str)
+}
+
 impl RootAdt {
+    /// Resolve an MDDF model name id through MMDX/MMID.
+    #[must_use]
+    pub fn model_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.models, &self.model_indices, name_id)
+    }
+
+    /// Resolve a MODF WMO name id through MWMO/MWID.
+    #[must_use]
+    pub fn wmo_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.wmos, &self.wmo_indices, name_id)
+    }
+
     /// Check if this ADT has water data.
     #[must_use]
     pub fn has_water(&self) -> bool {
@@ -249,10 +276,11 @@ impl RootAdt {
                 ));
             }
             if let Some(layers) = &chunk.layers {
-                if layers.layers.len() > 4 {
+                if layers.layers.len() > crate::MclyChunk::MAX_LAYERS_MIDNIGHT {
                     errors.push(format!(
-                        "MCNK chunk {i} has {} texture layers; maximum is 4",
-                        layers.layers.len()
+                        "MCNK chunk {i} has {} texture layers; maximum is {}",
+                        layers.layers.len(),
+                        crate::MclyChunk::MAX_LAYERS_MIDNIGHT
                     ));
                 }
                 if layers.layers.len() != header.n_layers as usize {
@@ -305,6 +333,9 @@ impl RootAdt {
         }
 
         for (i, placement) in self.doodad_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.models.len() {
                 errors.push(format!(
                     "MDDF entry {i} references invalid model index {} (count {})",
@@ -314,6 +345,9 @@ impl RootAdt {
             }
         }
         for (i, placement) in self.wmo_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.wmos.len() {
                 errors.push(format!(
                     "MODF entry {i} references invalid WMO index {} (count {})",
@@ -598,11 +632,23 @@ pub struct Tex0Adt {
     /// Texture filenames from MTEX chunk
     pub textures: Vec<String>,
 
+    /// Texture FileDataIDs from MDID chunk (modern split texture files).
+    ///
+    /// Indexed by each MCLY layer's `texture_id`. In 1.60.1 this replaces the
+    /// legacy MTEX filename table.
+    pub texture_file_data_ids: Vec<u32>,
+
+    /// Height-texture FileDataIDs from MHID chunk (modern split texture files).
+    pub height_file_data_ids: Vec<u32>,
+
     /// MAMP - Texture amplifier (Cataclysm+)
     pub texture_amplifier: Option<MampChunk>,
 
     /// MTXP - Texture parameters (MoP+)
     pub texture_params: Option<MtxpChunk>,
+
+    /// MTXF - Texture flags (Cataclysm split texture files)
+    pub texture_flags: Option<MtxfChunk>,
 
     /// Per-chunk texture data (256 chunks in 16x16 grid)
     pub mcnk_textures: Vec<McnkChunkTexture>,
@@ -632,26 +678,71 @@ impl Tex0Adt {
                 self.mcnk_textures.len()
             ));
         }
+        let texture_slots = if !self.textures.is_empty() {
+            self.textures.len()
+        } else {
+            self.texture_file_data_ids.len()
+        };
+        if !self.texture_file_data_ids.is_empty()
+            && !self.textures.is_empty()
+            && self.texture_file_data_ids.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MDID count {} does not match texture count {}",
+                self.texture_file_data_ids.len(),
+                self.textures.len()
+            ));
+        }
+        if !self.height_file_data_ids.is_empty()
+            && !self.textures.is_empty()
+            && self.height_file_data_ids.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MHID count {} does not match texture count {}",
+                self.height_file_data_ids.len(),
+                self.textures.len()
+            ));
+        }
+        if !self.texture_file_data_ids.is_empty()
+            && !self.height_file_data_ids.is_empty()
+            && self.height_file_data_ids.len() != self.texture_file_data_ids.len()
+        {
+            errors.push(format!(
+                "MHID count {} does not match MDID count {}",
+                self.height_file_data_ids.len(),
+                self.texture_file_data_ids.len()
+            ));
+        }
         for (i, chunk) in self.mcnk_textures.iter().enumerate() {
             if let Some(layers) = &chunk.layers {
-                if layers.layers.len() > 4 {
+                if layers.layers.len() > crate::MclyChunk::MAX_LAYERS_MIDNIGHT {
                     errors.push(format!(
-                        "Texture MCNK {i} has {} texture layers; maximum is 4",
-                        layers.layers.len()
+                        "Texture MCNK {i} has {} texture layers; maximum is {}",
+                        layers.layers.len(),
+                        crate::MclyChunk::MAX_LAYERS_MIDNIGHT
                     ));
                 }
-                if !self.textures.is_empty() {
+                if texture_slots > 0 {
                     for (j, layer) in layers.layers.iter().enumerate() {
-                        if layer.texture_id as usize >= self.textures.len() {
+                        if layer.texture_id as usize >= texture_slots {
                             errors.push(format!(
-                                "Texture MCNK {i}, layer {j} references invalid texture ID {} (count {})",
-                                layer.texture_id,
-                                self.textures.len()
+                                "Texture MCNK {i}, layer {j} references invalid texture ID {} (count {texture_slots})",
+                                layer.texture_id
                             ));
                         }
                     }
                 }
             }
+        }
+        if let Some(flags) = &self.texture_flags
+            && !self.textures.is_empty()
+            && flags.flags.len() != self.textures.len()
+        {
+            errors.push(format!(
+                "MTXF flag count {} does not match texture count {}",
+                flags.flags.len(),
+                self.textures.len()
+            ));
         }
         errors
     }
@@ -726,6 +817,18 @@ pub struct Obj0Adt {
 }
 
 impl Obj0Adt {
+    /// Resolve an MDDF model name id through MMDX/MMID.
+    #[must_use]
+    pub fn model_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.models, &self.model_indices, name_id)
+    }
+
+    /// Resolve a MODF WMO name id through MWMO/MWID.
+    #[must_use]
+    pub fn wmo_name(&self, name_id: u32) -> Option<&str> {
+        resolve_name(&self.wmos, &self.wmo_indices, name_id)
+    }
+
     /// Serialize this split object file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut output = std::io::Cursor::new(Vec::new());
@@ -744,6 +847,9 @@ impl Obj0Adt {
             ));
         }
         for (i, placement) in self.doodad_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.models.len() {
                 errors.push(format!(
                     "MDDF entry {i} references invalid model index {} (count {})",
@@ -753,6 +859,9 @@ impl Obj0Adt {
             }
         }
         for (i, placement) in self.wmo_placements.iter().enumerate() {
+            if placement.uses_file_data_id() {
+                continue;
+            }
             if placement.name_id as usize >= self.wmos.len() {
                 errors.push(format!(
                     "MODF entry {i} references invalid WMO index {} (count {})",
@@ -795,20 +904,262 @@ pub struct LodChunk {
     pub data: Vec<u8>,
 }
 
-/// Parsed LOD file (Cataclysm+ `_lod.adt`).
+/// Parsed LOD file (Cataclysm+ `_lod.adt`, typed chunks Legion+).
 ///
-/// Contains low-resolution terrain, liquid, and object-LOD data. The LOD
-/// chunk set is preserved as an ordered chunk list so callers can inspect or
-/// round-trip all Legion+ LOD chunks without losing unknown data.
+/// Contains low-resolution terrain, liquid, and object-LOD data. Known LOD
+/// chunks are decoded into typed structures while the complete original chunk
+/// list remains available for lossless round-tripping and unknown chunk access.
 #[derive(Debug, Clone)]
 pub struct LodAdt {
     /// Detected ADT version
     pub version: AdtVersion,
-    /// All chunks in file order, including MVER.
+    /// `MLHD` header and bounding values.
+    pub header: Option<crate::chunks::lod::MlhdChunk>,
+    /// `MLVH` global terrain heights and optional skirt heights.
+    pub heights: Option<crate::chunks::lod::MlvhChunk>,
+    /// `MLVI` terrain triangle indices.
+    pub indices: Option<crate::chunks::lod::MlviChunk>,
+    /// `MLLL` LOD level descriptors.
+    pub lod_levels: Option<crate::chunks::lod::MlllChunk>,
+    /// `MLND` quadtree nodes.
+    pub quad_tree: Option<crate::chunks::lod::MlndChunk>,
+    /// `MLSI` skirt/thickness vertex indices.
+    pub skirt_indices: Option<crate::chunks::lod::MlsiChunk>,
+    /// `MLLN` liquid headers in file order.
+    pub liquid_headers: Vec<crate::chunks::lod::MllnChunk>,
+    /// `MLLI` liquid indices in file order.
+    pub liquid_indices: Vec<crate::chunks::lod::MlliChunk>,
+    /// `MLLV` liquid vertices in file order.
+    pub liquid_vertices: Vec<crate::chunks::lod::MllvChunk>,
+    /// `MALP` LOD liquid patch table (WoW Forever+).
+    pub liquid_patches: Option<crate::chunks::lod::MalpChunk>,
+    /// `MASD` LOD liquid shore distance field (WoW Forever+).
+    pub shore_distance: Option<crate::chunks::lod::MasdChunk>,
+    /// `_obj1` `MLFD` typed object-LOD band ranges.
+    pub object_lod_levels: Option<Box<crate::chunks::Obj1LodLevels>>,
+    /// `_obj1` `MLDL` per-M2-placement liquid surface heights.
+    pub m2_liquid_heights: Option<Box<crate::chunks::Obj1LiquidHeights>>,
+    /// `_obj1` `MLDD` typed M2 object-LOD placements.
+    pub m2_placements: Vec<crate::chunks::Obj1M2Placement>,
+    /// `_obj1` `MLDX` typed M2 object-LOD visibility records.
+    pub m2_visibility: Vec<crate::chunks::Obj1VisibilityInfo>,
+    /// `_obj1` `MLMD` typed WMO object-LOD placements.
+    pub wmo_placements: Vec<crate::chunks::Obj1WmoPlacement>,
+    /// `_obj1` `MLMX` typed WMO object-LOD visibility records.
+    pub wmo_visibility: Vec<crate::chunks::Obj1VisibilityInfo>,
+    /// All chunks in file order, including MVER and unknown chunks.
     pub chunks: Vec<LodChunk>,
 }
 
 impl LodAdt {
+    /// Validate structural and cross-chunk invariants for LOD and object-LOD data.
+    #[must_use]
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(levels) = &self.object_lod_levels {
+            for (band, (&offset, &length)) in levels
+                .m2_lod_offset
+                .iter()
+                .zip(&levels.m2_lod_length)
+                .enumerate()
+            {
+                let end = offset as usize + length as usize;
+                if end > self.m2_placements.len() {
+                    errors.push(format!(
+                        "MLFD M2 band {band} [{offset}, +{length}) exceeds {} MLDD placements",
+                        self.m2_placements.len()
+                    ));
+                }
+            }
+            for (band, (&offset, &length)) in levels
+                .wmo_lod_offset
+                .iter()
+                .zip(&levels.wmo_lod_length)
+                .enumerate()
+            {
+                let end = offset as usize + length as usize;
+                if end > self.wmo_placements.len() {
+                    errors.push(format!(
+                        "MLFD WMO band {band} [{offset}, +{length}) exceeds {} MLMD placements",
+                        self.wmo_placements.len()
+                    ));
+                }
+            }
+        }
+        if let Some(heights) = &self.m2_liquid_heights {
+            if !self.m2_placements.is_empty() && heights.heights.len() != self.m2_placements.len() {
+                errors.push(format!(
+                    "MLDL has {} heights for {} MLDD placements",
+                    heights.heights.len(),
+                    self.m2_placements.len()
+                ));
+            }
+            if heights.heights.iter().any(|height| !height.is_finite()) {
+                errors.push("MLDL contains a non-finite height".to_string());
+            }
+        }
+        if !self.m2_visibility.is_empty() && self.m2_visibility.len() != self.m2_placements.len() {
+            errors.push(format!(
+                "MLDX has {} visibility records for {} MLDD placements",
+                self.m2_visibility.len(),
+                self.m2_placements.len()
+            ));
+        }
+        if !self.wmo_visibility.is_empty() && self.wmo_visibility.len() != self.wmo_placements.len()
+        {
+            errors.push(format!(
+                "MLMX has {} visibility records for {} MLMD placements",
+                self.wmo_visibility.len(),
+                self.wmo_placements.len()
+            ));
+        }
+        if let Some(heights) = &self.heights {
+            if heights.heights.iter().any(|height| !height.is_finite()) {
+                errors.push("MLVH contains a non-finite height".to_string());
+            }
+            if let Some(indices) = &self.indices
+                && let Some(&bad) = indices
+                    .indices
+                    .iter()
+                    .find(|&&index| index as usize >= heights.heights.len())
+            {
+                errors.push(format!(
+                    "MLVI index {bad} exceeds {} MLVH heights",
+                    heights.heights.len()
+                ));
+            }
+        }
+        if let Some(levels) = &self.lod_levels {
+            let index_len = self
+                .indices
+                .as_ref()
+                .map_or(0, |indices| indices.indices.len());
+            for (i, entry) in levels.entries.iter().enumerate() {
+                let height_end = entry.height_index as usize + entry.height_length as usize;
+                if height_end > index_len {
+                    errors.push(format!(
+                        "MLLL level {i} height range {}+{} exceeds {} MLVI indices",
+                        entry.height_index, entry.height_length, index_len
+                    ));
+                }
+                let low_end =
+                    entry.map_area_low_index as usize + entry.map_area_low_length as usize;
+                if low_end > index_len {
+                    errors.push(format!(
+                        "MLLL level {i} low range {}+{} exceeds {} MLVI indices",
+                        entry.map_area_low_index, entry.map_area_low_length, index_len
+                    ));
+                }
+            }
+        }
+        errors
+    }
+
+    pub(crate) fn replace_lod_chunk_data(
+        &mut self,
+        id: crate::chunk_id::ChunkId,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let Some(chunk) = self.chunks.iter_mut().find(|chunk| chunk.id == id) else {
+            return Err(AdtError::ValidationFailed(format!(
+                "object-LOD file has no {} chunk",
+                id.as_str()
+            )));
+        };
+        chunk.data = data;
+        Ok(())
+    }
+
+    /// Update an object-LOD M2 placement position and keep MLDD/MLDX in sync.
+    pub fn set_m2_placement_position(&mut self, index: usize, position: [f32; 3]) -> Result<bool> {
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err(AdtError::ValidationFailed(
+                "M2 placement position must be finite".to_string(),
+            ));
+        }
+        let count = self.m2_placements.len();
+        let placement = self.m2_placements.get_mut(index).ok_or_else(|| {
+            AdtError::ValidationFailed(format!(
+                "M2 object-LOD placement {index} is out of range ({count} placements)"
+            ))
+        })?;
+        if placement.position == position {
+            return Ok(false);
+        }
+        let delta = [
+            position[0] - placement.position[0],
+            position[1] - placement.position[1],
+            position[2] - placement.position[2],
+        ];
+        placement.position = position;
+        if let Some(visibility) = self.m2_visibility.get_mut(index) {
+            for axis in 0..3 {
+                visibility.bounds_min[axis] += delta[axis];
+                visibility.bounds_max[axis] += delta[axis];
+            }
+        }
+        let mldd = self
+            .m2_placements
+            .iter()
+            .flat_map(crate::chunks::Obj1M2Placement::to_bytes)
+            .collect();
+        self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLDD, mldd)?;
+        if !self.m2_visibility.is_empty() {
+            let mldx = self
+                .m2_visibility
+                .iter()
+                .flat_map(crate::chunks::Obj1VisibilityInfo::to_bytes)
+                .collect();
+            self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLDX, mldx)?;
+        }
+        Ok(true)
+    }
+
+    /// Update an object-LOD WMO placement position and keep MLMD/MLMX in sync.
+    pub fn set_wmo_placement_position(&mut self, index: usize, position: [f32; 3]) -> Result<bool> {
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err(AdtError::ValidationFailed(
+                "WMO placement position must be finite".to_string(),
+            ));
+        }
+        let count = self.wmo_placements.len();
+        let placement = self.wmo_placements.get_mut(index).ok_or_else(|| {
+            AdtError::ValidationFailed(format!(
+                "WMO object-LOD placement {index} is out of range ({count} placements)"
+            ))
+        })?;
+        if placement.position == position {
+            return Ok(false);
+        }
+        let delta = [
+            position[0] - placement.position[0],
+            position[1] - placement.position[1],
+            position[2] - placement.position[2],
+        ];
+        placement.position = position;
+        if let Some(visibility) = self.wmo_visibility.get_mut(index) {
+            for axis in 0..3 {
+                visibility.bounds_min[axis] += delta[axis];
+                visibility.bounds_max[axis] += delta[axis];
+            }
+        }
+        let mlmd = self
+            .wmo_placements
+            .iter()
+            .flat_map(crate::chunks::Obj1WmoPlacement::to_bytes)
+            .collect();
+        self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLMD, mlmd)?;
+        if !self.wmo_visibility.is_empty() {
+            let mlmx = self
+                .wmo_visibility
+                .iter()
+                .flat_map(crate::chunks::Obj1VisibilityInfo::to_bytes)
+                .collect();
+            self.replace_lod_chunk_data(crate::chunk_id::ChunkId::MLMX, mlmx)?;
+        }
+        Ok(true)
+    }
+
     /// Serialize this LOD file to bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut output = std::io::Cursor::new(Vec::new());
@@ -1113,13 +1464,26 @@ pub fn parse_adt<R: Read + Seek>(reader: &mut R) -> Result<ParsedAdt> {
 /// # }
 /// ```
 pub fn parse_adt_with_metadata<R: Read + Seek>(reader: &mut R) -> Result<(ParsedAdt, AdtMetadata)> {
+    parse_adt_with_version_hint(reader, None)
+}
+
+/// Parse an ADT file with an optional explicit format version.
+///
+/// Split v18 ADT files share `MVER = 18` and not every component carries a
+/// unique marker (a converted legacy tile preserves `MTEX` without
+/// `MDID`/`MHID`). Callers that know the target profile can pass a version
+/// hint so the parsed structures keep that version through edits and saves.
+pub fn parse_adt_with_version_hint<R: Read + Seek>(
+    reader: &mut R,
+    version_hint: Option<AdtVersion>,
+) -> Result<(ParsedAdt, AdtMetadata)> {
     // Discovery phase
     let discovery_start = Instant::now();
     let discovery = discover_chunks(reader)?;
     let discovery_duration = discovery_start.elapsed();
 
     // Detect version and file type
-    let version = AdtVersion::from_discovery(&discovery);
+    let version = version_hint.unwrap_or_else(|| AdtVersion::from_discovery(&discovery));
     let file_type = AdtFileType::from_discovery(&discovery);
 
     log::debug!(
@@ -1179,6 +1543,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_lod_adt_object_placement_position_sync() {
+        use crate::api::{LodChunk, ParsedAdt, parse_adt};
+        use crate::chunk_id::ChunkId;
+        use crate::chunks::{Obj1M2Placement, Obj1VisibilityInfo, Obj1WmoPlacement};
+
+        let m2 = Obj1M2Placement {
+            m2_id: 1,
+            id: 2,
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: 1024,
+            flags: 0,
+        };
+        let visibility = Obj1VisibilityInfo {
+            bounds_min: [0.0, 1.0, 2.0],
+            bounds_max: [2.0, 3.0, 4.0],
+            radius: 1.0,
+        };
+        let wmo = Obj1WmoPlacement {
+            wmo_id: 3,
+            id: 4,
+            position: [5.0, 6.0, 7.0],
+            rotation: [0.0; 3],
+            flags: 0,
+            doodad_set: 0,
+            name_set: 0,
+            scale: 1024,
+        };
+        let mut lod = LodAdt {
+            version: AdtVersion::Cataclysm,
+            header: None,
+            heights: None,
+            indices: None,
+            lod_levels: None,
+            quad_tree: None,
+            skirt_indices: None,
+            liquid_headers: Vec::new(),
+            liquid_indices: Vec::new(),
+            liquid_vertices: Vec::new(),
+            liquid_patches: None,
+            shore_distance: None,
+            object_lod_levels: None,
+            m2_liquid_heights: None,
+            m2_placements: vec![m2],
+            m2_visibility: vec![visibility],
+            wmo_placements: vec![wmo],
+            wmo_visibility: Vec::new(),
+            chunks: vec![
+                LodChunk {
+                    id: ChunkId::MVER,
+                    data: 18u32.to_le_bytes().to_vec(),
+                },
+                LodChunk {
+                    id: ChunkId::MLDD,
+                    data: Vec::new(),
+                },
+                LodChunk {
+                    id: ChunkId::MLDX,
+                    data: Vec::new(),
+                },
+                LodChunk {
+                    id: ChunkId::MLMD,
+                    data: Vec::new(),
+                },
+            ],
+        };
+        assert!(
+            lod.set_m2_placement_position(0, [10.0, 20.0, 30.0])
+                .unwrap()
+        );
+        assert!(
+            !lod.set_m2_placement_position(0, [10.0, 20.0, 30.0])
+                .unwrap()
+        );
+        assert_eq!(lod.m2_visibility[0].bounds_min, [9.0, 19.0, 29.0]);
+        assert!(
+            lod.set_wmo_placement_position(0, [-1.0, -2.0, -3.0])
+                .unwrap()
+        );
+        let bytes = lod.to_bytes().unwrap();
+        let ParsedAdt::Lod(reparsed) = parse_adt(&mut std::io::Cursor::new(bytes)).unwrap() else {
+            panic!("expected LOD ADT");
+        };
+        assert_eq!(reparsed.m2_placements[0].position, [10.0, 20.0, 30.0]);
+        assert_eq!(reparsed.m2_visibility[0].bounds_min, [9.0, 19.0, 29.0]);
+        assert_eq!(reparsed.wmo_placements[0].position, [-1.0, -2.0, -3.0]);
+        assert!(lod.set_m2_placement_position(9, [0.0; 3]).is_err());
+        assert!(lod.set_wmo_placement_position(9, [0.0; 3]).is_err());
+    }
+
+    #[test]
     fn test_parsed_adt_is_root() {
         let root = RootAdt {
             version: AdtVersion::WotLK,
@@ -1216,10 +1671,13 @@ mod tests {
     #[test]
     fn test_parsed_adt_is_split() {
         let tex = Tex0Adt {
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             version: AdtVersion::Cataclysm,
             textures: vec![],
             texture_amplifier: None,
             texture_params: None,
+            texture_flags: None,
             mcnk_textures: vec![],
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),

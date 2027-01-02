@@ -53,7 +53,7 @@ use binrw::{BinRead, BinWrite};
 /// - Usage context: "color" field suggests RGB+Alpha, requiring 4 bytes
 ///
 /// Reference: <https://wowdev.wiki/ADT/v18#MCLV_sub-chunk>
-#[derive(Debug, Clone, Default, BinRead, BinWrite)]
+#[derive(Debug, Clone, Default, PartialEq, BinRead, BinWrite)]
 #[brw(little)]
 pub struct MclvChunk {
     /// Vertex lighting colors (145 ARGB u32 entries)

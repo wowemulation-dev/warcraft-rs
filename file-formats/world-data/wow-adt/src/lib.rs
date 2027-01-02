@@ -175,20 +175,32 @@
 // Public API modules
 pub mod adt_set;
 pub mod api;
+pub mod blend_mesh;
 pub mod builder;
 pub mod chunk_discovery;
+mod chunk_edit;
 pub mod chunk_header;
 pub mod chunk_id;
 pub mod chunks;
 pub mod combined_alpha_map;
 pub mod error;
 pub mod file_type;
+pub mod liquid;
+mod liquid_edit;
 pub mod merger;
+mod object_lod_edit;
+pub mod paths;
+mod placement_edit;
+pub mod placement_transform;
+mod shading_edit;
 pub mod split_set;
+pub mod terrain;
+mod texture_edit;
 pub mod version;
 
 // Internal parser modules
 pub(crate) mod root_parser;
+mod semantic_diff;
 pub(crate) mod split_parser;
 mod split_serializer;
 
@@ -196,15 +208,32 @@ mod split_serializer;
 pub use adt_set::AdtSet;
 pub use api::{
     AdtMetadata, LodAdt, McnkChunkObject, McnkChunkTexture, Obj0Adt, ObjectAdt, ParsedAdt, RootAdt,
-    Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata,
+    Tex0Adt, TextureAdt, parse_adt, parse_adt_with_metadata, parse_adt_with_version_hint,
+    resolve_name,
+};
+pub use blend_mesh::{
+    BlendMeshBatch, BlendMeshInstance, BlendMeshVertex, CataclysmBlendMeshInstance,
+    CataclysmBlendMeshVertex,
 };
 pub use builder::{AdtBuilder, BuiltAdt, SplitAdtFiles};
 pub use chunk_discovery::{ChunkDiscovery, ChunkLocation, discover_chunks};
+pub use chunk_edit::ChunkMetadataSpec;
 pub use chunk_header::ChunkHeader;
 pub use chunk_id::ChunkId;
-pub use combined_alpha_map::CombinedAlphaMap;
+pub use combined_alpha_map::{AlphaPlane, ChunkAlphaPlanes, CombinedAlphaMap};
 pub use error::{AdtError, Result};
 pub use file_type::AdtFileType;
+pub use liquid::{
+    LIQUID_GRID_STEP, LiquidSurface, LiquidSurfaceSource, LiquidVertexInfo, liquid_grid_world_xy,
+};
+pub use paths::{AdtTileName, adt_file_name, parse_adt_tile_name};
+pub use semantic_diff::{AdtSemanticDiff, compare_root_adt};
+pub use placement_transform::{PlacementTransform, ZEROPOINT};
+pub use terrain::{
+    TERRAIN_CHUNK_SIZE, TERRAIN_GRID_STEP, TERRAIN_TILE_SIZE, TerrainCellMesh, TerrainMesh,
+    TerrainMeshVertex, terrain_grid_vertex_xy, tile_chunk_position, tile_world_bounds,
+};
+pub use texture_edit::{RawTextureLayer, TextureLayerSpec};
 pub use version::AdtVersion;
 
 // Chunk structure re-exports
@@ -224,10 +253,38 @@ pub use chunks::{
     // Simple chunks
     MampChunk,
     McalChunk,
+    BlendBatch,
+    CataclysmBlendBatch,
+    CataclysmBlendChunk,
+    CataclysmBlendVertex,
+    MalpChunk,
+    MalpEntry,
+    MasdChunk,
+    MasdSample,
+    MbbbChunk,
+    MbbbEntry,
+    MbmhChunk,
+    MbmhEntry,
+    MbmiChunk,
+    MbnvChunk,
+    MbnvVertex,
+    McbbChunk,
     MccvChunk,
     McinChunk,
+    MlllChunk,
+    MlllEntry,
+    MlliChunk,
+    MllnChunk,
+    MllvChunk,
+    MlhdChunk,
+    MlndChunk,
+    MlndEntry,
+    MlsiChunk,
+    MlviChunk,
+    MlvhChunk,
     McinEntry,
     MclqChunk,
+    MclqFlowVector,
     MclyChunk,
     MclyFlags,
     MclyLayer,
@@ -247,6 +304,7 @@ pub use chunks::{
     Mh2oHeader,
     Mh2oInstance,
     MhdrChunk,
+    LegacySoundEmitter,
     // String chunks
     MmdxChunk,
     MmidChunk,

@@ -2,11 +2,12 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use wow_blp::parser::load_blp;
 use wow_m2::{
-    AnimFile, M2Converter, M2Model, M2Version, SkinFile,
+    AnimFile, M2Converter, M2Model, M2Version, SkinFile, parse_m2,
     skin::{OldSkinHeader, SkinG, SkinHeaderT},
 };
 
@@ -42,9 +43,26 @@ pub enum M2Commands {
         /// Output M2 file
         output: PathBuf,
 
-        /// Target version (e.g., "3.3.5a", "WotLK", "MoP")
+        /// Target version (e.g., "3.3.5a", "WotLK", "MoP", "Forever")
         #[arg(long)]
         version: String,
+
+        /// Skin FileDataIDs for the SFID chunk (repeatable or comma-separated)
+        #[arg(long = "skin-fdid", value_delimiter = ',')]
+        skin_fdid: Vec<u32>,
+
+        /// Texture FileDataIDs for the TXID chunk (repeatable or comma-separated)
+        #[arg(long = "texture-fdid", value_delimiter = ',')]
+        texture_fdid: Vec<u32>,
+    },
+
+    /// Compare semantic content of two M2 models and their skin profiles
+    Compare {
+        /// Source M2 file
+        source: PathBuf,
+
+        /// Target M2 file
+        target: PathBuf,
     },
 
     /// Display M2 file structure as a tree
@@ -133,7 +151,10 @@ pub fn execute(cmd: M2Commands) -> Result<()> {
             input,
             output,
             version,
-        } => handle_convert(input, output, version),
+            skin_fdid,
+            texture_fdid,
+        } => handle_convert(input, output, version, skin_fdid, texture_fdid),
+        M2Commands::Compare { source, target } => handle_compare(source, target),
         M2Commands::Validate { file, warnings } => handle_validate(file, warnings),
         M2Commands::Tree {
             file,
@@ -162,6 +183,89 @@ pub fn execute(cmd: M2Commands) -> Result<()> {
         } => handle_anim_convert(input, output, version),
         M2Commands::BlpInfo { file, detailed } => handle_blp_info(file, detailed),
     }
+}
+
+fn load_m2_and_skins(path: &PathBuf) -> Result<(M2Model, Vec<SkinFile>)> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let format = parse_m2(&mut Cursor::new(&bytes))
+        .with_context(|| format!("Failed to parse M2 model {}", path.display()))?;
+    let model = format.model().clone();
+    let skins = if model.header.version <= 263 {
+        model.parse_all_embedded_skins(&bytes).unwrap_or_default()
+    } else {
+        let count = model
+            .header
+            .num_skin_profiles
+            .map_or(model.header.views.count as usize, |value| value as usize);
+        let mut skins = Vec::with_capacity(count);
+        for index in 0..count {
+            let skin_path = skin_path_for(path, index);
+            if let Ok(skin) = SkinFile::load(&skin_path) {
+                skins.push(skin);
+            }
+        }
+        skins
+    };
+    Ok((model, skins))
+}
+
+fn handle_compare(source_path: PathBuf, target_path: PathBuf) -> Result<()> {
+    let (source, source_skins) = load_m2_and_skins(&source_path)?;
+    let (target, target_skins) = load_m2_and_skins(&target_path)?;
+    let diff = wow_m2::compare_m2(&source, &target, &source_skins, &target_skins);
+
+    println!("M2 Semantic Diff");
+    println!("=================");
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("source_version: {}", diff.source_version);
+    println!("target_version: {}", diff.target_version);
+    println!("source_vertices: {}", diff.source_vertices);
+    println!("target_vertices: {}", diff.target_vertices);
+    println!("source_bones: {}", diff.source_bones);
+    println!("target_bones: {}", diff.target_bones);
+    println!("source_animations: {}", diff.source_animations);
+    println!("target_animations: {}", diff.target_animations);
+    println!("source_textures: {}", diff.source_textures);
+    println!("target_textures: {}", diff.target_textures);
+    println!("source_materials: {}", diff.source_materials);
+    println!("target_materials: {}", diff.target_materials);
+    println!("vertices_equal: {}", diff.vertices_equal);
+    println!("bones_equal: {}", diff.bones_equal);
+    println!("animations_equal: {}", diff.animations_equal);
+    println!("global_sequences_equal: {}", diff.global_sequences_equal);
+    println!("animation_lookup_equal: {}", diff.animation_lookup_equal);
+    println!("key_bone_lookup_equal: {}", diff.key_bone_lookup_equal);
+    println!("textures_equal: {}", diff.textures_equal);
+    println!("materials_equal: {}", diff.materials_equal);
+    println!(
+        "texture_animations_equal: {}",
+        diff.texture_animations_equal
+    );
+    println!("color_animations_equal: {}", diff.color_animations_equal);
+    println!(
+        "transparency_animations_equal: {}",
+        diff.transparency_animations_equal
+    );
+    println!("events_equal: {}", diff.events_equal);
+    println!("attachments_equal: {}", diff.attachments_equal);
+    println!("cameras_equal: {}", diff.cameras_equal);
+    println!("lights_equal: {}", diff.lights_equal);
+    println!("particles_equal: {}", diff.particles_equal);
+    println!("ribbons_equal: {}", diff.ribbons_equal);
+    println!("skin_source_profiles: {}", diff.skins.source_profiles);
+    println!("skin_target_profiles: {}", diff.skins.target_profiles);
+    println!("skin_profiles_compared: {}", diff.skins.profiles_compared);
+    println!("skin_profiles_differing: {}", diff.skins.profiles_differing);
+    println!("skin_indices_equal: {}", diff.skins.indices_equal);
+    println!("skin_triangles_equal: {}", diff.skins.triangles_equal);
+    println!("skin_submeshes_equal: {}", diff.skins.submeshes_equal);
+    println!("skin_batches_equal: {}", diff.skins.batches_equal);
+    Ok(())
 }
 
 fn handle_info(path: PathBuf, detailed: bool) -> Result<()> {
@@ -329,7 +433,13 @@ fn source_skin_path(stem_path: &std::path::Path, index: usize) -> PathBuf {
     resolve_existing_path(&expected).unwrap_or(expected)
 }
 
-fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Result<()> {
+fn handle_convert(
+    input: PathBuf,
+    output: PathBuf,
+    version_str: String,
+    skin_fdid: Vec<u32>,
+    texture_fdid: Vec<u32>,
+) -> Result<()> {
     println!("Loading M2 model: {}", input.display());
 
     let m2_format = M2Model::load(&input)
@@ -342,6 +452,13 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
         .header
         .version()
         .with_context(|| "Unknown source M2 version")?;
+    if (!skin_fdid.is_empty() || !texture_fdid.is_empty())
+        && !target_version.requires_chunked_format()
+    {
+        anyhow::bail!(
+            "--skin-fdid/--texture-fdid require a chunked target version such as Forever"
+        );
+    }
 
     println!("Converting to {target_version:?}");
 
@@ -420,10 +537,61 @@ fn handle_convert(input: PathBuf, output: PathBuf, version_str: String) -> Resul
         }
     }
 
+    if target_version == M2Version::Forever {
+        let expected_skins = converted.header.num_skin_profiles.unwrap_or(0) as usize;
+        let has_existing_skins = converted
+            .skin_file_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty());
+        let has_existing_textures = converted
+            .texture_file_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty());
+        let skin_ids = if !skin_fdid.is_empty() {
+            Some(skin_fdid.clone())
+        } else if has_existing_skins || expected_skins == 0 {
+            None
+        } else {
+            anyhow::bail!(
+                "Converting to Forever requires --skin-fdid entries for {expected_skins} skin profile(s)"
+            );
+        };
+        let texture_ids = if !texture_fdid.is_empty() {
+            Some(texture_fdid.clone())
+        } else if has_existing_textures || converted.textures.is_empty() {
+            None
+        } else {
+            anyhow::bail!(
+                "Converting to Forever requires --texture-fdid entries for {} texture(s)",
+                converted.textures.len()
+            );
+        };
+        if skin_ids.is_some() || texture_ids.is_some() {
+            converted
+                .configure_chunked_file_data_ids(skin_ids, texture_ids)
+                .with_context(|| "Failed to configure Forever SFID/TXID chunks")?;
+            println!(
+                "Configured Forever container FileDataIDs: SFID={:?} TXID={:?}",
+                converted.get_skin_file_ids().unwrap_or(&[]),
+                converted.get_texture_file_ids().unwrap_or(&[])
+            );
+        } else if !converted.raw_data.chunked {
+            converted.raw_data.chunked = true;
+        }
+    }
+
     println!("Saving converted model to: {}", output.display());
-    converted
-        .save(&output)
-        .with_context(|| format!("Failed to save converted model to {}", output.display()))?;
+    if converted.raw_data.chunked {
+        let mut output_file = std::fs::File::create(&output)
+            .with_context(|| format!("Failed to create {}", output.display()))?;
+        converted
+            .write_checked(&mut output_file)
+            .with_context(|| format!("Failed to save converted model to {}", output.display()))?;
+    } else {
+        converted
+            .save(&output)
+            .with_context(|| format!("Failed to save converted model to {}", output.display()))?;
+    }
 
     println!("Conversion complete!");
     Ok(())
@@ -590,8 +758,10 @@ fn handle_validate(path: PathBuf, show_warnings: bool) -> Result<()> {
         }
     }
 
+    let texture_file_ids = model.get_texture_file_ids();
     for (i, texture) in model.textures.iter().enumerate() {
-        if texture.filename.is_empty() {
+        let has_file_id = texture_file_ids.is_some_and(|ids| ids.get(i).is_some_and(|&id| id != 0));
+        if texture.filename.is_empty() && !has_file_id {
             warnings.push(format!("texture {i}: empty filename"));
         }
     }
@@ -1652,8 +1822,10 @@ fn handle_anim_info(path: PathBuf, detailed: bool) -> Result<()> {
                 file_size,
                 animation_count,
                 structure_hints,
+                raw_data,
             } => {
                 println!("File Size: {} bytes", file_size);
+                println!("Raw Payload: {} bytes", raw_data.len());
                 println!("Animation Count (metadata): {}", animation_count);
                 println!("Structure Valid: {}", structure_hints.appears_valid);
                 println!("Estimated Blocks: {}", structure_hints.estimated_blocks);

@@ -411,7 +411,7 @@ impl WdlParser {
         // Write Legion+ chunks if supported
         if file.version.has_ml_chunks() {
             // Write MLDD chunk (M2 placements)
-            if !file.m2_placements.is_empty() {
+            if !file.m2_placements.is_empty() || source_has_chunk(MLDD_MAGIC) {
                 let mut mldd_data = Vec::new();
                 for placement in &file.m2_placements {
                     placement.write(&mut mldd_data).map_err(WdlError::Io)?;
@@ -420,7 +420,7 @@ impl WdlParser {
             }
 
             // Write MLDX chunk (M2 visibility info)
-            if !file.m2_visibility.is_empty() {
+            if !file.m2_visibility.is_empty() || source_has_chunk(MLDX_MAGIC) {
                 let mut mldx_data = Vec::new();
                 for info in &file.m2_visibility {
                     info.write(&mut mldx_data).map_err(WdlError::Io)?;
@@ -429,7 +429,7 @@ impl WdlParser {
             }
 
             // Write MLMD chunk (WMO Legion placements)
-            if !file.wmo_legion_placements.is_empty() {
+            if !file.wmo_legion_placements.is_empty() || source_has_chunk(MLMD_MAGIC) {
                 let mut mlmd_data = Vec::new();
                 for placement in &file.wmo_legion_placements {
                     placement.write(&mut mlmd_data).map_err(WdlError::Io)?;
@@ -438,7 +438,7 @@ impl WdlParser {
             }
 
             // Write MLMX chunk (WMO Legion visibility info)
-            if !file.wmo_legion_visibility.is_empty() {
+            if !file.wmo_legion_visibility.is_empty() || source_has_chunk(MLMX_MAGIC) {
                 let mut mlmx_data = Vec::new();
                 for info in &file.wmo_legion_visibility {
                     info.write(&mut mlmx_data).map_err(WdlError::Io)?;
@@ -489,6 +489,13 @@ impl WdlParser {
                 // Update offset for next chunk
                 current_offset += 8 + (HeightMapTile::TOTAL_COUNT * 2) as u32; // 8 bytes for magic and size, 2 bytes per height value
 
+                // Account for preserved per-tile metadata chunks (e.g. MAOE)
+                if let Some(extra_chunks) = file.tile_extra_chunks.get(&key) {
+                    for chunk in extra_chunks {
+                        current_offset += 8 + chunk.size;
+                    }
+                }
+
                 // Create MAHO chunk if needed
                 if file.version.has_maho_chunk()
                     && let Some(holes) = file.holes_data.get(&key)
@@ -534,6 +541,13 @@ impl WdlParser {
                     .unwrap()
                     .write(writer)
                     .map_err(WdlError::Io)?;
+
+                // Write preserved per-tile metadata chunks before MAHO
+                if let Some(extra_chunks) = file.tile_extra_chunks.get(&key) {
+                    for chunk in extra_chunks {
+                        chunk.write(writer).map_err(WdlError::Io)?;
+                    }
+                }
 
                 // Write MAHO chunk if present
                 if let Some(maho_chunk) = maho_chunks.get(&key) {
@@ -653,25 +667,27 @@ impl WdlParser {
 
                 file.heightmap_tiles.insert((x as u32, y as u32), heightmap);
 
-                // Check for MAHO chunk
+                // Check for MAHO chunk. 1.60.1 WDL files can insert a
+                // per-tile MAOE chunk between MARE and MAHO; skip unknown
+                // tile metadata until MAHO or the next tile's MARE.
                 if file.version.has_maho_chunk() {
-                    match Chunk::read(reader) {
-                        Ok(chunk) => {
-                            if chunk.magic == MAHO_MAGIC {
-                                let mut cursor = Cursor::new(&chunk.data);
-                                let holes = HolesData::read(&mut cursor).map_err(WdlError::Io)?;
-
-                                file.holes_data.insert((x as u32, y as u32), holes);
-                            } else {
-                                // Seek back, this wasn't a MAHO chunk
-                                reader
-                                    .seek(SeekFrom::Current(-(8 + chunk.size as i64)))
-                                    .map_err(WdlError::Io)?;
-                            }
+                    while let Ok(chunk) = Chunk::read(reader) {
+                        if chunk.magic == MAHO_MAGIC {
+                            let mut cursor = Cursor::new(&chunk.data);
+                            let holes = HolesData::read(&mut cursor).map_err(WdlError::Io)?;
+                            file.holes_data.insert((x as u32, y as u32), holes);
+                            break;
                         }
-                        Err(_) => {
-                            // No MAHO chunk, that's fine
+                        if chunk.magic == MARE_MAGIC {
+                            reader
+                                .seek(SeekFrom::Current(-(8 + chunk.size as i64)))
+                                .map_err(WdlError::Io)?;
+                            break;
                         }
+                        file.tile_extra_chunks
+                            .entry((x as u32, y as u32))
+                            .or_default()
+                            .push(chunk);
                     }
                 }
             }

@@ -18,6 +18,10 @@ pub enum WdlCommands {
     Info {
         /// Path to the WDL file
         file: PathBuf,
+
+        /// Explicitly specify the WDL version (e.g., "1.60.1", "Forever", "WotLK")
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
     },
 
     /// Validate a WDL file
@@ -45,6 +49,23 @@ pub enum WdlCommands {
         /// Target version (e.g., "WotLK", "TBC", "MoP", "Legion")
         #[arg(short, long, value_name = "VERSION")]
         to: String,
+    },
+
+    /// Compare semantic content of two WDL files
+    Compare {
+        /// Source WDL file
+        source: PathBuf,
+
+        /// Target WDL file
+        target: PathBuf,
+
+        /// Source version (if not auto-detected, e.g., "1.60.1", "Forever", "WotLK")
+        #[arg(long, value_name = "VERSION")]
+        from_version: Option<String>,
+
+        /// Target version (if not auto-detected, e.g., "1.60.1", "Forever", "WotLK")
+        #[arg(long, value_name = "VERSION")]
+        to_version: Option<String>,
     },
 
     /// Show tree structure of a WDL file
@@ -88,19 +109,32 @@ fn parse_version(version_str: &str) -> Result<WdlVersion> {
         "bfa" | "bfazeroth" | "battle_for_azeroth" | "battleforazeroth" => Ok(WdlVersion::Bfa),
         "sl" | "shadowlands" => Ok(WdlVersion::Shadowlands),
         "df" | "dragonflight" => Ok(WdlVersion::Dragonflight),
+        "forever" | "wowf" => Ok(WdlVersion::Forever),
         "latest" => Ok(WdlVersion::Latest),
         _ => {
             // Try parsing as numeric version for compatibility
-            match version_str.split('.').next().unwrap_or("").parse::<u32>() {
-                Ok(1) => Ok(WdlVersion::Vanilla),       // 1.x (Classic)
-                Ok(2) => Ok(WdlVersion::Tbc),           // 2.x (TBC)
-                Ok(3) => Ok(WdlVersion::Wotlk),         // 3.x (WotLK)
-                Ok(4) => Ok(WdlVersion::Cataclysm),     // 4.x (Cataclysm)
-                Ok(5) => Ok(WdlVersion::Mop),           // 5.x (MoP)
-                Ok(6) => Ok(WdlVersion::Wod),           // 6.x (WoD)
-                Ok(7) => Ok(WdlVersion::Legion),        // 7.x (Legion)
-                Ok(8) => Ok(WdlVersion::Bfa),           // 8.x (BfA)
-                Ok(9) => Ok(WdlVersion::Shadowlands),   // 9.x (Shadowlands)
+            let mut parts = version_str.split('.');
+            let major = parts.next().unwrap_or("").parse::<u32>();
+            let minor = parts
+                .next()
+                .map(|value| {
+                    value
+                        .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            match major {
+                Ok(1) if minor >= 13 => Ok(WdlVersion::Forever),
+                Ok(1) => Ok(WdlVersion::Vanilla),   // 1.x (Classic)
+                Ok(2) => Ok(WdlVersion::Tbc),       // 2.x (TBC)
+                Ok(3) => Ok(WdlVersion::Wotlk),     // 3.x (WotLK)
+                Ok(4) => Ok(WdlVersion::Cataclysm), // 4.x (Cataclysm)
+                Ok(5) => Ok(WdlVersion::Mop),       // 5.x (MoP)
+                Ok(6) => Ok(WdlVersion::Wod),       // 6.x (WoD)
+                Ok(7) => Ok(WdlVersion::Legion),    // 7.x (Legion)
+                Ok(8) => Ok(WdlVersion::Bfa),       // 8.x (BfA)
+                Ok(9) => Ok(WdlVersion::Shadowlands), // 9.x (Shadowlands)
                 Ok(10) => Ok(WdlVersion::Dragonflight), // 10.x (Dragonflight)
                 _ => anyhow::bail!("Unknown version: {}", version_str),
             }
@@ -117,7 +151,13 @@ pub fn execute(command: WdlCommands) -> Result<()> {
             from,
             to,
         } => execute_convert(input, output, from, to),
-        WdlCommands::Info { file } => execute_info(file),
+        WdlCommands::Compare {
+            source,
+            target,
+            from_version,
+            to_version,
+        } => execute_compare(source, target, from_version, to_version),
+        WdlCommands::Info { file, version } => execute_info(file, version),
         WdlCommands::Tree {
             file,
             version,
@@ -226,7 +266,70 @@ fn execute_convert(
     Ok(())
 }
 
-fn execute_info(path: PathBuf) -> Result<()> {
+fn execute_compare(
+    source_path: PathBuf,
+    target_path: PathBuf,
+    from_version: Option<String>,
+    to_version: Option<String>,
+) -> Result<()> {
+    let source_parser = if let Some(version_str) = from_version {
+        WdlParser::with_version(parse_version(&version_str)?)
+    } else {
+        WdlParser::new()
+    };
+    let target_parser = if let Some(version_str) = to_version {
+        WdlParser::with_version(parse_version(&version_str)?)
+    } else {
+        WdlParser::new()
+    };
+    let source_file = File::open(&source_path)
+        .with_context(|| format!("Failed to open: {}", source_path.display()))?;
+    let source = source_parser
+        .parse(&mut BufReader::new(source_file))
+        .with_context(|| format!("Failed to parse WDL: {}", source_path.display()))?;
+    let target_file = File::open(&target_path)
+        .with_context(|| format!("Failed to open: {}", target_path.display()))?;
+    let target = target_parser
+        .parse(&mut BufReader::new(target_file))
+        .with_context(|| format!("Failed to parse WDL: {}", target_path.display()))?;
+    let diff = wow_wdl::compare_wdl(&source, &target);
+
+    println!("WDL Semantic Diff");
+    println!("=================");
+    println!(
+        "content_fields_preserved: {}",
+        diff.content_fields_preserved()
+    );
+    println!("content_preserved: {}", diff.content_preserved());
+    println!("source_version: {}", diff.source_version);
+    println!("target_version: {}", diff.target_version);
+    println!("source_tiles: {}", diff.source_tiles);
+    println!("target_tiles: {}", diff.target_tiles);
+    println!("tile_presence_equal: {}", diff.tile_presence_equal);
+    println!("tiles_differing: {}", diff.tiles_differing);
+    println!("source_heightmap_tiles: {}", diff.source_heightmap_tiles);
+    println!("target_heightmap_tiles: {}", diff.target_heightmap_tiles);
+    println!("heightmap_differing: {}", diff.heightmap_differing);
+    println!("holes_equal: {}", diff.holes_equal);
+    println!("holes_differing: {}", diff.holes_differing);
+    println!("holes_lost_nonzero_mask: {}", diff.holes_lost_nonzero_mask);
+    println!("wmo_filenames_equal: {}", diff.wmo_filenames_equal);
+    println!("wmo_indices_equal: {}", diff.wmo_indices_equal);
+    println!("wmo_placements_equal: {}", diff.wmo_placements_equal);
+    println!("m2_placements_equal: {}", diff.m2_placements_equal);
+    println!("m2_visibility_equal: {}", diff.m2_visibility_equal);
+    println!(
+        "wmo_legion_placements_equal: {}",
+        diff.wmo_legion_placements_equal
+    );
+    println!(
+        "wmo_legion_visibility_equal: {}",
+        diff.wmo_legion_visibility_equal
+    );
+    Ok(())
+}
+
+fn execute_info(path: PathBuf, version: Option<String>) -> Result<()> {
     use crate::utils::table::create_table;
     use console::style;
     use prettytable::row;
@@ -237,7 +340,11 @@ fn execute_info(path: PathBuf) -> Result<()> {
 
     let mut reader = BufReader::new(file);
 
-    let parser = WdlParser::new();
+    let parser = if let Some(version_str) = version {
+        WdlParser::with_version(parse_version(&version_str)?)
+    } else {
+        WdlParser::new()
+    };
     let wdl_file = parser
         .parse(&mut reader)
         .with_context(|| format!("Failed to parse WDL file: {}", path.display()))?;

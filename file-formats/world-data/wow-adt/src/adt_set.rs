@@ -38,7 +38,7 @@ use crate::api::{LodAdt, Obj0Adt, RootAdt, Tex0Adt};
 use crate::error::{AdtError, Result};
 use crate::merger::merge_split_files;
 use crate::split_set::SplitFileSet;
-use crate::{BuiltAdt, ParsedAdt, parse_adt};
+use crate::{BuiltAdt, ParsedAdt, parse_adt, parse_adt_with_version_hint};
 
 /// Complete set of parsed ADT split files.
 ///
@@ -81,6 +81,9 @@ pub struct AdtSet {
 
     /// Secondary/LOD1 object file `_obj1.adt` (optional, MoP+)
     pub object_lod1: Option<Obj0Adt>,
+
+    /// Modern object-LOD `_obj1.adt` (`MLFD`/`MLDD`/`MLDX`/`MLDL`/`MLMD`/`MLMX`)
+    pub object_lod: Option<LodAdt>,
 
     /// LOD file (optional, Legion+ only)
     pub lod: Option<LodAdt>,
@@ -157,11 +160,19 @@ fn parse_serialized_files(files: &AdtSetFiles) -> Result<AdtSet> {
         .as_deref()
         .map(|bytes| parse_obj(bytes, "_obj0.adt"))
         .transpose()?;
-    let object_lod1 = files
-        .object_lod1
-        .as_deref()
-        .map(|bytes| parse_obj(bytes, "_obj1.adt"))
-        .transpose()?;
+    let (object_lod1, object_lod) = match files.object_lod1.as_deref() {
+        None => (None, None),
+        Some(bytes) => match parse_adt(&mut Cursor::new(bytes))? {
+            ParsedAdt::Obj0(obj) | ParsedAdt::Obj1(obj) => (Some(obj), None),
+            ParsedAdt::Lod(lod) => (None, Some(lod)),
+            other => {
+                return Err(AdtError::ValidationFailed(format!(
+                    "serialized _obj1.adt reparsed as {:?}",
+                    other.file_type()
+                )));
+            }
+        },
+    };
     let lod = files
         .lod
         .as_deref()
@@ -179,11 +190,45 @@ fn parse_serialized_files(files: &AdtSetFiles) -> Result<AdtSet> {
         texture_lod1,
         object,
         object_lod1,
+        object_lod,
         lod,
     })
 }
 
 impl AdtSet {
+    /// Build a checked Cataclysm/MoP split set from a new root ADT.
+    ///
+    /// Generates the primary `_tex0.adt` and `_obj0.adt` companions from the
+    /// root data, then reparses and validates every component. The root is
+    /// expected to carry terrain geometry only; texture and object data are
+    /// copied into their split owners by the serializer.
+    pub fn from_split_root(root: RootAdt, version: crate::version::AdtVersion) -> Result<Self> {
+        if version < crate::version::AdtVersion::Cataclysm {
+            return Err(AdtError::ValidationFailed(format!(
+                "split ADT sets require Cataclysm or newer, got {version:?}"
+            )));
+        }
+        let built = BuiltAdt::from_new_root_adt(root, version);
+        let split = built.to_split_files()?;
+        let files = AdtSetFiles {
+            root: split.root,
+            texture: Some(split.texture),
+            texture_lod1: None,
+            object: Some(split.object),
+            object_lod1: None,
+            lod: None,
+        };
+        let set = parse_serialized_files(&files)?;
+        let errors = set.validate();
+        if !errors.is_empty() {
+            return Err(AdtError::ValidationFailed(format!(
+                "new split ADT set failed validation: {}",
+                errors.join("; ")
+            )));
+        }
+        Ok(set)
+    }
+
     /// Load complete ADT set from filesystem.
     ///
     /// Given a root ADT file path, this method automatically discovers and loads
@@ -227,6 +272,19 @@ impl AdtSet {
     /// # }
     /// ```
     pub fn load_from_path(root_path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_from_path_with_version(root_path, None)
+    }
+
+    /// Load a complete ADT set using an explicit format version hint.
+    ///
+    /// Split v18 ADT files from different profiles share the same chunk layout
+    /// and not every Forever component carries `MDID`/`MHID`. Passing a hint
+    /// keeps converted or profile-pinned sets identified as the intended
+    /// target through edit and save cycles.
+    pub fn load_from_path_with_version(
+        root_path: impl AsRef<Path>,
+        version_hint: Option<crate::version::AdtVersion>,
+    ) -> Result<Self> {
         let root_path = root_path.as_ref();
 
         // Discover split file paths
@@ -235,7 +293,7 @@ impl AdtSet {
         // Load root (required)
         let root_data = fs::read(&file_set.root)?;
         let mut cursor = Cursor::new(root_data);
-        let root = match parse_adt(&mut cursor)? {
+        let root = match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
             ParsedAdt::Root(r) => *r,
             _ => {
                 return Err(crate::error::AdtError::ChunkParseError {
@@ -250,7 +308,7 @@ impl AdtSet {
         let texture = if let Some(tex_path) = file_set.tex0.as_ref().filter(|p| p.exists()) {
             let tex_data = fs::read(tex_path)?;
             let mut cursor = Cursor::new(tex_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Tex0(t) | ParsedAdt::Tex1(t) => Some(t),
                 _ => None,
             }
@@ -261,7 +319,7 @@ impl AdtSet {
         let texture_lod1 = if let Some(tex_path) = file_set.tex1.as_ref().filter(|p| p.exists()) {
             let tex_data = fs::read(tex_path)?;
             let mut cursor = Cursor::new(tex_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Tex0(t) | ParsedAdt::Tex1(t) => Some(t),
                 _ => None,
             }
@@ -273,7 +331,7 @@ impl AdtSet {
         let object = if let Some(obj_path) = file_set.obj0.as_ref().filter(|p| p.exists()) {
             let obj_data = fs::read(obj_path)?;
             let mut cursor = Cursor::new(obj_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => Some(o),
                 _ => None,
             }
@@ -281,22 +339,24 @@ impl AdtSet {
             None
         };
 
-        let object_lod1 = if let Some(obj_path) = file_set.obj1.as_ref().filter(|p| p.exists()) {
-            let obj_data = fs::read(obj_path)?;
-            let mut cursor = Cursor::new(obj_data);
-            match parse_adt(&mut cursor)? {
-                ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => Some(o),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let (object_lod1, object_lod) =
+            if let Some(obj_path) = file_set.obj1.as_ref().filter(|p| p.exists()) {
+                let obj_data = fs::read(obj_path)?;
+                let mut cursor = Cursor::new(obj_data);
+                match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
+                    ParsedAdt::Obj0(o) | ParsedAdt::Obj1(o) => (Some(o), None),
+                    ParsedAdt::Lod(l) => (None, Some(l)),
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
 
         // Load LOD (optional, Legion+)
         let lod = if let Some(lod_path) = file_set.lod.as_ref().filter(|p| p.exists()) {
             let lod_data = fs::read(lod_path)?;
             let mut cursor = Cursor::new(lod_data);
-            match parse_adt(&mut cursor)? {
+            match parse_adt_with_version_hint(&mut cursor, version_hint)?.0 {
                 ParsedAdt::Lod(l) => Some(l),
                 _ => None,
             }
@@ -310,6 +370,7 @@ impl AdtSet {
             texture_lod1,
             object,
             object_lod1,
+            object_lod,
             lod,
         })
     }
@@ -379,6 +440,17 @@ impl AdtSet {
             }
         }
 
+        if let Some(lod) = &self.object_lod {
+            for error in lod.validate() {
+                errors.push(format!("_obj1: {error}"));
+            }
+        }
+        if let Some(lod) = &self.lod {
+            for error in lod.validate() {
+                errors.push(format!("_lod: {error}"));
+            }
+        }
+
         errors
     }
 
@@ -409,7 +481,7 @@ impl AdtSet {
         if self.texture_lod1.is_some() {
             discarded.push("_tex1.adt");
         }
-        if self.object_lod1.is_some() {
+        if self.object_lod1.is_some() || self.object_lod.is_some() {
             discarded.push("_obj1.adt");
         }
         if self.lod.is_some() {
@@ -436,11 +508,16 @@ impl AdtSet {
             .map(Tex0Adt::to_bytes)
             .transpose()?;
         let object = self.object.as_ref().map(Obj0Adt::to_bytes).transpose()?;
-        let object_lod1 = self
-            .object_lod1
-            .as_ref()
-            .map(Obj0Adt::to_bytes)
-            .transpose()?;
+        let object_lod1 = match (&self.object_lod1, &self.object_lod) {
+            (Some(_), Some(_)) => {
+                return Err(AdtError::ValidationFailed(
+                    "_obj1.adt holds both object and object-LOD data".to_string(),
+                ));
+            }
+            (Some(object), None) => Some(object.to_bytes()?),
+            (None, Some(lod)) => Some(lod.to_bytes()?),
+            (None, None) => None,
+        };
         let lod = self.lod.as_ref().map(LodAdt::to_bytes).transpose()?;
         Ok(AdtSetFiles {
             root,
@@ -676,6 +753,9 @@ impl AdtSet {
         if let Some(obj) = &self.object_lod1 {
             version = version.max(obj.version);
         }
+        if let Some(lod) = &self.object_lod {
+            version = version.max(lod.version);
+        }
         if let Some(lod) = &self.lod {
             version = version.max(lod.version);
         }
@@ -722,10 +802,13 @@ mod tests {
 
     fn create_test_tex() -> Tex0Adt {
         Tex0Adt {
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
             version: AdtVersion::Cataclysm,
             textures: vec!["texture1.blp".to_string()],
             texture_amplifier: None,
             texture_params: None,
+            texture_flags: None,
             mcnk_textures: vec![],
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),
@@ -768,6 +851,7 @@ mod tests {
             texture_lod1: None,
             object: Some(create_test_obj()),
             object_lod1: None,
+            object_lod: None,
             lod: None,
         };
 
@@ -783,6 +867,7 @@ mod tests {
             texture_lod1: None,
             object: None,
             object_lod1: None,
+            object_lod: None,
             lod: None,
         };
 
@@ -797,6 +882,7 @@ mod tests {
             texture_lod1: None,
             object: Some(create_test_obj()),
             object_lod1: None,
+            object_lod: None,
             lod: None,
         };
 
@@ -809,6 +895,137 @@ mod tests {
     }
 
     #[test]
+    fn test_adt_set_routes_object_lod_obj1() {
+        use crate::api::{LodAdt, LodChunk, ParsedAdt, parse_adt};
+        use crate::chunk_id::ChunkId;
+        use crate::chunks::{Obj1LiquidHeights, Obj1LodLevels, Obj1M2Placement, Obj1VisibilityInfo};
+
+        let levels = Obj1LodLevels {
+            m2_lod_offset: [0, 0, 0],
+            m2_lod_length: [1, 0, 0],
+            wmo_lod_offset: [0, 0, 0],
+            wmo_lod_length: [0, 0, 0],
+        };
+        let placement = Obj1M2Placement {
+            m2_id: 187_112,
+            id: 42,
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0, 0.0, 0.0],
+            scale: 1024,
+            flags: 0x8,
+        };
+        let visibility = Obj1VisibilityInfo {
+            bounds_min: [-1.0, -1.0, -1.0],
+            bounds_max: [1.0, 1.0, 1.0],
+            radius: 2.0,
+        };
+        let heights = Obj1LiquidHeights {
+            heights: vec![12.5],
+        };
+        let chunks = vec![
+            LodChunk {
+                id: ChunkId::MVER,
+                data: 18u32.to_le_bytes().to_vec(),
+            },
+            LodChunk {
+                id: ChunkId::MLFD,
+                data: levels.to_bytes(),
+            },
+            LodChunk {
+                id: ChunkId::MLDD,
+                data: placement.to_bytes(),
+            },
+            LodChunk {
+                id: ChunkId::MLDX,
+                data: visibility.to_bytes(),
+            },
+            LodChunk {
+                id: ChunkId::MLDL,
+                data: heights.to_bytes(),
+            },
+        ];
+        let raw_lod = LodAdt {
+            version: AdtVersion::Cataclysm,
+            header: None,
+            heights: None,
+            indices: None,
+            lod_levels: None,
+            quad_tree: None,
+            skirt_indices: None,
+            liquid_headers: Vec::new(),
+            liquid_indices: Vec::new(),
+            liquid_vertices: Vec::new(),
+            liquid_patches: None,
+            shore_distance: None,
+            object_lod_levels: None,
+            m2_liquid_heights: None,
+            m2_placements: Vec::new(),
+            m2_visibility: Vec::new(),
+            wmo_placements: Vec::new(),
+            wmo_visibility: Vec::new(),
+            chunks,
+        }
+        .to_bytes()
+        .unwrap();
+        let ParsedAdt::Lod(parsed_lod) =
+            parse_adt(&mut Cursor::new(&raw_lod)).expect("parse object-LOD")
+        else {
+            panic!("object-LOD did not parse as Lod");
+        };
+        assert_eq!(parsed_lod.m2_placements.len(), 1);
+        let set = AdtSet {
+            root: create_test_root(),
+            texture: Some(create_test_tex()),
+            texture_lod1: None,
+            object: Some(create_test_obj()),
+            object_lod1: None,
+            object_lod: Some(parsed_lod),
+            lod: None,
+        };
+        let errors = set.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        let files = set.to_files_checked().unwrap();
+        assert_eq!(files.object_lod1.as_deref(), Some(raw_lod.as_slice()));
+        let reparsed = parse_serialized_files(&files).unwrap();
+        assert!(reparsed.object_lod.is_some());
+        assert!(reparsed.object_lod1.is_none());
+        assert!(reparsed.clone().merge().is_err());
+    }
+
+    #[test]
+    fn test_load_from_path_with_forever_version_hint() {
+        let mut root = create_test_root();
+        root.textures = vec!["terrain/grass.blp".to_string()];
+        root.models = vec!["world/tree.m2".to_string()];
+        let built = BuiltAdt::from_root_adt(root, Some(AdtVersion::Forever));
+        let files = built.to_split_files().expect("split files");
+        let dir = std::env::temp_dir().join(format!("wow_adt_forever_hint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("scene.adt"), &files.root).unwrap();
+        fs::write(dir.join("scene_tex0.adt"), &files.texture).unwrap();
+        fs::write(dir.join("scene_obj0.adt"), &files.object).unwrap();
+
+        let loaded =
+            AdtSet::load_from_path_with_version(dir.join("scene.adt"), Some(AdtVersion::Forever))
+                .expect("load Forever set with hint");
+        assert_eq!(loaded.version(), AdtVersion::Forever);
+        assert_eq!(loaded.root.version, AdtVersion::Forever);
+        assert_eq!(
+            loaded.texture.as_ref().map(|tex| tex.version),
+            Some(AdtVersion::Forever)
+        );
+        assert_eq!(
+            loaded.object.as_ref().map(|obj| obj.version),
+            Some(AdtVersion::Forever)
+        );
+        let merged = loaded.merge_primary().expect("merge hinted set");
+        assert_eq!(merged.version, AdtVersion::Forever);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_adt_set_merge_no_optional() {
         let adt_set = AdtSet {
             root: create_test_root(),
@@ -816,6 +1033,7 @@ mod tests {
             texture_lod1: None,
             object: None,
             object_lod1: None,
+            object_lod: None,
             lod: None,
         };
 

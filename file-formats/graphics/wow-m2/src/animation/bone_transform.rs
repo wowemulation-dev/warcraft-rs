@@ -218,9 +218,9 @@ impl Mat4 {
     pub fn transform_normal(&self, n: Vec3) -> Vec3 {
         let m = &self.data;
         Vec3 {
-            x: m[0] * n.x + m[4] * n.y + m[8] * n.z,
-            y: m[1] * n.x + m[5] * n.y + m[9] * n.z,
-            z: m[2] * n.x + m[6] * n.y + m[10] * n.z,
+            x: m[8].mul_add(n.z, m[4].mul_add(n.y, m[0] * n.x)),
+            y: m[9].mul_add(n.z, m[5].mul_add(n.y, m[1] * n.x)),
+            z: m[10].mul_add(n.z, m[6].mul_add(n.y, m[2] * n.x)),
         }
     }
 
@@ -323,6 +323,60 @@ impl Default for ComputedBone {
             is_spherical_billboard: false,
         }
     }
+}
+
+fn normalize_basis_column(matrix: &mut Mat4, column: usize) {
+    let offset = column * 4;
+    let x = matrix.data[offset];
+    let y = matrix.data[offset + 1];
+    let z = matrix.data[offset + 2];
+    let length_sq = x * x + y * y + z * z;
+    if length_sq > 1.0e-12 {
+        let inv = length_sq.sqrt().recip();
+        matrix.data[offset] = x * inv;
+        matrix.data[offset + 1] = y * inv;
+        matrix.data[offset + 2] = z * inv;
+    }
+}
+
+/// Apply the pinned `0x14196d309` parent-transform exemption for bone flag
+/// bits `0x1` (translation), `0x2` (scale/normalize), and `0x4`/`0x6`
+/// (rotation via the identity root matrix).
+fn apply_parent_exemption(parent: &Mat4, flags: BoneFlags, pivot: Vec3) -> Mat4 {
+    let mut matrix = *parent;
+    let pivot_world = parent.transform_point(pivot);
+    let mask =
+        (u32::from(flags.ignore_parent_scale) * 2) | (u32::from(flags.ignore_parent_rotation) * 4);
+    if mask == 2 {
+        normalize_basis_column(&mut matrix, 0);
+        normalize_basis_column(&mut matrix, 1);
+        normalize_basis_column(&mut matrix, 2);
+    } else if mask != 0 {
+        matrix.data[0] = 1.0;
+        matrix.data[1] = 0.0;
+        matrix.data[2] = 0.0;
+        matrix.data[4] = 0.0;
+        matrix.data[5] = 1.0;
+        matrix.data[6] = 0.0;
+        matrix.data[8] = 0.0;
+        matrix.data[9] = 0.0;
+        matrix.data[10] = 1.0;
+    }
+    if flags.ignore_parent_translate {
+        matrix.data[12] = 0.0;
+        matrix.data[13] = 0.0;
+        matrix.data[14] = 0.0;
+    } else {
+        let rotated = Vec3 {
+            x: matrix.data[0] * pivot.x + matrix.data[4] * pivot.y + matrix.data[8] * pivot.z,
+            y: matrix.data[1] * pivot.x + matrix.data[5] * pivot.y + matrix.data[9] * pivot.z,
+            z: matrix.data[2] * pivot.x + matrix.data[6] * pivot.y + matrix.data[10] * pivot.z,
+        };
+        matrix.data[12] = pivot_world.x - rotated.x;
+        matrix.data[13] = pivot_world.y - rotated.y;
+        matrix.data[14] = pivot_world.z - rotated.z;
+    }
+    matrix
 }
 
 /// Bone transform computer for hierarchical bone matrices
@@ -441,13 +495,34 @@ impl BoneTransformComputer {
             let local_bone_transform = self.pivots[i].mul(&self.scratch);
 
             let parent_idx = self.parents[i];
-            let is_billboard = self.bones[i].is_spherical_billboard;
+            let is_billboard = self.flags[i].is_billboard() || self.bones[i].is_spherical_billboard;
 
             if parent_idx >= 0 && (parent_idx as usize) < count {
                 let parent_idx = parent_idx as usize;
                 // Clone parent transforms to avoid borrow issues
-                let parent_transform = self.bones[parent_idx].transform;
-                let parent_post_billboard = self.bones[parent_idx].post_billboard_transform;
+                let flags = self.flags[i];
+                let exemption = flags.ignore_parent_translate
+                    || flags.ignore_parent_scale
+                    || flags.ignore_parent_rotation;
+                let pivot = Vec3 {
+                    x: self.pivots[i].data[12],
+                    y: self.pivots[i].data[13],
+                    z: self.pivots[i].data[14],
+                };
+                let parent_transform = if exemption {
+                    apply_parent_exemption(&self.bones[parent_idx].transform, flags, pivot)
+                } else {
+                    self.bones[parent_idx].transform
+                };
+                let parent_post_billboard = if exemption {
+                    apply_parent_exemption(
+                        &self.bones[parent_idx].post_billboard_transform,
+                        flags,
+                        pivot,
+                    )
+                } else {
+                    self.bones[parent_idx].post_billboard_transform
+                };
 
                 if is_billboard {
                     // Billboard bones: transform is parent * antiPivot
@@ -694,5 +769,44 @@ mod tests {
 
         assert!(computer.is_spherical_billboard(0));
         assert!(computer.is_spherical_billboard(1)); // inherited
+    }
+
+    #[test]
+    fn parent_exemption_flags_match_pinned_1601_behavior() {
+        let pivot = Vec3::new(1.0, 2.0, 0.0);
+        let pivots = vec![Vec3::ZERO, pivot];
+        let parents = vec![-1i16, 0];
+        let scales = vec![Vec3::new(2.0, 2.0, 2.0), Vec3::ONE];
+        let translations = vec![Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO];
+        let rotation = Quat {
+            x: 0.0,
+            y: 0.0,
+            z: 0.5_f32.sin(),
+            w: 0.5_f32.cos(),
+        };
+        let parent = Mat4::from_rotation_translation_scale(rotation, translations[0], scales[0]);
+        let pivot_world = parent.transform_point(pivot);
+
+        // 0x1 ignores parent translation; the child keeps the origin.
+        let flags = vec![0u32, 0x1];
+        let mut computer = BoneTransformComputer::new(&pivots, &parents, &flags);
+        computer.update(&translations, &[rotation, Quat::IDENTITY], &scales);
+        let child = computer.get_post_billboard_transform(1);
+        let origin = child.transform_point(Vec3::ZERO);
+        assert!(origin.x.abs() < 1e-5 && origin.y.abs() < 1e-5 && origin.z.abs() < 1e-5);
+
+        // 0x4 replaces the parent basis with the identity root matrix and
+        // rebases translation so the child pivot stays at the same point.
+        let flags = vec![0u32, 0x4];
+        let mut computer = BoneTransformComputer::new(&pivots, &parents, &flags);
+        computer.update(&translations, &[rotation, Quat::IDENTITY], &scales);
+        let child = computer.get_post_billboard_transform(1);
+        let shifted_pivot = child.transform_point(pivot);
+        assert!(
+            (shifted_pivot.x - pivot_world.x).abs() < 1e-4
+                && (shifted_pivot.y - pivot_world.y).abs() < 1e-4
+                && (shifted_pivot.z - pivot_world.z).abs() < 1e-4,
+            "{shifted_pivot:?} vs {pivot_world:?}"
+        );
     }
 }

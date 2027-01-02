@@ -20,6 +20,8 @@ pub const MAOF_MAGIC: [u8; 4] = *b"FOAM";
 pub const MARE_MAGIC: [u8; 4] = *b"ERAM";
 /// Magic number for the MAHO chunk (Map Area Holes)
 pub const MAHO_MAGIC: [u8; 4] = *b"OHAM";
+/// Magic number for the per-tile MAOE metadata chunk observed in 1.60.1 WDL.
+pub const MAOE_MAGIC: [u8; 4] = *b"EOAM";
 /// Magic number for the MLDD chunk (M2 doodad placement, Legion+)
 pub const MLDD_MAGIC: [u8; 4] = *b"DDLM";
 /// Magic number for the MLDX chunk (M2 doodad visibility, Legion+)
@@ -119,6 +121,7 @@ pub(crate) fn is_unknown_wdl_chunk(magic: [u8; 4]) -> bool {
             | MAOF_MAGIC
             | MARE_MAGIC
             | MAHO_MAGIC
+            | MAOE_MAGIC
             | MLDD_MAGIC
             | MLDX_MAGIC
             | MLMD_MAGIC
@@ -126,8 +129,50 @@ pub(crate) fn is_unknown_wdl_chunk(magic: [u8; 4]) -> bool {
     )
 }
 
+/// An unrecognized top-level WDL chunk preserved verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownChunk {
+    /// Four-byte chunk magic as stored in the file (reversed ASCII).
+    pub magic: [u8; 4],
+    /// Raw chunk payload.
+    pub data: Vec<u8>,
+}
+
+impl UnknownChunk {
+    /// Build an unknown chunk from a logical four-character chunk name.
+    pub fn from_fourcc(fourcc: &str, data: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            magic: parse_unknown_fourcc(fourcc)?,
+            data,
+        })
+    }
+
+    /// Return the logical four-character chunk name in file order.
+    #[must_use]
+    pub fn fourcc(&self) -> String {
+        String::from_utf8_lossy(&[self.magic[3], self.magic[2], self.magic[1], self.magic[0]])
+            .into_owned()
+    }
+}
+
+pub(crate) fn parse_unknown_fourcc(fourcc: &str) -> Result<[u8; 4]> {
+    let bytes = fourcc.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_graphic) {
+        return Err(WdlError::ValidationError(
+            "unknown chunk name must be exactly four printable ASCII characters".to_string(),
+        ));
+    }
+    let magic = [bytes[3], bytes[2], bytes[1], bytes[0]];
+    if !is_unknown_wdl_chunk(magic) {
+        return Err(WdlError::ValidationError(
+            "unknown chunk name conflicts with a known WDL chunk".to_string(),
+        ));
+    }
+    Ok(magic)
+}
+
 /// A chunk in a WDL file
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     /// The four-character identifier for this chunk
     pub magic: [u8; 4],
@@ -179,7 +224,7 @@ impl Chunk {
 }
 
 /// Model placement information (MODF chunk data)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelPlacement {
     /// Unique ID for this instance
     pub id: u32,
@@ -402,7 +447,7 @@ impl M2WmoPlacement {
 }
 
 /// WMO Model visibility info (MLDX chunk data in Legion+)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct M2VisibilityInfo {
     /// Bounding box for visibility check
     pub bounds: BoundingBox,
@@ -441,7 +486,7 @@ impl M2VisibilityInfo {
 /// - 16x16 inner grid (256 values) - vertices at chunk centers
 ///
 /// This matches the vertex layout of full ADT heightmaps but at lower resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeightMapTile {
     /// Outer heightmap values (17x17 grid)
     /// These represent the height values at the corners of each chunk
@@ -514,7 +559,7 @@ impl HeightMapTile {
 /// Each bit in the bitmask represents whether a chunk has a hole:
 /// - 1 = hole present
 /// - 0 = no hole (solid terrain)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HolesData {
     /// Bitmasks for holes (16 uint16 values, one per row)
     /// Each uint16 represents 16 chunks in a row (bits 0-15 = chunks 0-15)
@@ -608,7 +653,7 @@ impl HolesData {
 }
 
 /// Main WDL file representation
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WdlFile {
     /// Version information
     pub version: WdlVersion,
@@ -622,6 +667,8 @@ pub struct WdlFile {
     pub heightmap_tiles: HashMap<(u32, u32), HeightMapTile>,
     /// Holes data (MAHO chunks)
     pub holes_data: HashMap<(u32, u32), HolesData>,
+    /// Unrecognized per-tile chunks between MARE and MAHO (e.g. 1.60.1 MAOE).
+    pub tile_extra_chunks: HashMap<(u32, u32), Vec<Chunk>>,
     /// WMO filenames (MWMO chunk)
     pub wmo_filenames: Vec<String>,
     /// WMO filename offsets into MWMO data (MWID chunk)
@@ -649,6 +696,7 @@ impl WdlFile {
             map_tile_offsets: [0; 64 * 64],
             heightmap_tiles: HashMap::new(),
             holes_data: HashMap::new(),
+            tile_extra_chunks: HashMap::new(),
             wmo_filenames: Vec::new(),
             wmo_indices: Vec::new(),
             wmo_placements: Vec::new(),

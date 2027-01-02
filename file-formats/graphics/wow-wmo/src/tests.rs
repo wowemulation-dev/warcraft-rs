@@ -95,6 +95,22 @@ fn test_version_from_raw_with_expansion() {
         WmoVersion::from_raw_with_expansion(17, "unknown"),
         Some(WmoVersion::Classic)
     );
+    assert_eq!(
+        WmoVersion::from_raw_with_expansion(17, "1.60.1"),
+        Some(WmoVersion::Forever)
+    );
+    assert_eq!(
+        WmoVersion::from_raw_with_expansion(17, "forever"),
+        Some(WmoVersion::Forever)
+    );
+    assert_eq!(
+        WmoVersion::from_expansion_name("1.60.1"),
+        Some(WmoVersion::Forever)
+    );
+    assert_eq!(
+        WmoVersion::from_expansion_name("Forever"),
+        Some(WmoVersion::Forever)
+    );
 }
 
 #[test]
@@ -105,6 +121,7 @@ fn test_version_to_raw() {
     assert_eq!(WmoVersion::Wotlk.to_raw(), 17);
     assert_eq!(WmoVersion::Cataclysm.to_raw(), 17);
     assert_eq!(WmoVersion::Mop.to_raw(), 17);
+    assert_eq!(WmoVersion::Forever.to_raw(), 17);
 
     // Test theoretical post-MoP versions
     assert_eq!(WmoVersion::Wod.to_raw(), 18);

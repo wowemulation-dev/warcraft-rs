@@ -30,7 +30,7 @@ A library for parsing, validating, and converting World of Warcraft WDT (World D
 - Validate WDT structure with validation rules
 - Create new WDT files programmatically
 - Convert WDT files between different WoW versions
-- Support for all chunk types (MVER, MPHD, MAIN, MAID, MWMO, MODF)
+- Support for all chunk types (MVER, MPHD, MAIN, MAID, MAI2, MWMO, MODF)
 - Coordinate system conversion utilities
 - 100% parsing success rate
 - Tested with real WoW data files
@@ -160,6 +160,7 @@ WDT files define which terrain tiles exist for a map and contain:
 - **MPHD**: Map header with flags and FileDataIDs
 - **MAIN**: 64x64 grid of tile information
 - **MAID**: FileDataID mapping (BfA+ only)
+- **MAI2**: Extended FileDataID mapping with liquid-flow texture (Forever+)
 - **MWMO**: WMO filename storage (WMO-only maps or pre-Cata terrain)
 - **MODF**: WMO placement data (WMO-only maps)
 

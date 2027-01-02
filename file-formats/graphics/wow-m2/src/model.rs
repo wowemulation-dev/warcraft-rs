@@ -10,7 +10,7 @@ use crate::chunks::attachment::M2Attachment;
 use crate::chunks::bone::M2Bone;
 use crate::chunks::camera::M2Camera;
 use crate::chunks::color_animation::M2ColorAnimation;
-use crate::chunks::event::M2Event;
+use crate::chunks::event::{M2Event, ResolvedM2EventTrack};
 use crate::chunks::infrastructure::{ChunkHeader, ChunkReader};
 use crate::chunks::light::M2Light;
 use crate::chunks::m2_track::{M2CompQuat, M2Track, M2TrackQuat, M2TrackVec3};
@@ -263,9 +263,10 @@ impl RibbonTrackType {
     pub fn value_size(&self) -> usize {
         match self {
             RibbonTrackType::Color => 12,      // M2Color (3 floats)
+            RibbonTrackType::Alpha => 2,       // u16 fixed-point
             RibbonTrackType::TextureSlot => 2, // u16
             RibbonTrackType::Visibility => 1,  // u8
-            _ => 4,                            // f32
+            RibbonTrackType::HeightAbove | RibbonTrackType::HeightBelow => 4, // f32
         }
     }
 }
@@ -323,6 +324,8 @@ pub struct BoneAnimationRaw {
     pub nested_timestamps_outer_count: u32,
     /// Outer sequence count for nested value blobs
     pub nested_values_outer_count: u32,
+    /// Per-sequence external `.anim` flags for WotLK+ nested descriptors.
+    pub external_sequences: Vec<bool>,
 }
 
 /// Raw embedded skin data for a single ModelView in pre-WotLK M2 files
@@ -814,6 +817,11 @@ pub struct M2RawData {
     /// Legacy pre-Legion MD20 files have no top-level chunk stream; this is
     /// only populated by the chunked parser.
     pub unknown_chunks: Vec<([u8; 4], Vec<u8>)>,
+    /// Whether the model was parsed from an MD21 chunked container.
+    pub chunked: bool,
+    /// All non-MD21 top-level chunk payloads in original order, preserved
+    /// verbatim for MD21 container rewrites.
+    pub container_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 /// Parse an M2 model, automatically detecting format
@@ -840,6 +848,19 @@ fn read_nested_track_raw<R: Read + Seek>(
     outer_offset: u32,
     element_size: usize,
 ) -> Result<Vec<u8>> {
+    read_nested_track_raw_with_external(reader, outer_count, outer_offset, element_size, &[])
+}
+
+/// Reads a WotLK+ nested track blob while preserving inner descriptors for
+/// external `.anim` sequences verbatim (their offsets are relative to the
+/// external `.anim` file, not the M2 file).
+fn read_nested_track_raw_with_external<R: Read + Seek>(
+    reader: &mut R,
+    outer_count: u32,
+    outer_offset: u32,
+    element_size: usize,
+    external_sequences: &[bool],
+) -> Result<Vec<u8>> {
     if outer_count == 0 || outer_offset == 0 {
         return Ok(Vec::new());
     }
@@ -856,6 +877,13 @@ fn read_nested_track_raw<R: Read + Seek>(
     let mut blob = vec![0u8; header_size];
     for (i, (count, offset)) in headers.into_iter().enumerate() {
         let header_pos = i * 8;
+        if external_sequences.get(i).copied().unwrap_or(false) {
+            // Preserve the external descriptor exactly; its offset addresses
+            // the companion .anim file rather than this M2 payload.
+            blob[header_pos..header_pos + 4].copy_from_slice(&count.to_le_bytes());
+            blob[header_pos + 4..header_pos + 8].copy_from_slice(&offset.to_le_bytes());
+            continue;
+        }
         if count == 0 || offset == 0 {
             // Keep the header slot empty.
             continue;
@@ -882,6 +910,24 @@ fn write_raw_track_bytes(
     nested_outer_count: u32,
     offset_map: &HashMap<u32, u32>,
 ) {
+    write_raw_track_bytes_with_external(
+        out,
+        bytes,
+        original_offset,
+        nested_outer_count,
+        offset_map,
+        &[],
+    );
+}
+
+fn write_raw_track_bytes_with_external(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    original_offset: u32,
+    nested_outer_count: u32,
+    offset_map: &HashMap<u32, u32>,
+    external_sequences: &[bool],
+) {
     if nested_outer_count == 0 || bytes.is_empty() {
         out.extend_from_slice(bytes);
         return;
@@ -890,6 +936,9 @@ fn write_raw_track_bytes(
     let base = offset_map.get(&original_offset).copied().unwrap_or(0);
     let mut patched = bytes.to_vec();
     for i in 0..nested_outer_count as usize {
+        if external_sequences.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let off_pos = i * 8 + 4;
         if off_pos + 4 > patched.len() {
             break;
@@ -933,7 +982,7 @@ fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u
                 let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
                 let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
                 let q = M2CompQuat::from_float_quaternion(x, y, z, w);
-                out.extend_from_slice(&q.x.wrapping_neg().to_le_bytes());
+                out.extend_from_slice(&q.x.to_le_bytes());
                 out.extend_from_slice(&q.y.to_le_bytes());
                 out.extend_from_slice(&q.z.to_le_bytes());
                 out.extend_from_slice(&q.w.to_le_bytes());
@@ -944,15 +993,11 @@ fn transform_track_values(bytes: &[u8], transform: QuaternionTransform) -> Vec<u
             let mut out = Vec::with_capacity((bytes.len() / 8) * 16);
             let (chunks, _) = bytes.as_chunks::<8>();
             for chunk in chunks {
-                let raw_x = i16::from_le_bytes(chunk[0..2].try_into().unwrap());
-                let y = i16::from_le_bytes(chunk[2..4].try_into().unwrap());
-                let z = i16::from_le_bytes(chunk[4..6].try_into().unwrap());
-                let w = i16::from_le_bytes(chunk[6..8].try_into().unwrap());
                 let q = M2CompQuat {
-                    x: raw_x.wrapping_neg(),
-                    y,
-                    z,
-                    w,
+                    x: i16::from_le_bytes(chunk[0..2].try_into().unwrap()),
+                    y: i16::from_le_bytes(chunk[2..4].try_into().unwrap()),
+                    z: i16::from_le_bytes(chunk[4..6].try_into().unwrap()),
+                    w: i16::from_le_bytes(chunk[6..8].try_into().unwrap()),
                 };
                 let (fx, fy, fz, fw) = q.to_float_quaternion();
                 out.extend_from_slice(&fx.to_le_bytes());
@@ -1017,6 +1062,7 @@ fn encode_nested_arrays(arrays: &[Vec<u8>], element_size: usize) -> Vec<u8> {
 fn convert_track_layout(
     source_version: u32,
     target_version: u32,
+    sequence_starts: &[u32],
     num_sequences: u32,
     num_global_sequences: u32,
     global_sequence: i16,
@@ -1105,11 +1151,11 @@ fn convert_track_layout(
                 let end =
                     u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
                         as usize;
-                if start < end && end <= ts_count && end <= val_count && start <= val_count {
-                    seq_timestamps.push(source_timestamps[start * 4..end * 4].to_vec());
-                    seq_values.push(
-                        source_values[start * source_value_size..end * source_value_size].to_vec(),
-                    );
+                // Ranges are inclusive [first, last] key indices.
+                if start <= end && end < ts_count && end < val_count {
+                    seq_timestamps.push(source_timestamps[start * 4..(end + 1) * 4].to_vec());
+                    let value_end = (end + 1) * source_value_size;
+                    seq_values.push(source_values[start * source_value_size..value_end].to_vec());
                 } else {
                     seq_timestamps.push(Vec::new());
                     seq_values.push(Vec::new());
@@ -1124,6 +1170,16 @@ fn convert_track_layout(
     for values in &mut seq_values {
         if quat_transform != QuaternionTransform::None {
             *values = transform_track_values(values, quat_transform);
+        }
+    }
+
+    if source_version < 264 && target_version >= 264 && !is_global {
+        for (i, timestamps) in seq_timestamps.iter_mut().enumerate() {
+            let offset = sequence_starts.get(i).copied().unwrap_or(0);
+            for timestamp in timestamps.as_chunks_mut::<4>().0 {
+                let value = u32::from_le_bytes(*timestamp);
+                *timestamp = value.saturating_sub(offset).to_le_bytes();
+            }
         }
     }
 
@@ -1163,12 +1219,13 @@ fn convert_track_layout(
             .unwrap_or(ts_count);
         if ts_count > 0 && ts_count == val_count {
             let start = (flat_timestamps.len() / 4) as u32;
-            let end = start + ts_count as u32;
+            let end = start + ts_count as u32 - 1;
             flat_timestamps.extend_from_slice(ts);
             flat_values.extend_from_slice(vals);
             range_pairs.push((start, end));
         } else {
-            range_pairs.push((0, 0));
+            // An inverted range (start > end) denotes an empty sequence.
+            range_pairs.push((1, 0));
         }
     }
 
@@ -1287,6 +1344,7 @@ struct ConvertedEventLayout {
 fn convert_event_layout(
     source_version: u32,
     target_version: u32,
+    sequence_starts: &[u32],
     num_sequences: u32,
     num_global_sequences: u32,
     global_sequence: i16,
@@ -1326,13 +1384,23 @@ fn convert_event_layout(
                 let end =
                     u32::from_le_bytes(source_ranges[i * 8 + 4..i * 8 + 8].try_into().unwrap())
                         as usize;
-                if start < end && end <= ts_count {
-                    seqs.push(source_timestamps[start * 4..end * 4].to_vec());
+                if start <= end && end < ts_count {
+                    seqs.push(source_timestamps[start * 4..(end + 1) * 4].to_vec());
                 } else {
                     seqs.push(Vec::new());
                 }
             } else {
                 seqs.push(Vec::new());
+            }
+        }
+    }
+
+    if source_version < 264 && target_version >= 264 && !is_global {
+        for (i, timestamps) in seqs.iter_mut().enumerate() {
+            let offset = sequence_starts.get(i).copied().unwrap_or(0);
+            for timestamp in timestamps.as_chunks_mut::<4>().0 {
+                let value = u32::from_le_bytes(*timestamp);
+                *timestamp = value.saturating_sub(offset).to_le_bytes();
             }
         }
     }
@@ -1360,9 +1428,10 @@ fn convert_event_layout(
         if count > 0 {
             let start = (flat.len() / 4) as u32;
             flat.extend_from_slice(seq);
-            range_pairs.push((start, start + count as u32));
+            range_pairs.push((start, start + count as u32 - 1));
         } else {
-            range_pairs.push((0, 0));
+            // An inverted range (start > end) denotes an empty sequence.
+            range_pairs.push((1, 0));
         }
     }
     if !is_global {
@@ -1752,6 +1821,7 @@ fn collect_track_data<R: Read + Seek, T>(
     value_element_size: usize,
     bone_index: usize,
     track_type: TrackType,
+    external_sequences: &[bool],
 ) -> Result<Option<BoneAnimationRaw>> {
     // Skip empty tracks, but keep pre-WotLK range-only tracks.
     if track.timestamps.is_empty()
@@ -1761,15 +1831,29 @@ fn collect_track_data<R: Read + Seek, T>(
         return Ok(None);
     }
 
+    // Global-sequence tracks store a single inline array; external `.anim`
+    // descriptors only apply to per-animation sequence arrays.
+    let track_external_sequences: &[bool] = if track.base.uses_global_sequence() {
+        &[]
+    } else {
+        external_sequences
+    };
     let (timestamps, values, nested_timestamps_outer_count, nested_values_outer_count) =
         if version >= 264 {
             (
-                read_nested_track_raw(reader, track.timestamps.count, track.timestamps.offset, 4)?,
-                read_nested_track_raw(
+                read_nested_track_raw_with_external(
+                    reader,
+                    track.timestamps.count,
+                    track.timestamps.offset,
+                    4,
+                    track_external_sequences,
+                )?,
+                read_nested_track_raw_with_external(
                     reader,
                     track.values.count,
                     track.values.offset,
                     value_element_size,
+                    track_external_sequences,
                 )?,
                 track.timestamps.count,
                 track.values.count,
@@ -1817,6 +1901,7 @@ fn collect_track_data<R: Read + Seek, T>(
         original_ranges_offset,
         nested_timestamps_outer_count,
         nested_values_outer_count,
+        external_sequences: track_external_sequences.to_vec(),
     }))
 }
 
@@ -1824,11 +1909,129 @@ fn collect_track_data<R: Read + Seek, T>(
 ///
 /// This reads the actual keyframe bytes (timestamps, values, ranges) from the file,
 /// storing them for later serialization with offset relocation.
-fn collect_bone_animation_data<R: Read + Seek>(
+/// Checks whether a nested per-sequence descriptor is laid out inline in the
+/// M2 payload. Inline inner data follows its outer descriptor array; external
+/// `.anim` descriptors use payload-relative offsets from the companion file.
+fn nested_descriptor_is_inline<R: Read + Seek>(
+    reader: &mut R,
+    outer_count: u32,
+    outer_offset: u32,
+    sequence_index: usize,
+    element_size: usize,
+    file_len: u64,
+) -> Result<Option<bool>> {
+    if outer_count == 0 || outer_offset == 0 || sequence_index >= outer_count as usize {
+        return Ok(None);
+    }
+    let descriptor_pos = outer_offset as u64 + sequence_index as u64 * 8;
+    if descriptor_pos + 8 > file_len {
+        return Ok(Some(false));
+    }
+    reader.seek(SeekFrom::Start(descriptor_pos))?;
+    let count = reader.read_u32_le()?;
+    let offset = reader.read_u32_le()?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let min_inline_offset = outer_offset as u64 + outer_count as u64 * 8;
+    let end = offset as u64 + count as u64 * element_size as u64;
+    Ok(Some(offset as u64 >= min_inline_offset && end <= file_len))
+}
+
+fn sequence_track_has_external_descriptors<R: Read + Seek, T>(
+    reader: &mut R,
+    track: &M2Track<T>,
+    sequence_index: usize,
+    value_element_size: usize,
+    file_len: u64,
+) -> Result<bool> {
+    if track.base.uses_global_sequence() {
+        return Ok(false);
+    }
+    for check in [
+        nested_descriptor_is_inline(
+            reader,
+            track.timestamps.count,
+            track.timestamps.offset,
+            sequence_index,
+            4,
+            file_len,
+        )?,
+        nested_descriptor_is_inline(
+            reader,
+            track.values.count,
+            track.values.offset,
+            sequence_index,
+            value_element_size,
+            file_len,
+        )?,
+    ] {
+        if check == Some(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Distinguishes genuine external `.anim` sequence descriptors from inline
+/// nested arrays. Flags alone are insufficient: converted legacy animations
+/// keep their original flags (often zero) while storing inline nested tracks.
+fn sequence_has_external_nested_descriptors<R: Read + Seek>(
     reader: &mut R,
     bones: &[M2Bone],
     version: u32,
+    sequence_index: usize,
+    file_len: u64,
+) -> Result<bool> {
+    let rotation_value_size = if version < 260 { 16 } else { 8 };
+    for bone in bones {
+        if sequence_track_has_external_descriptors(
+            reader,
+            &bone.translation,
+            sequence_index,
+            12,
+            file_len,
+        )? || sequence_track_has_external_descriptors(
+            reader,
+            &bone.rotation,
+            sequence_index,
+            rotation_value_size,
+            file_len,
+        )? || sequence_track_has_external_descriptors(
+            reader,
+            &bone.scale,
+            sequence_index,
+            12,
+            file_len,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_bone_animation_data<R: Read + Seek>(
+    reader: &mut R,
+    bones: &[M2Bone],
+    animations: &[M2Animation],
+    version: u32,
 ) -> Result<Vec<BoneAnimationRaw>> {
+    let external_sequences: Vec<bool> = if version >= 264 {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let mut external = Vec::with_capacity(animations.len());
+        for (index, animation) in animations.iter().enumerate() {
+            if (animation.flags & 0x130) != 0 {
+                external.push(false);
+                continue;
+            }
+            external.push(sequence_has_external_nested_descriptors(
+                reader, bones, version, index, file_len,
+            )?);
+        }
+        external
+    } else {
+        vec![false; animations.len()]
+    };
     let mut animation_data = Vec::new();
 
     for (bone_idx, bone) in bones.iter().enumerate() {
@@ -1840,6 +2043,7 @@ fn collect_bone_animation_data<R: Read + Seek>(
             12,
             bone_idx,
             TrackType::Translation,
+            &external_sequences,
         )? {
             animation_data.push(data);
         }
@@ -1853,14 +2057,21 @@ fn collect_bone_animation_data<R: Read + Seek>(
             rotation_value_size,
             bone_idx,
             TrackType::Rotation,
+            &external_sequences,
         )? {
             animation_data.push(data);
         }
 
         // Collect scale track (C3Vector = 12 bytes per value)
-        if let Some(data) =
-            collect_track_data(reader, &bone.scale, version, 12, bone_idx, TrackType::Scale)?
-        {
+        if let Some(data) = collect_track_data(
+            reader,
+            &bone.scale,
+            version,
+            12,
+            bone_idx,
+            TrackType::Scale,
+            &external_sequences,
+        )? {
             animation_data.push(data);
         }
     }
@@ -2582,7 +2793,7 @@ fn collect_ribbon_animation_data<R: Read + Seek>(
             animation_data.push(data);
         }
 
-        // Collect alpha track (f32 = 4 bytes)
+        // Collect alpha track (u16 fixed-point = 2 bytes)
         if let Some(data) = collect_ribbon_track_data(
             reader,
             &emitter.alpha_animation,
@@ -3452,6 +3663,7 @@ impl M2Model {
         let mut edge_fade_data = None;
         let mut model_alpha_data = None;
         let mut lighting_details = None;
+        let mut lighting_details_payload = None;
         let mut recursive_particle_ids = None;
         let mut geometry_particle_ids = None;
         let mut texture_animation_chunk = None;
@@ -3464,6 +3676,7 @@ impl M2Model {
         let mut collision_mesh_data = None;
         let mut physics_file_data = None;
         let mut unknown_chunks = Vec::new();
+        let mut container_chunks = Vec::new();
 
         // Read all chunks
         loop {
@@ -3474,19 +3687,21 @@ impl M2Model {
             };
 
             chunks.push(header.clone());
+            if &header.magic != b"MD21" {
+                let payload_start = reader.stream_position()?;
+                let mut payload = vec![0u8; header.size as usize];
+                reader.read_exact(&mut payload)?;
+                reader.seek(SeekFrom::Start(payload_start))?;
+                container_chunks.push((header.magic, payload));
+            }
 
             match &header.magic {
                 b"MD21" => {
-                    // We need to take the reader to avoid borrowing issues
-                    // First, get the current position for the chunk reader
-                    let current_pos = reader.stream_position()?;
-
-                    // Skip the chunk for now and store the position for later parsing
-                    reader.seek(SeekFrom::Current(header.size as i64))?;
-
-                    // For now, store the header and position info for later processing
-                    // This is a simplified approach to avoid complex borrowing
-                    md21_chunk = Some(Self::parse_md21_simple(current_pos, &header)?);
+                    // MD21 contains a complete legacy MD20-style model whose
+                    // offsets are relative to the start of this chunk's data.
+                    let mut data = vec![0u8; header.size as usize];
+                    reader.read_exact(&mut data)?;
+                    md21_chunk = Some(Self::parse(&mut std::io::Cursor::new(&data))?);
                 }
                 b"SFID" => {
                     // Parse SFID (Skin File IDs) chunk
@@ -3728,19 +3943,12 @@ impl M2Model {
                     // Position is already correct after reading chunk_data
                 }
                 b"DETL" => {
-                    // Parse DETL (Lighting Details) chunk
-                    let current_pos = reader.stream_position()?;
-                    let _end_pos = current_pos + header.size as u64;
-
-                    // Create a limited reader for this chunk
-                    let mut chunk_data = vec![0u8; header.size as usize];
-                    reader.read_exact(&mut chunk_data)?;
-                    let chunk_cursor = std::io::Cursor::new(chunk_data);
-                    let mut chunk_reader = ChunkReader::new(chunk_cursor, header.clone())?;
-
-                    lighting_details = Some(LightingDetails::parse(&mut chunk_reader)?);
-
-                    // Position is already correct after reading chunk_data
+                    // Defer parsing until MD21 is available: DETL payloads may
+                    // carry trailing zero alignment padding, so the header
+                    // light count separates 12-byte records from padding.
+                    let mut payload = vec![0u8; header.size as usize];
+                    reader.read_exact(&mut payload)?;
+                    lighting_details_payload = Some(payload);
                 }
                 b"RPID" => {
                     // Parse RPID (Recursive Particle IDs) chunk
@@ -3921,6 +4129,20 @@ impl M2Model {
         // Get the base model from MD21 chunk
         let mut model = md21_chunk.ok_or(M2Error::MissingMD21Chunk)?;
 
+        if let Some(payload) = lighting_details_payload {
+            let size = u32::try_from(payload.len())
+                .map_err(|_| M2Error::ParseError("DETL chunk size overflow".to_string()))?;
+            let chunk_header = ChunkHeader {
+                magic: *b"DETL",
+                size,
+            };
+            let mut chunk_reader = ChunkReader::new(Cursor::new(payload), chunk_header)?;
+            lighting_details = Some(LightingDetails::parse_with_count(
+                &mut chunk_reader,
+                model.lights.len(),
+            )?);
+        }
+
         // Add the file reference data
         model.skin_file_ids = skin_file_ids;
         model.animation_file_ids = animation_file_ids;
@@ -3948,315 +4170,10 @@ impl M2Model {
         model.collision_mesh_data = collision_mesh_data;
         model.physics_file_data = physics_file_data;
         model.raw_data.unknown_chunks = unknown_chunks;
+        model.raw_data.chunked = true;
+        model.raw_data.container_chunks = container_chunks;
 
         Ok(model)
-    }
-
-    /// Parse the MD21 chunk containing legacy M2 data (simplified version)
-    fn parse_md21_simple(_chunk_pos: u64, _header: &ChunkHeader) -> Result<Self> {
-        // Simplified implementation for P0-003 basic functionality
-        // This creates a minimal model structure without full parsing
-        Ok(Self {
-            header: M2Header::new(M2Version::Legion),
-            name: None,
-            global_sequences: Vec::new(),
-            animations: Vec::new(),
-            animation_lookup: Vec::new(),
-            bones: Vec::new(),
-            key_bone_lookup: Vec::new(),
-            vertices: Vec::new(),
-            textures: Vec::new(),
-            materials: Vec::new(),
-            particle_emitters: Vec::new(),
-            ribbon_emitters: Vec::new(),
-            texture_animations: Vec::new(),
-            color_animations: Vec::new(),
-            transparency_animations: Vec::new(),
-            events: Vec::new(),
-            attachments: Vec::new(),
-            cameras: Vec::new(),
-            lights: Vec::new(),
-            raw_data: M2RawData::default(),
-            skin_file_ids: None,
-            animation_file_ids: None,
-            texture_file_ids: None,
-            physics_file_id: None,
-            skeleton_file_id: None,
-            bone_file_ids: None,
-            lod_data: None,
-            extended_particle_data: None,
-            parent_animation_blacklist: None,
-            parent_animation_data: None,
-            waterfall_effect: None,
-            edge_fade_data: None,
-            model_alpha_data: None,
-            lighting_details: None,
-            recursive_particle_ids: None,
-            geometry_particle_ids: None,
-            texture_animation_chunk: None,
-            particle_geoset_data: None,
-            dboc_chunk: None,
-            afra_chunk: None,
-            dpiv_chunk: None,
-            parent_sequence_bounds: None,
-            parent_event_data: None,
-            collision_mesh_data: None,
-            physics_file_data: None,
-        })
-    }
-
-    /// Parse the MD21 chunk containing legacy M2 data (full implementation - TODO)
-    fn _parse_md21_chunk<R: Read + Seek>(mut reader: ChunkReader<R>) -> Result<Self> {
-        // The MD21 chunk contains the legacy M2 structure with chunk-relative offsets
-        // We need to parse it similar to the legacy format but handle offset resolution differently
-
-        // Parse the header from within the chunk (this doesn't include the "MD21" magic)
-        // The MD21 chunk contains the full legacy M2 structure starting with "MD20" magic
-        let chunk_inner = reader.inner();
-
-        // Read magic and version (should be MD20 within the chunk)
-        let mut magic = [0u8; 4];
-        chunk_inner.read_exact(&mut magic)?;
-
-        if magic != M2_MAGIC_LEGACY {
-            return Err(M2Error::InvalidMagic {
-                expected: String::from_utf8_lossy(&M2_MAGIC_LEGACY).to_string(),
-                actual: String::from_utf8_lossy(&magic).to_string(),
-            });
-        }
-
-        // Read version
-        let version = chunk_inner.read_u32_le()?;
-
-        // Check if version is supported
-        if M2Version::from_header_version(version).is_none() {
-            return Err(M2Error::UnsupportedVersion(version.to_string()));
-        }
-
-        // Parse the rest of the header using the existing logic
-        // But we need to construct it manually since we already read magic and version
-        let name = M2Array::parse(chunk_inner)?;
-        let flags = M2ModelFlags::from_bits_retain(chunk_inner.read_u32_le()?);
-
-        let global_sequences = M2Array::parse(chunk_inner)?;
-        let animations = M2Array::parse(chunk_inner)?;
-        let animation_lookup = M2Array::parse(chunk_inner)?;
-
-        // Vanilla/TBC versions have playable animation lookup
-        let playable_animation_lookup = if version <= 263 {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let bones = M2Array::parse(chunk_inner)?;
-        let key_bone_lookup = M2Array::parse(chunk_inner)?;
-
-        let vertices = M2Array::parse(chunk_inner)?;
-
-        // Views field changes between versions
-        let (views, num_skin_profiles) = if version <= 263 {
-            // BC and earlier: views is M2Array
-            (M2Array::parse(chunk_inner)?, None)
-        } else {
-            // WotLK+: views becomes a count (num_skin_profiles)
-            let count = chunk_inner.read_u32_le()?;
-            (M2Array::new(0, 0), Some(count))
-        };
-
-        let color_animations = M2Array::parse(chunk_inner)?;
-
-        let textures = M2Array::parse(chunk_inner)?;
-        let transparency_lookup = M2Array::parse(chunk_inner)?;
-
-        // Texture flipbooks only exist in BC and earlier
-        let texture_flipbooks = if version <= 263 {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let texture_animations = M2Array::parse(chunk_inner)?;
-
-        let color_replacements = M2Array::parse(chunk_inner)?;
-        let render_flags = M2Array::parse(chunk_inner)?;
-        let bone_lookup_table = M2Array::parse(chunk_inner)?;
-        let texture_lookup_table = M2Array::parse(chunk_inner)?;
-        let texture_units = M2Array::parse(chunk_inner)?;
-        let transparency_lookup_table = M2Array::parse(chunk_inner)?;
-        let mut texture_animation_lookup = M2Array::parse(chunk_inner)?;
-
-        // Workaround for corrupted texture_animation_lookup fields
-        if texture_animation_lookup.count > 1_000_000 {
-            texture_animation_lookup = M2Array::new(0, 0);
-        }
-
-        // Read bounding box data
-        let mut bounding_box_min = [0.0; 3];
-        let mut bounding_box_max = [0.0; 3];
-
-        for item in &mut bounding_box_min {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        for item in &mut bounding_box_max {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        let bounding_sphere_radius = chunk_inner.read_f32_le()?;
-
-        // Read collision box
-        let mut collision_box_min = [0.0; 3];
-        let mut collision_box_max = [0.0; 3];
-
-        for item in &mut collision_box_min {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        for item in &mut collision_box_max {
-            *item = chunk_inner.read_f32_le()?;
-        }
-
-        let collision_sphere_radius = chunk_inner.read_f32_le()?;
-
-        let bounding_triangles = M2Array::parse(chunk_inner)?;
-        let bounding_vertices = M2Array::parse(chunk_inner)?;
-        let bounding_normals = M2Array::parse(chunk_inner)?;
-
-        let attachments = M2Array::parse(chunk_inner)?;
-        let attachment_lookup_table = M2Array::parse(chunk_inner)?;
-        let events = M2Array::parse(chunk_inner)?;
-        let lights = M2Array::parse(chunk_inner)?;
-        let cameras = M2Array::parse(chunk_inner)?;
-        let camera_lookup_table = M2Array::parse(chunk_inner)?;
-
-        let ribbon_emitters = M2Array::parse(chunk_inner)?;
-        let particle_emitters = M2Array::parse(chunk_inner)?;
-
-        // Version-specific fields
-        let m2_version = M2Version::from_header_version(version).unwrap();
-
-        let blend_map_overrides = if version >= 260 && (flags.bits() & 0x8000000 != 0) {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let texture_combiner_combos = if flags.contains(M2ModelFlags::USE_TEXTURE_COMBINERS) {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        let texture_transforms = if m2_version >= M2Version::Legion {
-            Some(M2Array::parse(chunk_inner)?)
-        } else {
-            None
-        };
-
-        // Create the header structure
-        let header = M2Header {
-            magic: M2_MAGIC_LEGACY,
-            version,
-            name,
-            flags,
-            global_sequences,
-            animations,
-            animation_lookup,
-            playable_animation_lookup,
-            bones,
-            key_bone_lookup,
-            vertices,
-            views,
-            num_skin_profiles,
-            color_animations,
-            textures,
-            transparency_lookup,
-            texture_flipbooks,
-            texture_animations,
-            color_replacements,
-            render_flags,
-            bone_lookup_table,
-            texture_lookup_table,
-            texture_units,
-            transparency_lookup_table,
-            texture_animation_lookup,
-            bounding_box_min,
-            bounding_box_max,
-            bounding_sphere_radius,
-            collision_box_min,
-            collision_box_max,
-            collision_sphere_radius,
-            bounding_triangles,
-            bounding_vertices,
-            bounding_normals,
-            attachments,
-            attachment_lookup_table,
-            events,
-            lights,
-            cameras,
-            camera_lookup_table,
-            ribbon_emitters,
-            particle_emitters,
-            blend_map_overrides,
-            texture_combiner_combos,
-            texture_transforms,
-        };
-
-        // Now parse the actual data arrays using chunk-relative offsets
-        // This is simplified for the basic implementation - we'll reuse the legacy parsing logic
-        // but with the understanding that all offsets are now chunk-relative
-
-        // For now, we'll create a basic model structure and defer full array parsing
-        // to maintain compatibility while implementing the chunked infrastructure
-
-        Ok(Self {
-            header,
-            name: None,                     // TODO: Parse name from chunk-relative offset
-            global_sequences: Vec::new(),   // TODO: Parse from chunk
-            animations: Vec::new(),         // TODO: Parse from chunk
-            animation_lookup: Vec::new(),   // TODO: Parse from chunk
-            bones: Vec::new(),              // TODO: Parse from chunk
-            key_bone_lookup: Vec::new(),    // TODO: Parse from chunk
-            vertices: Vec::new(),           // TODO: Parse from chunk
-            textures: Vec::new(),           // TODO: Parse from chunk
-            materials: Vec::new(),          // TODO: Parse from chunk
-            particle_emitters: Vec::new(),  // TODO: Parse from chunk
-            ribbon_emitters: Vec::new(),    // TODO: Parse from chunk
-            texture_animations: Vec::new(), // TODO: Parse from chunk
-            color_animations: Vec::new(),   // TODO: Parse from chunk
-            transparency_animations: Vec::new(), // TODO: Parse from chunk
-            events: Vec::new(),             // TODO: Parse from chunk
-            attachments: Vec::new(),
-            cameras: Vec::new(),
-            lights: Vec::new(), // TODO: Parse from chunk
-            raw_data: M2RawData::default(),
-            skin_file_ids: None,              // Will be populated from SFID chunk
-            animation_file_ids: None,         // Will be populated from AFID chunk
-            texture_file_ids: None,           // Will be populated from TXID chunk
-            physics_file_id: None,            // Will be populated from PFID chunk
-            skeleton_file_id: None,           // Will be populated from SKID chunk
-            bone_file_ids: None,              // Will be populated from BFID chunk
-            lod_data: None,                   // Will be populated from LDV1 chunk
-            extended_particle_data: None,     // Will be populated from EXPT/EXP2 chunks
-            parent_animation_blacklist: None, // Will be populated from PABC chunk
-            parent_animation_data: None,      // Will be populated from PADC chunk
-            waterfall_effect: None,           // Will be populated from WFV1/2/3 chunks
-            edge_fade_data: None,             // Will be populated from EDGF chunk
-            model_alpha_data: None,           // Will be populated from NERF chunk
-            lighting_details: None,           // Will be populated from DETL chunk
-            recursive_particle_ids: None,     // Will be populated from RPID chunk
-            geometry_particle_ids: None,      // Will be populated from GPID chunk
-            texture_animation_chunk: None,    // Will be populated from TXAC chunk
-            particle_geoset_data: None,       // Will be populated from PGD1 chunk
-            dboc_chunk: None,                 // Will be populated from DBOC chunk
-            afra_chunk: None,                 // Will be populated from AFRA chunk
-            dpiv_chunk: None,                 // Will be populated from DPIV chunk
-            parent_sequence_bounds: None,     // Will be populated from PSBC chunk
-            parent_event_data: None,          // Will be populated from PEDC chunk
-            collision_mesh_data: None,        // Will be populated from PCOL chunk
-            physics_file_data: None,          // Will be populated from PFDC chunk
-        })
     }
 
     /// Parse an M2 model from a reader
@@ -4425,7 +4342,8 @@ impl M2Model {
         });
 
         // Collect raw animation keyframe data for bones before constructing raw_data
-        let bone_animation_data = collect_bone_animation_data(reader, &bones, header.version)?;
+        let bone_animation_data =
+            collect_bone_animation_data(reader, &bones, &animations, header.version)?;
 
         // Collect raw animation keyframe data for particle emitters (cosmetic; degrade to empty).
         let particle_animation_data =
@@ -4648,6 +4566,12 @@ impl M2Model {
             && raw.texture_flipbooks == reparsed_raw.texture_flipbooks
             && raw.blend_map_overrides == reparsed_raw.blend_map_overrides
             && raw.texture_combiner_combos == reparsed_raw.texture_combiner_combos
+            && raw.chunked == reparsed_raw.chunked
+            && raw.container_chunks == reparsed_raw.container_chunks
+            && self.skin_file_ids.as_ref().map(|ids| &ids.ids)
+                == reparsed.skin_file_ids.as_ref().map(|ids| &ids.ids)
+            && self.texture_file_ids.as_ref().map(|ids| &ids.ids)
+                == reparsed.texture_file_ids.as_ref().map(|ids| &ids.ids)
     }
 
     /// Validate, serialize, reparse, and revalidate an M2 model before writing.
@@ -4657,6 +4581,36 @@ impl M2Model {
     /// files used by clients through 5.4.8.
     pub fn write_checked<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
         self.validate()?;
+        if self.raw_data.chunked {
+            let mut payload = Cursor::new(Vec::new());
+            self.write(&mut payload)?;
+            let payload = payload.into_inner();
+            let mut buffer = Cursor::new(Vec::new());
+            self.write_chunked_with_payload(&mut buffer, &payload)?;
+            let bytes = buffer.into_inner();
+            let reparsed_format = parse_m2(&mut Cursor::new(&bytes))?;
+            if !reparsed_format.is_chunked() {
+                return Err(M2Error::ValidationError(
+                    "chunked M2 reparse did not return chunked container".to_string(),
+                ));
+            }
+            let reparsed = reparsed_format.model();
+            reparsed.validate()?;
+            if !self.checked_fields_match(reparsed) {
+                return Err(M2Error::ValidationError(
+                    "serialized chunked M2 model changed semantic fields after reparse".to_string(),
+                ));
+            }
+            let mut second = Cursor::new(Vec::new());
+            reparsed.write_chunked(&mut second)?;
+            if second.into_inner() != bytes {
+                return Err(M2Error::ValidationError(
+                    "serialized chunked M2 model is not idempotent after reparse".to_string(),
+                ));
+            }
+            writer.write_all(&bytes)?;
+            return Ok(());
+        }
         let mut buffer = Cursor::new(Vec::new());
         self.write(&mut buffer)?;
         let bytes = buffer.into_inner();
@@ -4675,6 +4629,38 @@ impl M2Model {
             ));
         }
         writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Write an MD21 chunked container with a fresh MD20 payload and preserved
+    /// non-MD21 chunk payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization errors for the inner MD20 payload or chunk-size
+    /// overflow.
+    pub fn write_chunked<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let mut payload = Cursor::new(Vec::new());
+        self.write(&mut payload)?;
+        let payload = payload.into_inner();
+        self.write_chunked_with_payload(writer, &payload)
+    }
+
+    fn write_chunked_with_payload<W: Write>(&self, writer: &mut W, payload: &[u8]) -> Result<()> {
+        let payload_size = u32::try_from(payload.len()).map_err(|_| {
+            M2Error::ValidationError("chunked MD21 payload exceeds u32 size".to_string())
+        })?;
+        writer.write_all(&M2_MAGIC_CHUNKED)?;
+        writer.write_all(&payload_size.to_le_bytes())?;
+        writer.write_all(payload)?;
+        for (magic, chunk_payload) in &self.raw_data.container_chunks {
+            let chunk_size = u32::try_from(chunk_payload.len()).map_err(|_| {
+                M2Error::ValidationError("chunk payload exceeds u32 size".to_string())
+            })?;
+            writer.write_all(magic)?;
+            writer.write_all(&chunk_size.to_le_bytes())?;
+            writer.write_all(chunk_payload)?;
+        }
         Ok(())
     }
 
@@ -4847,12 +4833,13 @@ impl M2Model {
                     if !anim.timestamps.is_empty()
                         && written_offsets.insert(anim.original_timestamps_offset)
                     {
-                        write_raw_track_bytes(
+                        write_raw_track_bytes_with_external(
                             &mut data_section,
                             &anim.timestamps,
                             anim.original_timestamps_offset,
                             anim.nested_timestamps_outer_count,
                             &offset_map,
+                            &anim.external_sequences,
                         );
                     }
 
@@ -4860,12 +4847,13 @@ impl M2Model {
                     if !anim.values.is_empty()
                         && written_offsets.insert(anim.original_values_offset)
                     {
-                        write_raw_track_bytes(
+                        write_raw_track_bytes_with_external(
                             &mut data_section,
                             &anim.values,
                             anim.original_values_offset,
                             anim.nested_values_outer_count,
                             &offset_map,
+                            &anim.external_sequences,
                         );
                     }
 
@@ -6567,7 +6555,14 @@ impl M2Model {
         new_model.lights = lights;
 
         new_model.convert_embedded_skin_submeshes(source_num, target_num)?;
-        new_model.convert_raw_animation_data(source_num, target_num)?;
+        new_model.convert_raw_animation_data(&self.animations, source_num, target_num)?;
+
+        // Pre-WotLK-only raw fields are not serialized by WotLK+ headers.
+        // Clear them so checked writes compare equal after reparse.
+        if target_version > M2Version::TBC {
+            new_model.raw_data.playable_animation_lookup.clear();
+            new_model.raw_data.texture_flipbooks = None;
+        }
 
         // Chunked format fields are preserved for compatibility
         // They will be None for legacy format conversions
@@ -6685,6 +6680,7 @@ impl M2Model {
     /// nested WotLK+ track layouts, and convert Vanilla float quaternions.
     fn convert_raw_animation_data(
         &mut self,
+        source_animations: &[M2Animation],
         source_version: u32,
         target_version: u32,
     ) -> Result<()> {
@@ -6726,6 +6722,14 @@ impl M2Model {
 
         let num_sequences = self.animations.len() as u32;
         let num_global_sequences = self.global_sequences.len() as u32;
+        let sequence_starts: Vec<u32> = if source_version < 264 && target_version >= 264 {
+            source_animations
+                .iter()
+                .map(|animation| animation.start_timestamp)
+                .collect()
+        } else {
+            vec![0; num_sequences as usize]
+        };
         let mut next_synth_offset = 0x7000_0000u32;
         let mut alloc_synth = || {
             let value = next_synth_offset;
@@ -6742,6 +6746,7 @@ impl M2Model {
                     let converted = convert_track_layout(
                         source_version,
                         target_version,
+                        &sequence_starts,
                         num_sequences,
                         num_global_sequences,
                         global,
@@ -6793,6 +6798,7 @@ impl M2Model {
                 let converted = convert_track_layout(
                     source_version,
                     target_version,
+                    &sequence_starts,
                     num_sequences,
                     num_global_sequences,
                     global,
@@ -6825,6 +6831,16 @@ impl M2Model {
                 $raw.values = converted.values;
                 $raw.nested_timestamps_outer_count = converted.nested_timestamps_outer_count;
                 $raw.nested_values_outer_count = converted.nested_values_outer_count;
+                if target_version < 264 {
+                    $raw.external_sequences.clear();
+                } else if source_version < 264 {
+                    // Legacy-to-WotLK conversion synthesizes inline nested
+                    // arrays; no companion `.anim` descriptors exist.
+                    let outer = $raw
+                        .nested_timestamps_outer_count
+                        .max($raw.nested_values_outer_count) as usize;
+                    $raw.external_sequences = vec![false; outer];
+                }
                 if source_version >= 264 && target_version < 264 {
                     $raw.original_ranges_offset = new_key;
                 } else if target_version >= 264 {
@@ -7103,7 +7119,7 @@ impl M2Model {
             use RibbonTrackType as R;
             match raw.track_type {
                 R::Color => convert_block_raw!(raw, emitter.color_animation, 12),
-                R::Alpha => convert_block_raw!(raw, emitter.alpha_animation, 4),
+                R::Alpha => convert_block_raw!(raw, emitter.alpha_animation, 2),
                 R::HeightAbove => convert_block_raw!(raw, emitter.height_above_animation, 4),
                 R::HeightBelow => convert_block_raw!(raw, emitter.height_below_animation, 4),
                 R::TextureSlot => convert_block_raw!(raw, emitter.texture_slot_animation, 2),
@@ -7212,6 +7228,7 @@ impl M2Model {
             let converted = convert_event_layout(
                 source_version,
                 target_version,
+                &sequence_starts,
                 num_sequences,
                 num_global_sequences,
                 global,
@@ -7549,6 +7566,86 @@ impl M2Model {
         self.texture_file_ids.as_ref().map(|ids| ids.ids.as_slice())
     }
 
+    /// Configure `SFID`/`TXID` FileDataID chunks for an MD21 container.
+    ///
+    /// Supplying `skin_file_ids` sets the `SFID` chunk and requires one
+    /// non-zero FileDataID per skin profile. Supplying `texture_file_ids`
+    /// sets the `TXID` chunk and requires one non-zero FileDataID per
+    /// model texture. Pass `None` to keep an existing reference table.
+    ///
+    /// The model is marked as chunked and its raw container chunk list is
+    /// updated so `write_checked` emits the exact `SFID`/`TXID` payloads.
+    pub fn configure_chunked_file_data_ids(
+        &mut self,
+        skin_file_ids: Option<Vec<u32>>,
+        texture_file_ids: Option<Vec<u32>>,
+    ) -> Result<()> {
+        if skin_file_ids.is_none() && texture_file_ids.is_none() {
+            return Err(M2Error::ValidationError(
+                "chunked file references require skin or texture FileDataIDs".to_string(),
+            ));
+        }
+        if let Some(ids) = &skin_file_ids {
+            if ids.is_empty() || ids.contains(&0) {
+                return Err(M2Error::ValidationError(
+                    "skin FileDataIDs must be non-empty and non-zero".to_string(),
+                ));
+            }
+            if let Some(count) = self.header.num_skin_profiles
+                && ids.len() != count as usize
+            {
+                return Err(M2Error::ValidationError(format!(
+                    "SFID count {} does not match skin profile count {count}",
+                    ids.len()
+                )));
+            }
+        }
+        if let Some(ids) = &texture_file_ids {
+            if ids.is_empty() || ids.contains(&0) {
+                return Err(M2Error::ValidationError(
+                    "texture FileDataIDs must be non-empty and non-zero".to_string(),
+                ));
+            }
+            if ids.len() != self.textures.len() {
+                return Err(M2Error::ValidationError(format!(
+                    "TXID count {} does not match texture count {}",
+                    ids.len(),
+                    self.textures.len()
+                )));
+            }
+        }
+        if let Some(ids) = skin_file_ids {
+            let payload: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            if let Some((_, existing)) = self
+                .raw_data
+                .container_chunks
+                .iter_mut()
+                .find(|(magic, _)| magic == b"SFID")
+            {
+                *existing = payload;
+            } else {
+                self.raw_data.container_chunks.push((*b"SFID", payload));
+            }
+            self.skin_file_ids = Some(SkinFileIds { ids });
+        }
+        if let Some(ids) = texture_file_ids {
+            let payload: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            if let Some((_, existing)) = self
+                .raw_data
+                .container_chunks
+                .iter_mut()
+                .find(|(magic, _)| magic == b"TXID")
+            {
+                *existing = payload;
+            } else {
+                self.raw_data.container_chunks.push((*b"TXID", payload));
+            }
+            self.texture_file_ids = Some(TextureFileIds { ids });
+        }
+        self.raw_data.chunked = true;
+        Ok(())
+    }
+
     /// Get the physics file ID
     pub fn get_physics_file_id(&self) -> Option<u32> {
         self.physics_file_id.as_ref().map(|id| id.id)
@@ -7763,6 +7860,17 @@ impl M2Model {
         self.parent_event_data.as_ref()
     }
 
+    /// Resolve all `PEDC` parent event timestamp tracks for sampling.
+    #[must_use]
+    pub fn resolved_parent_events(
+        &self,
+    ) -> Vec<crate::chunks::rendering_enhancements::ResolvedParentEventTrack> {
+        self.parent_event_data
+            .as_ref()
+            .map(|data| data.resolved_tracks.clone())
+            .unwrap_or_default()
+    }
+
     /// Get collision mesh data (PCOL chunk)
     pub fn get_collision_mesh_data(&self) -> Option<&CollisionMeshData> {
         self.collision_mesh_data.as_ref()
@@ -7789,6 +7897,326 @@ impl M2Model {
             || self.collision_mesh_data.is_some()
             || self.physics_file_data.is_some()
     }
+
+    /// Replace trigger timestamps for one event and sequence.
+    ///
+    /// Pre-WotLK tracks are re-encoded as flat timestamps plus per-sequence
+    /// interpolation ranges; WotLK+ tracks rebuild the nested per-sequence
+    /// timestamp blob. The original offset keys are preserved so
+    /// [`M2Model::write`] relocates the updated arrays on serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range event/sequence index, a global
+    /// event sequence other than index 0, or sequence-count overflow.
+    pub fn set_event_sequence_timestamps(
+        &mut self,
+        event_index: usize,
+        sequence_index: usize,
+        timestamps: &[u32],
+    ) -> Result<()> {
+        let event = self.events.get(event_index).cloned().ok_or_else(|| {
+            M2Error::ValidationError(format!(
+                "event index {event_index} out of range (model has {} events)",
+                self.events.len()
+            ))
+        })?;
+        let sequence_count = self.animations.len();
+        if sequence_index >= sequence_count {
+            return Err(M2Error::ValidationError(format!(
+                "sequence index {sequence_index} out of range (model has {sequence_count} sequences)"
+            )));
+        }
+        if event.global_sequence != -1 && sequence_index != 0 {
+            return Err(M2Error::ValidationError(
+                "global event tracks only use sequence index 0".to_string(),
+            ));
+        }
+        let raw_position = self
+            .raw_data
+            .event_data
+            .iter()
+            .position(|raw| raw.event_index == event_index);
+        let mut raw = raw_position.map_or_else(
+            || EventRaw {
+                event_index,
+                original_ranges_offset: event.ranges.offset,
+                original_timestamps_offset: event.times.offset,
+                ..EventRaw::default()
+            },
+            |position| self.raw_data.event_data[position].clone(),
+        );
+        let version = self.header.version;
+        if version >= 264 {
+            let existing_outer = raw.nested_timestamps_outer_count as usize;
+            let outer_count = if event.global_sequence != -1 {
+                1
+            } else {
+                sequence_count
+                    .max(event.times.count as usize)
+                    .max(existing_outer)
+            };
+            let mut arrays = if !raw.timestamps.is_empty() && existing_outer > 0 {
+                decode_nested_arrays(&raw.timestamps, existing_outer as u32, 4)
+            } else {
+                Vec::new()
+            };
+            arrays.resize_with(outer_count, Vec::new);
+            let slot = if event.global_sequence != -1 {
+                0
+            } else {
+                sequence_index
+            };
+            arrays[slot] = encode_event_u32s(timestamps);
+            raw.timestamps = encode_nested_arrays(&arrays, 4);
+            raw.nested_timestamps_outer_count = u32::try_from(outer_count).map_err(|_| {
+                M2Error::ValidationError("event sequence count overflow".to_string())
+            })?;
+            raw.nested_values_outer_count = 0;
+            let event = self.events.get_mut(event_index).ok_or_else(|| {
+                M2Error::ValidationError(format!("event index {event_index} disappeared"))
+            })?;
+            event.times = M2Array::new(
+                u32::try_from(outer_count).map_err(|_| {
+                    M2Error::ValidationError("event sequence count overflow".to_string())
+                })?,
+                raw.original_timestamps_offset,
+            );
+        } else {
+            let slot = if event.global_sequence != -1 {
+                0
+            } else {
+                sequence_index
+            };
+            let mut sequences = decode_legacy_event_times(
+                &raw.ranges,
+                &raw.timestamps,
+                sequence_count,
+                event.global_sequence,
+            );
+            if sequences.len() <= slot {
+                sequences.resize(slot + 1, Vec::new());
+            }
+            sequences[slot] = timestamps.to_vec();
+            if event.global_sequence != -1 || raw.ranges.is_empty() {
+                let flat: Vec<u32> = if event.global_sequence != -1 {
+                    timestamps.to_vec()
+                } else {
+                    sequences.iter().flatten().copied().collect()
+                };
+                raw.ranges.clear();
+                raw.timestamps = encode_event_u32s(&flat);
+                let event = self.events.get_mut(event_index).ok_or_else(|| {
+                    M2Error::ValidationError(format!("event index {event_index} disappeared"))
+                })?;
+                event.times = M2Array::new(
+                    u32::try_from(flat.len()).map_err(|_| {
+                        M2Error::ValidationError("event timestamp count overflow".to_string())
+                    })?,
+                    raw.original_timestamps_offset,
+                );
+                if event.global_sequence != -1 {
+                    event.ranges = M2Array::default();
+                }
+            } else {
+                let existing_range_count = raw.ranges.len() / 8;
+                let mut flat = Vec::new();
+                let mut range_bytes = Vec::new();
+                let range_count = existing_range_count.max(sequences.len());
+                for index in 0..range_count {
+                    match sequences.get(index) {
+                        Some(sequence) if !sequence.is_empty() => {
+                            let start = u32::try_from(flat.len()).unwrap_or(u32::MAX);
+                            flat.extend_from_slice(sequence);
+                            let end =
+                                u32::try_from(flat.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                            range_bytes.extend_from_slice(&start.to_le_bytes());
+                            range_bytes.extend_from_slice(&end.to_le_bytes());
+                        }
+                        _ => {
+                            range_bytes.extend_from_slice(&1u32.to_le_bytes());
+                            range_bytes.extend_from_slice(&0u32.to_le_bytes());
+                        }
+                    }
+                }
+                raw.ranges = range_bytes;
+                raw.timestamps = encode_event_u32s(&flat);
+                let event = self.events.get_mut(event_index).ok_or_else(|| {
+                    M2Error::ValidationError(format!("event index {event_index} disappeared"))
+                })?;
+                event.times = M2Array::new(
+                    u32::try_from(flat.len()).map_err(|_| {
+                        M2Error::ValidationError("event timestamp count overflow".to_string())
+                    })?,
+                    raw.original_timestamps_offset,
+                );
+                event.ranges = M2Array::new(
+                    u32::try_from(range_count).map_err(|_| {
+                        M2Error::ValidationError("event range count overflow".to_string())
+                    })?,
+                    raw.original_ranges_offset,
+                );
+            }
+        }
+        if let Some(position) = raw_position {
+            self.raw_data.event_data[position] = raw;
+        } else {
+            self.raw_data.event_data.push(raw);
+            self.raw_data.event_data.sort_by_key(|raw| raw.event_index);
+        }
+        Ok(())
+    }
+
+    /// Decode event trigger timestamps for every model sequence.
+    ///
+    /// Pre-WotLK event tracks store one global timestamp array sliced by
+    /// per-sequence interpolation ranges; WotLK+ tracks store one timestamp
+    /// array per sequence in the raw event nested-block payload. The result
+    /// preserves one [`ResolvedM2EventTrack`] per model event.
+    #[must_use]
+    pub fn resolved_events(&self) -> Vec<ResolvedM2EventTrack> {
+        let version = self.header.version;
+        let sequence_count = self.animations.len();
+        self.events
+            .iter()
+            .enumerate()
+            .map(|(event_index, event)| {
+                let raw = self
+                    .raw_data
+                    .event_data
+                    .iter()
+                    .find(|raw| raw.event_index == event_index);
+                let sequence_times = raw.map_or_else(
+                    || vec![Vec::new(); sequence_count],
+                    |raw| {
+                        if version >= 264 {
+                            decode_nested_event_times(
+                                &raw.timestamps,
+                                raw.nested_timestamps_outer_count as usize,
+                                sequence_count,
+                                event.global_sequence,
+                            )
+                        } else {
+                            decode_legacy_event_times(
+                                &raw.ranges,
+                                &raw.timestamps,
+                                sequence_count,
+                                event.global_sequence,
+                            )
+                        }
+                    },
+                );
+                ResolvedM2EventTrack {
+                    index: event_index,
+                    identifier: event.identifier,
+                    data: event.data,
+                    bone_index: event.bone_index,
+                    local_position: event.position,
+                    interpolation_type: event.interp_type,
+                    loop_index: event.global_sequence,
+                    sequence_times,
+                }
+            })
+            .collect()
+    }
+}
+
+fn read_event_u32s(bytes: &[u8]) -> Vec<u32> {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn encode_event_u32s(values: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_legacy_event_times(
+    raw_ranges: &[u8],
+    raw_timestamps: &[u8],
+    sequence_count: usize,
+    loop_index: i16,
+) -> Vec<Vec<u32>> {
+    let timestamps = read_event_u32s(raw_timestamps);
+    let (range_chunks, _) = raw_ranges.as_chunks::<8>();
+    let ranges: Vec<(u32, u32)> = range_chunks
+        .iter()
+        .map(|chunk| {
+            (
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            )
+        })
+        .collect();
+    let mut sequence_times = vec![Vec::new(); sequence_count];
+    if timestamps.is_empty() {
+        return sequence_times;
+    }
+    if loop_index != -1 || ranges.is_empty() {
+        if sequence_count > 0 {
+            sequence_times[0] = timestamps;
+        }
+        return sequence_times;
+    }
+    for (sequence_index, (minimum, maximum)) in ranges.iter().enumerate().take(sequence_count) {
+        let first = (*minimum as usize).min(timestamps.len());
+        let end = ((*maximum as usize).saturating_add(1)).min(timestamps.len());
+        if end > first {
+            sequence_times[sequence_index] = timestamps[first..end].to_vec();
+        }
+    }
+    sequence_times
+}
+
+fn decode_nested_event_times(
+    raw_timestamps: &[u8],
+    outer_count: usize,
+    sequence_count: usize,
+    loop_index: i16,
+) -> Vec<Vec<u32>> {
+    let mut sequence_times = vec![Vec::new(); sequence_count];
+    if raw_timestamps.is_empty() || outer_count == 0 {
+        return sequence_times;
+    }
+    for (sequence_index, sequence_times_slot) in sequence_times.iter_mut().enumerate() {
+        let slot = if loop_index != -1 { 0 } else { sequence_index };
+        if slot >= outer_count {
+            continue;
+        }
+        let header = slot * 8;
+        if header + 8 > raw_timestamps.len() {
+            continue;
+        }
+        let count = u32::from_le_bytes([
+            raw_timestamps[header],
+            raw_timestamps[header + 1],
+            raw_timestamps[header + 2],
+            raw_timestamps[header + 3],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            raw_timestamps[header + 4],
+            raw_timestamps[header + 5],
+            raw_timestamps[header + 6],
+            raw_timestamps[header + 7],
+        ]) as usize;
+        let Some(bytes_len) = count.checked_mul(4) else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(bytes_len) else {
+            continue;
+        };
+        if count == 0 || offset == 0 || end > raw_timestamps.len() {
+            continue;
+        }
+        *sequence_times_slot = read_event_u32s(&raw_timestamps[offset..end]);
+    }
+    sequence_times
 }
 
 #[cfg(test)]
@@ -7798,17 +8226,25 @@ mod tests {
     use crate::header::{M2_MAGIC_CHUNKED, M2_MAGIC_LEGACY};
     use std::io::Cursor;
 
+    fn minimal_md20_payload(version: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&M2_MAGIC_LEGACY);
+        payload.extend_from_slice(&version.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 400]);
+        payload
+    }
+
+    fn chunked_file(payload: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&M2_MAGIC_CHUNKED);
+        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(payload);
+        data
+    }
+
     #[test]
     fn test_m2_format_detection_legacy() {
-        // Create minimal MD20 format data
-        let mut data = Vec::new();
-        data.extend_from_slice(&M2_MAGIC_LEGACY); // MD20 magic
-        data.extend_from_slice(&256u32.to_le_bytes()); // Version
-        // Add minimal header data to prevent parse errors
-        for _ in 0..100 {
-            data.extend_from_slice(&0u32.to_le_bytes());
-        }
-
+        let data = minimal_md20_payload(256);
         let mut cursor = Cursor::new(data);
         let result = parse_m2(&mut cursor);
 
@@ -7819,49 +8255,149 @@ mod tests {
     }
 
     #[test]
+    fn test_chunked_write_checked_preserves_side_chunks() {
+        let payload = minimal_md20_payload(272);
+        let mut data = chunked_file(&payload);
+        data.extend_from_slice(b"SFID");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&123u32.to_le_bytes());
+        data.extend_from_slice(b"TXID");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&456u32.to_le_bytes());
+        let format = parse_m2(&mut Cursor::new(&data)).expect("parse chunked M2");
+        assert!(format.is_chunked());
+        let mut output = Cursor::new(Vec::new());
+        format
+            .model()
+            .write_chunked(&mut output)
+            .expect("chunked container write");
+        let bytes = output.into_inner();
+        assert_eq!(&bytes[..4], b"MD21");
+        let reparsed = parse_m2(&mut Cursor::new(&bytes)).expect("reparse chunked M2");
+        assert!(reparsed.is_chunked());
+        assert_eq!(
+            reparsed.model().raw_data.container_chunks,
+            vec![
+                (*b"SFID", 123u32.to_le_bytes().to_vec()),
+                (*b"TXID", 456u32.to_le_bytes().to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn conversion_to_wotlk_clears_pre_wotlk_raw_fields() {
+        let mut model = M2Model {
+            header: M2Header::new(M2Version::Vanilla),
+            ..Default::default()
+        };
+        model.raw_data.playable_animation_lookup = vec![1, 2, 3];
+        model.raw_data.texture_flipbooks = Some(vec![4, 5, 6, 7]);
+        let converted = model.convert(M2Version::WotLK).expect("convert to WotLK");
+        assert!(converted.raw_data.playable_animation_lookup.is_empty());
+        assert!(converted.raw_data.texture_flipbooks.is_none());
+    }
+
+    #[test]
+    fn configure_chunked_file_data_ids_syncs_sfid_txid_chunks() {
+        use crate::chunks::texture::{M2TextureFlags, M2TextureType};
+        let mut model = M2Model {
+            header: M2Header::new(M2Version::Forever),
+            ..Default::default()
+        };
+        model.header.num_skin_profiles = Some(2);
+        model.textures.push(M2Texture {
+            texture_type: M2TextureType::Hardcoded,
+            flags: M2TextureFlags::empty(),
+            filename: crate::common::M2ArrayString::default(),
+        });
+        model
+            .configure_chunked_file_data_ids(Some(vec![495_117, 495_118]), Some(vec![190_722]))
+            .expect("configure chunked FileDataIDs");
+        assert!(model.raw_data.chunked);
+        assert_eq!(model.get_skin_file_ids(), Some(&[495_117, 495_118][..]));
+        assert_eq!(model.get_texture_file_ids(), Some(&[190_722][..]));
+        assert_eq!(
+            model.raw_data.container_chunks,
+            vec![
+                (
+                    *b"SFID",
+                    [495_117u32, 495_118]
+                        .iter()
+                        .flat_map(|id| id.to_le_bytes())
+                        .collect::<Vec<u8>>()
+                ),
+                (*b"TXID", 190_722u32.to_le_bytes().to_vec()),
+            ]
+        );
+        assert!(
+            model
+                .configure_chunked_file_data_ids(Some(vec![495_117]), None)
+                .is_err()
+        );
+        assert!(
+            model
+                .configure_chunked_file_data_ids(Some(vec![0, 0]), None)
+                .is_err()
+        );
+        assert!(
+            model
+                .configure_chunked_file_data_ids(None, Some(vec![1, 2]))
+                .is_err()
+        );
+        let mut bytes = Cursor::new(Vec::new());
+        model.write_chunked(&mut bytes).expect("write chunked");
+        let reparsed = parse_m2(&mut Cursor::new(bytes.into_inner())).expect("reparse chunked");
+        assert_eq!(
+            reparsed.model().raw_data.container_chunks,
+            model.raw_data.container_chunks
+        );
+        assert_eq!(
+            reparsed.model().get_skin_file_ids(),
+            model.get_skin_file_ids()
+        );
+        assert_eq!(
+            reparsed.model().get_texture_file_ids(),
+            model.get_texture_file_ids()
+        );
+    }
+
+    #[test]
     fn test_m2_format_detection_chunked() {
-        // Create minimal MD21 format data with MD21 chunk
-        let mut data = Vec::new();
-        data.extend_from_slice(&M2_MAGIC_CHUNKED); // MD21 magic
-        data.extend_from_slice(&8u32.to_le_bytes()); // Chunk size
-
-        // MD21 chunk containing MD20 data
-        data.extend_from_slice(b"MD21"); // Chunk magic
-        data.extend_from_slice(&400u32.to_le_bytes()); // Large chunk size for MD20 data
-
-        // MD20 data within the chunk
-        data.extend_from_slice(&M2_MAGIC_LEGACY); // MD20 magic
-        data.extend_from_slice(&276u32.to_le_bytes()); // Legion version
-        // Add minimal header data
-        for _ in 0..100 {
-            data.extend_from_slice(&0u32.to_le_bytes());
-        }
-
+        let payload = minimal_md20_payload(276);
+        let data = chunked_file(&payload);
         let mut cursor = Cursor::new(data);
-        let result = parse_m2(&mut cursor);
+        let format = parse_m2(&mut cursor).expect("parse chunked M2");
+        assert!(format.is_chunked());
+        assert!(!format.is_legacy());
+        assert_eq!(format.model().header.version, 276);
+        assert_eq!(format.model().header.magic, M2_MAGIC_LEGACY);
+    }
 
-        // This will currently fail because our chunked parser is incomplete
-        // but we can test the format detection part
-        match result {
-            Ok(format) => {
-                assert!(format.is_chunked());
-                assert!(!format.is_legacy());
-            }
-            Err(M2Error::ParseError(msg)) => {
-                // Expected for incomplete implementation
-                assert!(
-                    msg.contains("TODO") || msg.contains("not yet") || msg.contains("incomplete")
-                );
-            }
-            Err(other) => panic!("Unexpected error: {:?}", other),
-        }
+    #[test]
+    fn test_m2_chunked_parses_md20_payload_with_chunk_relative_offsets() {
+        let original = M2Model {
+            header: M2Header::new(M2Version::Cataclysm),
+            name: Some("chunked_test.m2".to_string()),
+            ..Default::default()
+        };
+        let mut payload_cursor = Cursor::new(Vec::new());
+        original.write(&mut payload_cursor).unwrap();
+        let payload = payload_cursor.into_inner();
+        assert!(payload.len() > 8);
+        assert_eq!(&payload[..4], &M2_MAGIC_LEGACY);
+
+        let data = chunked_file(&payload);
+        let format = parse_m2(&mut Cursor::new(data)).expect("parse chunked model");
+        assert!(format.is_chunked());
+        let parsed = format.model();
+        assert_eq!(parsed.name.as_deref(), Some("chunked_test.m2"));
+        assert_eq!(parsed.header.version, 272);
     }
 
     #[test]
     fn test_m2_chunked_unknown_chunk_preserved() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&M2_MAGIC_CHUNKED);
-        data.extend_from_slice(&0u32.to_le_bytes());
+        let payload = minimal_md20_payload(256);
+        let mut data = chunked_file(&payload);
         data.extend_from_slice(b"UNKN");
         data.extend_from_slice(&4u32.to_le_bytes());
         data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
@@ -8240,37 +8776,34 @@ mod tests {
             lod_data: None,
             extended_particle_data: Some(ExtendedParticleData {
                 version: 1,
-                enhanced_emitters: Vec::new(),
-                particle_systems: Vec::new(),
+                particles: Vec::new(),
             }),
             parent_animation_blacklist: Some(ParentAnimationBlacklist {
                 blacklisted_sequences: vec![1, 5, 10],
             }),
             parent_animation_data: Some(ParentAnimationData {
                 texture_weights: Vec::new(),
-                blending_modes: Vec::new(),
+                trailing_data: Vec::new(),
             }),
             waterfall_effect: Some(WaterfallEffect {
                 version: 1,
-                parameters: WaterfallParameters {
-                    flow_velocity: 1.0,
-                    turbulence: 0.5,
-                    foam_intensity: 0.75,
-                    additional_params: Vec::new(),
-                },
+                raw_data: vec![0x00, 0x00, 0x80, 0x3F],
             }),
             edge_fade_data: Some(EdgeFadeData {
-                fade_distances: vec![10.0, 20.0],
-                fade_factors: vec![0.5, 0.8],
+                entries: vec![EdgeFadeEntry {
+                    values: [10.0, 20.0, 0.5],
+                    tail: [0u8; 12],
+                }],
             }),
-            model_alpha_data: Some(ModelAlphaData {
-                alpha_test_threshold: 0.5,
-                blend_mode: AlphaBlendMode::Normal,
-            }),
+            model_alpha_data: Some(ModelAlphaData { coefs: [0.5, 0.2] }),
             lighting_details: Some(LightingDetails {
-                ambient_factor: 0.2,
-                diffuse_factor: 0.8,
-                specular_factor: 0.3,
+                records: vec![DetlRecord {
+                    flags: 1,
+                    scale_half: 0x3C00,
+                    diffuse_color_multiplier_half: 0x3800,
+                    unknown0: 0,
+                    unknown1: 0,
+                }],
             }),
             recursive_particle_ids: Some(RecursiveParticleIds {
                 model_ids: vec![123456, 789012],
@@ -8320,23 +8853,19 @@ mod tests {
         // Test waterfall effect version
         let waterfall = model.get_waterfall_effect().unwrap();
         assert_eq!(waterfall.version, 1);
-        assert_eq!(waterfall.parameters.flow_velocity, 1.0);
+        assert_eq!(waterfall.raw_data, vec![0x00, 0x00, 0x80, 0x3F]);
 
         // Test edge fade data
         let edge_fade = model.get_edge_fade_data().unwrap();
-        assert_eq!(edge_fade.fade_distances, vec![10.0, 20.0]);
-        assert_eq!(edge_fade.fade_factors, vec![0.5, 0.8]);
+        assert_eq!(edge_fade.entries[0].values, [10.0, 20.0, 0.5]);
 
         // Test model alpha data
         let alpha_data = model.get_model_alpha_data().unwrap();
-        assert_eq!(alpha_data.alpha_test_threshold, 0.5);
-        assert_eq!(alpha_data.blend_mode, AlphaBlendMode::Normal);
+        assert_eq!(alpha_data.coefs, [0.5, 0.2]);
 
         // Test lighting details
         let lighting = model.get_lighting_details().unwrap();
-        assert_eq!(lighting.ambient_factor, 0.2);
-        assert_eq!(lighting.diffuse_factor, 0.8);
-        assert_eq!(lighting.specular_factor, 0.3);
+        assert_eq!(lighting.records[0].flags, 1);
 
         // Test particle model loading (will fail since we don't have real resolver)
         let resolver = ListfileResolver::new();
@@ -8863,5 +9392,76 @@ mod tests {
     #[test]
     fn test_transparency_track_uses_u16_values() {
         assert_eq!(TransparencyTrackType::Alpha.value_size(), 2);
+    }
+    #[test]
+    fn test_resolved_event_times_decode_legacy_ranges() {
+        let times = decode_legacy_event_times(
+            &[1, 0, 0, 0, 1, 0, 0, 0],
+            &[100, 0, 0, 0, 250, 0, 0, 0],
+            1,
+            -1,
+        );
+        assert_eq!(times, vec![vec![250]]);
+    }
+
+    #[test]
+    fn test_resolved_event_times_decode_nested_sequences() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&16u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&400u32.to_le_bytes());
+        let times = decode_nested_event_times(&raw, 2, 2, -1);
+        assert_eq!(times, vec![vec![400], vec![]]);
+        let looped = decode_nested_event_times(&raw, 2, 2, 0);
+        assert_eq!(looped, vec![vec![400], vec![400]]);
+    }
+
+    #[test]
+    fn test_set_event_sequence_timestamps_rebuilds_nested_blob() {
+        let mut model = M2Model::default();
+        model.header.version = 272;
+        for id in 0..2u16 {
+            model
+                .animations
+                .push(crate::chunks::animation::M2Animation {
+                    animation_id: id,
+                    sub_animation_id: 0,
+                    start_timestamp: 1500,
+                    end_timestamp: None,
+                    movement_speed: 0.0,
+                    flags: 0,
+                    frequency: 0,
+                    padding: 0,
+                    replay: None,
+                    blend_time: 0,
+                    minimum_extent: None,
+                    maximum_extent: None,
+                    extent_radius: None,
+                    next_animation: None,
+                    aliasing: None,
+                });
+        }
+        let mut event = M2Event::new(*b"$TST", 0);
+        event.times = M2Array::new(2, 1234);
+        model.events.push(event);
+        let raw = EventRaw {
+            event_index: 0,
+            original_timestamps_offset: 1234,
+            nested_timestamps_outer_count: 2,
+            timestamps: encode_nested_arrays(&[encode_event_u32s(&[100]), Vec::new()], 4),
+            ..EventRaw::default()
+        };
+        model.raw_data.event_data.push(raw);
+        model
+            .set_event_sequence_timestamps(0, 1, &[200, 300])
+            .expect("set timestamps");
+        let resolved = model.resolved_events();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].timestamps_for_sequence(0), &[100]);
+        assert_eq!(resolved[0].timestamps_for_sequence(1), &[200, 300]);
+        assert!(model.set_event_sequence_timestamps(0, 2, &[1]).is_err());
+        assert!(model.set_event_sequence_timestamps(3, 0, &[1]).is_err());
     }
 }

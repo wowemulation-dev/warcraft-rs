@@ -99,6 +99,16 @@ fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
     assert_eq!(a.n_triangles, b.n_triangles);
     assert_eq!(a.n_vertices, b.n_vertices);
     debug_eq("material_info", &a.material_info, &b.material_info);
+    debug_eq(
+        "pinned_triangle_materials",
+        &a.pinned_triangle_materials,
+        &b.pinned_triangle_materials,
+    );
+    assert_eq!(
+        a.pinned_triangle_material_source,
+        b.pinned_triangle_material_source
+    );
+    assert_eq!(a.mopy_expansion_marker, b.mopy_expansion_marker);
     assert_eq!(a.vertex_indices, b.vertex_indices);
     debug_eq("vertex_positions", &a.vertex_positions, &b.vertex_positions);
     debug_eq("vertex_normals", &a.vertex_normals, &b.vertex_normals);
@@ -125,6 +135,7 @@ fn assert_group_eq(a: &ParsedGroup, b: &ParsedGroup) {
         &a.additional_render_batches,
         &b.additional_render_batches,
     );
+    assert_eq!(a.mota_first_indices, b.mota_first_indices);
     debug_eq("tangent_arrays", &a.tangent_arrays, &b.tangent_arrays);
     debug_eq("shadow_batches", &a.shadow_batches, &b.shadow_batches);
     assert_eq!(a.present_chunks, b.present_chunks);
@@ -433,6 +444,81 @@ fn test_synthetic_root_roundtrip() {
 }
 
 #[test]
+fn test_newer_root_chunks_are_parsed_and_roundtrip() {
+    let mut bytes = Vec::new();
+    push_chunk(&mut bytes, b"MVER", &17u32.to_le_bytes());
+    push_chunk(&mut bytes, b"MOHD", &[0u8; 64]);
+
+    let mut mouv = Vec::new();
+    for value in [0.25f32, -0.5, 1.0, 0.0] {
+        push_f32(&mut mouv, value);
+    }
+    push_chunk(&mut bytes, b"MOUV", &mouv);
+
+    let mut mope = Vec::new();
+    for value in [3u32, 4, 5, 6] {
+        push_u32(&mut mope, value);
+    }
+    push_chunk(&mut bytes, b"MOPE", &mope);
+
+    let mut molv = Vec::new();
+    for i in 0..24 {
+        push_f32(&mut molv, i as f32);
+    }
+    molv.extend_from_slice(&[1, 2, 3, 4]);
+    push_chunk(&mut bytes, b"MOLV", &molv);
+
+    let mut modi = Vec::new();
+    for value in [100u32, 200] {
+        push_u32(&mut modi, value);
+    }
+    push_chunk(&mut bytes, b"MODI", &modi);
+
+    push_chunk(&mut bytes, b"MOM3", &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mut gfid = Vec::new();
+    for value in [11u32, 22] {
+        push_u32(&mut gfid, value);
+    }
+    push_chunk(&mut bytes, b"GFID", &gfid);
+    push_chunk(&mut bytes, b"MOMO", &[0xDE, 0xAD]);
+
+    let ParsedWmo::Root(root) = parse_wmo(&mut Cursor::new(&bytes)).unwrap() else {
+        panic!("expected root");
+    };
+    assert_eq!(root.uv_transforms.len(), 1);
+    assert_eq!(
+        root.uv_transforms[0].translation_speed,
+        [[0.25, -0.5], [1.0, 0.0]]
+    );
+    assert_eq!(root.portal_extras.len(), 1);
+    assert_eq!(root.portal_extras[0].portal_index, 3);
+    assert_eq!(root.light_extensions.len(), 1);
+    assert_eq!(root.light_extensions[0].molt_index, 4);
+    assert_eq!(root.doodad_ids, vec![100, 200]);
+    assert_eq!(root.new_materials.len(), 1);
+    assert_eq!(root.new_materials[0].data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(root.group_file_ids, vec![11, 22]);
+    assert_eq!(
+        root.raw_extra_chunks,
+        vec![("MOMO".to_string(), vec![0xDE, 0xAD])]
+    );
+    assert!(!root.present_chunks.is_empty());
+
+    let mut written = Cursor::new(Vec::new());
+    write_parsed_root(&mut written, &root).unwrap();
+    let out = written.into_inner();
+    assert_eq!(
+        out, bytes,
+        "newer root chunks must round-trip byte-identically"
+    );
+    let ParsedWmo::Root(re) = parse_wmo(&mut Cursor::new(&out)).unwrap() else {
+        panic!("expected reparsed root");
+    };
+    assert_root_eq(&root, &re);
+}
+
+#[test]
 fn test_synthetic_group_roundtrip() {
     let mut nested = Vec::new();
 
@@ -557,6 +643,14 @@ fn test_synthetic_group_roundtrip() {
     mliq.extend_from_slice(&[0xAB; 12]);
     assert_eq!(mliq.len(), 44);
     push_chunk(&mut nested, b"MLIQ", &mliq);
+
+    push_chunk(&mut nested, b"MOGX", &7u32.to_le_bytes());
+    let mut mpy2 = Vec::new();
+    push_u16(&mut mpy2, 0x1234);
+    push_u16(&mut mpy2, 5);
+    push_chunk(&mut nested, b"MPY2", &mpy2);
+    push_chunk(&mut nested, b"MOVX", &1000u32.to_le_bytes());
+    push_chunk(&mut nested, b"MOQG", &9u32.to_le_bytes());
 
     let mut mogp = Vec::new();
     push_u32(&mut mogp, 2);
@@ -781,8 +875,8 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
     assert_eq!(mobs.len(), 24);
     push_chunk(&mut nested, b"MOBS", &mobs);
     let mut mota = Vec::new();
-    for v in [1i16, 2, 3, 4] {
-        push_i16(&mut mota, v);
+    for v in [1.0f32, 2.0, 3.0, 4.0] {
+        push_f32(&mut mota, v);
     }
     mota.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     push_chunk(&mut nested, b"MOTA", &mota);
@@ -812,11 +906,19 @@ fn test_group_preserves_duplicate_chunks_and_mota_tail() {
         panic!("expected group");
     };
     assert_eq!(group.texture_coords.len(), 3);
-    assert_eq!(group.vertex_colors.len(), 3);
+    assert_eq!(group.texture_coord_streams.len(), 2);
+    assert_eq!(group.texture_coord_stream(1).unwrap().len(), 3);
+    assert_eq!(group.vertex_colors.len(), 0);
+    assert_eq!(group.secondary_vertex_colors.len(), 3);
+    assert_eq!(group.mocv_streams.len(), 2);
+    assert_eq!(group.secondary_vertex_colors[0].b, 0);
+    assert_eq!(group.secondary_vertex_colors[0].a, 255);
     assert_eq!(group.shadow_batches.len(), 1);
     assert_eq!(group.shadow_batches[0].count, 6);
+    assert_eq!(group.tangent_arrays.len(), 1);
+    assert_eq!(group.tangent_arrays[0].tangent, [1.0, 2.0, 3.0, 4.0]);
     assert_eq!(group.mota_trailing_bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-    assert_eq!(group.raw_extra_chunks.len(), 3);
+    assert_eq!(group.raw_extra_chunks.len(), 1);
     assert_eq!(
         group.raw_extra_chunks[0],
         ("XYZW".to_string(), vec![0xCA, 0xFE, 0xBA, 0xBE])

@@ -57,6 +57,16 @@ pub struct BuiltAdt {
     /// Texture filenames (MTEX chunk)
     textures: Vec<String>,
 
+    /// Modern texture FileDataIDs (MDID chunk in `_tex0.adt`)
+    texture_file_data_ids: Vec<u32>,
+
+    /// Height-texture FileDataIDs (MHID chunk in `_tex0.adt`)
+    height_file_data_ids: Vec<u32>,
+
+    /// Emit the native 1.60.1 `_tex0.adt` layout (MAMP/MDID/MHID only,
+    /// no MTEX/MTXF fallback chunks).
+    native_forever_tex0: bool,
+
     /// M2 model filenames (MMDX chunk)
     models: Vec<String>,
 
@@ -152,6 +162,9 @@ impl BuiltAdt {
         Self {
             version,
             textures,
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
+            native_forever_tex0: false,
             models,
             wmos,
             doodad_placements,
@@ -331,6 +344,9 @@ impl BuiltAdt {
         Self {
             version,
             textures: root.textures,
+            texture_file_data_ids: Vec::new(),
+            height_file_data_ids: Vec::new(),
+            native_forever_tex0: false,
             models: root.models,
             wmos: root.wmos,
             doodad_placements: root.doodad_placements,
@@ -354,6 +370,21 @@ impl BuiltAdt {
         }
     }
 
+    /// Create a canonical `BuiltAdt` from a newly constructed `RootAdt`.
+    ///
+    /// Unlike [`Self::from_root_adt`], this clears parsed-layout preservation
+    /// state so offsets and header fields are regenerated canonically by the
+    /// serializer.
+    #[must_use]
+    pub fn from_new_root_adt(root: RootAdt, version: AdtVersion) -> Self {
+        let mut built = Self::from_root_adt(root, Some(version));
+        built.preserve_mcnk_layout = false;
+        built.original_mhdr = None;
+        built.extra_chunks.clear();
+        built.chunk_order.clear();
+        built
+    }
+
     /// Whether this ADT is serialized as a Cataclysm+ split root file.
     #[must_use]
     pub fn is_split_root(&self) -> bool {
@@ -370,6 +401,95 @@ impl BuiltAdt {
     #[must_use]
     pub fn textures(&self) -> &[String] {
         &self.textures
+    }
+
+    /// Configure forever texture FileDataID tables for the `_tex0.adt` output.
+    ///
+    /// `texture_file_data_ids` maps one non-zero FileDataID per MTEX texture
+    /// slot and is serialized as the `MDID` chunk. `height_file_data_ids` maps
+    /// one FileDataID per texture slot (zero means absent) and is serialized
+    /// as `MHID` when non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported target versions, zero texture
+    /// FileDataIDs, or table lengths that do not match the texture list.
+    pub fn set_texture_file_data_ids(
+        &mut self,
+        texture_file_data_ids: Vec<u32>,
+        height_file_data_ids: Vec<u32>,
+    ) -> Result<()> {
+        if self.version < AdtVersion::Cataclysm {
+            return Err(crate::error::AdtError::ValidationFailed(format!(
+                "texture FileDataIDs require a split target version, got {:?}",
+                self.version
+            )));
+        }
+        if texture_file_data_ids.is_empty() || texture_file_data_ids.len() != self.textures.len() {
+            return Err(crate::error::AdtError::ValidationFailed(format!(
+                "MDID count {} does not match texture count {}",
+                texture_file_data_ids.len(),
+                self.textures.len()
+            )));
+        }
+        if texture_file_data_ids.contains(&0) {
+            return Err(crate::error::AdtError::ValidationFailed(
+                "MDID entries must be non-zero texture FileDataIDs".to_string(),
+            ));
+        }
+        if !height_file_data_ids.is_empty() && height_file_data_ids.len() != self.textures.len() {
+            return Err(crate::error::AdtError::ValidationFailed(format!(
+                "MHID count {} does not match texture count {}",
+                height_file_data_ids.len(),
+                self.textures.len()
+            )));
+        }
+        self.texture_file_data_ids = texture_file_data_ids;
+        self.height_file_data_ids = height_file_data_ids;
+        Ok(())
+    }
+
+    /// Get configured texture FileDataIDs (`MDID`).
+    #[must_use]
+    pub fn texture_file_data_ids(&self) -> &[u32] {
+        &self.texture_file_data_ids
+    }
+
+    /// Get configured height-texture FileDataIDs (`MHID`).
+    #[must_use]
+    pub fn height_file_data_ids(&self) -> &[u32] {
+        &self.height_file_data_ids
+    }
+
+    /// Emit the native 1.60.1 `_tex0.adt` chunk shape.
+    ///
+    /// When enabled, `_tex0.adt` carries `MAMP` (default 0), `MDID`, and
+    /// `MHID` without the legacy `MTEX`/`MTXF` fallback chunks. Requires
+    /// the Forever target and configured texture FileDataIDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the target is not Forever or no MDID table
+    /// has been configured.
+    pub fn set_native_forever_texture_layout(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            if self.version != AdtVersion::Forever {
+                return Err(crate::error::AdtError::ValidationFailed(format!(
+                    "native forever texture layout requires Forever target, got {:?}",
+                    self.version
+                )));
+            }
+            if self.texture_file_data_ids.is_empty() {
+                return Err(crate::error::AdtError::ValidationFailed(
+                    "native forever texture layout requires texture FileDataIDs".to_string(),
+                ));
+            }
+            if self.texture_amplifier.is_none() {
+                self.texture_amplifier = Some(crate::chunks::MampChunk { amplifier: 0 });
+            }
+        }
+        self.native_forever_tex0 = enabled;
+        Ok(())
     }
 
     /// Get models.
@@ -584,11 +704,29 @@ impl BuiltAdt {
                 shadow: mcnk.and_then(|m| m.shadow.clone()),
             });
         }
+        let texture_flags = if self.native_forever_tex0 {
+            None
+        } else if self.texture_flags.is_some() {
+            self.texture_flags.clone()
+        } else if self.emit_mtxf {
+            Some(crate::chunks::MtxfChunk {
+                flags: vec![0; self.textures.len()],
+            })
+        } else {
+            None
+        };
         Tex0Adt {
+            texture_file_data_ids: self.texture_file_data_ids.clone(),
+            height_file_data_ids: self.height_file_data_ids.clone(),
             version: self.version,
-            textures: self.textures.clone(),
+            textures: if self.native_forever_tex0 {
+                Vec::new()
+            } else {
+                self.textures.clone()
+            },
             texture_amplifier: self.texture_amplifier,
             texture_params: self.texture_params.clone(),
+            texture_flags,
             mcnk_textures,
             extra_chunks: Vec::new(),
             chunk_order: Vec::new(),
@@ -716,6 +854,89 @@ mod tests {
         assert!(adt.water_data().is_none());
         assert!(adt.texture_amplifier().is_none());
         assert!(adt.texture_params().is_none());
+    }
+
+    #[test]
+    fn test_split_tex0_emits_default_mtxf_during_upgrade() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Cataclysm;
+        adt.emit_mtxf = true;
+        adt.texture_flags = None;
+        let tex0 = adt.tex0_data();
+        let flags = tex0.texture_flags.expect("default MTXF emitted");
+        assert_eq!(flags.flags, vec![0]);
+        let files = adt.to_split_files().expect("split files");
+        assert!(files.texture.windows(4).any(|window| window == b"FXTM"));
+    }
+
+    #[test]
+    fn test_forever_split_texture_file_data_ids_emit_mdid_mhid() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Forever;
+        adt.split_root = true;
+        adt.textures = vec!["a.blp".to_string(), "b.blp".to_string()];
+        adt.set_texture_file_data_ids(vec![101, 202], vec![0, 303])
+            .expect("configure FileDataIDs");
+        assert_eq!(adt.texture_file_data_ids(), &[101, 202]);
+        assert_eq!(adt.height_file_data_ids(), &[0, 303]);
+        let tex0 = adt.tex0_data();
+        assert_eq!(tex0.texture_file_data_ids, vec![101, 202]);
+        assert_eq!(tex0.height_file_data_ids, vec![0, 303]);
+        let files = adt.to_split_files().expect("split files");
+        assert!(files.texture.windows(4).any(|window| window == b"DIDM"));
+        assert!(files.texture.windows(4).any(|window| window == b"DIHM"));
+        let mut bad = create_minimal_built_adt();
+        bad.version = AdtVersion::Forever;
+        bad.textures = vec!["a.blp".to_string()];
+        assert!(
+            bad.set_texture_file_data_ids(vec![101, 202], vec![])
+                .is_err()
+        );
+        assert!(bad.set_texture_file_data_ids(vec![0], vec![]).is_err());
+    }
+
+    #[test]
+    fn test_native_forever_tex0_suppresses_mtex_and_mtxf() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Forever;
+        adt.split_root = true;
+        adt.emit_mtxf = true;
+        adt.set_texture_file_data_ids(vec![101], vec![0])
+            .expect("configure FileDataIDs");
+        adt.set_native_forever_texture_layout(true)
+            .expect("enable native layout");
+        let tex0 = adt.tex0_data();
+        assert!(tex0.textures.is_empty());
+        assert!(tex0.texture_flags.is_none());
+        assert_eq!(tex0.texture_amplifier.map(|mamp| mamp.amplifier), Some(0));
+        assert_eq!(tex0.texture_file_data_ids, vec![101]);
+        assert_eq!(tex0.height_file_data_ids, vec![0]);
+        let errors = tex0.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        let files = adt.to_split_files().expect("split files");
+        assert!(files.texture.windows(4).any(|window| window == b"PMAM"));
+        assert!(files.texture.windows(4).any(|window| window == b"DIDM"));
+        assert!(files.texture.windows(4).any(|window| window == b"DIHM"));
+        assert!(!files.texture.windows(4).any(|window| window == b"XETM"));
+        assert!(!files.texture.windows(4).any(|window| window == b"FXTM"));
+    }
+
+    #[test]
+    fn test_forever_split_conversion_emits_expected_chunks() {
+        let mut adt = create_minimal_built_adt();
+        adt.version = AdtVersion::Forever;
+        adt.split_root = true;
+        adt.emit_mtxf = true;
+        adt.preserve_mcnk_layout = false;
+        assert!(adt.is_split_root());
+        let files = adt.to_split_files().expect("forever split files");
+        assert!(files.root.starts_with(b"REVM"));
+        assert!(files.root.windows(4).any(|window| window == b"RDHM"));
+        assert!(files.root.windows(4).any(|window| window == b"KNCM"));
+        assert!(files.texture.windows(4).any(|window| window == b"XETM"));
+        assert!(files.texture.windows(4).any(|window| window == b"FXTM"));
+        assert!(files.object.windows(4).any(|window| window == b"XDMM"));
+        assert!(files.object.windows(4).any(|window| window == b"FDDM"));
     }
 
     #[test]

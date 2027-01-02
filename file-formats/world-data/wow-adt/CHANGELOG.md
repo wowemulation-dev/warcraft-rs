@@ -5,6 +5,22 @@ All notable changes to wow-adt will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `Tex0Adt` parses Cataclysm split-file `MTXF` texture flags into `texture_flags`, emits them
+  from `_tex0.adt`, and merges them into `RootAdt` so texture scale exponents reach the renderer
+- `McmtChunk::record_id()` exposes the Cataclysm `CMapChunk::m_materialId` `u32` value
+- Cataclysm 8-byte `MCBB` plus `MCBI`/`MCBV` subchunks parse and write through
+  `McnkChunk::cataclysm_blend` and resolve through `RootAdt::cataclysm_blend_mesh_instances()`
+- `LodAdt` parses typed `_lod.adt` chunks (`MLHD`, `MLVH`, `MLVI`, `MLLL`, `MLND`,
+  `MLSI`, `MLLN`/`MLLI`/`MLLV`, `MALP`, `MASD`) while preserving every raw chunk in order
+
+### Changed
+
+- `Tex0Adt` gains a `texture_flags` field (BREAKING)
+
 ## [0.8.0] - 2026-11-30
 
 ### Changed

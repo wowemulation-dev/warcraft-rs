@@ -82,6 +82,7 @@ fn get_expansion_name(version: &AdtVersion) -> &'static str {
         AdtVersion::WotLK => "Wrath of the Lich King",
         AdtVersion::Cataclysm => "Cataclysm",
         AdtVersion::MoP => "Mists of Pandaria",
+        AdtVersion::Forever => "WoW Forever",
     }
 }
 
@@ -93,6 +94,7 @@ fn get_release_timeframe(version: &AdtVersion) -> &'static str {
         AdtVersion::WotLK => "2008-2010",
         AdtVersion::Cataclysm => "2010-2012",
         AdtVersion::MoP => "2012-2014",
+        AdtVersion::Forever => "2025+ (1.60.x)",
     }
 }
 
@@ -114,6 +116,7 @@ fn analyze_compatibility(adt: &RootAdt) {
         AdtVersion::WotLK,
         AdtVersion::Cataclysm,
         AdtVersion::MoP,
+        AdtVersion::Forever,
     ];
 
     println!("  Forward compatibility:");
@@ -200,7 +203,7 @@ fn analyze_performance(adt: &RootAdt) {
         AdtVersion::WotLK => {
             println!("  Added water data: Moderate complexity increase");
         }
-        AdtVersion::Cataclysm | AdtVersion::MoP => {
+        AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever => {
             println!("  Split format: May require loading multiple files");
         }
     }
@@ -220,7 +223,7 @@ fn provide_migration_info(version: &AdtVersion) {
             println!("  From TBC: Backward compatible");
             println!("  To Cataclysm: Major format changes - split ADT files");
         }
-        AdtVersion::Cataclysm | AdtVersion::MoP => {
+        AdtVersion::Cataclysm | AdtVersion::MoP | AdtVersion::Forever => {
             println!("  Split format: Requires _tex0.adt, _obj0.adt companions");
             println!("  Backward compatibility: Limited due to format changes");
         }

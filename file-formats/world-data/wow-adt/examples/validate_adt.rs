@@ -94,6 +94,7 @@ fn get_version_description(version: AdtVersion) -> &'static str {
         AdtVersion::WotLK => "Wrath of the Lich King 3.x - Added advanced water",
         AdtVersion::Cataclysm => "Cataclysm 4.x - Split file architecture",
         AdtVersion::MoP => "Mists of Pandaria 5.x - Texture parameters",
+        AdtVersion::Forever => "WoW Forever 1.60.x - Split v18 with FileDataIDs",
     }
 }
 
